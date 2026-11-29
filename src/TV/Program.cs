@@ -1,6 +1,7 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using TV.Services;
@@ -12,6 +13,8 @@ namespace TV;
 
 internal static class Program
 {
+    private static AppInstance? _activationOwner;
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -21,7 +24,7 @@ internal static class Program
             return;
         }
         WinRT.ComWrappersSupport.InitializeComWrappers();
-        var startupVideo = VideoArgument(args);
+        var startupVideo = VideoArgument(args.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)));
         AppInstance? instance = null;
         try
         {
@@ -51,34 +54,68 @@ internal static class Program
 
         App.PlayerOnly = startupVideo is not null;
         App.StartupVideoPath = startupVideo;
-        Application.Start(parameters =>
+        _activationOwner = instance;
+        try
         {
-            var dispatcher = DispatcherQueue.GetForCurrentThread();
-            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
-            if (instance is not null)
+            Application.Start(parameters =>
             {
-                instance.Activated += (_, activation) => dispatcher.TryEnqueue(() =>
+                var dispatcher = DispatcherQueue.GetForCurrentThread();
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
+                if (instance is not null)
                 {
-                    if (VideoArgument(activation) is { } path) App.OpenLocal(path);
-                    else App.Window?.RestoreWindow();
-                });
-            }
-            _ = new App();
-        });
+                    instance.Activated += (_, activation) => dispatcher.TryEnqueue(() =>
+                    {
+                        if (App.Window?.IsClosing == true) return;
+                        if (VideoArgument(activation) is { } path) App.OpenLocal(path);
+                        else App.Window?.RestoreWindow();
+                    });
+                }
+                _ = new App();
+            });
+        }
+        finally
+        {
+            ReleaseActivationKey();
+            Diagnostics.Shutdown();
+        }
+    }
+
+    internal static void ReleaseActivationKey()
+    {
+        var instance = _activationOwner;
+        if (instance is null) return;
+        try
+        {
+            instance.UnregisterKey();
+            _activationOwner = null;
+            Diagnostics.Log("Activation key released");
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"释放单实例注册失败 ({ex.GetType().Name} 0x{ex.HResult:X8})");
+        }
     }
 
     private static string? VideoArgument(AppActivationArguments activation)
     {
         if (activation.Data is not Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch) return null;
-        var argument = launch.Arguments.Trim();
-        if (argument.StartsWith('"') && argument.IndexOf('"', 1) is > 0 and var closing) argument = argument[1..closing];
-        else if (!argument.StartsWith('"')) argument = argument.Split(' ', 2)[0];
-        return VideoArgument([argument]);
+        if (string.IsNullOrWhiteSpace(launch.Arguments)) return null;
+        // 非打包应用的重定向包含完整命令行，argv[0] 是可执行文件。
+        var argv = CommandLineToArgvW(launch.Arguments, out var argc);
+        if (argv == 0) return null;
+        try { return argc > 1 ? VideoArgument(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, IntPtr.Size))) : null; }
+        finally { _ = LocalFree(argv); }
     }
 
-    private static string? VideoArgument(IEnumerable<string> args)
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint CommandLineToArgvW(string commandLine, out int argumentCount);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern nint LocalFree(nint memory);
+
+    private static string? VideoArgument(string? argument)
     {
-        var path = args.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))?.Trim().Trim('"');
+        var path = argument?.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(path)) return null;
         try
         {

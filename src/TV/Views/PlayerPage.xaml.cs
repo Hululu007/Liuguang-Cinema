@@ -425,6 +425,11 @@ public sealed partial class PlayerPage : Page
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
         RestoreCursor();
+        DetachVideoOutput();
+    }
+
+    internal void DetachVideoOutput()
+    {
         _videoSwapChainPanel = null;
         if (VideoView is { } view)
         {

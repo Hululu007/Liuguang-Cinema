@@ -874,15 +874,21 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { Diagnostics.Log($"结束当前任务失败: {ex.Message}"); }
         try
         {
+            if (ContentFrame.Content is PlayerPage player) player.DetachVideoOutput();
+            ContentFrame.Content = null;
             if (!App.PlayerOnly) App.Services.Sniffer.Detach();
+        }
+        catch (Exception ex) { Diagnostics.Log($"卸载窗口内容失败: {ex.Message}"); }
+        try
+        {
             await Task.Run(App.Services.Dispose);
         }
         catch (Exception ex) { Diagnostics.Log($"释放应用资源失败: {ex.Message}"); }
         finally
         {
+            // Windows 可能仍在释放本机组件。快捷方式启动可以立即获得单实例注册。
+            Program.ReleaseActivationKey();
             Diagnostics.Log("Shutdown completed");
-            Diagnostics.Shutdown();
-            ContentFrame.Content = null;
             _allowClose = true;
             Close();
         }

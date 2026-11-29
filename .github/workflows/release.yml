@@ -107,12 +107,14 @@ jobs:
           Test-InstallPackage $setup $installed
           pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory $installed -VerifyBundledRuntimes
           if ($LASTEXITCODE -ne 0) { throw 'Installed application regression checks failed' }
+          pwsh -NoProfile -File ./scripts/Test-LocalFileRelaunch.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang relaunch tests')
+          if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
           node --test server/dandanplay-relay/worker.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'DanDanPlay relay regression checks failed' }
 
           # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
           $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
-          if ($version -eq '2.0.7') {
+          if ($version -eq '2.0.8') {
             $previousZip = Join-Path $env:RUNNER_TEMP 'TV-2.0.6-win-x64-portable.zip'
             Invoke-WebRequest -Uri 'https://github.com/binchen6/Liuguang-Cinema/releases/download/v2.0.6/TV-2.0.6-win-x64-portable.zip' -OutFile $previousZip
             if ((Get-FileHash -LiteralPath $previousZip -Algorithm SHA256).Hash -ne 'BBD9B48E59C3F5AE5B3311E4B67220B6F02C79823701717A3B3F563822BEAE22') {
@@ -163,7 +165,7 @@ jobs:
             artifacts/installers/TV-*-win-x64-portable.zip.sha256
 
   stage-release-assets:
-    if: github.ref == 'refs/tags/v2.0.7'
+    if: github.ref == 'refs/tags/v2.0.8'
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:
