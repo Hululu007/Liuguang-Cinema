@@ -168,6 +168,12 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                        <Button Style="{StaticResource PlayerIconButtonStyle}" AutomationProperties.Name="投屏"
+                                Visibility="{Binding CanCastToDevice, Converter={StaticResource MusicBoolVisibility}}"
+                                ToolTipService.ToolTip="投送音乐或结束投送" Click="OnCastMusicClick">
+                            <controls:LineIcon PathData="{StaticResource IconCast}" Foreground="#FFF8F7F2" IconSize="17" />
+                        </Button>
                         <DropDownButton x:Name="AudioQualityButton" Content="音质" AutomationProperties.Name="音质"
                                         Style="{StaticResource PlayerDropDownButtonStyle}" HorizontalAlignment="Left"
                                         VerticalAlignment="Center" Visibility="Collapsed">
@@ -176,11 +182,13 @@
                                             MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}" />
                             </DropDownButton.Flyout>
                         </DropDownButton>
+                        </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center"
                                     VerticalAlignment="Center" Spacing="10">
                             <Button Style="{StaticResource PlayerIconButtonStyle}" Width="40" Height="40" MinWidth="40" MinHeight="40"
                                     CornerRadius="20" controls:GlassOpticsEngine.RadiusOverride="20"
                                     AutomationProperties.Name="上一首" ToolTipService.ToolTip="上一首"
+                                    Visibility="{Binding HasPlaylist, Converter={StaticResource MusicBoolVisibility}}"
                                     Command="{Binding PreviousEpisodeCommand}" IsEnabled="{Binding CanPrevious}">
                                 <controls:LineIcon PathData="{StaticResource IconPrevious}" IconSize="18" Foreground="#FFF8F7F2" />
                             </Button>
@@ -200,6 +208,7 @@
                             <Button Style="{StaticResource PlayerIconButtonStyle}" Width="40" Height="40" MinWidth="40" MinHeight="40"
                                     CornerRadius="20" controls:GlassOpticsEngine.RadiusOverride="20"
                                     AutomationProperties.Name="下一首" ToolTipService.ToolTip="下一首"
+                                    Visibility="{Binding HasPlaylist, Converter={StaticResource MusicBoolVisibility}}"
                                     Command="{Binding NextEpisodeCommand}" IsEnabled="{Binding CanNext}">
                                 <controls:LineIcon PathData="{StaticResource IconNext}" IconSize="18" Foreground="#FFF8F7F2" />
                             </Button>
@@ -223,9 +232,13 @@
                         </StackPanel>
                     </Grid>
 
-                    <TextBlock Grid.Row="2" Text="{Binding StatusMessage}" TextWrapping="Wrap"
+                    <StackPanel Grid.Row="2" Spacing="4">
+                    <TextBlock Text="{Binding CastingDeviceName}" TextAlignment="Center" Style="{StaticResource SecondaryText}"
+                               Visibility="{Binding IsCasting, Converter={StaticResource MusicBoolVisibility}}" />
+                    <TextBlock Text="{Binding StatusMessage}" TextWrapping="Wrap"
                                TextAlignment="Center" Style="{StaticResource MetaText}" Foreground="#CCF8F7F2"
                                Visibility="{Binding StatusMessage, Converter={StaticResource MusicTextVisibility}}" />
+                    </StackPanel>
                 </Grid>
             </controls:GlassSurface>
         </Grid>

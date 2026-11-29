@@ -747,6 +747,11 @@ public sealed partial class MusicPlayerSurface : UserControl
 
     private void OnBack(object sender, RoutedEventArgs e) => App.Window.GoBack();
 
+    private async void OnCastMusicClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement anchor) await _player.ShowCastingPickerAsync(anchor);
+    }
+
     private void OnMuteClick(object sender, RoutedEventArgs e)
     {
         if (_player.Volume == 0) _player.Volume = _volumeBeforeMute > 0 ? _volumeBeforeMute : 85;

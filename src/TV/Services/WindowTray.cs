@@ -16,7 +16,9 @@ internal sealed class WindowTray : IDisposable
     private const uint WmContextMenu = 0x007B;
     private const uint NinSelect = 0x0400;
     private const uint NinKeySelect = 0x0401;
+    private const uint NinBalloonUserClick = 0x0405;
     private const uint NimAdd = 0;
+    private const uint NimModify = 1;
     private const uint NimDelete = 2;
     private const uint NimSetVersion = 4;
     private const uint OpenItem = 1;
@@ -90,6 +92,17 @@ internal sealed class WindowTray : IDisposable
     }
 
     public bool TryMinimizeFromClose() => Hide(requireMinimizeSetting: false);
+
+    public bool Notify(string title, string message)
+    {
+        if (!_hidden || !_registered || _disposed) return false;
+        var notification = _data;
+        notification.Flags = 0x10;
+        notification.InfoTitle = title;
+        notification.Info = message;
+        notification.InfoFlags = 0x01 | 0x10 | 0x80;
+        return ShellNotifyIcon(NimModify, ref notification);
+    }
 
     private bool Hide(bool requireMinimizeSetting = true)
     {
@@ -168,7 +181,7 @@ internal sealed class WindowTray : IDisposable
         else if (message == CallbackMessage)
         {
             var notification = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (notification is NinSelect or NinKeySelect) _dispatcher.TryEnqueue(Restore);
+            if (notification is NinSelect or NinKeySelect or NinBalloonUserClick) _dispatcher.TryEnqueue(Restore);
             if (notification == WmContextMenu)
             {
                 var point = new Point { X = unchecked((short)(wParam & 0xFFFF)), Y = unchecked((short)((wParam >> 16) & 0xFFFF)) };

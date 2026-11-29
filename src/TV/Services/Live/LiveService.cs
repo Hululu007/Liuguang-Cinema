@@ -118,6 +118,7 @@ public sealed partial class LiveService
                     EpgName = attributes.GetValueOrDefault("tvg-name", string.Empty),
                     SourceName = source.Name,
                     EpgUrl = epgUrl,
+                    Archive = LiveArchive.FromAttributes(attributes, playlistAttributes, origin),
                     Headers = new(headers, StringComparer.OrdinalIgnoreCase)
                 };
                 if (string.IsNullOrWhiteSpace(pending.Group)) pending.Group = "默认分组";

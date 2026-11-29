@@ -1,38 +1,73 @@
+using LibVLCSharp.Platforms.Windows;
+using LibVLCSharp.Shared;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using QRCoder;
+using Microsoft.UI.Xaml.Input;
+using TV.Controls;
+using TV.Models;
 using TV.Services;
 using TV.Services.Casting;
-using TV.Services.Imaging;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.Media.Core;
-using Windows.Media.Playback;
-using Windows.Storage;
+using TV.Services.Playback;
+using TV.ViewModels;
 
 namespace TV.Views;
 
 public sealed partial class CastPage : Page
 {
+    private readonly DispatcherQueueTimer _statusClock;
+    private readonly DispatcherQueueTimer _hideClock;
+    private readonly Thickness _pagePadding;
+    private readonly CornerRadius _stageRadius;
+    private readonly string _volumeGlyph;
+    private readonly string _muteGlyph;
+    private readonly string _fullScreenGlyph;
+    private readonly string _exitFullScreenGlyph;
     private CastNetwork? _receiver;
     private CastOffer? _incoming;
     private CastOffer? _playing;
-    private MediaPlayer? _player;
-    private MediaSource? _media;
-    private ContentDialog? _phoneFlyout;
+    private VideoView? _video;
+    private MusicPlayerSurface? _music;
+    private PlayerSnapshot? _snapshot;
+    private CastLaunch? _launch;
+    private Task? _endTask;
     private CancellationTokenSource? _startCancellation;
     private Task? _startTask;
     private Task? _stopTask;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _statusClock;
-    private bool _showingPosition;
+    private long _lastMove;
+    private int _lastVolume = 85;
+    private bool _videoAttached;
+    private bool _fullScreen;
+    private bool _dockShown = true;
+    private bool _overDock;
+    private bool _showingVolume;
+    private bool _volumeOpen;
+    private PlayerViewModel Player => App.Window.ViewModel.Player;
 
     public CastPage()
     {
         InitializeComponent();
+        _pagePadding = PageLayout.Padding;
+        _stageRadius = StageFrame.CornerRadius;
+        _volumeGlyph = VolumeIcon.PathData;
+        _muteGlyph = (string)Application.Current.Resources["IconVolumeMute"];
+        _fullScreenGlyph = FullScreenIcon.PathData;
+        _exitFullScreenGlyph = (string)Application.Current.Resources["IconExitFullscreen"];
+        _statusClock = DispatcherQueue.CreateTimer();
+        _statusClock.Interval = TimeSpan.FromMilliseconds(300);
+        _statusClock.Tick += (_, _) => Refresh();
+        _hideClock = DispatcherQueue.CreateTimer();
+        _hideClock.Interval = TimeSpan.FromSeconds(3);
+        _hideClock.IsRepeating = false;
+        _hideClock.Tick += (_, _) => HideDock();
+        PreviewFrame.AddHandler(PointerMovedEvent, new PointerEventHandler(OnStageMoved), true);
+
         MotionService.AttachTactile(StartButton, 1.03f, 0.96f, -1.5f);
         MotionService.AttachTactile(SenderButton, 1.02f, 0.96f, -1f);
         MotionService.AttachTactile(StopReceiverButton, 1.02f, 0.96f, -1f);
-        MotionService.AttachTactile(PreviewToggle, 1.06f, 0.92f, 0f);
+        MotionService.AttachTactile(PreviewToggle, 1.06f, 0.92f, 0);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs args)
@@ -40,72 +75,97 @@ public sealed partial class CastPage : Page
         MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, CastHeader, BodyGrid);
         MotionService.Changed -= OnMotionPreferenceChanged;
         MotionService.Changed += OnMotionPreferenceChanged;
+        Player.VideoOutputRequested += OnVideoOutputRequested;
+        Player.SnapshotUpdated += OnSnapshotUpdated;
+        Player.MusicPresentationRequested += OnMusicRequested;
+        UpdateLayoutForSize(ActualWidth);
     }
 
     private async void OnUnloaded(object sender, RoutedEventArgs args)
     {
         MotionService.Changed -= OnMotionPreferenceChanged;
+        Player.VideoOutputRequested -= OnVideoOutputRequested;
+        Player.SnapshotUpdated -= OnSnapshotUpdated;
+        Player.MusicPresentationRequested -= OnMusicRequested;
         await StopAsync();
+        if (_video is { } video)
+        {
+            video.Initialized -= OnVideoInitialized;
+            video.MediaPlayer = null;
+            VideoStage.Children.Clear();
+            _video = null;
+            _videoAttached = false;
+        }
     }
 
-    private void OnMotionPreferenceChanged(object? sender, EventArgs e)
+    private void OnMotionPreferenceChanged(object? sender, EventArgs e) => UpdateBeacon();
+
+    private void UpdateBeacon()
     {
-        if (!IsLoaded) return;
         var receiving = _receiver is not null;
-        var waiting = receiving && _playing is null;
+        var waiting = receiving && _playing is null && _incoming is null;
+        StatusDot.Opacity = receiving ? 1 : 0.35;
         MotionService.SetBeaconPulsing(StatusDot, receiving);
         MotionService.SetRadarRingPulsing(RadarRingOuter, waiting, delayMs: 0);
         MotionService.SetRadarRingPulsing(RadarRingInner, waiting, delayMs: 1100);
     }
 
-    private void OnPageSizeChanged(object sender, SizeChangedEventArgs args)
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs args) => UpdateLayoutForSize(args.NewSize.Width);
+
+    private void UpdateLayoutForSize(double width)
     {
-        // 宽屏铺满：左侧接收状态/设备会话 + 右侧投屏舞台；窄窗时上下堆叠。
-        var narrow = args.NewSize.Width < 760;
-        if (narrow)
-        {
-            BodyLeftColumn.Width = new GridLength(1, GridUnitType.Star);
-            BodyStageColumn.Width = new GridLength(0);
-            BodyTopRow.Height = new GridLength(1, GridUnitType.Star);
-            BodyBottomRow.Height = new GridLength(1, GridUnitType.Star);
-            CastScroll.VerticalScrollMode = ScrollMode.Enabled;
-            StageFrame.VerticalScrollMode = ScrollMode.Enabled;
-            StageFrame.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            StageFrame.VerticalContentAlignment = VerticalAlignment.Top;
-            BodyGrid.ColumnSpacing = 0;
-            BodyGrid.RowSpacing = 16;
-            Grid.SetRow(CastScroll, 0);
-            Grid.SetRowSpan(CastScroll, 1);
-            Grid.SetColumn(CastScroll, 0);
-            Grid.SetRow(StageFrame, 1);
-            Grid.SetRowSpan(StageFrame, 1);
-            Grid.SetColumn(StageFrame, 0);
-        }
-        else
-        {
-            BodyLeftColumn.Width = new GridLength(360);
-            BodyStageColumn.Width = new GridLength(1, GridUnitType.Star);
-            BodyTopRow.Height = new GridLength(1, GridUnitType.Star);
-            BodyBottomRow.Height = new GridLength(0);
-            var shortWindow = args.NewSize.Height < 520;
-            StageFrame.VerticalScrollMode = shortWindow ? ScrollMode.Enabled : ScrollMode.Disabled;
-            StageFrame.VerticalScrollBarVisibility = shortWindow ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
-            StageFrame.VerticalContentAlignment = shortWindow ? VerticalAlignment.Top : VerticalAlignment.Stretch;
-            BodyGrid.ColumnSpacing = 32;
-            BodyGrid.RowSpacing = 0;
-            Grid.SetRow(CastScroll, 0);
-            Grid.SetRowSpan(CastScroll, 2);
-            Grid.SetColumn(CastScroll, 0);
-            Grid.SetRow(StageFrame, 0);
-            Grid.SetRowSpan(StageFrame, 2);
-            Grid.SetColumn(StageFrame, 1);
-        }
+        var narrow = width < 760 && !_fullScreen;
+        BodyLeftColumn.Width = _fullScreen ? new GridLength(0) : narrow ? new GridLength(1, GridUnitType.Star) : new GridLength(328);
+        BodyStageColumn.Width = narrow ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        BodyTopRow.Height = narrow ? new GridLength(2, GridUnitType.Star) : new GridLength(1, GridUnitType.Star);
+        BodyBottomRow.Height = narrow ? new GridLength(3, GridUnitType.Star) : new GridLength(0);
+        BodyGrid.ColumnSpacing = narrow || _fullScreen ? 0 : 24;
+        BodyGrid.RowSpacing = narrow ? 12 : 0;
+        Grid.SetRow(StageFrame, narrow ? 1 : 0);
+        Grid.SetColumn(StageFrame, narrow ? 0 : 1);
+        Radar.Visibility = narrow && ActualHeight < 620 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    internal void SetFullScreenLayout(bool enabled)
+    {
+        if (_fullScreen == enabled) return;
+        _fullScreen = enabled;
+        CastHeader.Visibility = CastScroll.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
+        PageLayout.Padding = enabled ? new Thickness(0) : _pagePadding;
+        StageFrame.CornerRadius = enabled ? new CornerRadius(0) : _stageRadius;
+        FullScreenIcon.PathData = enabled ? _exitFullScreenGlyph : _fullScreenGlyph;
+        var label = enabled ? "退出全屏 (Esc)" : "全屏 (F)";
+        ToolTipService.SetToolTip(FullScreenButton, label);
+        AutomationProperties.SetName(FullScreenButton, enabled ? "退出全屏" : "全屏");
+        UpdateLayoutForSize(ActualWidth);
+        ShowDock();
+    }
+
+    private void OnFullScreenClick(object sender, RoutedEventArgs args) => ToggleFullScreen();
+
+    private void OnFullScreenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (_playing is null || _dialog is not null) return;
+        ToggleFullScreen();
+        args.Handled = true;
+    }
+
+    private void OnEscapeKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (!_fullScreen || _dialog is not null || _volumeOpen) return;
+        App.Window.SetCastFullScreen(false);
+        args.Handled = true;
+    }
+
+    private void ToggleFullScreen()
+    {
+        if (_playing is not null) App.Window.SetCastFullScreen(!_fullScreen);
     }
 
     private void OnStartClick(object sender, RoutedEventArgs args)
     {
-        if (_startTask is { IsCompleted: false } || _stopTask is { IsCompleted: false }) return;
-        _startTask = StartAsync();
+        if (_receiver is null && _startTask is not { IsCompleted: false } && _stopTask is not { IsCompleted: false })
+            _startTask = StartAsync();
     }
 
     private async Task StartAsync()
@@ -127,28 +187,22 @@ public sealed partial class CastPage : Page
             ReceiverName.Text = receiver.DeviceName;
             ReceiverActions.Visibility = Visibility.Visible;
             StartButton.Visibility = Visibility.Collapsed;
-            StatusDot.Opacity = 1;
-            MotionService.SetBeaconPulsing(StatusDot, true);
-            MotionService.SetRadarRingPulsing(RadarRingOuter, true, delayMs: 0);
-            MotionService.SetRadarRingPulsing(RadarRingInner, true, delayMs: 1100);
-            MotionService.EnterSection(ReceiverActions, offsetY: -8);
-            UpdateWaitingState();
-            _statusClock = DispatcherQueue.CreateTimer();
-            _statusClock.Interval = TimeSpan.FromMilliseconds(500);
-            _statusClock.Tick += (_, _) => PublishStatus();
             _statusClock.Start();
-            Diagnostics.Log("Cast receiver ready: " + (receiver.IsDiscoverable ? "DLNA and browser" : "browser"));
+            UpdateBeacon();
+            Refresh();
+            Diagnostics.Log("Cast receiver ready");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            if (receiver is not null) await receiver.DisposeAsync();
+            if (receiver is not null) await DisposeReceiverAsync(receiver);
         }
         catch (Exception ex)
         {
-            if (receiver is not null) await receiver.DisposeAsync();
+            if (receiver is not null) await DisposeReceiverAsync(receiver);
             _receiver = null;
+            Diagnostics.Log($"开启投屏失败 ({ex.GetType().Name} 0x{ex.HResult:X8})");
             ResetPage();
-            ShowError("无法开启接收", ex.Message);
+            ShowFeedback("无法开启投屏", "请检查电脑的网络连接，再重新开启接收。", InfoBarSeverity.Error);
         }
         finally
         {
@@ -159,315 +213,408 @@ public sealed partial class CastPage : Page
 
     private void OnOffered(CastOffer offer) => DispatcherQueue.TryEnqueue(() =>
     {
-        if (_receiver is null) return;
-        _incoming = offer;
-        IncomingTitle.Text = offer.Title;
-        Incoming.Visibility = Visibility.Visible;
-        MotionService.EnterSection(Incoming, offsetY: 10);
-        StatusText.Text = "待接收";
-        if (IsLoaded) Incoming.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = MotionService.CanAnimate });
+        if (_receiver?.Pending?.Id == offer.Id) PresentIncoming(offer);
     });
+
+    private void PresentIncoming(CastOffer? offer)
+    {
+        if (offer?.Id == _incoming?.Id) return;
+        _incoming = offer;
+        Incoming.Visibility = offer is null ? Visibility.Collapsed : Visibility.Visible;
+        UpdateBeacon();
+        if (offer is null) return;
+        _dialog?.Hide();
+        IncomingTitle.Text = offer.Title;
+        IncomingAnnouncement.Text = offer.LocalMedia is null ? "收到投屏请求" : offer.IsMusic ? "收到手机音乐" : "收到手机视频";
+        StatusText.Text = "待接收";
+        if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            FrameworkElementAutomationPeer.CreatePeerForElement(IncomingAnnouncement)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        MotionService.EnterSection(Incoming, offsetY: -6);
+        App.Window.NotifyCastOffer();
+    }
 
     private void OnRejectClick(object sender, RoutedEventArgs args)
     {
         if (_incoming is { } incoming) _receiver?.Reject(incoming.Id);
-        ClearIncoming();
-        PublishStatus();
+        Refresh();
     }
 
     private async void OnAcceptClick(object sender, RoutedEventArgs args)
     {
         if (_incoming is not { } incoming || _receiver is not { } receiver) return;
-        ClearIncoming();
-        ReleaseMedia();
-        if (receiver.Accept(incoming.Id) is not { } approved) return;
+        if (_endTask is { IsCompleted: false } ending) await ending;
+        if (_receiver != receiver || !IsLoaded) return;
+        if (receiver.Accept(incoming.Id) is not { } launch)
+        {
+            Refresh();
+            return;
+        }
+        PresentIncoming(null);
+        await PlayOfferAsync(receiver, launch);
+    }
+
+    private async Task PlayOfferAsync(CastNetwork receiver, CastLaunch launch)
+    {
+        var previous = _playing;
+        CancelSave();
+        PreviewPosition.CancelScrub();
+        var approved = launch.Offer;
+        _snapshot = null;
+        _launch = launch;
         _playing = approved;
+        VideoNoticeText.Text = "正在打开";
         Feedback.IsOpen = false;
-        StatusText.Text = "正在打开";
-        SessionTitleText.Text = incoming.Title;
-        MotionService.SetRadarRingPulsing(RadarRingOuter, false);
-        MotionService.SetRadarRingPulsing(RadarRingInner, false);
+        SessionTitle.Text = approved.Title;
+        SessionSource.Text = approved.LocalMedia is null ? "来自投屏链接" : "来自手机相册或文件";
+        SessionCard.Visibility = PreviewFrame.Visibility = Visibility.Visible;
         StageIdle.Visibility = Visibility.Collapsed;
-        PreviewFrame.Visibility = Visibility.Visible;
-        MotionService.EnterSection(PreviewFrame, offsetY: 8);
+        SetMusicStage(approved.IsMusic);
+        ShowDock();
+        UpdateBeacon();
         try
         {
-            // 本地接收的文件用文件 URI 直接交给 MediaPlayer：未打包应用走 StorageFile 需要
-            // WinRT 代理访问权限，某些受限环境会抛 UnauthorizedAccessException 导致投送无法播放。
-            var media = approved.InternetMedia is { } uri
-                ? MediaSource.CreateFromUri(uri)
-                : MediaSource.CreateFromUri(new Uri(approved.LocalMedia!, UriKind.Absolute));
-            if (_playing?.Id != approved.Id || _receiver != receiver) { media.Dispose(); return; }
-            _media = media;
-            _player = new MediaPlayer { Source = media, AutoPlay = false };
-            _player.CommandManager.IsEnabled = false;
-            _player.MediaFailed += OnMediaFailed;
-            _player.MediaEnded += OnMediaEnded;
-            Preview.SetMediaPlayer(_player);
-            _player.Play();
-            CastScroll.ChangeView(null, 0, null);
+            var address = approved.InternetMedia ?? new Uri(approved.LocalMedia!, UriKind.Absolute);
+            await Player.LoadAsync(new PlaybackRequest
+            {
+                Kind = PlaybackKind.Vod, Url = address.AbsoluteUri, SiteKey = address.IsFile ? "local" : "cast",
+                Title = approved.Title, IsMusic = approved.IsMusic, IsIncomingCast = true, Subtitle = "投屏接收",
+                StartPositionMs = (long)(launch.Position?.TotalMilliseconds ?? 0)
+            });
+            if (_playing?.Id != approved.Id || _launch is not { } requested) return;
+            _launch = null;
+            if (Player.ResolvedMedia is null)
+            {
+                await EndPlaybackAsync();
+                ShowPlaybackError();
+                return;
+            }
+            if (requested.Volume is { } volume) SetReceiverVolume(volume);
+            if (requested.Muted is { } muted) SetMute(muted);
+            if (requested.Position is { } position && position != launch.Position) Player.EndSeek(position.TotalMilliseconds);
+            if (requested.Paused) Player.SetReceivedCastPause(true);
+            Refresh();
         }
         catch (Exception ex)
         {
-            Diagnostics.Log($"投送播放异常: {ex.GetType().Name} {ex.Message}");
-            ReleaseMedia();
-            UpdateWaitingState();
-            ShowError("无法播放投送视频", ex.Message);
+            Diagnostics.Log($"投屏播放失败 ({ex.GetType().Name} 0x{ex.HResult:X8})");
+            if (_playing?.Id == approved.Id) { await EndPlaybackAsync(); ShowPlaybackError(); }
+        }
+        finally
+        {
+            if (previous is not null && previous.Id != approved.Id) receiver.Release(previous);
         }
     }
 
-    private void OnControlled(CastControl control) => DispatcherQueue.TryEnqueue(() =>
+    private void OnVideoOutputRequested(object? sender, EventArgs args)
     {
-        if (_playing?.Id != control.Id || _player is not { } player) return;
+        if (_videoAttached) { Player.NotifyVideoReady(); return; }
+        if (_video is not null) return;
+        var view = new VideoView();
+        _video = view;
+        view.Initialized += OnVideoInitialized;
+        VideoStage.Children.Add(view);
+    }
+
+    private async void OnVideoInitialized(object? sender, InitializedEventArgs args)
+    {
+        if (sender is not VideoView view) return;
         try
         {
-            switch (control.Operation)
-            {
-                case CastOperation.Play: player.Play(); break;
-                case CastOperation.Pause: player.Pause(); break;
-                case CastOperation.Stop: ReleaseMedia(); UpdateWaitingState(); break;
-                case CastOperation.Seek when player.PlaybackSession.CanSeek:
-                    player.PlaybackSession.Position = TimeSpan.FromSeconds(Math.Min(control.Value, player.PlaybackSession.NaturalDuration.TotalSeconds));
-                    break;
-                case CastOperation.Volume: player.Volume = control.Value / 100; break;
-                case CastOperation.Mute: player.IsMuted = control.Value != 0; break;
-            }
-            PublishStatus();
+            await Player.Service.EnsureInitializedAsync(args.SwapChainOptions);
+            if (view != _video || !IsLoaded) return;
+            view.MediaPlayer = Player.Service.MediaPlayer;
+            Player.Service.SetVolume(Player.Volume);
+            _videoAttached = true;
+            Player.NotifyVideoReady();
         }
-        catch (Exception ex) { ShowError("投屏控制失败", ex.Message); }
-    });
+        catch (Exception ex) { Diagnostics.Log($"投屏画面初始化失败 (0x{ex.HResult:X8})"); }
+    }
 
-    private void PublishStatus()
+    private void OnSnapshotUpdated(object? sender, PlayerSnapshot snapshot)
     {
-        if (_receiver is not { } receiver) return;
-        if (_player is not { } player)
+        if (_playing is null) return;
+        _snapshot = snapshot;
+        if (Player.IsMusicMode) _music?.UpdateClock(snapshot);
+        if (snapshot.State == VLCState.Error) ShowPlaybackError();
+    }
+
+    private void OnMusicRequested(object? sender, PlaybackRequest? request)
+    {
+        if (_playing is null) return;
+        SetMusicStage(Player.IsMusicMode);
+        if (request is null) _music?.ClearTrack();
+        else _music?.LoadTrack(request);
+    }
+
+    private void SetMusicStage(bool music)
+    {
+        if (music && _fullScreen) App.Window.SetCastFullScreen(false);
+        if (music && _music is null)
         {
-            receiver.Status = CastStatus.Idle;
-            StatusText.Text = _incoming is null ? "等待投送" : "待接收";
-            SessionStateText.Text = StatusText.Text;
-            if (_incoming is null)
+            _music = new MusicPlayerSurface(Player);
+            MusicStage.Content = _music;
+        }
+        MusicStage.Visibility = SaveMusicButton.Visibility = music ? Visibility.Visible : Visibility.Collapsed;
+        PreviewDock.Visibility = VideoStage.Visibility = music ? Visibility.Collapsed : Visibility.Visible;
+        if (!music) _music?.ClearTrack();
+    }
+
+    private void ShowPlaybackError() =>
+        ShowFeedback("无法播放投屏媒体", "请检查格式或链接是否有效，也可以通过手机扫码重发。", InfoBarSeverity.Error);
+
+    private void OnControlled(CastControl command) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (_playing?.Id != command.Id) return;
+        if (_launch is { } launch && command.Operation != CastOperation.Stop)
+        {
+            _launch = command.Operation switch
             {
-                SessionTitleText.Text = "等待手机发送";
-                SessionPositionText.Text = "00:00";
-            }
+                CastOperation.Play => launch with { Paused = false },
+                CastOperation.Pause => launch with { Paused = true },
+                CastOperation.Seek => launch with { Position = TimeSpan.FromSeconds(command.Value) },
+                CastOperation.Volume => launch with { Volume = (int)command.Value },
+                CastOperation.Mute => launch with { Muted = command.Value != 0 },
+                _ => launch
+            };
             return;
         }
-        var session = player.PlaybackSession;
-        var state = session.PlaybackState switch
+        try
         {
-            MediaPlaybackState.Playing => "PLAYING",
-            MediaPlaybackState.Paused => "PAUSED_PLAYBACK",
-            MediaPlaybackState.Opening or MediaPlaybackState.Buffering => "TRANSITIONING",
-            _ => "STOPPED"
+            switch (command.Operation)
+            {
+                case CastOperation.Play: Play(); break;
+                case CastOperation.Pause: Player.SetReceivedCastPause(true); break;
+                case CastOperation.Stop: _ = EndPlaybackAsync(); break;
+                case CastOperation.Seek: if (_snapshot?.CanSeek == true) Player.EndSeek(command.Value * 1000); break;
+                case CastOperation.Volume: SetReceiverVolume((int)command.Value); break;
+                case CastOperation.Mute: SetMute(command.Value != 0); break;
+            }
+            Refresh();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"投屏控制失败 ({ex.GetType().Name} 0x{ex.HResult:X8})");
+            ShowFeedback("投屏控制暂不可用", "请等待视频打开后重试。", InfoBarSeverity.Warning);
+        }
+    });
+
+    private void Refresh()
+    {
+        if (_receiver is not { } receiver) return;
+        PresentIncoming(receiver.Pending);
+        var discovery = receiver.Discovery;
+        var hasNetwork = discovery.Interfaces.Length > 0;
+        SenderButton.IsEnabled = hasNetwork;
+        var searches = receiver.SearchCount;
+        var discoveryNote = !hasNetwork ? "等待连接局域网。连接后会自动恢复接收。"
+            : discovery.IsDiscoverable ? $"DLNA 正在接收 · 已应答 {searches} 次设备搜索"
+            : "DLNA 发现暂不可用，仍可扫码投屏。";
+        if (DiscoveryText.Text != discoveryNote) DiscoveryText.Text = discoveryNote;
+        if (_playing is not { } offer)
+        {
+            StatusText.Text = _incoming is not null ? "待接收" : hasNetwork ? "等待投送" : "等待联网";
+            StageTitle.Text = StatusText.Text;
+            StageHint.Text = !hasNetwork ? "手机和电脑连接同一 Wi-Fi"
+                : discovery.IsDiscoverable ? "在手机视频应用中选择这台电脑，或扫码发送" : "请用手机扫码发送";
+            return;
+        }
+        var snapshot = _snapshot;
+        var state = snapshot?.State switch
+        {
+            VLCState.Playing => "PLAYING",
+            VLCState.Paused => "PAUSED_PLAYBACK",
+            VLCState.Ended or VLCState.Stopped or VLCState.Error => "STOPPED",
+            _ => "TRANSITIONING"
         };
-        if (state == "PLAYING" && receiver.Status.State != state) Diagnostics.Log("Cast video playing");
-        App.Services.KeepAwake.SetActive("cast", state == "PLAYING");
-        receiver.Status = new CastStatus(state, session.Position, session.NaturalDuration, (int)Math.Round(player.Volume * 100), player.IsMuted);
-        _showingPosition = true;
-        PreviewToggle.IsEnabled = state is "PLAYING" or "PAUSED_PLAYBACK";
-        SetPreviewPlayingIcon(state == "PLAYING");
-        PreviewPosition.IsEnabled = session.CanSeek;
-        PreviewPosition.Maximum = Math.Max(1, session.NaturalDuration.TotalSeconds);
-        PreviewPosition.Value = Math.Clamp(session.Position.TotalSeconds, 0, PreviewPosition.Maximum);
-        PreviewTime.Text = session.Position.ToString(session.Position.TotalHours >= 1 ? @"h\:mm\:ss" : @"mm\:ss", System.Globalization.CultureInfo.InvariantCulture);
-        _showingPosition = false;
+        var isPlaying = state == "PLAYING";
+        var duration = TimeSpan.FromMilliseconds(Math.Max(0, snapshot?.LengthMs ?? 0));
+        var canSeek = snapshot?.CanSeek == true && duration > TimeSpan.Zero;
+        var position = TimeSpan.FromMilliseconds(Math.Max(0, Player.PositionMs));
+        var volume = Player.Volume;
+        VideoNotice.Visibility = MusicStage.Visibility != Visibility.Visible && state is "STOPPED" or "TRANSITIONING"
+            ? Visibility.Visible : Visibility.Collapsed;
+        VideoNoticeText.Text = snapshot?.State == VLCState.Ended ? "播放结束" : state == "STOPPED" ? "已停止" : "正在打开";
+        receiver.Publish(offer.Id, new CastStatus(state, position, duration, volume, Player.IsMuted, canSeek));
+        if (PreviewToggle.Content is not bool prior || prior != isPlaying)
+        {
+            PreviewToggle.Content = isPlaying;
+            ShowDock();
+            if (isPlaying) Diagnostics.Log("Cast video playing");
+        }
+        PreviewToggle.IsEnabled = Player.ResolvedMedia is not null;
+        PreviewPosition.CanSeek = canSeek;
+        PreviewPosition.Duration = duration.TotalMilliseconds;
+        PreviewPosition.Position = position.TotalMilliseconds;
+        _showingVolume = true;
+        VolumeSlider.Value = volume;
+        _showingVolume = false;
+        VolumeIcon.PathData = Player.IsMuted ? _muteGlyph : _volumeGlyph;
         StatusText.Text = _incoming is not null ? "待接收" : state switch
         {
             "PLAYING" => "正在播放",
             "PAUSED_PLAYBACK" => "已暂停",
+            "STOPPED" => "播放结束",
             _ => "正在打开"
         };
-        SessionStateText.Text = StatusText.Text;
-        SessionPositionText.Text = PreviewTime.Text;
     }
 
     private void OnPreviewToggle(object sender, RoutedEventArgs args)
     {
-        if (_player is not { } player) return;
-        MotionService.PulseElement(PreviewToggle, 0.90f);
-        var playing = player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
-        if (playing) player.Pause();
-        else player.Play();
-        SetPreviewPlayingIcon(!playing);
+        if (_snapshot?.IsPlaying == true) Player.SetReceivedCastPause(true);
+        else Play();
+        ShowDock();
     }
 
-    private void SetPreviewPlayingIcon(bool isPlaying)
+    private void Play()
     {
-        PreviewPlayIcon.Visibility = isPlaying ? Visibility.Collapsed : Visibility.Visible;
-        PreviewPauseIcon.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
+        if (_playing is not { } offer || _receiver is not { } receiver) return;
+        if (_snapshot?.State is VLCState.Ended or VLCState.Stopped or VLCState.Error)
+            _ = PlayOfferAsync(receiver, new CastLaunch(offer, false, null, Player.Volume, Player.IsMuted));
+        else Player.SetReceivedCastPause(false);
     }
 
-    private void OnPreviewPositionChanged(object sender, RangeBaseValueChangedEventArgs args)
+    private void OnCastScrubStarted(object? sender, EventArgs args) => Player.BeginSeek();
+    private void OnCastScrubMoved(object? sender, double milliseconds) => Player.PreviewSeek(milliseconds);
+    private void OnSeekRequested(object? sender, double milliseconds) => Player.EndSeek(milliseconds);
+
+    private void OnVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs args)
     {
-        if (!_showingPosition && _player is { } player && player.PlaybackSession.CanSeek)
-            player.PlaybackSession.Position = TimeSpan.FromSeconds(args.NewValue);
+        if (!_showingVolume && _playing is not null) SetReceiverVolume((int)args.NewValue);
     }
 
-    private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args) => DispatcherQueue.TryEnqueue(() =>
+    private void OnMuteClick(object sender, RoutedEventArgs args)
     {
-        if (sender != _player) return;
-        Diagnostics.Log($"投送播放失败: {args.Error} {args.ErrorMessage} {args.ExtendedErrorCode?.Message}");
-        ReleaseMedia();
-        UpdateWaitingState();
-        ShowError("无法播放投送视频", args.ErrorMessage);
-    });
+        if (_playing is null) return;
+        SetMute(!Player.IsMuted);
+        Refresh();
+    }
 
-    private void OnMediaEnded(MediaPlayer sender, object args) => DispatcherQueue.TryEnqueue(() =>
+    private void SetReceiverVolume(int volume)
     {
-        if (sender != _player) return;
-        ReleaseMedia();
-        UpdateWaitingState();
-    });
+        if (volume > 0) _lastVolume = volume;
+        Player.Volume = volume;
+    }
 
-    private void ReleaseMedia()
+    private void SetMute(bool muted)
     {
-        App.Services.KeepAwake.SetActive("cast", false);
+        if (muted && Player.Volume > 0) { _lastVolume = Player.Volume; Player.Volume = 0; }
+        else if (!muted && Player.IsMuted) Player.Volume = _lastVolume;
+    }
+
+    private void OnVolumeOpening(object? sender, object args) { _volumeOpen = true; ShowDock(); }
+    private void OnVolumeClosed(object? sender, object args) { _volumeOpen = false; ShowDock(); }
+    private void OnDockEntered(object sender, PointerRoutedEventArgs args) { _overDock = true; _hideClock.Stop(); }
+    private void OnDockExited(object sender, PointerRoutedEventArgs args) { _overDock = false; ShowDock(); }
+
+    private void OnStageMoved(object sender, PointerRoutedEventArgs args)
+    {
+        var now = Environment.TickCount64;
+        if (!_fullScreen || now - _lastMove < 180) return;
+        _lastMove = now;
+        ShowDock();
+    }
+
+    private void OnStageTapped(object sender, TappedRoutedEventArgs args)
+    {
+        if (VisualTreeHelpers.FindAncestor<GlassSurface>(args.OriginalSource as DependencyObject) != PreviewDock) ShowDock();
+    }
+
+    private void ShowDock()
+    {
+        if (MusicStage.Visibility == Visibility.Visible) return;
+        if (!_dockShown)
+        {
+            _dockShown = true;
+            MotionService.SetFloatingVisible(PreviewDock, true);
+        }
+        _hideClock.Stop();
+        if (_fullScreen && CanHideDock()) _hideClock.Start();
+    }
+
+    private bool CanHideDock() => !_overDock && !_volumeOpen && !PreviewPosition.IsScrubbing && _incoming is null &&
+        _snapshot?.IsPlaying == true;
+
+    private void HideDock()
+    {
+        if (!_fullScreen || !CanHideDock() || FocusManager.GetFocusedElement(XamlRoot) is FrameworkElement { FocusState: FocusState.Keyboard } focused
+            && VisualTreeHelpers.FindAncestor<GlassSurface>(focused) == PreviewDock) return;
+        _dockShown = false;
+        MotionService.SetFloatingVisible(PreviewDock, false, offsetY: 14, hiddenScale: 1);
+    }
+
+    private async void OnEndClick(object sender, RoutedEventArgs args) => await EndPlaybackAsync();
+
+    private Task EndPlaybackAsync() => _endTask is { IsCompleted: false } ending ? ending : _endTask = EndCoreAsync();
+
+    private async Task EndCoreAsync()
+    {
+        if (_fullScreen) App.Window.SetCastFullScreen(false);
+        CancelSave();
+        _hideClock.Stop();
+        VolumeFlyout.Hide();
+        _overDock = false;
+        _launch = null;
+        _snapshot = null;
+        PreviewPosition.CancelScrub();
+        var previous = _playing;
+        var receiver = _receiver;
         _playing = null;
-        if (_player is { } player)
+        _music?.ClearTrack();
+        UpdateBeacon();
+        if (previous is not null)
         {
-            _player = null;
-            player.MediaFailed -= OnMediaFailed;
-            player.MediaEnded -= OnMediaEnded;
-            Preview.SetMediaPlayer(null);
-            player.Dispose();
+            try { await Player.PrepareLeaveAsync(); }
+            catch (Exception ex) { Diagnostics.Log($"结束投屏播放失败 (0x{ex.HResult:X8})"); }
+            finally { receiver?.Release(previous); }
         }
-        _media?.Dispose();
-        _media = null;
-    }
-
-    private void ClearIncoming()
-    {
-        _incoming = null;
-        Incoming.Visibility = Visibility.Collapsed;
-    }
-
-    private void UpdateWaitingState()
-    {
+        PreviewFrame.Visibility = SessionCard.Visibility = Visibility.Collapsed;
         StageIdle.Visibility = Visibility.Visible;
-        PreviewFrame.Visibility = Visibility.Collapsed;
-        MotionService.SetRadarRingPulsing(RadarRingOuter, _receiver is not null, delayMs: 0);
-        MotionService.SetRadarRingPulsing(RadarRingInner, _receiver is not null, delayMs: 1100);
-        StatusText.Text = _incoming is null ? "等待投送" : "待接收";
-        StageTitle.Text = "等待投送";
-        StageHint.Text = _receiver?.IsDiscoverable == true ? "在手机视频应用中选择这台电脑" : "请用手机扫码发送视频";
-        SessionStateText.Text = StatusText.Text;
-        if (_playing is null) SessionTitleText.Text = "等待手机发送";
-        PublishStatus();
-    }
-
-    private async void OnSenderClick(object sender, RoutedEventArgs args)
-    {
-        if (_receiver is not { SenderAddress: { } address } receiver || _phoneFlyout is not null) return;
-        try
-        {
-            using var data = QRCodeGenerator.GenerateQrCode(address.AbsoluteUri, QRCodeGenerator.ECCLevel.M);
-            using var qr = new PngByteQRCode(data);
-            var bitmap = await BitmapImages.FromBytesAsync(qr.GetGraphic(6));
-            if (!IsLoaded || receiver != _receiver || _phoneFlyout is not null) return;
-            var qrSize = Math.Clamp(ActualHeight - 268, 160, 256);
-            var image = new Image { Width = qrSize, Height = qrSize, Source = bitmap,
-                HorizontalAlignment = HorizontalAlignment.Center, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(image, "投屏二维码");
-            var link = new TextBox { Text = address.AbsoluteUri, IsReadOnly = true, TextWrapping = TextWrapping.NoWrap };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link, "投屏链接");
-            var details = new StackPanel { Spacing = 12, Children =
-                {
-                    new Border { Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White), Padding = new Thickness(12),
-                        CornerRadius = new CornerRadius(8), Child = image, HorizontalAlignment = HorizontalAlignment.Center },
-                    new TextBlock { Text = "使用手机相机扫码，确保与电脑连接同一 Wi-Fi。",
-                        TextWrapping = TextWrapping.Wrap, HorizontalTextAlignment = TextAlignment.Center },
-                    link
-                } };
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot, Title = "手机扫码投屏", PrimaryButtonText = "复制链接", CloseButtonText = "关闭",
-                DefaultButton = ContentDialogButton.Primary, MaxWidth = 400,
-                Content = details
-            };
-            dialog.PrimaryButtonClick += async (_, eventArgs) =>
-            {
-                eventArgs.Cancel = true;
-                for (var attempt = 0; attempt < 4 && receiver == _receiver; attempt++)
-                {
-                    try
-                    {
-                        var payload = new DataPackage();
-                        payload.SetText(address.AbsoluteUri);
-                        Clipboard.SetContent(payload);
-                        dialog.PrimaryButtonText = "已复制";
-                        return;
-                    }
-                    catch (Exception ex) when (ex.HResult == unchecked((int)0x800401D0) && attempt < 3)
-                    {
-                        await Task.Delay(65);
-                    }
-                    catch (Exception ex)
-                    {
-                        Diagnostics.Log($"投屏链接复制失败 ({ex.HResult:X8})");
-                        dialog.PrimaryButtonText = "重试复制";
-                        return;
-                    }
-                }
-            };
-            dialog.Closed += (_, _) => _phoneFlyout = null;
-            _phoneFlyout = dialog;
-            var showing = dialog.ShowAsync();
-            Diagnostics.Log("Cast sender panel shown");
-            await showing;
-        }
-        catch (Exception ex)
-        {
-            Diagnostics.Log($"投屏二维码无法显示 ({ex.HResult:X8})");
-            ShowError("无法显示二维码", ex.Message);
-        }
+        Refresh();
     }
 
     private async void OnStopClick(object sender, RoutedEventArgs args) => await StopAsync();
 
-    public Task StopAsync() => _stopTask is { IsCompleted: false } current ? current : _stopTask = StopCoreAsync();
+    public Task StopAsync() => _stopTask is { IsCompleted: false } stopping ? stopping : _stopTask = StopCoreAsync();
 
     private async Task StopCoreAsync()
     {
         _startCancellation?.Cancel();
         if (_startTask is { IsCompleted: false } starting) await starting;
-        _phoneFlyout?.Hide();
-        _statusClock?.Stop();
-        _statusClock = null;
-        ReleaseMedia();
+        _dialog?.Hide();
+        _statusClock.Stop();
+        await EndPlaybackAsync();
         var receiver = _receiver;
         _receiver = null;
-        ClearIncoming();
+        PresentIncoming(null);
         ResetPage();
-        if (receiver is null) return;
+        if (receiver is not null) await DisposeReceiverAsync(receiver);
+    }
+
+    private async Task DisposeReceiverAsync(CastNetwork receiver)
+    {
         receiver.Offered -= OnOffered;
         receiver.Controlled -= OnControlled;
         try { await receiver.DisposeAsync(); }
-        catch (Exception ex) { Diagnostics.Log("关闭投屏接收失败: " + ex.Message); }
+        catch (Exception ex) { Diagnostics.Log($"关闭投屏接收失败 ({ex.GetType().Name} 0x{ex.HResult:X8})"); }
     }
 
     private void ResetPage()
     {
-        PreviewFrame.Visibility = Visibility.Collapsed;
-        StageIdle.Visibility = Visibility.Visible;
         StartButton.Visibility = Visibility.Visible;
         ReceiverActions.Visibility = Visibility.Collapsed;
-        MotionService.SetBeaconPulsing(StatusDot, false);
-        MotionService.SetRadarRingPulsing(RadarRingOuter, false);
-        MotionService.SetRadarRingPulsing(RadarRingInner, false);
-        StatusDot.Opacity = 0.35;
         StatusText.Text = "未开启";
-        StageTitle.Text = "接收手机视频";
-        StageHint.Text = "手机与电脑连接同一 Wi-Fi";
-        ReceiverName.Text = "等待开启";
-        SessionStateText.Text = "未开启";
-        SessionTitleText.Text = "等待手机发送";
-        SessionPositionText.Text = "00:00";
+        StageTitle.Text = "接收手机媒体";
+        StageHint.Text = "手机和电脑连接同一 Wi-Fi";
+        DiscoveryText.Text = "开启后，从手机视频应用内搜索设备，或扫码发送视频。";
+        Feedback.IsOpen = false;
+        UpdateBeacon();
     }
 
-    private void ShowError(string title, string message)
+    private void ShowFeedback(string title, string message, InfoBarSeverity severity)
     {
         Feedback.Title = title;
         Feedback.Message = message;
+        Feedback.Severity = severity;
         Feedback.IsOpen = true;
     }
 }

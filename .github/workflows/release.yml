@@ -112,15 +112,15 @@ jobs:
 
           # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
           $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
-          if ($version -eq '2.0.3') {
-            $previousZip = Join-Path $env:RUNNER_TEMP 'TV-2.0.1-win-x64-portable.zip'
-            Invoke-WebRequest -Uri 'https://github.com/binchen6/Liuguang-Cinema/releases/download/v2.0.1/TV-2.0.1-win-x64-portable.zip' -OutFile $previousZip
-            if ((Get-FileHash -LiteralPath $previousZip -Algorithm SHA256).Hash -ne 'DAB76C28444D76A5EEE3C0CBF63DDFDC04C2592CCF6999F79AC1967CD553D835') {
-              throw 'The public 2.0.1 baseline does not match its published digest'
+          if ($version -eq '2.0.7') {
+            $previousZip = Join-Path $env:RUNNER_TEMP 'TV-2.0.6-win-x64-portable.zip'
+            Invoke-WebRequest -Uri 'https://github.com/binchen6/Liuguang-Cinema/releases/download/v2.0.6/TV-2.0.6-win-x64-portable.zip' -OutFile $previousZip
+            if ((Get-FileHash -LiteralPath $previousZip -Algorithm SHA256).Hash -ne 'BBD9B48E59C3F5AE5B3311E4B67220B6F02C79823701717A3B3F563822BEAE22') {
+              throw 'The public 2.0.6 baseline does not match its published digest'
             }
             Expand-Archive -LiteralPath $previousZip -DestinationPath $portableDir
-            if ((Get-Item -LiteralPath (Join-Path $portableDir 'TV.dll')).VersionInfo.FileVersion -ne '2.0.1.0') {
-              throw 'The portable upgrade did not start from 2.0.1'
+            if ((Get-Item -LiteralPath (Join-Path $portableDir 'TV.dll')).VersionInfo.FileVersion -ne '2.0.6.0') {
+              throw 'The portable upgrade did not start from 2.0.6'
             }
           } else {
             Expand-Archive -LiteralPath "artifacts/installers/TV-$version-win-x64-portable.zip" -DestinationPath $portableDir
@@ -163,7 +163,7 @@ jobs:
             artifacts/installers/TV-*-win-x64-portable.zip.sha256
 
   stage-release-assets:
-    if: github.ref == 'refs/tags/v2.0.6'
+    if: github.ref == 'refs/tags/v2.0.7'
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:

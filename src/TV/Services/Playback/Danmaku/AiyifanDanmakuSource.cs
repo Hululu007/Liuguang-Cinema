@@ -180,7 +180,7 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             if (text.Length == 0) continue;
             var seconds = double.TryParse(Text(item, "second"), out var parsed) ? parsed : 0d;
             var position = int.TryParse(Text(item, "position"), out var pos) ? pos : 0;
-            AggregateDanmakuMatching.TryParseColor(Text(item, "color"), out var rgb);
+            if (!AggregateDanmakuMatching.TryParseColor(Text(item, "color"), out var rgb)) rgb = 0xFFFFFF;
             comments.Add(new DanmakuEntry(seconds, text, rgb,
                 AggregateDanmakuMatching.ModeOf(position == 1 ? 5 : 1)));
             if (comments.Count >= 30_000) break;

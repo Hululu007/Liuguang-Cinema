@@ -34,12 +34,28 @@ public sealed partial class MainWindow : Window
     private WindowCloseBehavior _closeBehavior;
     private bool _titleInputQueued;
     private RectInt32[]? _titleInputRegions;
+    private long _lastCastAlert;
     private static readonly SolidColorBrush PlayerBlackBrush = new(Colors.Black);
     private sealed record NavigationEntry(string Tag, VodCardViewModel? Detail = null, PlaybackRequest? Playback = null);
     private readonly Stack<NavigationEntry> _back = new();
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowFlash
+    {
+        public uint Size;
+        public nint Window;
+        public uint Flags, Count, Timeout;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool FlashWindowEx(ref WindowFlash flash);
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool MessageBeep(uint type);
 
     public MainWindow()
     {
@@ -229,6 +245,13 @@ public sealed partial class MainWindow : Window
             finally { _leavingPlayer = false; }
             if (_closing) return;
             SetPlayerPresenter(AppWindowPresenterKind.Overlapped);
+        }
+        if (previous == "cast" && ContentFrame.Content is CastPage cast)
+        {
+            _leavingPlayer = true;
+            try { await cast.StopAsync(); }
+            finally { _leavingPlayer = false; }
+            if (_closing) return;
         }
         if (previous == "search" && tag != "detail") ViewModel.Search.CancelPending();
         if (!goingBack && previous.Length > 0)
@@ -523,6 +546,26 @@ public sealed partial class MainWindow : Window
 
     internal bool IsPlayerFullScreen => _fullScreen;
 
+    internal void SetCastFullScreen(bool enabled)
+    {
+        if (_currentTag == "cast")
+            SetPlayerPresenter(enabled ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+    }
+
+    internal void NotifyCastOffer()
+    {
+        if (_closing || Environment.TickCount64 - _lastCastAlert < 5000) return;
+        _lastCastAlert = Environment.TickCount64;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (_tray?.Notify("收到投屏请求", "打开流光影院，确认接收手机媒体。") != true && GetForegroundWindow() != hwnd)
+        {
+            // 返回值代表调用前的窗口激活状态。
+            var flash = new WindowFlash { Size = (uint)Marshal.SizeOf<WindowFlash>(), Window = hwnd, Flags = 2, Count = 3 };
+            _ = FlashWindowEx(ref flash);
+        }
+        if (!MessageBeep(0x40)) Diagnostics.Log("系统投屏提示音不可用");
+    }
+
     private void UpdateBackButton()
     {
         // 主导航页（点播/直播/媒体库/云盘/投屏）与自带返回键的播放器页不显示标题栏返回键。
@@ -543,7 +586,11 @@ public sealed partial class MainWindow : Window
         _fullScreen = presenterKind == AppWindowPresenterKind.FullScreen;
         _compact = presenterKind == AppWindowPresenterKind.CompactOverlay;
         var hideTitleBar = _fullScreen || _compact;
-        var isPlayer = _currentTag == "player";
+        var isCastFullScreen = _currentTag == "cast" && _fullScreen;
+        var isPlayer = _currentTag == "player" || isCastFullScreen;
+        if (ContentFrame.Content is CastPage cast && _currentTag == "cast")
+            cast.SetFullScreenLayout(isCastFullScreen);
+        AppBackdrop.Visibility = isPlayer ? Visibility.Collapsed : Visibility.Visible;
 
         AppTitleBar.Visibility = hideTitleBar ? Visibility.Collapsed : Visibility.Visible;
         TitleBarRow.Height = hideTitleBar ? new GridLength(0) : new GridLength(48);
@@ -594,7 +641,7 @@ public sealed partial class MainWindow : Window
         {
             // 与 Styles/Tokens.xaml 的 PrimaryTextBrush / SecondaryTextBrush 保持一致；
             // 播放器页面始终为深色画布，窗口化时标题栏按钮同步保持浅色。
-            if (_currentTag != "player" && ShellRoot.ActualTheme == ElementTheme.Light)
+            if (_currentTag != "player" && !(_currentTag == "cast" && _fullScreen) && ShellRoot.ActualTheme == ElementTheme.Light)
             {
                 foreground = Windows.UI.Color.FromArgb(255, 0x1F, 0x20, 0x24);
                 inactiveForeground = Windows.UI.Color.FromArgb(255, 0x53, 0x55, 0x5E);

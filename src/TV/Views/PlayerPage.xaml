@@ -71,6 +71,16 @@
         <!-- 底层影片与弹幕画布（避免在高频刷新 SwapChainPanel 上叠加 DWM ThemeShadow） -->
         <Grid x:Name="VideoStageHost">
             <controls:DanmakuOverlay x:Name="DanmakuLayer" />
+            <Grid Background="Black" Visibility="{Binding IsCasting, Converter={StaticResource BoolToVisibility}}">
+                <StackPanel Spacing="12" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">
+                    <controls:LineIcon PathData="{StaticResource IconCast}" Foreground="#FFF8F7F2" IconSize="48" />
+                    <TextBlock Text="正在投屏" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
+                    <TextBlock Text="{Binding CastingDeviceName}" Style="{StaticResource SecondaryText}"
+                               TextAlignment="Center" TextWrapping="Wrap" />
+                    <Button Content="停止投送" Style="{StaticResource SecondaryButtonStyle}" Click="OnStopCastingClick"
+                            HorizontalAlignment="Center" />
+                </StackPanel>
+            </Grid>
         </Grid>
         <ContentPresenter x:Name="MusicStage" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Visibility="Collapsed" />
 
@@ -267,19 +277,26 @@
                                     <MenuFlyoutSubItem x:Name="SubtitleTracks" Text="字幕轨道" />
                                     <MenuFlyoutItem Text="字幕设置与时间轴…" Click="OnSubtitleSettingsClick" />
                                     <MenuFlyoutSubItem Text="AI 智能字幕">
-                                        <MenuFlyoutItem Text="AI 自动生成字幕" Click="OnAiGenerateSubtitleClick" />
-                                        <MenuFlyoutItem Text="AI 生成并翻译字幕" Click="OnAiGenerateAndTranslateClick" />
-                                        <MenuFlyoutItem Text="AI 翻译当前/本地字幕" Click="OnAiTranslateSubtitleClick" />
-                                        <ToggleMenuFlyoutItem x:Name="RealtimeSubtitleToggleItem" Text="实时字幕 (Qwen3-ASR)" Click="OnRealtimeSubtitleToggleClick" />
+                                        <MenuFlyoutItem Text="AI 自动生成字幕" Click="OnAiGenerateSubtitleClick"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                        <MenuFlyoutItem Text="AI 生成并翻译字幕" Click="OnAiGenerateAndTranslateClick"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                        <MenuFlyoutItem Text="AI 翻译当前/本地字幕" Click="OnAiTranslateSubtitleClick"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                        <ToggleMenuFlyoutItem x:Name="RealtimeSubtitleToggleItem" Text="实时字幕" Click="OnRealtimeSubtitleToggleClick" />
+                                        <MenuFlyoutItem Text="实时翻译" Click="OnLiveTranslateClick"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}" />
                                     </MenuFlyoutSubItem>
                                     <MenuFlyoutItem Text="弹幕设置…" Click="OnDanmakuSettingsClick" AutomationProperties.Name="弹幕" />
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutSubItem x:Name="AspectRatioMenu" Text="画面比例" />
                                     <MenuFlyoutSubItem x:Name="SyncDelayMenu" Text="音画延迟微调" />
-                                    <MenuFlyoutItem Text="片头片尾设置…" Click="OnTimingSettingsClick" />
+                                    <MenuFlyoutItem Text="片头片尾设置…" Click="OnTimingSettingsClick"
+                                                    Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                     <MenuFlyoutSeparator />
                                     <ToggleMenuFlyoutItem x:Name="PreventSleepItem" Text="播放时防止息屏与休眠" Click="OnPreventSleepClick" />
-                                    <ToggleMenuFlyoutItem x:Name="LoopEpisodeItem" Text="单集循环" Click="OnLoopEpisodeClick" />
+                                    <ToggleMenuFlyoutItem x:Name="LoopEpisodeItem" Text="单集循环" Click="OnLoopEpisodeClick"
+                                                          Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                     <MenuFlyoutItem Text="视频截图" Click="OnSnapshotClick" />
                                     <ToggleMenuFlyoutItem x:Name="MediaInfoToggleItem" Text="显示视频信息 (I)" Click="OnMediaInfoToggleClick" />
                                     <MenuFlyoutItem Text="画中画" Command="{Binding CompactOverlayCommand}" />
@@ -300,41 +317,9 @@
                                        Foreground="{ThemeResource VermilionBrush}" MaxLines="1" TextTrimming="CharacterEllipsis"
                                        Visibility="{Binding QualityMessage, Converter={StaticResource StringToVisibility}}" />
 
-                            <!-- 底部第一行：播放进度 + 等宽时间码 + 悬浮拖动/悬停时间预览 -->
-                            <Grid x:Name="ProgressRow" Height="28"
-                                  ColumnSpacing="10"
-                                  Visibility="{Binding DurationText, Converter={StaticResource StringToVisibility}}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="{Binding PositionText}" Style="{StaticResource MonoMetaText}" FontWeight="SemiBold"
-                                           Foreground="#FFF8F7F2" VerticalAlignment="Center" MinWidth="48" />
-                                <Grid x:Name="SeekTrackHost" Grid.Column="1" VerticalAlignment="Center">
-                                    <Border x:Name="SeekPreviewPill"
-                                            HorizontalAlignment="Left" VerticalAlignment="Top"
-                                            Margin="0,-32,0,0" Padding="8,3" CornerRadius="8"
-                                            Background="#E6141418" BorderBrush="#40FFFFFF" BorderThickness="1"
-                                            Opacity="0" IsHitTestVisible="False" Canvas.ZIndex="20">
-                                        <Border.RenderTransform>
-                                            <TranslateTransform x:Name="SeekPreviewTransform" X="0" />
-                                        </Border.RenderTransform>
-                                        <TextBlock x:Name="SeekPreviewText" Style="{StaticResource MonoMetaText}"
-                                                   FontWeight="SemiBold" Foreground="#FFF8F7F2" Text="00:00" />
-                                    </Border>
-                                    <Slider x:Name="SeekSlider" Minimum="0" Maximum="{Binding DurationMs}" Value="{Binding PositionMs, Mode=TwoWay}"
-                                            Style="{StaticResource GlassSliderStyle}"
-                                            VerticalAlignment="Center"
-                                            ValueChanged="OnSeekValueChanged"
-                                            PointerMoved="OnSeekTrackPointerMoved"
-                                            PointerExited="OnSeekTrackPointerExited"
-                                            StepFrequency="100" SmallChange="5000" LargeChange="30000"
-                                            AutomationProperties.Name="播放进度" />
-                                </Grid>
-                                <TextBlock Grid.Column="2" Text="{Binding DurationText}" Style="{StaticResource MonoMetaText}"
-                                           Foreground="#CCF8F7F2" VerticalAlignment="Center" MinWidth="48" TextAlignment="Right" />
-                            </Grid>
+                            <controls:PlayerSeekBar x:Name="ProgressRow" Position="{Binding PositionMs}" Duration="{Binding DurationMs}"
+                                                    ScrubStarted="OnScrubStarted" ScrubMoved="OnScrubMoved" SeekRequested="OnSeekRequested"
+                                                    Visibility="{Binding DurationText, Converter={StaticResource StringToVisibility}}" />
 
                             <!-- 底部第二行：播放/选集/倍速/音量 ； 画质/跳过/字幕/弹幕/投屏/全屏 -->
                             <Grid x:Name="BottomChrome" ColumnSpacing="{StaticResource SpaceSmall}"
@@ -351,17 +336,9 @@
                                 <Border x:Name="TransportControls" Style="{StaticResource PlayerControlGroupStyle}" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Spacing="4">
                                         <Button x:Name="PlayPauseButton" Style="{StaticResource PlayerPrimaryTransportStyle}"
+                                                Content="{Binding IsPlaying}" ContentTemplate="{StaticResource PlayerPlayPauseGlyphTemplate}"
                                                 Click="OnPlayPauseClick"
-                                                ToolTipService.ToolTip="播放 / 暂停 (空格)" AutomationProperties.Name="播放暂停">
-                                            <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                <controls:LineIcon PathData="{StaticResource IconPauseSolid}" IconSize="19" IsFilled="True"
-                                                                   Foreground="#0D0D10"
-                                                                   Visibility="{Binding IsPlaying, Converter={StaticResource BoolToVisibility}}" />
-                                                <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="19" IsFilled="True"
-                                                                   Foreground="#0D0D10"
-                                                                   Visibility="{Binding IsPlaying, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                            </Grid>
-                                        </Button>
+                                                ToolTipService.ToolTip="播放 / 暂停 (空格)" AutomationProperties.Name="播放暂停" />
                                         <Button x:Name="PreviousEpisodeButton" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding PreviousEpisodeCommand}"
                                                 IsEnabled="{Binding CanPrevious}"
                                                 Visibility="{Binding HasPlaylist, Converter={StaticResource BoolToVisibility}}"
@@ -449,6 +426,7 @@
                                         VerticalAlignment="Center" HorizontalAlignment="Right">
                                     <StackPanel Orientation="Horizontal" Spacing="4">
                                         <DropDownButton x:Name="QualityButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding QualityButtonText}"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
                                                         ToolTipService.ToolTip="{Binding SelectedQuality.Name}" AutomationProperties.Name="清晰度">
                                             <DropDownButton.Flyout>
                                                 <MenuFlyout x:Name="QualityFlyout" Placement="TopEdgeAlignedRight"
@@ -456,7 +434,25 @@
                                                             Opening="OnQualityMenuOpening" Closed="OnMenuFlyoutClosed" />
                                             </DropDownButton.Flyout>
                                         </DropDownButton>
+                                        <DropDownButton x:Name="LiveLineButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="线路"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}"
+                                                        ToolTipService.ToolTip="切换直播线路" AutomationProperties.Name="直播线路">
+                                            <DropDownButton.Flyout>
+                                                <MenuFlyout x:Name="LiveLineFlyout" Placement="TopEdgeAlignedRight"
+                                                            MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
+                                                            Opening="OnLiveLineOpening" Closed="OnMenuFlyoutClosed" />
+                                            </DropDownButton.Flyout>
+                                        </DropDownButton>
+                                        <Button x:Name="LiveGuideButton" Style="{StaticResource PlayerIconButtonStyle}" Click="OnLiveGuideClick"
+                                                Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}"
+                                                ToolTipService.ToolTip="查看直播节目单" AutomationProperties.Name="直播节目单">
+                                            <controls:LineIcon PathData="{StaticResource IconClock}" IconSize="17" Foreground="#FFF8F7F2" />
+                                        </Button>
+                                        <Button x:Name="GoLiveButton" Style="{StaticResource PlayerIconButtonStyle}" Width="80" Content="回到直播" Click="OnGoLiveClick"
+                                                Visibility="{Binding CanReturnToLive, Converter={StaticResource BoolToVisibility}}"
+                                                ToolTipService.ToolTip="回到当前直播进度" AutomationProperties.Name="回到直播" />
                                         <DropDownButton x:Name="SkipButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="跳过"
+                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
                                                         Margin="0,0,2,0" ToolTipService.ToolTip="片头片尾" AutomationProperties.Name="片头片尾">
                                             <DropDownButton.Flyout>
                                                 <MenuFlyout Placement="TopEdgeAlignedRight"

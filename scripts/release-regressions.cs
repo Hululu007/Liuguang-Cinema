@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.IO.Compression;
@@ -13,6 +14,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using LibVLCSharp.Shared;
 using MonoTorrent;
 using MonoTorrent.Client;
@@ -20,10 +22,12 @@ using MonoTorrent.Connections.Peer;
 using TV.Models;
 using TV.Services;
 using TV.Services.AI;
+using TV.Services.Casting;
 using TV.Services.Cloud;
 using TV.Services.Configuration;
 using TV.Services.Http;
 using TV.Services.Library;
+using TV.Services.Live;
 using TV.Services.Metadata;
 using TV.Services.Packs;
 using TV.Services.Persistence;
@@ -50,6 +54,123 @@ async Task CheckThrows<T>(Func<Task> action, string label) where T : Exception
 }
 
 var database = new DatabaseService();
+var castPeer = IPAddress.Parse("192.168.50.20");
+var castNetwork = new CastInterface(IPAddress.Parse("192.168.50.10"), 2, 24, "fixture");
+Check(castNetwork.Contains(castPeer) && !castNetwork.Contains(IPAddress.Parse("192.168.51.20")) &&
+      !castNetwork.Contains(IPAddress.Parse("192.168.50.255")) &&
+      !(castNetwork with { PrefixLength = 32 }).Contains(castPeer),
+    "Cast HTTP and discovery use the IPv4 subnet of the receiving interface");
+Check(SsdpDiscovery.ReadSearchTarget("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: ssdp:all\r\nMAN: \"ssdp:discover\"\r\n\r\n") == "ssdp:all" &&
+      SsdpDiscovery.ReadSearchTarget("NOTIFY * HTTP/1.1\r\nST: ssdp:all\r\n\r\n") is null,
+    "SSDP accepts MediaRenderer searches and ignores announcements");
+Check(DlnaRenderer.TryReadTime("27:00:01.500", out var castSeconds) && castSeconds == 97201.5 &&
+      DlnaRenderer.FormatTime(TimeSpan.FromSeconds(castSeconds)) == "27:00:01" &&
+      !DlnaRenderer.TryReadTime("00:61:00", out _),
+    "DLNA absolute and relative seek timestamps retain hours beyond one day");
+Check(CastNetwork.TryReadMediaUri("https://media.example.invalid/audio.flac", out var castUri) &&
+      !CastNetwork.TryReadMediaUri("file:///C:/private.mp4", out _) &&
+      !CastNetwork.TryReadMediaUri("http://127.0.0.1/private", out _),
+    "Cast offers accept media addresses without opening arbitrary local files");
+
+await using (var casting = new CastNetwork())
+{
+    var offer = new CastOffer(Guid.NewGuid(), "测试音乐", castPeer, castUri, null, true);
+    var otherPeer = IPAddress.Parse("192.168.50.31");
+    Check(casting.Offer(offer) == CastOfferResult.Ready &&
+          casting.Offer(offer with { Id = Guid.NewGuid() }) == CastOfferResult.Ready &&
+          casting.Pending?.Id == offer.Id &&
+          casting.Offer(offer with { Sender = otherPeer, Id = Guid.NewGuid() }) == CastOfferResult.Busy,
+        "A retry preserves the original confirmation and another sender cannot replace it");
+    Check(casting.Control(castPeer, CastOperation.Pause) && casting.Control(castPeer, CastOperation.Seek, 12.5) &&
+          casting.Control(castPeer, CastOperation.Volume, 37) && !casting.Control(otherPeer, CastOperation.Play) &&
+          casting.ReadStatus(castPeer).Status.State == "TRANSITIONING" && casting.ReadStatus(otherPeer).Media is null,
+        "Pending cast holds owner controls and keeps the media URL private");
+    var launch = casting.Accept(offer.Id);
+    Check(launch is { Paused: true, Volume: 37, Offer.IsMusic: true } && launch.Position == TimeSpan.FromSeconds(12.5),
+        "Desktop confirmation carries the music type, seek position and paused state");
+    CastControl? controlled = null;
+    casting.Controlled += control => controlled = control;
+    Check(casting.Control(castPeer, CastOperation.Play) && controlled?.Id == offer.Id,
+        "Approved cast commands are routed to the matching session");
+    casting.Release(offer);
+    Check(casting.ReadStatus(castPeer).Status.State == "NO_MEDIA_PRESENT", "Closing the active cast resets transport state");
+
+    if (CastInterface.ReadAvailable().FirstOrDefault() is { } network)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var token = deadline.Token;
+        await casting.StartAsync(token);
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+        var description = casting.DeviceDescriptionAddress(network);
+        var root = XDocument.Parse(await http.GetStringAsync(description, token));
+        Check(root.Descendants().Any(node => node.Name.LocalName == "X_DLNADOC" && node.Value == "DMR-1.50") &&
+              root.Descendants().Count(node => node.Name.LocalName == "eventSubURL") == 3,
+            "LAN device description exposes the three UPnP AV services");
+        var serviceUrl = new Uri(description, "/upnp/AVTransport/control");
+        using var message = new HttpRequestMessage(HttpMethod.Post, serviceUrl);
+        message.Headers.TryAddWithoutValidation("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo\"");
+        const string soap = """
+            <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+            <u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:GetTransportInfo>
+            </s:Body></s:Envelope>
+            """;
+        message.Content = new StringContent(soap, Encoding.UTF8, "text/xml");
+        using var response = await http.SendAsync(message, token);
+        Check(response.IsSuccessStatusCode && (await response.Content.ReadAsStringAsync(token)).Contains("NO_MEDIA_PRESENT", StringComparison.Ordinal),
+            "DLNA control returns a valid SOAP transport status over HTTP");
+
+        using var callback = new TcpListener(network.Address, 0);
+        callback.Start();
+        var eventsUrl = new Uri(description, "/upnp/AVTransport/events");
+        using var subscription = new HttpRequestMessage(new HttpMethod("SUBSCRIBE"), eventsUrl);
+        subscription.Headers.TryAddWithoutValidation("NT", "upnp:event");
+        subscription.Headers.TryAddWithoutValidation("CALLBACK", $"<http://{callback.LocalEndpoint}/notify>");
+        using var subscribed = await http.SendAsync(subscription, token);
+        Check(subscribed.IsSuccessStatusCode && subscribed.Headers.TryGetValues("SID", out _), "DLNA registers the sender's event callback");
+        using var notification = await callback.AcceptTcpClientAsync(token);
+        using var stream = notification.GetStream();
+        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+        Check((await reader.ReadLineAsync(token))?.StartsWith("NOTIFY /notify", StringComparison.Ordinal) == true,
+            "DLNA sends an initial notification to the subscribed control point");
+        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
+    }
+}
+
+var archiveNow = DateTimeOffset.UtcNow;
+var archiveStart = archiveNow.AddMinutes(-30);
+var liveArchive = LiveArchive.FromAttributes(new(StringComparer.OrdinalIgnoreCase)
+{
+    ["catchup"] = "append", ["catchup-days"] = "2", ["catchup-source"] = "?start={utc}&end={utcend}&duration={duration}"
+}, [], new Uri("https://iptv.example.invalid/channels.m3u"));
+var archivedChannel = new LiveChannel { Url = "https://iptv.example.invalid/live.m3u8?channel=1", Name = "测试台", Archive = liveArchive };
+var replay = liveArchive?.Resolve(archivedChannel, archiveStart, archiveNow, archiveNow);
+Check(replay?.Query.Contains("channel=1&start=" + archiveStart.ToUnixTimeSeconds(), StringComparison.Ordinal) == true &&
+      replay.Query.EndsWith("&duration=1800", StringComparison.Ordinal) &&
+      liveArchive!.Resolve(archivedChannel, archiveNow.AddDays(-3), archiveNow, archiveNow) is null,
+    "IPTV replay fills archive timestamps and preserves channel query parameters within its published window");
+using (var epgHttp = new SourceHttpClient(new GuideFixture(archiveNow)))
+{
+    archivedChannel.EpgId = "fixture";
+    archivedChannel.EpgUrl = "https://iptv.example.invalid/guide.xml";
+    var epg = new EpgService(epgHttp);
+    var schedule = await epg.GetScheduleAsync(archivedChannel, default);
+    Check(schedule.Select(program => program.Title).SequenceEqual(new[] { "回看", "直播", "稍后" }) &&
+          schedule[0].Start < archiveNow && schedule[2].Start > archiveNow &&
+          (await epg.GetCurrentProgramAsync(archivedChannel))?.StartsWith("直播", StringComparison.Ordinal) == true,
+        "XMLTV guide retains chronological past, current and future entries with numeric time zones");
+}
+using (var saveDns = new DnsResolverService(database))
+using (var saveMedia = new VideoDownloadService(saveDns))
+{
+    var localCast = Path.Combine(args[0], "手机音乐.wav");
+    var saveCast = Path.Combine(args[0], "接收下载.wav");
+    byte[] sample = [1, 2, 3, 4];
+    await File.WriteAllBytesAsync(localCast, sample);
+    await saveMedia.SaveLocalAsync(localCast, saveCast, new Progress<double>(), default);
+    Check((await File.ReadAllBytesAsync(saveCast)).SequenceEqual(sample) && File.Exists(localCast),
+        "Saving an uploaded cast copies its original bytes without consuming the pending media");
+}
+
 var fixture = new CloudFixture();
 using var cloud = new CloudHttpClient(fixture, allowAutoRedirect: true);
 var uc = new QuarkCloudProvider(cloud, CloudProviderKind.UC, _ => Task.FromResult("fixture=first"), database);
@@ -1151,6 +1272,18 @@ static string EncryptTvBoxAesHex(string plainText, string key, string iv)
     var cipherHex = Convert.ToHexString(cipher).ToLowerInvariant();
     var ivHex = Convert.ToHexString(Encoding.UTF8.GetBytes(iv)).ToLowerInvariant();
     return prefixHex + cipherHex + ivHex;
+}
+
+sealed class GuideFixture(DateTimeOffset now) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        string Stamp(DateTimeOffset time) => time.ToOffset(TimeSpan.FromHours(8)).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + " +0800";
+        string Program(string title, int start, int end) =>
+            $"<programme channel=\"fixture\" start=\"{Stamp(now.AddMinutes(start))}\" stop=\"{Stamp(now.AddMinutes(end))}\"><title>{title}</title></programme>";
+        var xml = "<tv>" + Program("稍后", 15, 60) + Program("回看", -60, -15) + Program("直播", -15, 15) + "</tv>";
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(xml, Encoding.UTF8, "text/xml") });
+    }
 }
 
 sealed class OnlineMusicFixture : HttpMessageHandler

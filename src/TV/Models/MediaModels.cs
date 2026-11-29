@@ -104,7 +104,10 @@ public sealed class PlaybackRequest
     public List<PlaybackLine> Lines { get; set; } = [];
     public int LineIndex { get; set; }
     public int EpisodeIndex { get; set; }
-    public LiveChannel? Channel { get; init; }
+    public LiveChannel? Channel { get; set; }
+    [JsonIgnore] internal IReadOnlyList<LiveChannel> LiveLines { get; set; } = [];
+    [JsonIgnore] internal DateTimeOffset? LiveReplayFrom { get; set; }
+    [JsonIgnore] internal bool IsIncomingCast { get; set; }
     public List<Uri> Subtitles { get; set; } = [];
     public List<Uri> AudioTracks { get; set; } = [];
     [JsonIgnore] public IReadOnlyList<CloudSubtitleTrack> CloudSubtitles { get; set; } = [];
@@ -128,6 +131,7 @@ public sealed class PlaybackRequest
         IsMusic = IsMusic, MusicCover = MusicCover, MusicLyrics = MusicLyrics,
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
         Item = Item, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
+        LiveLines = LiveLines, LiveReplayFrom = LiveReplayFrom, IsIncomingCast = IsIncomingCast,
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
         RecoverMissingSource = RecoverMissingSource,
         AvailableVideoHeights = AvailableVideoHeights, AvailableQualities = AvailableQualities, ResolvedQuality = ResolvedQuality,
@@ -158,6 +162,7 @@ public sealed class LiveChannel
     public string EpgName { get; set; } = string.Empty;
     public string SourceName { get; set; } = string.Empty;
     public string EpgUrl { get; set; } = string.Empty;
+    [JsonIgnore] internal TV.Services.Live.LiveArchive? Archive { get; set; }
     public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 

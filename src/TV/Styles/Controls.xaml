@@ -1,7 +1,8 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:controls="using:TV.Controls">
+    xmlns:controls="using:TV.Controls"
+    xmlns:converters="using:TV.Converters">
 
     <!-- ============================================================
          内置控件语义覆盖：素墨 / 宣纸 / 磨砂玻璃 / 朱砂落款体系
@@ -323,6 +324,16 @@
             <Color x:Key="ListViewItemSelectionIndicatorColor">{ThemeResource SystemColorHighlightColor}</Color>
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
+
+    <converters:BoolToVisibilityConverter x:Key="PlayerBoolToVisibility" />
+    <DataTemplate x:Key="PlayerPlayPauseGlyphTemplate">
+        <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+            <controls:LineIcon PathData="{StaticResource IconPauseSolid}" IconSize="19" IsFilled="True" Foreground="#0D0D10"
+                               Visibility="{Binding Converter={StaticResource PlayerBoolToVisibility}}" />
+            <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="19" IsFilled="True" Foreground="#0D0D10"
+                               Visibility="{Binding Converter={StaticResource PlayerBoolToVisibility}, ConverterParameter=Inverse}" />
+        </Grid>
+    </DataTemplate>
 
     <CornerRadius x:Key="ControlCornerRadius">8</CornerRadius>
     <CornerRadius x:Key="OverlayCornerRadius">12</CornerRadius>

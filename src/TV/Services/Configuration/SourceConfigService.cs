@@ -392,7 +392,7 @@ public sealed partial class SourceConfigService : IDisposable
             var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == ActiveRepositoryId);
             if (snapshot is null || !TryGetRepositoryUri(snapshot.Url, out var address)) return;
             var (document, error, _) = await ReadRepositoryEntryAsync(address, snapshot.Name, token).ConfigureAwait(false);
-            string? usedUrl = snapshot.Url;
+            var usedUrl = address.AbsoluteUri;
             string? notice = null;
             if (document is null && TryGetRepositoryUri(snapshot.BackupUrl, out var backupAddress))
             {
@@ -401,7 +401,7 @@ public sealed partial class SourceConfigService : IDisposable
                 if (backupDocument is not null)
                 {
                     document = backupDocument;
-                    usedUrl = snapshot.BackupUrl;
+                    usedUrl = backupAddress.AbsoluteUri;
                     notice = $"「{snapshot.Name}」主地址失效，已使用备用地址刷新。可在仓库列表中调整备用地址。";
                     Diagnostics.Log($"仓库主地址失效，备用地址接管: {snapshot.Name}");
                 }

@@ -51,11 +51,7 @@ public sealed partial class PlayerPage : Page
     private long? _manualDanDanPlayEpisodeId;
     private int _volumeBeforeMute = 85;
     private bool _danmakuPrefsLoaded;
-    private bool _seekDragging;
-    private bool _seekHandlersWired;
     private bool _pointerHandlersWired;
-    private readonly PointerEventHandler _seekPressedHandler;
-    private readonly PointerEventHandler _seekReleasedHandler;
     private readonly PointerEventHandler _pointerMovedHandler;
     private const long HideIdleMs = 3000;
     private const long MoveSampleThrottleMs = 200;
@@ -242,8 +238,6 @@ public sealed partial class PlayerPage : Page
         MotionService.AttachTactile(DanmakuToggleButton, 1.05f, 0.93f, 0f);
         MotionService.AttachTactile(CastButton, 1.05f, 0.93f, 0f);
         MotionService.AttachTactile(FullScreenButton, 1.05f, 0.93f, 0f);
-        _seekPressedHandler = OnSeekPressed;
-        _seekReleasedHandler = OnSeekReleased;
         _pointerMovedHandler = OnPointerMoved;
         _hideTimer = DispatcherQueue.CreateTimer();
         _hideTimer.Interval = TimeSpan.FromSeconds(3);
@@ -323,14 +317,6 @@ public sealed partial class PlayerPage : Page
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         ViewModel.MusicPresentationRequested += OnMusicPresentationRequested;
 
-        if (!_seekHandlersWired)
-        {
-            SeekSlider.AddHandler(UIElement.PointerPressedEvent, _seekPressedHandler, handledEventsToo: true);
-            SeekSlider.AddHandler(UIElement.PointerReleasedEvent, _seekReleasedHandler, handledEventsToo: true);
-            SeekSlider.AddHandler(UIElement.PointerCanceledEvent, _seekReleasedHandler, handledEventsToo: true);
-            SeekSlider.AddHandler(UIElement.PointerCaptureLostEvent, _seekReleasedHandler, handledEventsToo: true);
-            _seekHandlersWired = true;
-        }
         if (!_pointerHandlersWired)
         {
             AddHandler(UIElement.PointerMovedEvent, _pointerMovedHandler, handledEventsToo: true);
@@ -384,6 +370,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        _liveGuide?.Hide();
         _bilibiliLoginDialog?.Hide();
         if (_cloudLoginDialog is not null)
         {
@@ -419,20 +406,12 @@ public sealed partial class PlayerPage : Page
         ViewModel.VideoOutputRequested -= OnVideoOutputRequested;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         _musicSurface?.ClearTrack();
-        if (_seekHandlersWired)
-        {
-            SeekSlider.RemoveHandler(UIElement.PointerPressedEvent, _seekPressedHandler);
-            SeekSlider.RemoveHandler(UIElement.PointerReleasedEvent, _seekReleasedHandler);
-            SeekSlider.RemoveHandler(UIElement.PointerCanceledEvent, _seekReleasedHandler);
-            SeekSlider.RemoveHandler(UIElement.PointerCaptureLostEvent, _seekReleasedHandler);
-            _seekHandlersWired = false;
-        }
         if (_pointerHandlersWired)
         {
             RemoveHandler(UIElement.PointerMovedEvent, _pointerMovedHandler);
             _pointerHandlersWired = false;
         }
-        _seekDragging = false;
+        ProgressRow.CancelScrub();
         _sourceDialog?.Hide();
         _sourceDialog = null;
         _onlineSubtitleDialog?.Hide();
@@ -758,6 +737,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnSubtitleSettingsClick(object sender, RoutedEventArgs e)
     {
+        if (ViewModel.IsLivePlayback) { ShowLiveSubtitleMenu(sender as FrameworkElement ?? SubtitleSettingsButton); return; }
         PlaybackOptionsFlyout.Hide();
         var anchor = sender is MenuFlyoutItem ? PlaybackOptionsButton : sender as FrameworkElement ?? SubtitleSettingsButton;
         _ = OpenSubtitleSettingsAsync(anchor);
@@ -798,6 +778,7 @@ public sealed partial class PlayerPage : Page
 
     private async void OnRealtimeSubtitleToggleClick(object sender, RoutedEventArgs e)
     {
+        if (ViewModel.IsLivePlayback) { await ChangeLiveCaptionAsync(false); return; }
         PlaybackOptionsFlyout.Hide();
         if (!ViewModel.IsRealtimeSubtitleActive && !await EnsureBailianConfiguredAsync()) return;
         await ViewModel.ToggleRealtimeSubtitleAsync();
@@ -1778,6 +1759,8 @@ public sealed partial class PlayerPage : Page
     private async Task<IReadOnlyList<DanmakuEntry>?> FetchDanmakuAsync(string source, Uri? origin, bool forceMatch, CancellationToken token)
     {
         if (_localDanmakuOverride is { } local) return await App.Services.Danmaku.LoadAsync(local, token);
+        if (ViewModel.IsLivePlayback && !forceMatch)
+            return origin is not null ? await App.Services.Danmaku.LoadAsync(origin, token) : null;
         if (source == "auto") return await FetchDanmakuAutoAsync(origin, forceMatch, token);
         if (source == "dandanplay")
         {
@@ -2149,7 +2132,7 @@ public sealed partial class PlayerPage : Page
     private void EnsureHideTimerArmed()
     {
         if (_hideTimer.IsRunning) return;
-        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !_seekDragging)
+        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !ProgressRow.IsScrubbing)
         {
             _hideTimer.Interval = TimeSpan.FromMilliseconds(HideIdleMs);
             _hideTimer.Start();
@@ -2160,7 +2143,7 @@ public sealed partial class PlayerPage : Page
     {
         _hideTimer.Stop();
         if (ViewModel.IsMusicMode) return;
-        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !_seekDragging)
+        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !ProgressRow.IsScrubbing)
         {
             _hideTimer.Interval = TimeSpan.FromMilliseconds(HideIdleMs);
             _hideTimer.Start();
@@ -2217,7 +2200,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnHideTimer(DispatcherQueueTimer sender, object args)
     {
-        if (!ViewModel.IsPlaying || AnyFlyoutOpen() || _seekDragging) return;
+        if (!ViewModel.IsPlaying || AnyFlyoutOpen() || ProgressRow.IsScrubbing) return;
         var elapsed = Environment.TickCount64 - _lastPointerActivityTick;
         if (elapsed < HideIdleMs - 80)
         {
@@ -2407,11 +2390,9 @@ public sealed partial class PlayerPage : Page
         flyout.ShowAt(PlaybackOptionsButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
     }
 
-    private void OnCastClick(object sender, RoutedEventArgs e)
-    {
-        if (App.PlayerOnly) ViewModel.QualityMessage = "直达播放模式仅加载本地播放资源；需要投屏时请从完整应用打开。";
-        else App.Window.Navigate("cast");
-    }
+    private async void OnCastClick(object sender, RoutedEventArgs e) => await ViewModel.ShowCastingPickerAsync(CastButton);
+
+    private async void OnStopCastingClick(object sender, RoutedEventArgs e) => await ViewModel.StopCastingAsync(resume: true);
 
     private void OnDanmakuToggleClick(object sender, RoutedEventArgs e)
     {
@@ -2466,63 +2447,18 @@ public sealed partial class PlayerPage : Page
         ShowOsd(ViewModel.Volume == 0 ? "已静音" : $"音量 {ViewModel.Volume}%");
     }
 
-    private void OnSeekPressed(object sender, PointerRoutedEventArgs e)
+    private void OnScrubStarted(object? sender, EventArgs e)
     {
-        _seekDragging = true;
         _hideTimer.Stop();
         ViewModel.BeginSeek();
-        UpdateSeekPreview(e.GetCurrentPoint(SeekSlider).Position.X, SeekSlider.Value, fromPointer: true);
     }
 
-    private void OnSeekReleased(object sender, PointerRoutedEventArgs e)
+    private void OnScrubMoved(object? sender, double milliseconds) => ViewModel.PreviewSeek(milliseconds);
+
+    private void OnSeekRequested(object? sender, double milliseconds)
     {
-        if (!_seekDragging) return;
-        _seekDragging = false;
-        ViewModel.EndSeek(SeekSlider.Value);
-        SeekPreviewPill.Opacity = 0;
+        ViewModel.EndSeek(milliseconds);
         ShowControls();
-    }
-
-    private void OnSeekTrackPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (ViewModel.DurationMs <= 0 || SeekSlider.ActualWidth <= 1) return;
-        var x = e.GetCurrentPoint(SeekSlider).Position.X;
-        var previewMs = _seekDragging
-            ? SeekSlider.Value
-            : Math.Clamp(x / SeekSlider.ActualWidth, 0d, 1d) * ViewModel.DurationMs;
-        UpdateSeekPreview(x, previewMs, fromPointer: true);
-    }
-
-    private void OnSeekTrackPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_seekDragging) SeekPreviewPill.Opacity = 0;
-    }
-
-    private void OnSeekValueChanged(object sender, RangeBaseValueChangedEventArgs e)
-    {
-        if (!_seekDragging) return;
-        ViewModel.PreviewSeek(e.NewValue);
-        if (ViewModel.DurationMs > 0 && SeekSlider.ActualWidth > 1)
-        {
-            var ratio = Math.Clamp(e.NewValue / ViewModel.DurationMs, 0d, 1d);
-            UpdateSeekPreview(ratio * SeekSlider.ActualWidth, e.NewValue, fromPointer: false);
-        }
-    }
-
-    private void UpdateSeekPreview(double x, double milliseconds, bool fromPointer)
-    {
-        if (ViewModel.DurationMs <= 0 || SeekSlider.ActualWidth <= 1) return;
-        var span = TimeSpan.FromMilliseconds(Math.Max(0, milliseconds));
-        var formatted = span.TotalHours >= 1
-            ? span.ToString(@"h\:mm\:ss", System.Globalization.CultureInfo.InvariantCulture)
-            : span.ToString(@"mm\:ss", System.Globalization.CultureInfo.InvariantCulture);
-        if (!string.Equals(SeekPreviewText.Text, formatted, StringComparison.Ordinal))
-            SeekPreviewText.Text = formatted;
-        var pillWidth = SeekPreviewPill.ActualWidth > 0 ? SeekPreviewPill.ActualWidth : 56d;
-        var targetX = Math.Clamp(x - pillWidth / 2d, 0d, Math.Max(0d, SeekSlider.ActualWidth - pillWidth));
-        SeekPreviewTransform.X = targetX;
-        if (SeekPreviewPill.Opacity < 0.99) SeekPreviewPill.Opacity = 1;
-        if (_seekDragging && fromPointer) ViewModel.PreviewSeek(milliseconds);
     }
 
     private void StepRate(int delta)

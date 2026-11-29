@@ -273,10 +273,12 @@ public sealed partial class LiveViewModel : ObservableObject
     {
         channel ??= SelectedChannel;
         if (channel is null) return;
+        var alternatives = _allGrouped.FirstOrDefault(item => item.Lines.Any(line => ReferenceEquals(line.Channel, channel)))?.Lines;
         _play(new PlaybackRequest
         {
             Kind = PlaybackKind.Live, Title = channel.Name, Subtitle = $"{channel.Group} · 直播",
-            Url = channel.Url, Picture = channel.Logo, Channel = channel, Headers = channel.Headers
+            Url = channel.Url, Picture = channel.Logo, Channel = channel, Headers = channel.Headers,
+            LiveLines = alternatives?.Select(line => line.Channel).ToArray() ?? [channel]
         });
     }
 

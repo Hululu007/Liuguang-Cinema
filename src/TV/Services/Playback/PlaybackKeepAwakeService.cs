@@ -153,13 +153,18 @@ public sealed class PlaybackKeepAwakeService : IDisposable
         {
             if (!_usingFallback && _requestHandle != 0 && _requestHandle != InvalidHandle)
             {
-                PowerClearRequest(_requestHandle, PowerRequestType.DisplayRequired);
-                PowerClearRequest(_requestHandle, PowerRequestType.SystemRequired);
+                var displayCleared = PowerClearRequest(_requestHandle, PowerRequestType.DisplayRequired);
+                var systemCleared = PowerClearRequest(_requestHandle, PowerRequestType.SystemRequired);
+                if (!displayCleared || !systemCleared)
+                {
+                    Diagnostics.Log("释放防休眠请求失败，关闭请求句柄");
+                    if (!CloseHandle(_requestHandle)) Diagnostics.Log("无法关闭防休眠请求句柄");
+                    _requestHandle = 0;
+                }
             }
             else
             {
-                // 返回值为调用前的执行状态，恢复语义固定，无需检查
-                _ = SetThreadExecutionState(EsContinuous);
+                if (SetThreadExecutionState(EsContinuous) == 0) Diagnostics.Log("释放线程防休眠状态失败");
             }
             Diagnostics.Log("KeepAwake released");
         }

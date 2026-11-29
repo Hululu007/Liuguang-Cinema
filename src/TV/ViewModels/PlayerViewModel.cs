@@ -185,7 +185,7 @@ public sealed partial class PlayerViewModel : ObservableObject
     {
         var resume = _request?.Copy();
         if (resume is not null && _resolvedMedia is not null && !_services.Player.IsStopping)
-            resume.StartPositionMs = Math.Max(0, _services.Player.LastSnapshot.TimeMs);
+            resume.StartPositionMs = Math.Max(0, CurrentTransportSnapshot().TimeMs);
         return resume;
     }
 
@@ -227,7 +227,7 @@ public sealed partial class PlayerViewModel : ObservableObject
     {
         ResetCloudSubtitles();
         CancelAiSubtitle();
-        _ = StopRealtimeSubtitleAsync();
+        await StopRealtimeSubtitleAsync();
         _activeExternalSubtitlePath = null;
         _activeExternalSubtitleCues = null;
         _lastGeneratedAiSubtitlePath = null;
@@ -257,12 +257,17 @@ public sealed partial class PlayerViewModel : ObservableObject
         if (token.IsCancellationRequested) return;
         request = request.Copy();
         _request = request;
+        OnPropertyChanged(nameof(CanCastToDevice));
         IsMusicMode = request.IsMusic || AudioMedia.IsAudio(request.Url);
         MusicRequest = null;
         if (IsMusicMode) MusicPresentationRequested?.Invoke(this, null);
         OnPropertyChanged(nameof(HasMedia));
         _resolvedMedia = null;
         _isLive = request.Kind == PlaybackKind.Live;
+        _liveWindowStart = null;
+        _usingArchiveClock = false;
+        OnPropertyChanged(nameof(IsLivePlayback));
+        OnPropertyChanged(nameof(CanReturnToLive));
         _hasPlayedMedia = false;
         _lineRecoveryAttempted = false;
         _refreshedSource = false;
@@ -289,7 +294,8 @@ public sealed partial class PlayerViewModel : ObservableObject
             _settingQuality = true;
             SelectedQuality = defaultQuality;
             _settingQuality = false;
-            if (string.Equals(await settings.GetSettingAsync("playback.resume", token), "false", StringComparison.OrdinalIgnoreCase)) request.StartPositionMs = 0;
+            if (!request.IsIncomingCast && string.Equals(await settings.GetSettingAsync("playback.resume", token), "false", StringComparison.OrdinalIgnoreCase))
+                request.StartPositionMs = 0;
             _services.Player.HardwareDecoding = !string.Equals(await settings.GetSettingAsync("playback.hardware", token), "false", StringComparison.OrdinalIgnoreCase);
             _services.Player.NetworkCachingMs = await ReadIntAsync("playback.networkCache", 2000, 800, 12000);
             _services.Player.LiveCachingMs = await ReadIntAsync("playback.liveCache", 1500, 500, 8000);
@@ -310,7 +316,7 @@ public sealed partial class PlayerViewModel : ObservableObject
             SelectedEpisode = SelectedLine?.Episodes.ElementAtOrDefault(request.EpisodeIndex) ?? SelectedLine?.Episodes.FirstOrDefault();
             _suppressSelection = false;
             UpdateNavigationState();
-            await LoadTimingAsync(token);
+            if (!request.IsIncomingCast) await LoadTimingAsync(token);
 
             PlaybackRequest media;
             try { media = await _services.Playback.ResolveAsync(request, SelectedQuality, GetHdrOutputAsync, token); }
@@ -330,8 +336,11 @@ public sealed partial class PlayerViewModel : ObservableObject
             AudioDelayMs = 0;
             MediaInfoText = string.Empty;
             StatusMessage = "正在打开媒体…";
-            if (!media.IsMusic) await EnsureVideoOutputAsync(token);
-            await _services.Player.PlayAsync(media, token);
+            if (!await FollowCastAsync(media, token))
+            {
+                if (!media.IsMusic) await EnsureVideoOutputAsync(token);
+                await _services.Player.PlayAsync(media, token);
+            }
             if (!IsCurrentLoad(generation, token)) return;
             if (media.Subtitles.FirstOrDefault(u => u.IsFile && File.Exists(u.LocalPath)) is { } sidecarSub)
             {
@@ -341,7 +350,7 @@ public sealed partial class PlayerViewModel : ObservableObject
             _resolvedMedia = media;
             SelectedQuality = DisplayQuality(media, SelectedQuality);
             if (!string.IsNullOrWhiteSpace(media.Notice)) QualityMessage = media.Notice;
-            if (!media.IsMusic) DanmakuChanged?.Invoke(this, media.Danmaku);
+            if (!media.IsMusic && !request.IsIncomingCast) DanmakuChanged?.Invoke(this, media.Danmaku);
             _timer.Start();
             if (media.IsMusic)
             {
@@ -430,13 +439,14 @@ public sealed partial class PlayerViewModel : ObservableObject
         PlayPauseGlyph = desiredPlaying ? "\uE769" : "\uE768";
         PlaybackStateChanged?.Invoke(this, desiredPlaying);
 
-        _services.Player.SetPause(!desiredPlaying);
+        SetTransportPause(!desiredPlaying);
     }
 
     /// <summary>离开播放器页面前调用：停播并等解码线程退出，避免交换链被销毁后 VLC 写帧导致进程崩溃。</summary>
     public async Task PrepareLeaveAsync()
     {
         var (generation, _) = BeginLoadOperation();
+        await StopCastingAsync(resume: false);
         ResetVideoReady();
         ResetCloudSubtitles();
         CancelAiSubtitle();
@@ -511,12 +521,17 @@ public sealed partial class PlayerViewModel : ObservableObject
 
     public void SeekBy(double seconds)
     {
-        var snapshot = _services.Player.LastSnapshot;
+        if (_usingArchiveClock)
+        {
+            EndSeek(PositionMs + seconds * 1000);
+            return;
+        }
+        var snapshot = CurrentTransportSnapshot();
         var duration = snapshot.LengthMs > 0 ? snapshot.LengthMs : (long)DurationMs;
         if (duration <= 0) return;
         var nowMs = PlaybackSeekCoordinator.NowMs();
         var target = _seek.ComputeRelativeSeekTarget(seconds, snapshot.TimeMs, duration, nowMs);
-        var gen = _services.Player.Seek(target);
+        var gen = SeekTransport(target);
         _seek.CommitSeek(target, duration, gen, nowMs);
         PositionMs = target;
         UpdatePositionText(target);
@@ -755,7 +770,7 @@ public sealed partial class PlayerViewModel : ObservableObject
             media = await _services.Playback.ResolveAsync(current, quality, GetHdrOutputAsync, token);
             if (MagnetPlayback.IsMagnet(media.Url)) return;
             token.ThrowIfCancellationRequested();
-            media.StartPositionMs = current.Kind == PlaybackKind.Vod ? Math.Max(0, _services.Player.LastSnapshot.TimeMs) : 0;
+            media.StartPositionMs = current.Kind == PlaybackKind.Vod ? Math.Max(0, CurrentTransportSnapshot().TimeMs) : 0;
             if (_resolvedMedia?.AvailableQualities?.FirstOrDefault(option => option.IsOriginal && option.Height > 0) is { } original &&
                 media.AvailableQualities is { } available && available.Any(option => option.RequestsOriginal && option.Height < 0))
                 media.AvailableQualities = available.Select(option => option.RequestsOriginal ? original : option).ToArray();
@@ -769,7 +784,11 @@ public sealed partial class PlayerViewModel : ObservableObject
             else ClearCloudSubtitleSelection();
             _hasPlayedMedia = false;
             var previous = _resolvedMedia;
-            await _services.Player.PlayAsync(media, tracks, token);
+            if (await FollowCastAsync(media, token))
+            {
+                if (tracks?.Paused == true) SetTransportPause(true);
+            }
+            else await _services.Player.PlayAsync(media, tracks, token);
             _resolvedMedia = media;
             if (media.IsMusic) MusicRequest = media;
             ReleaseMedia(previous, media);
@@ -1031,13 +1050,13 @@ public sealed partial class PlayerViewModel : ObservableObject
         }
     }
 
-    public async Task ToggleRealtimeSubtitleAsync()
+    public async Task ToggleRealtimeSubtitleAsync(bool? translate = null)
     {
         if (IsRealtimeSubtitleActive)
         {
             await StopRealtimeSubtitleAsync();
             QualityMessage = "实时字幕已关闭";
-            return;
+            if (!translate.HasValue) return;
         }
         if (_request is null)
         {
@@ -1052,13 +1071,14 @@ public sealed partial class PlayerViewModel : ObservableObject
             _services.RealtimeSubtitle.StatusChanged += OnRealtimeStatusChanged;
             LiveCaptionOriginal = string.Empty;
             LiveCaptionTranslated = string.Empty;
-            await _services.RealtimeSubtitle.StartAsync(() => _services.Player.LastSnapshot.TimeMs, _loadCts.Token);
+            await _services.RealtimeSubtitle.StartAsync(() => _services.Player.LastSnapshot.TimeMs, translate, _loadCts.Token);
             IsRealtimeSubtitleActive = true;
         }
         catch (Exception ex)
         {
             _services.RealtimeSubtitle.CaptionUpdated -= OnLiveCaptionUpdated;
             _services.RealtimeSubtitle.StatusChanged -= OnRealtimeStatusChanged;
+            await _services.RealtimeSubtitle.StopAsync();
             IsRealtimeSubtitleActive = false;
             QualityMessage = "实时字幕启动失败：" + ex.Message;
         }
@@ -1276,7 +1296,8 @@ public sealed partial class PlayerViewModel : ObservableObject
 
     partial void OnVolumeChanged(int value)
     {
-        _services.Player.SetVolume(value);
+        if (_outgoingCast is { Connected: true } cast) cast.SetVolume(value);
+        else _services.Player.SetVolume(value);
         VolumeGlyph = value == 0 ? "\uE74F" : value < 50 ? "\uE993" : "\uE767";
     }
 
@@ -1295,7 +1316,7 @@ public sealed partial class PlayerViewModel : ObservableObject
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var snapshot = await _services.Player.ReadSnapshotAsync(deadline.Token);
+            var snapshot = _outgoingCast is { Connected: true } cast ? cast.Snapshot() : await _services.Player.ReadSnapshotAsync(deadline.Token);
             if (_request is null || _loadCts.IsCancellationRequested) return;
             var nowMs = PlaybackSeekCoordinator.NowMs();
             var decision = _seek.EvaluateTick(snapshot, (long)PositionMs, nowMs, _isLocalFile);
@@ -1348,20 +1369,22 @@ public sealed partial class PlayerViewModel : ObservableObject
                     PositionMs = decision.DisplayPositionMs;
                     UpdatePositionText(decision.DisplayPositionMs);
                 }
-                if (!IsMusicMode) ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
+                if (!IsMusicMode && !IsCasting && !_request.IsIncomingCast) ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
                 if (!_externalSubtitleSpeedBaked && Math.Abs(SubtitleSpeed - 1.0) > 0.0005)
                     ApplyEffectiveSubtitleDelay(decision.DisplayPositionMs);
-                if (!IsMusicMode && decision.SuggestLowerQuality && _adaptiveQuality && !SelectedQuality.RequestsOriginal)
+                if (!IsMusicMode && !IsCasting && !_request.IsIncomingCast && decision.SuggestLowerQuality && _adaptiveQuality && !SelectedQuality.RequestsOriginal)
                     _ = LowerQualityAfterBufferingAsync();
             }
-            else
-            {
-                if (PositionText != "直播") PositionText = "直播";
-                if (DurationText.Length != 0) DurationText = string.Empty;
-            }
+            else UpdateLiveClock(snapshot, decision);
             if (!IsBuffering && snapshot.State is VLCState.Playing or VLCState.Paused) StatusMessage = string.Empty;
             if (snapshot.State == VLCState.Error)
             {
+                if (_request.IsIncomingCast)
+                {
+                    StatusMessage = "投屏媒体无法播放。";
+                    _timer.Stop();
+                    return;
+                }
                 if (_resolvedMedia?.Magnet is { } magnet)
                 {
                     StatusMessage = magnet.ReadFailure ?? "磁力媒体解码失败，可重新打开链接重试。";
@@ -1374,7 +1397,7 @@ public sealed partial class PlayerViewModel : ObservableObject
             }
             else if (snapshot.State == VLCState.Ended && _request.Kind == PlaybackKind.Vod && _recoveryRunning == 0)
             {
-                if (_hasPlayedMedia && LoopCurrentEpisode)
+                if (_hasPlayedMedia && !_request.IsIncomingCast && LoopCurrentEpisode)
                 {
                     var replay = _request.Copy();
                     replay.StartPositionMs = 0;
@@ -1526,9 +1549,16 @@ public sealed partial class PlayerViewModel : ObservableObject
 
     public void EndSeek(double value)
     {
-        var duration = _services.Player.LastSnapshot.LengthMs > 0 ? _services.Player.LastSnapshot.LengthMs : (long)DurationMs;
+        if (_usingArchiveClock)
+        {
+            _seek.Reset(PlaybackSeekCoordinator.NowMs());
+            _ = SeekArchiveAsync(value);
+            return;
+        }
+        var transport = CurrentTransportSnapshot();
+        var duration = transport.LengthMs > 0 ? transport.LengthMs : (long)DurationMs;
         var target = duration > 0 ? Math.Clamp((long)value, 0, duration) : Math.Max(0, (long)value);
-        var gen = _services.Player.Seek(target);
+        var gen = SeekTransport(target);
         _seek.CommitSeek(target, duration, gen, PlaybackSeekCoordinator.NowMs());
         PositionMs = target;
         UpdatePositionText(target);
@@ -1569,13 +1599,12 @@ public sealed partial class PlayerViewModel : ObservableObject
 
     private async Task SaveHistoryAsync(CancellationToken cancellationToken = default)
     {
-        if (_request is not { } request || !_hasPlayedMedia) return;
+        if (_request is not { IsIncomingCast: false } request || !_hasPlayedMedia) return;
         _lastSaved = DateTime.UtcNow;
         try
         {
-            var service = _services.Player;
             var snapshot = request.Copy();
-            var state = service.LastSnapshot;
+            var state = CurrentTransportSnapshot();
             var position = Math.Max(0, state.TimeMs);
             var duration = Math.Max(0, state.LengthMs);
             await _services.Database.SaveHistoryAsync(snapshot, position, duration, cancellationToken);

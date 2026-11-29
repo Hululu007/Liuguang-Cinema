@@ -30,6 +30,7 @@ public sealed class PlaybackResolver(AppServices services)
             request.HasFixedVideoTrack = !request.IsMusic;
             return request;
         }
+        if (request.IsIncomingCast && input?.Scheme is "http" or "https") return request;
         var config = services.Config.Current;
         var site = services.Config.FindSite(request.SiteKey);
         var parses = services.Config.FindParsesForSite(request.SiteKey);

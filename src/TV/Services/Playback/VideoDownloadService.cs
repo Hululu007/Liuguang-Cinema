@@ -42,15 +42,26 @@ public sealed partial class VideoDownloadService : IDisposable
         };
     }
 
-    public async Task SaveAsync(PlaybackRequest request, string destination, IProgress<double> progress, CancellationToken token)
+    public Task SaveAsync(PlaybackRequest request, string destination, IProgress<double> progress, CancellationToken token) =>
+        SaveCoreAsync(new Uri(request.Url), request, destination, progress, token);
+
+    internal Task SaveLocalAsync(string source, string destination, IProgress<double> progress, CancellationToken token) =>
+        SaveCoreAsync(new Uri(source, UriKind.Absolute), null, destination, progress, token);
+
+    private async Task SaveCoreAsync(Uri uri, PlaybackRequest? request, string destination, IProgress<double> progress, CancellationToken token)
     {
-        var uri = new Uri(request.Url);
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
         string? assets = null;
         var committed = false;
         try
         {
-            if (request.Magnet is { } magnet)
+            if (request is null)
+            {
+                await using var source = new FileStream(uri.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                    128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                await CopyToFileAsync(source, source.Length, temporary, progress, token).ConfigureAwait(false);
+            }
+            else if (request.Magnet is { } magnet)
             {
                 await magnet.SaveSelectedFileAsync(temporary, progress, token).ConfigureAwait(false);
             }
@@ -208,9 +219,14 @@ public sealed partial class VideoDownloadService : IDisposable
     private static async Task CopyAsync(HttpResponseMessage response, string destination, IProgress<double>? progress, CancellationToken token)
     {
         await using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var expected = response.StatusCode == HttpStatusCode.PartialContent
             ? response.Content.Headers.ContentRange?.Length : response.Content.Headers.ContentLength;
+        await CopyToFileAsync(source, expected, destination, progress, token).ConfigureAwait(false);
+    }
+
+    private static async Task CopyToFileAsync(Stream source, long? expected, string destination, IProgress<double>? progress, CancellationToken token)
+    {
+        await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var buffer = new byte[128 * 1024];
         var lastUpdate = Environment.TickCount64;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);

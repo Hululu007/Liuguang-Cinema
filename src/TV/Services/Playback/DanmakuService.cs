@@ -89,7 +89,7 @@ public static class DanmakuSourceOrder
     public static string LabelOf(string category) => Array.FindIndex(Categories, c => c == category) is var i && i >= 0
         ? CategoryLabels[i] : category;
 
-    public static string Describe(string order) => string.Join(" → ",
+    public static string Describe(string? order) => string.Join(" → ",
         Parse(order).Select(LabelOf));
 
     /// <summary>解析持久化顺序，补齐缺失类别并去重；无法识别时返回默认顺序。</summary>

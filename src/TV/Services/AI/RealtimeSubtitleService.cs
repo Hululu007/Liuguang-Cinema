@@ -35,10 +35,11 @@ public sealed class RealtimeSubtitleService : IDisposable
         lock (_recordSync) return _recorded.ToArray();
     }
 
-    public async Task StartAsync(Func<long> getMediaTimeMs, CancellationToken externalToken = default)
+    public async Task StartAsync(Func<long> getMediaTimeMs, bool? translate = null, CancellationToken externalToken = default)
     {
         await StopAsync().ConfigureAwait(false);
         var config = await _bailian.GetConfigAsync(externalToken).ConfigureAwait(false);
+        if (translate is { } enabled) config = config with { RealtimeTranslate = enabled };
         if (!config.HasApiKey)
             throw new InvalidOperationException("尚未配置阿里云百炼 API Key，请前往“设置 → 弹幕与 AI”填入密钥。");
 
@@ -50,13 +51,13 @@ public sealed class RealtimeSubtitleService : IDisposable
         var token = _cts.Token;
 
         var ws = new ClientWebSocket();
+        _socket = ws;
         ws.Options.SetRequestHeader("Authorization", "Bearer " + config.ApiKey);
         ws.Options.SetRequestHeader("OpenAI-Beta", "realtime=v1");
         var endpoint = new Uri($"{config.WsBaseUrl}/api-ws/v1/realtime?model={AiSubtitleModels.Qwen3AsrFlashRealtime}");
 
         StatusChanged?.Invoke(this, "正在连接百炼实时字幕服务…");
         await ws.ConnectAsync(endpoint, token).ConfigureAwait(false);
-        _socket = ws;
 
         // Configure Server VAD & PCM16 input format
         var sessionUpdate = new Dictionary<string, object>

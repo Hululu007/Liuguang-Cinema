@@ -8,10 +8,11 @@ using TV.Services.Http;
 
 namespace TV.Services.Live;
 
+internal sealed record EpgProgram(string ChannelId, string Title, string Description, DateTimeOffset Start, DateTimeOffset End);
+
 public sealed class EpgService
 {
-    private sealed record Program(string ChannelId, string Title, string Description, DateTimeOffset Start, DateTimeOffset End);
-    private sealed record Cache(DateTimeOffset LoadedAt, List<Program> Programs);
+    private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs);
     private readonly SourceHttpClient _http;
     private readonly Dictionary<string, Cache> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Lazy<Task<Cache>>> _pending = new(StringComparer.OrdinalIgnoreCase);
@@ -21,7 +22,17 @@ public sealed class EpgService
 
     public async Task<string?> GetCurrentProgramAsync(LiveChannel channel, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(channel.EpgUrl)) return null;
+        var now = DateTimeOffset.UtcNow;
+        var schedule = await GetScheduleAsync(channel, cancellationToken).ConfigureAwait(false);
+        var current = schedule.FirstOrDefault(program => program.Start <= now && program.End > now);
+        return current is null ? null :
+            $"{current.Title}  {current.Start.ToLocalTime():HH:mm}–{current.End.ToLocalTime():HH:mm}" +
+            (string.IsNullOrWhiteSpace(current.Description) ? string.Empty : $"\n{current.Description}");
+    }
+
+    internal async Task<EpgProgram[]> GetScheduleAsync(LiveChannel channel, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(channel.EpgUrl)) return [];
         var name = string.IsNullOrWhiteSpace(channel.EpgName) ? channel.Name : channel.EpgName;
         var url = channel.EpgUrl.Replace("{name}", Uri.EscapeDataString(name), StringComparison.OrdinalIgnoreCase);
         Cache? cache = null;
@@ -36,13 +47,15 @@ public sealed class EpgService
             var pending = _pending.GetOrAdd(url, _ => new Lazy<Task<Cache>>(() => LoadCacheAsync(url), LazyThreadSafetyMode.ExecutionAndPublication));
             cache = await pending.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
-        var now = DateTimeOffset.Now;
-        Program? Find(string id) => id.Length == 0 ? null : cache.Programs.FirstOrDefault(program =>
-            program.ChannelId.Equals(id, StringComparison.OrdinalIgnoreCase) && program.Start <= now && program.End > now);
-        var current = Find(channel.EpgId) ?? Find(name) ?? Find(channel.Name);
-        return current is null ? null :
-            $"{current.Title}  {current.Start.ToLocalTime():HH:mm}–{current.End.ToLocalTime():HH:mm}" +
-            (string.IsNullOrWhiteSpace(current.Description) ? string.Empty : $"\n{current.Description}");
+        var now = DateTimeOffset.UtcNow;
+        var earliest = now.AddDays(-(channel.Archive?.Days ?? 1));
+        foreach (var id in new[] { channel.EpgId, name, channel.Name }.Where(id => id.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var schedule = cache.Programs.Where(program => program.ChannelId.Equals(id, StringComparison.OrdinalIgnoreCase) &&
+                program.End > earliest && program.Start < now.AddDays(2)).OrderBy(program => program.Start).ToArray();
+            if (schedule.Length > 0) return schedule;
+        }
+        return [];
     }
 
     private async Task<Cache> LoadCacheAsync(string url)
@@ -65,7 +78,7 @@ public sealed class EpgService
         finally { _pending.TryRemove(url, out _); }
     }
 
-    private static List<Program> Parse(byte[] xml, DateTimeOffset loadedAt)
+    private static List<EpgProgram> Parse(byte[] xml, DateTimeOffset loadedAt)
     {
         using var data = new MemoryStream(xml, writable: false);
         using Stream stream = xml is [0x1f, 0x8b, ..] ? new GZipStream(data, CompressionMode.Decompress) : data;
@@ -75,20 +88,21 @@ public sealed class EpgService
             XmlResolver = null,
             MaxCharactersInDocument = 32 * 1024 * 1024
         });
-        var result = new List<Program>();
-        var cacheUntil = loadedAt.AddMinutes(10);
+        var result = new List<EpgProgram>();
+        var first = loadedAt.AddDays(-14);
+        var last = loadedAt.AddDays(2).AddMinutes(10);
         while (reader.Read())
         {
             if (reader.NodeType != XmlNodeType.Element || reader.Name != "programme") continue;
             var channel = reader.GetAttribute("channel") ?? string.Empty;
             var start = ParseTime(reader.GetAttribute("start"));
             var end = ParseTime(reader.GetAttribute("stop"));
+            if (channel.Length == 0 || start == default || end <= start || end <= first || start > last) continue;
             using var subtree = reader.ReadSubtree();
             subtree.MoveToContent();
             var element = XElement.Load(subtree);
-            if (channel.Length == 0 || start == default || end <= start || end <= loadedAt || start > cacheUntil) continue;
-            result.Add(new Program(channel, element.Element("title")?.Value.Trim() ?? string.Empty,
-                element.Element("desc")?.Value.Trim() ?? string.Empty, start, end));
+            result.Add(new EpgProgram(channel, element.Element("title")?.Value.Trim() ?? string.Empty,
+                start <= loadedAt && end > loadedAt ? element.Element("desc")?.Value.Trim() ?? string.Empty : string.Empty, start, end));
         }
         return result;
     }
@@ -96,7 +110,10 @@ public sealed class EpgService
     private static DateTimeOffset ParseTime(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return default;
-        return DateTimeOffset.TryParseExact(value.Trim(), ["yyyyMMddHHmmss zzz", "yyyyMMddHHmmsszzz", "yyyyMMddHHmm zzz"],
-            CultureInfo.InvariantCulture, DateTimeStyles.None, out var result) ? result : default;
+        var text = value.Trim();
+        if (text.Length >= 17 && text[^5] is '+' or '-' && text.AsSpan(text.Length - 4).IndexOfAnyExceptInRange('0', '9') < 0)
+            text = text.Insert(text.Length - 2, ":");
+        return DateTimeOffset.TryParseExact(text, ["yyyyMMddHHmmss zzz", "yyyyMMddHHmmsszzz", "yyyyMMddHHmm zzz", "yyyyMMddHHmmss", "yyyyMMddHHmm"],
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result) ? result : default;
     }
 }

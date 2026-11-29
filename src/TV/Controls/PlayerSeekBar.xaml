@@ -1,0 +1,44 @@
+<UserControl
+    x:Class="TV.Controls.PlayerSeekBar"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="False" RequestedTheme="Dark" Unloaded="OnUnloaded">
+    <UserControl.Resources>
+        <SolidColorBrush x:Key="SliderTrackFill" Color="#44FFFFFF" />
+        <SolidColorBrush x:Key="SliderTrackFillPointerOver" Color="#5CFFFFFF" />
+        <SolidColorBrush x:Key="SliderTrackFillPressed" Color="#6CFFFFFF" />
+        <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FFE8503E" />
+        <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FFF06B5B" />
+        <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#FFCE3A2B" />
+        <SolidColorBrush x:Key="SliderOuterThumbBackground" Color="#F6FFFFFF" />
+        <SolidColorBrush x:Key="SliderThumbBorderBrush" Color="#58FFFFFF" />
+        <SolidColorBrush x:Key="SliderThumbBackground" Color="#FFE8503E" />
+        <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFF06B5B" />
+        <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FFCE3A2B" />
+    </UserControl.Resources>
+    <Grid Height="28" ColumnSpacing="{StaticResource SpaceSmall}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock x:Name="CurrentTime" Text="00:00" Style="{StaticResource MonoMetaText}" FontWeight="SemiBold"
+                   Foreground="#FFF8F7F2" VerticalAlignment="Center" MinWidth="48" />
+        <Grid Grid.Column="1" VerticalAlignment="Center">
+            <Slider x:Name="Track" Minimum="0" Maximum="1" IsEnabled="False" Style="{StaticResource GlassSliderStyle}"
+                    VerticalAlignment="Center" ValueChanged="OnValueChanged"
+                    PointerMoved="OnPointerMoved" PointerExited="OnPointerExited"
+                    StepFrequency="100" SmallChange="5000" LargeChange="30000" AutomationProperties.Name="播放进度" />
+            <Popup x:Name="PreviewPopup" VerticalOffset="-30" IsLightDismissEnabled="False" IsHitTestVisible="False">
+                <Border x:Name="Preview" Width="52" Height="24" CornerRadius="8" Background="#F2141418"
+                        BorderBrush="#70FFFFFF" BorderThickness="1" IsHitTestVisible="False"
+                        AutomationProperties.AccessibilityView="Raw">
+                    <TextBlock x:Name="PreviewTime" Text="00:00" Style="{StaticResource MonoMetaText}" Foreground="#FFF8F7F2"
+                               FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+            </Popup>
+        </Grid>
+        <TextBlock Grid.Column="2" x:Name="TotalTime" Text="—" Style="{StaticResource MonoMetaText}"
+                   Foreground="#CCF8F7F2" VerticalAlignment="Center" MinWidth="48" TextAlignment="Right" />
+    </Grid>
+</UserControl>
