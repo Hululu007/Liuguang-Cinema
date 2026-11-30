@@ -38,7 +38,8 @@ public sealed partial class SettingsPage : Page
 
         // 保留编辑、下拉、滚动条和按钮自己的指针行为。卡片背景也应提交编辑并释放焦点。
         var control = VisualTreeHelpers.FindAncestor<Control>(source);
-        if ((control is null or Page or ScrollViewer) && SettingsSections.SelectedItem is ListViewItem section)
+        if ((control is null or Page || ReferenceEquals(control, SettingsScroller)) &&
+            SettingsSections.SelectedItem is ListViewItem section)
             section.Focus(FocusState.Pointer);
     }
 
