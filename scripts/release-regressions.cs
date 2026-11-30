@@ -244,6 +244,38 @@ using (var internationalHttp = new SourceHttpClient(new InternationalHostFixture
         "Source requests encode internationalized hosts and referrers for HTTP proxies while retaining port, path and query");
 }
 var danmaku = new DanDanPlayService(siteHttp, database);
+var customOrder = DanmakuSourceOrder.Parse(" DANDANPLAY, BILIBILI, dandanplay ");
+Check(customOrder.SequenceEqual(new[] { "dandanplay", "bilibili", "aggregate" }) &&
+      DanmakuSourceOrder.IndexOfPreset(" DANDANPLAY, BILIBILI, dandanplay ") == 4 &&
+      new DanmakuPreferences(Source: "origin").Normalize().Source == "origin",
+    "Danmaku settings restore the normalized priority and source-provided mode");
+var attemptedSources = new List<string>();
+var orderedMatch = await DanmakuSourceOrder.MatchAsync(customOrder, async (source, token) =>
+{
+    await Task.Yield();
+    attemptedSources.Add(source);
+    return source switch
+    {
+        "dandanplay" => throw new TimeoutException("fixture timeout"),
+        "bilibili" => (Array.Empty<DanmakuEntry>(), "empty"),
+        _ => (new[] { new DanmakuEntry(1, "fixture comment", 0xffffff) }, "matched")
+    };
+}, default);
+Check(attemptedSources.SequenceEqual(customOrder) && orderedMatch.Comments?.Count == 1 &&
+      orderedMatch.Message.Contains("其他聚合", StringComparison.Ordinal),
+    "Smart danmaku follows the configured order and falls through an outage and an empty episode");
+attemptedSources.Clear();
+await DanmakuSourceOrder.MatchAsync(DanmakuSourceOrder.Parse(null), (source, _) =>
+{
+    attemptedSources.Add(source);
+    return Task.FromResult<(IReadOnlyList<DanmakuEntry>, string)>((orderedMatch.Comments!, "fixture"));
+}, default);
+Check(attemptedSources.SequenceEqual(new[] { "bilibili" }), "Smart danmaku stops at the first source with comments");
+Check(EpisodeTiming.FormatMinutesSeconds(3_661_900) == "61:01" &&
+      EpisodeTiming.TryParseMinutesSeconds("01:30", out var introSeconds) && introSeconds == 90 &&
+      EpisodeTiming.TryParseMinutesSeconds("360:00", out var maxSeconds) && maxSeconds == 21600 &&
+      !EpisodeTiming.TryParseMinutesSeconds("01:60", out _) && !EpisodeTiming.TryParseMinutesSeconds("360:01", out _) &&
+      !EpisodeTiming.TryParseMinutesSeconds("90", out _), "Skip timing uses total minutes and validates seconds and range");
 var danmakuDefaults = DanmakuService.ParseContent("""
     <i>
       <d p="1,1,25,16777215">加群：12345678</d>

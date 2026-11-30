@@ -865,16 +865,17 @@ public sealed partial class PlayerViewModel : ObservableObject
         return match;
     }
 
-    internal string? DanmakuCacheKey(string source, Uri? origin)
+    internal string? DanmakuCacheKey(string source, Uri? origin, IReadOnlyList<string>? order)
     {
         if (_request is not { } request) return null;
         if (request.Kind == PlaybackKind.Live && origin is null) return null;
         var episode = SelectedEpisode?.Name ?? request.Subtitle;
         var mediaId = string.IsNullOrEmpty(request.VodId) ? request.Url : request.VodId;
-        var liveAddress = request.Kind == PlaybackKind.Live || source == "origin" ? origin?.AbsoluteUri : null;
+        var originAddress = request.Kind == PlaybackKind.Live || source is "origin" or "auto" || IsBilibiliPlayback
+            ? origin?.AbsoluteUri : null;
         return System.Text.Json.JsonSerializer.Serialize(new
         {
-            source, request.Kind, request.SiteKey, mediaId, request.EpisodeIndex, episode, liveAddress
+            source, request.Kind, request.SiteKey, mediaId, request.EpisodeIndex, episode, originAddress, order
         });
     }
 

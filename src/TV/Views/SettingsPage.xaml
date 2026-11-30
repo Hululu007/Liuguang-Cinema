@@ -582,7 +582,7 @@
                                 <StackPanel Spacing="12">
                                     <StackPanel Spacing="2">
                                         <TextBlock Text="智能弹幕匹配" Style="{StaticResource LabelText}" />
-                                        <TextBlock Text="开启弹幕后按下列顺序自动匹配：哔哩哔哩、其他聚合（爱壹帆 · 人人）与弹弹play 开放弹幕库；当前类别无匹配时自动尝试下一类。"
+                                        <TextBlock Text="播放器的弹幕来源设为「智能匹配」时，按下列顺序逐一查找，直到找到有弹幕的来源。"
                                                    Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
@@ -591,10 +591,9 @@
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="匹配顺序" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
-                                        <ComboBox Grid.Column="1" MinWidth="260" MaxWidth="460" HorizontalAlignment="Left"
+                                        <ComboBox x:Name="DanmakuOrderCombo" Grid.Column="1" MinWidth="260" MaxWidth="460" HorizontalAlignment="Left"
                                                   AutomationProperties.Name="弹幕智能匹配顺序"
-                                                  SelectedIndex="{Binding DanmakuOrderIndex, Mode=TwoWay}"
-                                                  ItemsSource="{x:Bind DanmakuOrderPresetLabels, Mode=OneTime}" />
+                                                  SelectedIndex="{Binding DanmakuOrderIndex, Mode=TwoWay}" />
                                     </Grid>
                                 </StackPanel>
                             </Border>

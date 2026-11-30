@@ -90,6 +90,12 @@ pwsh -NoProfile -File .\scripts\Test-InstallerLaunchSpeed.ps1 -InstallerPath .\a
 
 ## 6. 回归与验收
 
+正式发版先准备与版本标签同名的 GitHub 草稿，再推送标签。发布工作流下载上一公开版本的便携包作为增量基线，验证静默升级后的文件与新便携包逐项一致，并将全量安装包、便携包、增量包和校验文件上传到草稿。公开发布前将草稿中的原始资产同步存入本机的 `artifacts/installers`，并校验 SHA-256。旧版本可用同一命令补档。
+
+```powershell
+pwsh -NoProfile -File ./scripts/archive-release.ps1 -Tag v2.1.0
+```
+
 ```powershell
 # 84 项 C# 离线协议、三层路由、JS/AES、镜像与资源包回归
 pwsh -NoProfile -File ./scripts/run-release-regressions.ps1

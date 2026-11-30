@@ -36,6 +36,12 @@ public sealed partial class MainWindow : Window
     private RectInt32[]? _titleInputRegions;
     private long _lastCastAlert;
     private static readonly SolidColorBrush PlayerBlackBrush = new(Colors.Black);
+    private const int DwmWindowCornerPreference = 33;
+    private const int DwmBorderColor = 34;
+    private const int DwmCornerDefault = 0;
+    private const int DwmCornerDoNotRound = 1;
+    private const int DwmColorDefault = -1;
+    private const int DwmColorNone = -2;
     private sealed record NavigationEntry(string Tag, VodCardViewModel? Detail = null, PlaybackRequest? Playback = null);
     private readonly Stack<NavigationEntry> _back = new();
 
@@ -605,18 +611,23 @@ public sealed partial class MainWindow : Window
             try
             {
                 var caption = AppWindow.TitleBar;
-                caption.ExtendsContentIntoTitleBar = true;
-                caption.PreferredHeightOption = hideTitleBar ? TitleBarHeightOption.Collapsed : TitleBarHeightOption.Tall;
-                caption.BackgroundColor = Colors.Transparent;
-                caption.InactiveBackgroundColor = Colors.Transparent;
-                caption.ButtonBackgroundColor = Colors.Transparent;
-                caption.ButtonInactiveBackgroundColor = Colors.Transparent;
+                if (ExtendsContentIntoTitleBar == _fullScreen)
+                    ExtendsContentIntoTitleBar = !_fullScreen;
+                if (!_fullScreen)
+                    caption.PreferredHeightOption = _compact ? TitleBarHeightOption.Collapsed : TitleBarHeightOption.Tall;
             }
             catch (Exception ex) { Diagnostics.Log($"标题栏模式更新跳过: {ex.GetType().Name}"); }
         }
 
         UpdateCaptionTheme();
         SyncDwmDarkMode(isPlayer || ShellRoot.ActualTheme != ElementTheme.Light);
+        // 关闭 DWM 绘制的非客户区描边和圆角。它们位于 XAML 黑色画布之外，
+        // 在超宽屏或分数缩放下仍可能露出一条亮边。
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var border = _fullScreen ? DwmColorNone : DwmColorDefault;
+        var corners = _fullScreen ? DwmCornerDoNotRound : DwmCornerDefault;
+        _ = DwmSetWindowAttribute(hwnd, DwmBorderColor, ref border, sizeof(int));
+        _ = DwmSetWindowAttribute(hwnd, DwmWindowCornerPreference, ref corners, sizeof(int));
         ScheduleTitleBarInput();
     }
 

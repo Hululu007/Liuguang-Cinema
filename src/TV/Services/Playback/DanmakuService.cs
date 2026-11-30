@@ -56,7 +56,7 @@ public sealed record DanmakuPreferences(
         if (string.Equals(source, "dandanplay", StringComparison.OrdinalIgnoreCase)) return "dandanplay";
         if (string.Equals(source, "bilibili", StringComparison.OrdinalIgnoreCase)) return "bilibili";
         if (string.Equals(source, "aggregate", StringComparison.OrdinalIgnoreCase)) return "aggregate";
-        if (string.Equals(source, "auto", StringComparison.OrdinalIgnoreCase)) return "auto";
+        if (string.Equals(source, "origin", StringComparison.OrdinalIgnoreCase)) return "origin";
         // 旧版本默认为 dandanplay；新默认改为智能匹配，未知值按智能匹配处理
         return "auto";
     }
@@ -109,8 +109,35 @@ public static class DanmakuSourceOrder
         return result;
     }
 
-    public static int IndexOfPreset(string? value) => Array.FindIndex(Presets, preset =>
-        string.Equals(preset.Order, value, StringComparison.OrdinalIgnoreCase));
+    public static int IndexOfPreset(string? value)
+    {
+        var normalized = string.Join(',', Parse(value));
+        return Array.FindIndex(Presets, preset => preset.Order == normalized);
+    }
+
+    internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message)> MatchAsync(
+        IReadOnlyList<string> order,
+        Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
+        CancellationToken token)
+    {
+        var failures = new List<string>();
+        foreach (var category in order)
+        {
+            token.ThrowIfCancellationRequested();
+            var label = LabelOf(category);
+            try
+            {
+                var (comments, summary) = await fetch(category, token);
+                token.ThrowIfCancellationRequested();
+                if (comments.Count > 0) return (comments, $"已智能匹配（{label}）：{summary}");
+                failures.Add($"{label}：没有可显示的弹幕");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex) { failures.Add($"{label}：{ex.Message}"); }
+        }
+        token.ThrowIfCancellationRequested();
+        return (null, "智能匹配未找到可用弹幕。 " + string.Join("；", failures));
+    }
 }
 
 public sealed class DanmakuService(SourceHttpClient http)

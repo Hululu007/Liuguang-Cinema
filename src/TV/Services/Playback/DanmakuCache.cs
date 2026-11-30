@@ -19,7 +19,8 @@ internal static class DanmakuCache
     internal static async Task<Entry?> GetOrLoadAsync(string? key, bool refresh,
         Func<Task<IReadOnlyList<DanmakuEntry>?>> load, CancellationToken token)
     {
-        if (!refresh && key is not null && await ReadAsync(key, token).ConfigureAwait(false) is { } cached)
+        // The playback loader reads and updates view-model state on its caller's UI thread.
+        if (!refresh && key is not null && await ReadAsync(key, token) is { } cached)
             return cached;
         Entry entry;
         try

@@ -128,6 +128,8 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool _allowExternalExecutables;
     [ObservableProperty] private int _danmakuOrderIndex;
     private bool _settingDanmakuOrder;
+    internal string? SelectedDanmakuOrder => _hasLoaded && DanmakuOrderIndex >= 0 && DanmakuOrderIndex < DanmakuSourceOrder.Presets.Length
+        ? DanmakuSourceOrder.Presets[DanmakuOrderIndex].Order : null;
     [ObservableProperty] private string _sourceSummary = string.Empty;
     [ObservableProperty] private string _sourceNotice = string.Empty;
     [ObservableProperty] private string _lastSourceRefresh = string.Empty;

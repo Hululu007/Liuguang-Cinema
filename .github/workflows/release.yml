@@ -14,6 +14,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      base_version: ${{ steps.baseline.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,12 +52,36 @@ jobs:
             "has_cert=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
 
-      - name: Build installer and portable package
+      - name: Download and verify the latest published upgrade baseline
+        id: baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match application version $version."
+          }
+          $json = gh release list --repo $env:GITHUB_REPOSITORY --exclude-drafts --exclude-pre-releases --limit 100 --json tagName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list public release baselines.' }
+          $base = $json | ConvertFrom-Json | ForEach-Object {
+            if ($_.tagName -match '^v(\d+\.\d+\.\d+)$') { [version]$Matches[1] }
+          } | Where-Object { $_ -lt [version]$version } | Sort-Object -Descending | Select-Object -First 1
+          if (!$base) { throw "No published release precedes $version." }
+          $baseVersion = $base.ToString(3)
+          $directory = Join-Path $env:RUNNER_TEMP 'update-baseline'
+          ./scripts/archive-release.ps1 -Tag "v$baseVersion" -Repository $env:GITHUB_REPOSITORY -Destination $directory -BaselineOnly
+          "version=$baseVersion" >> $env:GITHUB_OUTPUT
+          "zip=$(Join-Path $directory "TV-$baseVersion-win-x64-portable.zip")" >> $env:GITHUB_OUTPUT
+          "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
+
+      - name: Build full, portable and incremental packages
         shell: pwsh
         env:
           DANDANPLAY_RELAY_URL: ${{ vars.DANDANPLAY_RELAY_URL }}
           TV_SIGN_PFX: ${{ steps.cert.outputs.pfx_path }}
           TV_SIGN_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+          BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
         run: |
           $rawRelays = if ($env:DANDANPLAY_RELAY_URL) { $env:DANDANPLAY_RELAY_URL } else { '' }
           $relayEntries = @($rawRelays -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -71,7 +97,19 @@ jobs:
               throw "Invalid DANDANPLAY_RELAY_URL entry: $entry (must be a public HTTPS URL without query/fragment)."
             }
           }
-          pwsh -NoProfile -File ./scripts/build-installer.ps1 -NoRestore -ForceFullUpdate
+          pwsh -NoProfile -File ./scripts/build-installer.ps1 -NoRestore -IncrementalBaseZip $env:BASE_PORTABLE_ZIP
+
+      - name: Verify incremental upgrade matches the new portable package
+        shell: pwsh
+        env:
+          BASE_VERSION: ${{ steps.baseline.outputs.version }}
+          BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
+          BASE_INSTALLER: ${{ steps.baseline.outputs.installer }}
+        run: |
+          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
+          ./scripts/Test-IncrementalUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Update-$version-from-$env:BASE_VERSION-x64.exe" `
+            -BasePortableZip $env:BASE_PORTABLE_ZIP -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
+            -BaseInstallerPath $env:BASE_INSTALLER -OutputDirectory (Join-Path $env:RUNNER_TEMP 'incremental upgrade')
 
       - name: Verify installer fast-launch non-regression gate
         shell: pwsh
@@ -82,6 +120,8 @@ jobs:
 
       - name: Verify clean installation and portable in-place upgrade on Windows
         shell: pwsh
+        env:
+          BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
         run: |
           $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
           $env:TV_DATA_ROOT = Join-Path $env:RUNNER_TEMP 'Liuguang release profile'
@@ -114,19 +154,7 @@ jobs:
 
           # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
           $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
-          if ($version -eq '2.0.8') {
-            $previousZip = Join-Path $env:RUNNER_TEMP 'TV-2.0.6-win-x64-portable.zip'
-            Invoke-WebRequest -Uri 'https://github.com/binchen6/Liuguang-Cinema/releases/download/v2.0.6/TV-2.0.6-win-x64-portable.zip' -OutFile $previousZip
-            if ((Get-FileHash -LiteralPath $previousZip -Algorithm SHA256).Hash -ne 'BBD9B48E59C3F5AE5B3311E4B67220B6F02C79823701717A3B3F563822BEAE22') {
-              throw 'The public 2.0.6 baseline does not match its published digest'
-            }
-            Expand-Archive -LiteralPath $previousZip -DestinationPath $portableDir
-            if ((Get-Item -LiteralPath (Join-Path $portableDir 'TV.dll')).VersionInfo.FileVersion -ne '2.0.6.0') {
-              throw 'The portable upgrade did not start from 2.0.6'
-            }
-          } else {
-            Expand-Archive -LiteralPath "artifacts/installers/TV-$version-win-x64-portable.zip" -DestinationPath $portableDir
-          }
+          Expand-Archive -LiteralPath $env:BASE_PORTABLE_ZIP -DestinationPath $portableDir
           Set-Content -LiteralPath (Join-Path $portableDir 'legacy-obsolete.dll') -Value 'old'
           Add-Content -LiteralPath (Join-Path $portableDir 'install-manifest.txt') -Value '0000000000000000000000000000000000000000000000000000000000000000|3|legacy-obsolete.dll'
           Test-InstallPackage $setup $portableDir -Portable
@@ -152,6 +180,7 @@ jobs:
         with:
           subject-path: |
             artifacts/installers/TV-Setup-*-x64.exe
+            artifacts/installers/TV-Update-*-x64.exe
             artifacts/installers/TV-*-win-x64-portable.zip
 
       - name: Upload build artifacts
@@ -161,11 +190,13 @@ jobs:
           path: |
             artifacts/installers/TV-Setup-*-x64.exe
             artifacts/installers/TV-Setup-*-x64.exe.sha256
+            artifacts/installers/TV-Update-*-x64.exe
+            artifacts/installers/TV-Update-*-x64.exe.sha256
             artifacts/installers/TV-*-win-x64-portable.zip
             artifacts/installers/TV-*-win-x64-portable.zip.sha256
 
   stage-release-assets:
-    if: github.ref == 'refs/tags/v2.0.8'
+    if: github.ref_type == 'tag'
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:
@@ -176,6 +207,7 @@ jobs:
       - name: Verify and upload the Windows packages to the release draft
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_VERSION: ${{ needs.build-windows.outputs.base_version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -187,7 +219,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" -R "$repo" --name liuguang-cinema-win-x64 --dir dist
           cd dist
           files=()
-          for name in "TV-Setup-${tag#v}-x64.exe" "TV-${tag#v}-win-x64-portable.zip"; do
+          for name in "TV-Setup-${tag#v}-x64.exe" "TV-${tag#v}-win-x64-portable.zip" "TV-Update-${tag#v}-from-$BASE_VERSION-x64.exe"; do
             sha256sum --check --strict "$name.sha256"
             gh attestation verify "$name" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
               --source-ref "$GITHUB_REF" --source-digest "$commit"
@@ -195,7 +227,7 @@ jobs:
           done
           gh release upload "$tag" -R "$repo" "${files[@]}"
           uploaded="$(gh release view "$tag" -R "$repo" --json isDraft,assets)"
-          jq -e '.isDraft and (.assets | length == 4)' <<< "$uploaded"
+          jq -e --argjson count "${#files[@]}" '.isDraft and (.assets | length == $count)' <<< "$uploaded"
           for name in "${files[@]}"; do
             expected="$(sha256sum "$name" | cut -d ' ' -f 1)"
             actual="$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest' <<< "$uploaded")"

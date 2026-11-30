@@ -1397,7 +1397,12 @@ public sealed partial class PlayerPage : Page
                 QueueSaveDanmakuPreferences();
                 _ = ApplyFilteredCommentsAsync();
             };
-            autoMatch.Toggled += (_, _) => ApplyLiveVisual();
+            autoMatch.Toggled += (_, _) =>
+            {
+                ApplyLiveVisual();
+                if (enabled.IsOn && autoMatch.IsOn) _ = ReloadDanmakuAsync(false);
+                if (!autoMatch.IsOn) CancelDanmakuLoad();
+            };
             source.SelectionChanged += (_, _) =>
             {
                 _localDanmakuOverride = null;
@@ -1407,6 +1412,7 @@ public sealed partial class PlayerPage : Page
             };
 
             var loadLocal = new Button { Content = "加载本地弹幕 (.xml / .json)", HorizontalAlignment = HorizontalAlignment.Stretch };
+            var matchSmart = new Button { Content = "立即智能匹配弹幕", HorizontalAlignment = HorizontalAlignment.Stretch };
             var matchDanDan = new Button { Content = "立即匹配弹弹play 弹幕", Style = Application.Current.Resources["PrimaryButtonStyle"] as Style, HorizontalAlignment = HorizontalAlignment.Stretch };
             var searchDanDan = new Button { Content = "手动搜索弹弹play 剧集…", HorizontalAlignment = HorizontalAlignment.Stretch };
             var matchBili = new Button { Content = "匹配哔哩哔哩弹幕", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -1423,7 +1429,7 @@ public sealed partial class PlayerPage : Page
                 Width = 336,
                 Padding = new Thickness(0, 0, 12, 0),
                 Spacing = 10,
-                Children = { enabled, filter, words, patterns, filterError, save, advanced, matchDanDan, searchDanDan, matchBili, loadLocal, resetDefaults }
+                Children = { enabled, filter, words, patterns, filterError, save, advanced, matchSmart, matchDanDan, searchDanDan, matchBili, loadLocal, resetDefaults }
             };
             var flyout = new Flyout
             {
@@ -1457,6 +1463,16 @@ public sealed partial class PlayerPage : Page
                         ShowOsd("已加载本地弹幕");
                 }
                 catch (Exception ex) { ViewModel.QualityMessage = "本地弹幕加载失败：" + ex.Message; }
+            };
+
+            matchSmart.Click += async (_, _) =>
+            {
+                flyout.Hide();
+                _localDanmakuOverride = null;
+                _manualDanDanPlayEpisodeId = null;
+                _danmaku = _danmaku with { Enabled = true, Source = "auto" };
+                await PersistDanmakuPreferencesAsync();
+                await ReloadDanmakuAsync(true);
             };
 
             matchDanDan.Click += async (_, _) =>
@@ -1732,9 +1748,27 @@ public sealed partial class PlayerPage : Page
 
             var source = _danmaku.Source;
             var origin = _danmakuAddress;
-            var cacheKey = _localDanmakuOverride is null ? ViewModel.DanmakuCacheKey(source, origin) : null;
+            var isLive = ViewModel.IsLivePlayback && !forceMatch;
+            var usesOnlineMatch = !_danmaku.AutoMatch && !forceMatch && !isLive &&
+                _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null && source != "origin";
+            if (usesOnlineMatch)
+            {
+                // A direct Bilibili comment address needs no matching. Live/source/local comments are also direct.
+                if (ViewModel.IsBilibiliPlayback && origin is not null && source is "auto" or "bilibili") source = "bilibili";
+                else
+                {
+                    ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
+                    return;
+                }
+            }
+            var order = source == "auto" && !isLive && _localDanmakuOverride is null
+                ? DanmakuSourceOrder.Parse(await ReadDanmakuOrderAsync(token))
+                : null;
+            token.ThrowIfCancellationRequested();
+            var cacheKey = _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null
+                ? ViewModel.DanmakuCacheKey(isLive ? "origin" : source, origin, order) : null;
             var result = await DanmakuCache.GetOrLoadAsync(cacheKey, forceMatch,
-                () => FetchDanmakuAsync(source, origin, forceMatch, token), token);
+                () => FetchDanmakuAsync(source, origin, order, forceMatch, token), token);
             if (token.IsCancellationRequested || result is null) return;
             if (result.NotMatched is { Length: > 0 } missing)
             {
@@ -1761,121 +1795,56 @@ public sealed partial class PlayerPage : Page
         }
     }
 
-    private async Task<IReadOnlyList<DanmakuEntry>?> FetchDanmakuAsync(string source, Uri? origin, bool forceMatch, CancellationToken token)
+    private async Task<IReadOnlyList<DanmakuEntry>?> FetchDanmakuAsync(
+        string source, Uri? origin, IReadOnlyList<string>? order, bool forceMatch, CancellationToken token)
     {
         if (_localDanmakuOverride is { } local) return await App.Services.Danmaku.LoadAsync(local, token);
         if (ViewModel.IsLivePlayback && !forceMatch)
             return origin is not null ? await App.Services.Danmaku.LoadAsync(origin, token) : null;
-        if (source == "auto") return await FetchDanmakuAutoAsync(origin, forceMatch, token);
-        if (source == "dandanplay")
+        if (order is not null)
         {
-            if (_manualDanDanPlayEpisodeId is { } selected)
-                return await App.Services.DanDanPlay.GetCommentsAsync(selected, token: token);
-            if (!forceMatch && !_danmaku.AutoMatch)
+            var (comments, message) = await DanmakuSourceOrder.MatchAsync(order,
+                (category, cancellation) => FetchOnlineDanmakuAsync(category, origin, cancellation), token);
+            if (comments is null && origin is not null && !ViewModel.IsBilibiliPlayback)
             {
-                ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
-                return null;
-            }
-            var match = await ViewModel.MatchDanDanPlayAsync(token);
-            return await App.Services.DanDanPlay.GetCommentsAsync(match.EpisodeId, token: token);
-        }
-        if (source == "aggregate")
-        {
-            if (!forceMatch && !_danmaku.AutoMatch)
-            {
-                ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
-                return null;
-            }
-            var aggregate = await ViewModel.MatchAggregateAsync(token);
-            return aggregate.Comments;
-        }
-        if (source == "bilibili" && (forceMatch || !ViewModel.IsBilibiliPlayback || origin is null))
-        {
-            if (!forceMatch && !_danmaku.AutoMatch)
-            {
-                ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
-                return null;
-            }
-            origin = (await ViewModel.MatchOnlineMediaAsync(token)).Danmaku;
-        }
-        if (origin is null)
-        {
-            ViewModel.QualityMessage = "当前来源没有弹幕，可在弹幕设置中加载本地文件或选择在线来源。";
-            return null;
-        }
-        return await App.Services.Danmaku.LoadAsync(origin, token);
-    }
-
-    private sealed record DanmakuSourceOutcome(IReadOnlyList<DanmakuEntry>? Comments, string? NotMatchedReason, string? MatchSummary);
-
-    /// <summary>智能匹配链：按设置页配置的顺序（默认 B站 → 其他聚合 → 弹弹play）逐类尝试，首个命中即返回。</summary>
-    private async Task<IReadOnlyList<DanmakuEntry>?> FetchDanmakuAutoAsync(Uri? origin, bool forceMatch, CancellationToken token)
-    {
-        string? rawOrder = null;
-        try { rawOrder = await App.Services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey, token); }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-        catch (Exception ex) { Diagnostics.Log("弹幕顺序读取失败: " + ex.GetType().Name); }
-        var order = DanmakuSourceOrder.Parse(rawOrder);
-        var failures = new List<string>();
-        foreach (var category in order)
-        {
-            DanmakuSourceOutcome outcome;
-            try
-            {
-                outcome = category switch
+                var supplied = await App.Services.Danmaku.LoadAsync(origin, token);
+                token.ThrowIfCancellationRequested();
+                if (supplied.Count > 0)
                 {
-                    "bilibili" => await FetchBilibiliOutcomeAsync(origin, forceMatch, token),
-                    "aggregate" => await FetchAggregateOutcomeAsync(forceMatch, token),
-                    _ => await FetchDanDanPlayOutcomeAsync(forceMatch, token)
-                };
+                    ViewModel.QualityMessage = "已加载播放来源自带的弹幕。";
+                    return supplied;
+                }
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception ex)
-            {
-                failures.Add($"{DanmakuSourceOrder.LabelOf(category)}：{ex.Message}");
-                continue;
-            }
-            if (outcome.Comments is { Count: > 0 })
-            {
-                var label = DanmakuSourceOrder.LabelOf(category);
-                ViewModel.QualityMessage = outcome.MatchSummary is { Length: > 0 } summary
-                    ? $"已智能匹配（{label}）：{summary}"
-                    : $"已智能匹配（{label}）";
-                return outcome.Comments;
-            }
-            failures.Add($"{DanmakuSourceOrder.LabelOf(category)}：{outcome.NotMatchedReason ?? "未匹配到弹幕"}");
-            if (token.IsCancellationRequested) return null;
+            ViewModel.QualityMessage = message;
+            return comments;
         }
-        ViewModel.QualityMessage = "智能匹配未找到可用弹幕。" + (failures.Count > 0 ? " " + string.Join("；", failures) : "");
+        if (source != "origin")
+            return (await FetchOnlineDanmakuAsync(source, origin, token)).Comments;
+        if (origin is not null) return await App.Services.Danmaku.LoadAsync(origin, token);
+
+        ViewModel.QualityMessage = "当前来源没有弹幕，可在弹幕设置中加载本地文件或选择在线来源。";
         return null;
     }
 
-    private async Task<DanmakuSourceOutcome> FetchDanDanPlayOutcomeAsync(bool forceMatch, CancellationToken token)
+    private async Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)> FetchOnlineDanmakuAsync(
+        string category, Uri? origin, CancellationToken token)
     {
-        if (_manualDanDanPlayEpisodeId is { } selected)
-            return new(await App.Services.DanDanPlay.GetCommentsAsync(selected, token: token), null, "手动选择的剧集");
-        if (!forceMatch && !_danmaku.AutoMatch)
-            return new(null, "在线自动匹配已关闭", null);
-        var match = await ViewModel.MatchDanDanPlayAsync(token);
-        return new(await App.Services.DanDanPlay.GetCommentsAsync(match.EpisodeId, token: token), null, match.DisplayName);
-    }
-
-    private async Task<DanmakuSourceOutcome> FetchAggregateOutcomeAsync(bool forceMatch, CancellationToken token)
-    {
-        if (!forceMatch && !_danmaku.AutoMatch)
-            return new(null, "在线自动匹配已关闭", null);
-        var result = await ViewModel.MatchAggregateAsync(token);
-        return new(result.Comments, null, $"{result.SourceName} · {result.Title} · {result.EpisodeTitle}");
-    }
-
-    private async Task<DanmakuSourceOutcome> FetchBilibiliOutcomeAsync(Uri? origin, bool forceMatch, CancellationToken token)
-    {
-        if (origin is not null && !forceMatch && ViewModel.IsBilibiliPlayback)
-            return new(await App.Services.Danmaku.LoadAsync(origin, token), null, "B 站播放页弹幕");
-        if (!forceMatch && !_danmaku.AutoMatch)
-            return new(null, "在线自动匹配已关闭", null);
-        var match = await ViewModel.MatchOnlineMediaAsync(token);
-        return new(await App.Services.Danmaku.LoadAsync(match.Danmaku, token), null, $"{match.Title} · {match.EpisodeTitle}");
+        if (category == "dandanplay")
+        {
+            if (_manualDanDanPlayEpisodeId is { } selected)
+                return (await App.Services.DanDanPlay.GetCommentsAsync(selected, token: token), "手动选择的剧集");
+            var match = await ViewModel.MatchDanDanPlayAsync(token);
+            return (await App.Services.DanDanPlay.GetCommentsAsync(match.EpisodeId, token: token), match.DisplayName);
+        }
+        if (category == "aggregate")
+        {
+            var result = await ViewModel.MatchAggregateAsync(token);
+            return (result.Comments, $"{result.SourceName} · {result.Title} · {result.EpisodeTitle}");
+        }
+        if (origin is not null && ViewModel.IsBilibiliPlayback)
+            return (await App.Services.Danmaku.LoadAsync(origin, token), "哔哩哔哩播放页弹幕");
+        var bili = await ViewModel.MatchOnlineMediaAsync(token);
+        return (await App.Services.Danmaku.LoadAsync(bili.Danmaku, token), $"{bili.Title} · {bili.EpisodeTitle}");
     }
 
     private async Task ApplyFilteredCommentsAsync()
@@ -1919,7 +1888,7 @@ public sealed partial class PlayerPage : Page
     {
         try
         {
-            var raw = await App.Services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey);
+            var raw = await ReadDanmakuOrderAsync();
             if (!IsLoaded) return;
             hint.Text = $"智能匹配顺序：{DanmakuSourceOrder.Describe(raw)}（可在 设置 → 弹幕与 AI 中调整）";
         }
@@ -1928,6 +1897,10 @@ public sealed partial class PlayerPage : Page
             if (IsLoaded) hint.Text = $"智能匹配顺序：{DanmakuSourceOrder.DefaultLabel}";
         }
     }
+
+    private static async Task<string?> ReadDanmakuOrderAsync(CancellationToken token = default) =>
+        App.Window.ViewModel.Settings?.SelectedDanmakuOrder ??
+        await App.Services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey, token);
 
     private void CancelDanmakuLoad()
     {
@@ -2335,15 +2308,17 @@ public sealed partial class PlayerPage : Page
     {
         if (_timingFlyout is not null) return;
         _hideTimer.Stop();
-        var intro = new NumberBox
+        var intro = new TextBox
         {
-            Header = "片头结束时间（秒）", Minimum = 0, Maximum = 21600,
-            Value = ViewModel.Timing.IntroEndMs / 1000d, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+            Header = "片头结束时间（分钟:秒）",
+            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs),
+            MaxLength = 6, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
-        var outro = new NumberBox
+        var outro = new TextBox
         {
-            Header = "片尾开始时间（秒），0 为不跳过", Minimum = 0, Maximum = 21600,
-            Value = ViewModel.Timing.OutroStartMs / 1000d, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+            Header = "片尾开始时间（分钟:秒，00:00 为不跳过）",
+            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs),
+            MaxLength = 6, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
         var enabled = new ToggleSwitch { Header = "自动跳过片头片尾", IsOn = ViewModel.SkipEnabled };
         var message = new TextBlock { Text = "对当前节目生效：同一节目跨集数与站点共用一套片头片尾设置。", TextWrapping = TextWrapping.Wrap };
@@ -2356,8 +2331,8 @@ public sealed partial class PlayerPage : Page
             try
             {
                 await ViewModel.SetTimingFromPositionAsync(isIntro);
-                intro.Value = ViewModel.Timing.IntroEndMs / 1000d;
-                outro.Value = ViewModel.Timing.OutroStartMs / 1000d;
+                intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
+                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
                 enabled.IsOn = ViewModel.SkipEnabled;
                 message.Text = ViewModel.TimingMessage;
             }
@@ -2367,12 +2342,28 @@ public sealed partial class PlayerPage : Page
         markOutro.Click += async (_, _) => await MarkAsync(false);
         clear.Click += async (_, _) =>
         {
-            try { await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn); intro.Value = outro.Value = 0; message.Text = "已清除当前节目的片头片尾设置。"; }
+            try { await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn); intro.Text = outro.Text = "00:00"; message.Text = "已清除当前节目的片头片尾设置。"; }
             catch (Exception ex) { message.Text = ex.Message; }
         };
         save.Click += async (_, _) =>
         {
-            try { await ViewModel.SaveTimingAsync(intro.Value, outro.Value, enabled.IsOn); message.Text = ViewModel.TimingMessage; }
+            if (!EpisodeTiming.TryParseMinutesSeconds(intro.Text, out var introSeconds) ||
+                !EpisodeTiming.TryParseMinutesSeconds(outro.Text, out var outroSeconds))
+            {
+                message.Text = "请输入分钟:秒，例如 01:30。秒数须为 00–59，最长为 360:00。";
+                return;
+            }
+            try
+            {
+                var timing = ViewModel.Timing;
+                static double PreservePrecision(int seconds, long existingMs) =>
+                    seconds > 0 && seconds == existingMs / 1000 ? existingMs / 1000d : seconds;
+                await ViewModel.SaveTimingAsync(PreservePrecision(introSeconds, timing.IntroEndMs),
+                    PreservePrecision(outroSeconds, timing.OutroStartMs), enabled.IsOn);
+                intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
+                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
+                message.Text = ViewModel.TimingMessage;
+            }
             catch (Exception ex) { message.Text = ex.Message; }
         };
         var actionRow = new Grid { ColumnSpacing = 8 };
@@ -2388,7 +2379,6 @@ public sealed partial class PlayerPage : Page
             FlyoutPresenterStyle = CreatePlayerScrollableFlyoutStyle(Math.Max(240, ActualHeight - 120)),
             Content = content
         };
-        flyout.Opened += (_, _) => AttachFlyoutNumberBoxGuard(content);
         flyout.Closed += (_, _) => { _timingFlyout = null; if (IsLoaded) ShowControls(); };
         _timingFlyout = flyout;
         PlaybackOptionsFlyout.Hide();

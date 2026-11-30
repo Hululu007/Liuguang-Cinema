@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using TV.ViewModels;
 using TV.Controls;
 using TV.Services.Playback;
@@ -15,6 +16,7 @@ public sealed partial class SettingsPage : Page
     public SettingsPage()
     {
         InitializeComponent();
+        DanmakuOrderCombo.ItemsSource = DanmakuSourceOrder.Presets.Select(preset => preset.Label).ToArray();
         _sections =
         [
             (SourceSection, SourcePane), (PlaybackSection, PlaybackPane), (AiSection, AiPane), (CloudSection, CloudPane),
@@ -22,10 +24,23 @@ public sealed partial class SettingsPage : Page
         ];
         NavigationMotion.AttachVerticalList(SettingsSections, SettingsNavHost, SettingsNavIndicator);
         SettingsSections.SelectionChanged += OnSectionSelectionChanged;
+        AddHandler(PointerPressedEvent, new PointerEventHandler(OnSettingsPointerPressed), true);
         Unloaded += (_, _) => _loginFlyout?.Hide();
     }
 
     private SettingsViewModel ViewModel => (SettingsViewModel)DataContext;
+
+    private void OnSettingsPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (XamlRoot is not { } root || e.OriginalSource is not DependencyObject source ||
+            !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed ||
+            FocusManager.GetFocusedElement(root) is not (TextBox or PasswordBox or NumberBox)) return;
+
+        // 保留编辑、下拉、滚动条和按钮自己的指针行为。卡片背景也应提交编辑并释放焦点。
+        var control = VisualTreeHelpers.FindAncestor<Control>(source);
+        if ((control is null or Page or ScrollViewer) && SettingsSections.SelectedItem is ListViewItem section)
+            section.Focus(FocusState.Pointer);
+    }
 
     private async void OnLoaded(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
     {
@@ -56,8 +71,6 @@ public sealed partial class SettingsPage : Page
         SettingsScroller.ChangeView(null, 0, null, true);
         MotionService.EnterSection(activePane, offsetY: 12);
     }
-
-    public string[] DanmakuOrderPresetLabels { get; } = [.. DanmakuSourceOrder.Presets.Select(preset => preset.Label)];
 
     private async void OnSelectImportedRepoClick(object sender, RoutedEventArgs e)
     {
