@@ -21,14 +21,17 @@ internal static class NativeShaderCompiler
         var source = Encoding.UTF8.GetBytes(reader.ReadToEnd());
         var result = D3DCompile(source, (nuint)source.Length, "EnhancedVideo.hlsl", 0, 0,
             entryPoint, profile, Strict | OptimizationLevel3, 0, out var code, out var errors);
-        if (result < 0)
+        try
         {
-            var message = ReadBlob(errors);
-            if (errors != 0) Marshal.Release(errors);
-            throw new InvalidOperationException("视频着色器编译失败：" + message);
+            if (result < 0)
+                throw new InvalidOperationException("视频着色器编译失败：" + ReadBlob(errors));
+            return ReadBlobBytes(code);
         }
-        try { return ReadBlobBytes(code); }
-        finally { if (code != 0) Marshal.Release(code); }
+        finally
+        {
+            if (errors != 0) Marshal.Release(errors);
+            if (code != 0) Marshal.Release(code);
+        }
     }
 
     private static string ReadBlob(nint blob)
@@ -62,9 +65,9 @@ internal static class NativeShaderCompiler
     private delegate nint GetBufferPointer(nint instance);
     private delegate nuint GetBufferSize(nint instance);
 
-    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Ansi)]
+    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int D3DCompile(byte[] source, nuint sourceSize,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string sourceName, nint defines, nint include,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string entryPoint, [MarshalAs(UnmanagedType.LPUTF8Str)] string target,
+        [MarshalAs(UnmanagedType.LPStr)] string sourceName, nint defines, nint include,
+        [MarshalAs(UnmanagedType.LPStr)] string entryPoint, [MarshalAs(UnmanagedType.LPStr)] string target,
         uint flags1, uint flags2, out nint code, out nint errors);
 }

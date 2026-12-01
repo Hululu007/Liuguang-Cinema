@@ -114,8 +114,14 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal IReadOnlySet<int>? AvailableVideoHeights { get; set; }
     [JsonIgnore] internal IReadOnlyList<QualityOption>? AvailableQualities { get; set; }
     [JsonIgnore] internal QualityOption? ResolvedQuality { get; set; }
+    [JsonIgnore] internal long? TargetMaxBandwidthBps { get; set; }
+    [JsonIgnore] internal IReadOnlyList<long>? SameResolutionBitratesBps { get; set; }
+    [JsonIgnore] internal long CurrentStreamBandwidthBps { get; set; }
     [JsonIgnore] internal string? Notice { get; set; }
     [JsonIgnore] internal TV.Services.Playback.VideoColorKind ColorKind { get; set; }
+    [JsonIgnore] internal bool? FullColorRange { get; set; }
+    [JsonIgnore] internal double? MasteringPeakNits { get; set; }
+    [JsonIgnore] internal bool NativeHdrOutput { get; set; }
     [JsonIgnore] internal bool UseCustomColorRendering { get; set; }
     [JsonIgnore] internal bool PromptForColorRestoration { get; set; }
     [JsonIgnore] internal bool UsesProviderVideoHeights { get; set; }
@@ -123,6 +129,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
+    [JsonIgnore] internal bool IsDiscImage { get; set; }
     [JsonIgnore] internal bool UnwrapPngHlsSegments { get; set; }
     [JsonIgnore] internal bool MagnetApproved { get; set; }
     [JsonIgnore] internal TV.Services.Playback.MagnetPlayback? Magnet { get; set; }
@@ -140,10 +147,14 @@ public sealed class PlaybackRequest
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
         RecoverMissingSource = RecoverMissingSource,
         AvailableVideoHeights = AvailableVideoHeights, AvailableQualities = AvailableQualities, ResolvedQuality = ResolvedQuality,
-        Notice = Notice, ColorKind = ColorKind, UseCustomColorRendering = UseCustomColorRendering,
+        TargetMaxBandwidthBps = TargetMaxBandwidthBps, SameResolutionBitratesBps = SameResolutionBitratesBps,
+        CurrentStreamBandwidthBps = CurrentStreamBandwidthBps,
+        Notice = Notice, ColorKind = ColorKind, FullColorRange = FullColorRange,
+        MasteringPeakNits = MasteringPeakNits, NativeHdrOutput = NativeHdrOutput,
+        UseCustomColorRendering = UseCustomColorRendering,
         PromptForColorRestoration = PromptForColorRestoration,
         UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
-        SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer,
+        SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         UnwrapPngHlsSegments = UnwrapPngHlsSegments, MagnetApproved = MagnetApproved
     };
 }
@@ -152,6 +163,7 @@ public sealed record QualityOption(string Name, int Height)
 {
     public int? ProviderId { get; init; }
     public int? FrameRate { get; init; }
+    public long? BandwidthBps { get; init; }
     public bool IsOriginal { get; init; }
     public bool IsAvailable { get; init; } = true;
 

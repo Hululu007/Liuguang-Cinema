@@ -7,7 +7,7 @@ using TV.Models;
 
 namespace TV.Services.Cloud;
 
-public sealed class QuarkCloudProvider : ICloudDriveProvider
+public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
 {
     private readonly CloudHttpClient _http;
     private readonly Func<CancellationToken, Task<string>> _credential;
@@ -31,6 +31,12 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider
         _database = database;
         _api = kind == CloudProviderKind.UC ? "https://pc-api.uc.cn/1/clouddrive/" : "https://drive-pc.quark.cn/1/clouddrive/";
         _home = kind == CloudProviderKind.UC ? "https://drive.uc.cn/" : "https://pan.quark.cn/";
+    }
+
+    public void Dispose()
+    {
+        _saveLock.Dispose();
+        _jarLock.Dispose();
     }
 
     public CloudProviderKind Kind { get; }
@@ -661,7 +667,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider
         String(item, "obj_category") is "video" or "audio" ||
         Path.GetExtension(name).ToLowerInvariant() is
             ".mp4" or ".mkv" or ".avi" or ".mov" or ".flv" or ".ts" or ".m2ts" or
-            ".webm" or ".rmvb" or ".wmv" or ".mpg" or ".mpeg" or ".m4v" or ".3gp" or
+            ".webm" or ".rmvb" or ".wmv" or ".mpg" or ".mpeg" or ".m4v" or ".iso" or ".3gp" or
             ".mp3" or ".m4a" or ".flac" or ".wav" or ".aac";
 
     private static JsonElement Property(JsonElement element, string name) => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : default;

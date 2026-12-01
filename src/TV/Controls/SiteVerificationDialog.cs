@@ -50,11 +50,13 @@ public sealed class SiteVerificationDialog
     {
         _activeCookies = challenge.SeedCookies;
 
+        var width = DialogKit.ComputeResponsiveWidth(_xamlRoot, preferred: 380, min: 280, max: 420);
         var hint = new TextBlock
         {
             Text = $"{_challenge.SiteName} 需要完成图形验证码后继续访问，验证通过后将自动记住本次会话。",
+            Style = (Style)Application.Current.Resources["BodyText"],
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 380
+            MaxWidth = width
         };
         var captchaImage = new Image
         {
@@ -71,7 +73,12 @@ public sealed class SiteVerificationDialog
             Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White),
             Child = captchaImage
         };
-        var refreshBtn = new Button { Content = "换一张", VerticalAlignment = VerticalAlignment.Center };
+        var refreshBtn = new Button
+        {
+            Content = "换一张",
+            Style = (Style)Application.Current.Resources["SecondaryButtonStyle"],
+            VerticalAlignment = VerticalAlignment.Center
+        };
         var imageRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -88,27 +95,26 @@ public sealed class SiteVerificationDialog
         var status = new TextBlock
         {
             Text = "正在加载验证码图片…",
-            TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.85
+            Style = (Style)Application.Current.Resources["MetaText"],
+            TextWrapping = TextWrapping.Wrap
         };
         _statusText = status;
 
         var panel = new StackPanel
         {
             Spacing = 12,
-            MinWidth = 360,
+            Width = width,
             Children = { hint, imageRow, codeBox, status }
         };
 
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = _xamlRoot,
-            Title = $"{_challenge.SiteName} · 安全验证",
+            Title = DialogKit.BuildHeader($"{_challenge.SiteName} · 安全验证", "SECURITY · 站点验证"),
             Content = panel,
             PrimaryButtonText = "提交验证",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary
-        };
+        }, _xamlRoot, maxWidth: 460);
         _dialog = dialog;
 
         async Task LoadCaptchaImageAsync()
@@ -254,42 +260,45 @@ public sealed class SiteVerificationDialog
 
     private async Task<bool> ShowBrowserChallengeAsync()
     {
+        var viewWidth = DialogKit.ComputeResponsiveWidth(_xamlRoot, preferred: 520, min: 300, max: 540);
+        var viewHeight = DialogKit.ComputeResponsiveHeight(_xamlRoot?.Size.Height ?? 0, preferred: 400, min: 220, max: 440);
         var hint = new TextBlock
         {
             Text = $"请在下方页面中完成 {_challenge.SiteName} 的安全验证；验证通过后将自动保存会话并恢复访问。",
+            Style = (Style)Application.Current.Resources["BodyText"],
             TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 540
+            MaxWidth = viewWidth
         };
         var status = new TextBlock
         {
             Text = "正在加载验证页面…",
-            TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.85
+            Style = (Style)Application.Current.Resources["MetaText"],
+            TextWrapping = TextWrapping.Wrap
         };
         _statusText = status;
 
         var webView = new WebView2
         {
-            Width = 540,
-            Height = 420
+            Width = viewWidth,
+            Height = viewHeight
         };
         _webView = webView;
 
         var panel = new StackPanel
         {
             Spacing = 10,
+            Width = viewWidth,
             Children = { hint, webView, status }
         };
 
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = _xamlRoot,
-            Title = $"{_challenge.SiteName} · 安全验证",
+            Title = DialogKit.BuildHeader($"{_challenge.SiteName} · 安全验证", "SECURITY · 浏览器验证"),
             Content = panel,
             PrimaryButtonText = "我已完成验证",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary
-        };
+        }, _xamlRoot, maxWidth: 580);
         _dialog = dialog;
 
         async Task<bool> CaptureCookiesAndSaveAsync()

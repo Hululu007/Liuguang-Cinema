@@ -1,25 +1,29 @@
 <UserControl x:Class="TV.Controls.CloudLoginPanel"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Grid Width="320" RowSpacing="{StaticResource SpaceSmall}">
+    <Grid MinWidth="296" MaxWidth="356" RowSpacing="{StaticResource SpaceSmall}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-        <StackPanel Spacing="2">
-            <TextBlock Text="AUTH · 扫码认证" Style="{StaticResource EyebrowText}" />
-            <TextBlock Text="网盘扫码登录" Style="{StaticResource SectionTitleText}" />
-            <TextBlock Text="登录凭据仅加密保存在当前 Windows 用户下。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
-        </StackPanel>
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right"
-                    Spacing="{StaticResource SpaceMini}">
-            <Button Content="关闭" Click="OnCloseClick" Style="{StaticResource SecondaryButtonStyle}"
-                    Height="{StaticResource PrimaryButtonHeight}" MinHeight="{StaticResource PrimaryButtonHeight}"
-                    AutomationProperties.Name="关闭扫码" />
-        </StackPanel>
-        <Grid Grid.Row="2" MinHeight="224">
+        <Grid ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <StackPanel Orientation="Horizontal" Spacing="7">
+                    <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
+                    <TextBlock Text="AUTH · 扫码认证" Style="{StaticResource EyebrowText}" />
+                </StackPanel>
+                <TextBlock Text="网盘扫码登录" Style="{StaticResource SectionTitleText}" />
+                <TextBlock Text="登录凭据仅加密保存在当前 Windows 用户下。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+            </StackPanel>
+            <Button Grid.Column="1" Content="关闭" Click="OnCloseClick" Style="{StaticResource SecondaryButtonStyle}"
+                    VerticalAlignment="Top" AutomationProperties.Name="关闭扫码" />
+        </Grid>
+        <Grid Grid.Row="1" MinHeight="224">
             <Border Width="224" Height="224" HorizontalAlignment="Center" Padding="10"
                     Background="{ThemeResource SurfaceBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
                     CornerRadius="{StaticResource RadiusPanel}"
@@ -30,7 +34,7 @@
                           Foreground="{ThemeResource VermilionBrush}"
                           HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Grid>
-        <TextBlock Grid.Row="3" Text="{Binding Status}" Style="{StaticResource BodyText}"
+        <TextBlock Grid.Row="2" Text="{Binding Status}" Style="{StaticResource BodyText}"
                    TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
     </Grid>
 </UserControl>

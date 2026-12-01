@@ -24,8 +24,15 @@ using LibVLCSharp.Shared;
 
 namespace TV.Views;
 
-public sealed partial class PlayerPage : Page
+public sealed partial class PlayerPage : Page, IDisposable
 {
+    public void Dispose()
+    {
+        _musicSurface?.Dispose();
+        _musicSurface = null;
+        try { _danmakuLoad?.Cancel(); _danmakuLoad?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _danmakuFiltering?.Cancel(); _danmakuFiltering?.Dispose(); } catch (ObjectDisposedException) { }
+    }
     private static readonly double[] Rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     private static readonly double[] DanmakuSpeeds = [0.6, 0.8, 1.0, 1.25, 1.5];
     private static readonly double[] DanmakuAreas = [0.25, 0.50, 0.75, 1.0];
@@ -33,6 +40,7 @@ public sealed partial class PlayerPage : Page
     private readonly DispatcherQueueTimer _hideTimer;
     private readonly DispatcherQueueTimer _singleTapTimer;
     private readonly DispatcherQueueTimer _osdTimer;
+    private readonly DispatcherQueueTimer _adaptiveToastTimer;
     private readonly DispatcherQueueTimer _danmakuSaveTimer;
     private bool _controlsVisible = true;
     private PlayerViewModel? _vm;
@@ -261,7 +269,6 @@ public sealed partial class PlayerPage : Page
         {
             _singleTapTimer.Stop();
             if (!IsLoaded || ViewModel.IsMusicMode) return;
-            Diagnostics.Log("画面单击切换播放状态");
             ViewModel.TogglePauseCommand.Execute(null);
             ShowControls();
         };
@@ -272,6 +279,11 @@ public sealed partial class PlayerPage : Page
         _osdTimer.Interval = TimeSpan.FromMilliseconds(1400);
         _osdTimer.IsRepeating = false;
         _osdTimer.Tick += (_, _) => HideOsd();
+
+        _adaptiveToastTimer = DispatcherQueue.CreateTimer();
+        _adaptiveToastTimer.Interval = TimeSpan.FromMilliseconds(3200);
+        _adaptiveToastTimer.IsRepeating = false;
+        _adaptiveToastTimer.Tick += (_, _) => HideAdaptiveToast();
 
         _danmakuSaveTimer = DispatcherQueue.CreateTimer();
         _danmakuSaveTimer.Interval = TimeSpan.FromMilliseconds(350);
@@ -286,7 +298,15 @@ public sealed partial class PlayerPage : Page
     private void OnVideoOutputRequested(object? sender, EventArgs e)
     {
         if (VideoView is not null || _enhancedVideo is not null) return;
-        var view = ViewModel.RetainedNativeVideo ?? new LibVLCSharp.Platforms.Windows.VideoView();
+        var view = ViewModel.RetainedNativeVideo ?? new LibVLCSharp.Platforms.Windows.VideoView
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Margin = new Thickness(0)
+        };
+        view.HorizontalAlignment = HorizontalAlignment.Stretch;
+        view.VerticalAlignment = VerticalAlignment.Stretch;
+        view.Margin = new Thickness(0);
         ViewModel.RetainedNativeVideo = view;
         VideoView = view;
         view.Initialized -= OnVideoViewInitialized;
@@ -357,10 +377,20 @@ public sealed partial class PlayerPage : Page
         ViewModel.CustomVideoOutputDetached = () => _enhancedVideo?.DetachCallbacks();
         ViewModel.CustomVideoMetrics = ReadCustomVideoMetrics;
         ViewModel.CustomEnhancementScaleChanged = scale => _enhancedVideo?.SetEnhancementScale(scale);
+        ViewModel.CustomAspectModeChanged = mode => _enhancedVideo?.SetAspectMode(mode);
+        ViewModel.CustomVisibleSizeChanged = (width, height) => _enhancedVideo?.SetVisibleVideoSize(width, height);
+        ViewModel.CustomClarityChanged = enabled => _enhancedVideo?.SetClarity(enabled);
+        ViewModel.CustomSeamlessTransitionRequested = () => _enhancedVideo?.BeginSeamlessTransition();
+        ViewModel.CustomTelemetryProvider = () => _enhancedVideo?.TelemetrySummary;
         ViewModel.ColorRestorationPromptRequested = ShowColorRestorationPromptAsync;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
         ViewModel.QualityChangeCompleted += OnQualityChangeCompleted;
+        ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
+        ViewModel.AdaptiveNoticeRaised += OnAdaptiveNoticeRaised;
+        ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
+        ViewModel.SeekPreviewResetRequested += OnSeekPreviewResetRequested;
         ProgressRow.ThumbnailProvider = ViewModel.GetSeekThumbnailAsync;
+        ProgressRow.ThumbnailCachePeek = ViewModel.TryPeekSeekThumbnail;
 
         if (!_pointerHandlersWired)
         {
@@ -398,14 +428,9 @@ public sealed partial class PlayerPage : Page
         try
         {
             if (sender is not LibVLCSharp.Platforms.Windows.VideoView view) return;
-            if (ViewModel.Service.IsVideoOutputReady && ReferenceEquals(ViewModel.RetainedNativeVideo, view))
-            {
-                view.MediaPlayer = ViewModel.Service.MediaPlayer;
-                ViewModel.NotifyVideoReady();
-                Diagnostics.Log("VideoView retained surface attached during initialization");
-                return;
-            }
             view.MediaPlayer = null;
+            // Always route through EnsureInitializedAsync: it fast-paths identical swapchain options,
+            // and safely rebinds LibVLC whenever WinUI recreates a retained VideoView's SwapChainPanel.
             await ViewModel.Service.EnsureInitializedAsync(e.SwapChainOptions);
             if (!IsLoaded || !ReferenceEquals(view, VideoView)) return;
             view.MediaPlayer = ViewModel.Service.MediaPlayer;
@@ -439,6 +464,8 @@ public sealed partial class PlayerPage : Page
         _hideTimer.Stop();
         _singleTapTimer.Stop();
         _osdTimer.Stop();
+        _adaptiveToastTimer.Stop();
+        HideAdaptiveToast();
         if (_danmakuSaveTimer.IsRunning)
         {
             _danmakuSaveTimer.Stop();
@@ -483,9 +510,18 @@ public sealed partial class PlayerPage : Page
         ViewModel.CustomVideoOutputDetached = null;
         ViewModel.CustomVideoMetrics = null;
         ViewModel.CustomEnhancementScaleChanged = null;
+        ViewModel.CustomAspectModeChanged = null;
+        ViewModel.CustomVisibleSizeChanged = null;
+        ViewModel.CustomClarityChanged = null;
+        ViewModel.CustomSeamlessTransitionRequested = null;
+        ViewModel.CustomTelemetryProvider = null;
         ViewModel.ColorRestorationPromptRequested = null;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
+        ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
+        ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
         ProgressRow.ThumbnailProvider = null;
+        ProgressRow.ThumbnailCachePeek = null;
+        ProgressRow.ResetPreview();
         _colorPromptDialog?.Hide();
         _colorPromptDialog = null;
         RestoreCursor();
@@ -521,7 +557,17 @@ public sealed partial class PlayerPage : Page
             }
             _enhancedVideo.SetClarity(clarity);
             ViewModel.Service.MarkCustomCallbackRuntime();
-            _enhancedVideo.Attach(ViewModel.Service.MediaPlayer, request.ColorKind, clarity);
+            var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
+            _enhancedVideo.Attach(
+                ViewModel.Service.MediaPlayer,
+                request.ColorKind,
+                clarity,
+                outputHdr: outputHdr,
+                fullColorRange: request.FullColorRange,
+                masteringPeakNits: request.MasteringPeakNits,
+                aspectModeIndex: ViewModel.AspectModeIndex,
+                visibleWidth: ViewModel.Service.CurrentVideoWidth,
+                visibleHeight: ViewModel.Service.CurrentVideoHeight);
             if (VideoView is { } view)
             {
                 view.Initialized -= OnVideoViewInitialized;
@@ -574,17 +620,45 @@ public sealed partial class PlayerPage : Page
 
     private void OnQualityChangeCompleted(object? sender, string message) => ShowOsd(message);
 
+    private void OnSeekPreviewResetRequested(object? sender, EventArgs e) =>
+        DispatcherQueue.TryEnqueue(() => ProgressRow.ResetPreview());
+
+    private void OnAdaptiveNoticeRaised(object? sender, (AdaptiveNoticeKind Kind, string Message) notice)
+    {
+        if (!IsLoaded || ViewModel.IsMusicMode || string.IsNullOrWhiteSpace(notice.Message)) return;
+        ShowAdaptiveToast(notice.Kind, notice.Message);
+    }
+
+    private void ShowAdaptiveToast(AdaptiveNoticeKind kind, string message)
+    {
+        AdaptiveToastText.Text = message;
+        AdaptiveToastDot.Fill = new SolidColorBrush(kind == AdaptiveNoticeKind.QualityRestored
+            ? Windows.UI.Color.FromArgb(255, 74, 222, 128)   // Restrained emerald on quality recovery
+            : Windows.UI.Color.FromArgb(255, 245, 185, 66)); // Restrained amber on bitrate/quality step-down
+        AdaptiveToast.Opacity = 1;
+        _adaptiveToastTimer.Stop();
+        _adaptiveToastTimer.Start();
+        MotionService.ShowOsdToast(AdaptiveToast);
+    }
+
+    private void HideAdaptiveToast()
+    {
+        if (AdaptiveToast is not null) MotionService.HideOsdToast(AdaptiveToast);
+    }
+
     private async Task<bool> ShowColorRestorationPromptAsync()
     {
         if (XamlRoot is null || _colorPromptDialog is not null) return false;
         _hideTimer.Stop();
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
-            Title = "启用智能色彩还原？",
-            Content = "当前片源包含 HDR、帧彩或杜比增强色彩，但本次未能原生输出。开启后会尝试保留原始清晰度并还原色彩；若片源没有兼容基础层，则继续使用普通画质。",
-            PrimaryButtonText = "开启并继续", CloseButtonText = "暂不开启", DefaultButton = ContentDialogButton.Primary
-        };
+        var dialog = DialogKit.CreateConfirm(
+            XamlRoot,
+            "启用智能色彩还原？",
+            "当前片源包含 HDR、帧彩或杜比增强色彩，但本次未能原生输出。开启后会尝试保留原始清晰度并还原色彩；若片源没有兼容基础层，则继续使用普通画质。",
+            "开启并继续",
+            "暂不开启",
+            eyebrow: "COLOR · 色彩引擎",
+            theme: ElementTheme.Dark,
+            defaultPrimary: true);
         AutomationProperties.SetName(dialog, "启用智能色彩还原");
         _colorPromptDialog = dialog;
         try { return await dialog.ShowAsync() == ContentDialogResult.Primary; }
@@ -640,7 +714,12 @@ public sealed partial class PlayerPage : Page
             var danmakuText = _danmaku.Enabled && DanmakuLayer.LoadedCount > 0
                 ? $"弹幕 {DanmakuLayer.ActiveCount}/{DanmakuLayer.LoadedCount}"
                 : "弹幕关闭";
-            MediaInfoExtra.Text = $"倍速 {snapshot.Rate:0.##}x · 比例 {ViewModel.AspectModeName} · {danmakuText}";
+            var extraLines = new List<string> { $"倍速 {snapshot.Rate:0.##}x · 比例 {ViewModel.AspectModeName} · {danmakuText}" };
+            if (!string.IsNullOrEmpty(ViewModel.AdaptiveTelemetrySummary))
+                extraLines.Add(ViewModel.AdaptiveTelemetrySummary);
+            if (ViewModel.CustomTelemetryProvider?.Invoke() is { Length: > 0 } rendererTelemetry)
+                extraLines.Add(rendererTelemetry);
+            MediaInfoExtra.Text = string.Join('\n', extraLines);
         }
     }
 
@@ -858,6 +937,33 @@ public sealed partial class PlayerPage : Page
             AspectRatioMenu.Items.Add(modeItem);
         }
 
+        // Color & clarity enhancement menu (restored in-player controls)
+        ColorEnhancementMenu.Items.Clear();
+        var colorRestoreOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.ColorRestorationKey);
+        var colorRestoreItem = new ToggleMenuFlyoutItem { Text = "智能色彩还原", IsChecked = colorRestoreOn };
+        colorRestoreItem.Click += async (_, _) =>
+        {
+            var enabled = await ViewModel.ToggleColorRestorationAsync();
+            ShowOsd(enabled ? "智能色彩还原：开启" : "智能色彩还原：关闭");
+        };
+        var clarityOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.ClarityEnhancementKey);
+        var clarityItem = new ToggleMenuFlyoutItem { Text = "提升画面清晰度", IsChecked = clarityOn };
+        clarityItem.Click += async (_, _) =>
+        {
+            var enabled = await ViewModel.ToggleClarityEnhancementAsync();
+            ShowOsd(enabled ? "画面清晰度增强：开启" : "画面清晰度增强：关闭");
+        };
+        var nativeColorOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.NativeAdvancedColorKey);
+        var nativeColorItem = new ToggleMenuFlyoutItem { Text = "原生 HDR 与杜比色彩", IsChecked = nativeColorOn };
+        nativeColorItem.Click += async (_, _) =>
+        {
+            var enabled = await ViewModel.ToggleNativeAdvancedColorAsync();
+            ShowOsd(enabled ? "原生 HDR 与杜比色彩：开启" : "原生 HDR 与杜比色彩：关闭");
+        };
+        ColorEnhancementMenu.Items.Add(colorRestoreItem);
+        ColorEnhancementMenu.Items.Add(clarityItem);
+        ColorEnhancementMenu.Items.Add(nativeColorItem);
+
         // Subtitle & Audio sync delay menu
         SyncDelayMenu.Items.Clear();
         var subEarlier = new MenuFlyoutItem { Text = $"字幕提前 0.5 秒（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s）" };
@@ -949,16 +1055,21 @@ public sealed partial class PlayerPage : Page
         if (config.HasApiKey) return true;
         if (XamlRoot is null) return false;
         _hideTimer.Stop();
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot,
-            Title = "需要配置阿里云百炼 API Key",
-            Content = "AI 自动生成字幕、字幕翻译和实时字幕依赖阿里云百炼平台密钥。\n点击下方按钮可前往设置页面一键跳转百炼平台生成并填入密钥。",
+            Title = DialogKit.BuildHeader("需要配置阿里云百炼 API Key", "AI · 字幕与翻译"),
+            Content = new TextBlock
+            {
+                Text = "AI 自动生成字幕、字幕翻译和实时字幕依赖阿里云百炼平台密钥。\n点击下方按钮可前往设置页面一键跳转百炼平台生成并填入密钥。",
+                Style = (Style)Application.Current.Resources["BodyText"],
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 22
+            },
             PrimaryButtonText = "前往设置配置",
             SecondaryButtonText = "直接打开百炼平台",
             CloseButtonText = "稍后",
             DefaultButton = ContentDialogButton.Primary
-        };
+        }, XamlRoot, ElementTheme.Dark, maxWidth: 480);
         try
         {
             var result = await dialog.ShowAsync();
@@ -1346,11 +1457,14 @@ public sealed partial class PlayerPage : Page
                 ItemsSource = tracks, DisplayMemberPath = "Name", SelectedIndex = 0,
                 Header = "字幕语言", HorizontalAlignment = HorizontalAlignment.Stretch
             };
-            var dialog = new ContentDialog
+            var dialog = DialogKit.Configure(new ContentDialog
             {
-                XamlRoot = XamlRoot, Title = "在线字幕", Content = choices,
-                PrimaryButtonText = "加载字幕", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary
-            };
+                Title = DialogKit.BuildHeader("在线字幕", "SUBTITLE · 字幕匹配"),
+                Content = choices,
+                PrimaryButtonText = "加载字幕",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary
+            }, XamlRoot, ElementTheme.Dark, maxWidth: 440);
             _onlineSubtitleDialog = dialog;
             try
             {
@@ -1796,16 +1910,19 @@ public sealed partial class PlayerPage : Page
             }
             catch (Exception ex) { error.Text = "导出失败：" + ex.Message; }
         };
-        var dialog = new ContentDialog
+        var panelWidth = DialogKit.ComputeResponsiveWidth(root, preferred: 440, min: 300, max: 460);
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = root, Title = "屏蔽词管理", PrimaryButtonText = "保存", CloseButtonText = "取消",
+            Title = DialogKit.BuildHeader("屏蔽词管理", "DANMAKU · 弹幕过滤"),
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
             Content = new StackPanel
             {
-                Spacing = 10, MinWidth = 420,
+                Spacing = 10, Width = panelWidth,
                 Children = { list, input, regex, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { add, remove } }, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { import, export } }, error }
             }
-        };
+        }, root, ElementTheme.Dark, maxWidth: 500);
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var revised = _danmaku with { BlockedWords = DanmakuBlockList.Words(rules), BlockedPatterns = DanmakuBlockList.Patterns(rules) };
         if (!DanmakuFilter.TryCreate(revised, out var configured, out _)) return;
@@ -1955,16 +2072,16 @@ public sealed partial class PlayerPage : Page
             if (args.Key == VirtualKey.Enter) { args.Handled = true; await DoSearchAsync(); }
         };
 
-        var panel = new StackPanel { Width = 440, Spacing = 10, Children = { searchRow, statusText, resultList } };
-        var dialog = new ContentDialog
+        var searchWidth = DialogKit.ComputeResponsiveWidth(XamlRoot, preferred: 440, min: 300, max: 460);
+        var panel = new StackPanel { Width = searchWidth, Spacing = 10, Children = { searchRow, statusText, resultList } };
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot,
-            Title = "搜索弹弹play 弹幕剧集",
+            Title = DialogKit.BuildHeader("搜索弹弹play 弹幕剧集", "DANMAKU · 手动匹配"),
             Content = panel,
             PrimaryButtonText = "加载所选弹幕",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary
-        };
+        }, XamlRoot, ElementTheme.Dark, maxWidth: 500);
         _danmakuSearchDialog = dialog;
         _ = DoSearchAsync();
         try
@@ -2550,14 +2667,13 @@ public sealed partial class PlayerPage : Page
         _hideTimer.Stop();
         var coordinator = App.Services.CloudLogin;
         var panel = new CloudLoginPanel { DataContext = coordinator };
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot,
-            Title = $"{CloudAccountInfo.DisplayName(provider)}登录",
+            Title = DialogKit.BuildHeader($"{CloudAccountInfo.DisplayName(provider)}登录", "CLOUD · 账号认证"),
             Content = panel,
             CloseButtonText = "稍后",
             DefaultButton = ContentDialogButton.Close
-        };
+        }, XamlRoot, ElementTheme.Dark, maxWidth: 420);
         _cloudLoginDialog = dialog;
         coordinator.Succeeded += OnCloudLoginSucceeded;
         panel.CloseRequested += (_, _) => dialog.Hide();
@@ -2593,20 +2709,20 @@ public sealed partial class PlayerPage : Page
             ItemsSource = sources, DisplayMemberPath = "SiteName", SelectedIndex = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch, Header = "可用来源"
         };
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot, Title = "当前站点资源可能已失效",
+            Title = DialogKit.BuildHeader("当前站点资源可能已失效", "RECOVERY · 智能换源"),
             Content = new StackPanel
             {
                 Spacing = 12,
                 Children =
                 {
-                    new TextBlock { Text = "已找到同名、同年份且包含播放线路的其他来源。是否保留当前集数和进度并切换？", TextWrapping = TextWrapping.Wrap, MaxWidth = 420 },
+                    new TextBlock { Text = "已找到同名、同年份且包含播放线路的其他来源。是否保留当前集数和进度并切换？", Style = (Style)Application.Current.Resources["BodyText"], TextWrapping = TextWrapping.Wrap, MaxWidth = 420 },
                     choices
                 }
             },
             PrimaryButtonText = "切换并播放", CloseButtonText = "暂不切换", DefaultButton = ContentDialogButton.Primary
-        };
+        }, XamlRoot, ElementTheme.Dark, maxWidth: 480);
         _sourceDialog = dialog;
         try
         {

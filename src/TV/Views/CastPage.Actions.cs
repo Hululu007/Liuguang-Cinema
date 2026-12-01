@@ -38,14 +38,16 @@ public sealed partial class CastPage
             };
             var dialog = new ContentDialog
             {
-                Title = "手机扫码投屏", PrimaryButtonText = "复制链接", CloseButtonText = "关闭", MaxWidth = 420,
+                Title = Controls.DialogKit.BuildHeader("手机扫码投屏", "CAST · 局域网投屏"),
+                PrimaryButtonText = "复制链接", CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Primary,
                 Content = new StackPanel { Spacing = 12, Children =
                 {
                     new TextBlock { Text = "连接同一 Wi-Fi 后，用 iPhone、iPad 或安卓手机相机扫码，即可发送音视频文件、直播直链或磁力链接。",
-                        TextWrapping = TextWrapping.Wrap },
+                        Style = (Style)Application.Current.Resources["BodyText"], TextWrapping = TextWrapping.Wrap },
                     adapters,
                     new Border { Background = new SolidColorBrush(Microsoft.UI.Colors.White), Padding = new Thickness(8),
-                        CornerRadius = new CornerRadius(8), Child = image, HorizontalAlignment = HorizontalAlignment.Center },
+                        CornerRadius = new CornerRadius(10), Child = image, HorizontalAlignment = HorizontalAlignment.Center },
                     link
                 } }
             };
@@ -109,17 +111,20 @@ public sealed partial class CastPage
 
     private async void OnHelpClick(object sender, RoutedEventArgs args)
     {
+        var bodyStyle = (Style)Application.Current.Resources["BodyText"];
         await ShowDialogAsync(new ContentDialog
         {
-            Title = "手机找不到投屏设备", CloseButtonText = "关闭",
+            Title = Controls.DialogKit.BuildHeader("手机找不到投屏设备", "HELP · 连接排查"),
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Close,
             Content = new StackPanel { Spacing = 12, Children =
             {
                 new TextBlock { Text = "在手机视频应用的播放器内点 TV 图标。iPhone 或 iPad 还可用相机扫码，发送相册视频和视频直链。",
-                    TextWrapping = TextWrapping.Wrap },
+                    Style = bodyStyle, TextWrapping = TextWrapping.Wrap },
                 new TextBlock { Text = "请让手机和电脑连到同一个路由器。访客网络或路由器的设备隔离可能拦住投屏。iPhone 上还需给视频应用开启「本地网络」权限。",
-                    TextWrapping = TextWrapping.Wrap },
+                    Style = bodyStyle, TextWrapping = TextWrapping.Wrap },
                 new TextBlock { Text = "如果电脑一直没有收到设备搜索，请在 Windows 安全中心的「允许应用通过防火墙」中，允许流光影院访问专用网络。",
-                    TextWrapping = TextWrapping.Wrap }
+                    Style = bodyStyle, TextWrapping = TextWrapping.Wrap }
             } }
         });
     }
@@ -128,7 +133,7 @@ public sealed partial class CastPage
     {
         if (_dialog is not null || XamlRoot is not { } root) return;
         _dialog = dialog;
-        dialog.XamlRoot = root;
+        Controls.DialogKit.Configure(dialog, root, ActualTheme, maxWidth: 460);
         try { await dialog.ShowAsync(); }
         catch (Exception ex) { Diagnostics.Log($"打开投屏弹窗失败 (0x{ex.HResult:X8})"); }
         finally { _dialog = null; }

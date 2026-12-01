@@ -96,6 +96,19 @@
             </controls:GlassSurface>
         </Grid>
 
+        <!-- 自适应画质与无极码率克制轻提示（右上角非核心观影区，不遮挡字幕与主画面） -->
+        <Grid x:Name="AdaptiveToast" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,68,20,0"
+              IsHitTestVisible="False" Opacity="0" Visibility="Collapsed"
+              AutomationProperties.Name="画质自适应提示" AutomationProperties.LiveSetting="Polite">
+            <controls:GlassSurface x:Name="AdaptiveToastSurface" Style="{StaticResource PlayerPillGlassStyle}" CornerRadius="16" Padding="14,7">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse x:Name="AdaptiveToastDot" Width="6" Height="6" Fill="#FFF5B942" VerticalAlignment="Center" />
+                    <TextBlock x:Name="AdaptiveToastText" FontSize="12.5" FontWeight="Medium"
+                               Foreground="#ECF8F7F2" MaxWidth="360" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </controls:GlassSurface>
+        </Grid>
+
         <!-- AI 字幕生成 / 翻译五层光学玻璃进度浮条 -->
         <Grid x:Name="AiSubtitleBanner" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,116,0,0"
               Opacity="0" Visibility="Collapsed"
@@ -290,6 +303,7 @@
                                     <MenuFlyoutItem Text="弹幕设置…" Click="OnDanmakuSettingsClick" AutomationProperties.Name="弹幕" />
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutSubItem x:Name="AspectRatioMenu" Text="画面比例" />
+                                    <MenuFlyoutSubItem x:Name="ColorEnhancementMenu" Text="色彩与画质" />
                                     <MenuFlyoutSubItem x:Name="SyncDelayMenu" Text="音画延迟微调" />
                                     <MenuFlyoutItem Text="片头片尾设置…" Click="OnTimingSettingsClick"
                                                     Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />

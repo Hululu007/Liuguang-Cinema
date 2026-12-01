@@ -1,9 +1,14 @@
+using System.Text.RegularExpressions;
+
 namespace TV.Models;
 
 public sealed record DownloadEntry(string FilePath, string Title, string Episode);
 
-public sealed class HistoryEntry
+public sealed partial class HistoryEntry
 {
+    private string? _cachedRequestJson;
+    private string? _cachedEpisodeLabel;
+
     public string Id { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string Picture { get; set; } = string.Empty;
@@ -21,17 +26,54 @@ public sealed class HistoryEntry
     {
         get
         {
-            try
-            {
-                if (ReadRequest() is not { Kind: PlaybackKind.Vod } request || request.EpisodeIndex < 0) return string.Empty;
-                var line = request.Lines.ElementAtOrDefault(request.LineIndex);
-                if (line is null || request.EpisodeIndex >= line.Episodes.Count) return string.Empty;
-                var name = line.Episodes[request.EpisodeIndex].Name.Trim();
-                return name.Length > 0 ? $"看到 {name}" : $"看到第 {request.EpisodeIndex + 1} 集";
-            }
-            catch (System.Text.Json.JsonException) { return string.Empty; }
+            if (string.Equals(_cachedRequestJson, RequestJson, StringComparison.Ordinal) && _cachedEpisodeLabel is not null)
+                return _cachedEpisodeLabel;
+            var computed = ComputeWatchedEpisodeLabel();
+            _cachedRequestJson = RequestJson;
+            _cachedEpisodeLabel = computed;
+            return computed;
         }
     }
+
+    private string ComputeWatchedEpisodeLabel()
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(RequestJson)) return string.Empty;
+            if (ReadRequest() is not { Kind: PlaybackKind.Vod } request || request.EpisodeIndex < 0) return string.Empty;
+            var line = request.Lines.ElementAtOrDefault(request.LineIndex);
+            if (line is not null && request.EpisodeIndex < line.Episodes.Count)
+            {
+                var name = line.Episodes[request.EpisodeIndex].Name.Trim();
+                if (name.Length > 0)
+                    return name.StartsWith("看到", StringComparison.Ordinal) ? name : $"看到 {name}";
+                return $"看到第 {request.EpisodeIndex + 1} 集";
+            }
+
+            // Fallback for single-item series files (Emby/Jellyfin/NAS/local S01E05 / 第05集 / EP05)
+            var candidate = !string.IsNullOrWhiteSpace(Subtitle) ? Subtitle : Title;
+            if (!string.IsNullOrWhiteSpace(candidate))
+            {
+                var cn = ChineseEpisodePattern().Match(candidate);
+                if (cn.Success) return $"看到 {cn.Value.Trim()}";
+                var se = SeasonEpisodePattern().Match(candidate);
+                if (se.Success) return $"看到 {se.Value.ToUpperInvariant()}";
+                var ep = EpTokenPattern().Match(candidate);
+                if (ep.Success) return $"看到 EP{ep.Groups[1].Value}";
+            }
+            return string.Empty;
+        }
+        catch (System.Text.Json.JsonException) { return string.Empty; }
+    }
+
+    [GeneratedRegex(@"第\s*\d{1,4}\s*[集话話期回]", RegexOptions.Compiled)]
+    private static partial Regex ChineseEpisodePattern();
+
+    [GeneratedRegex(@"\bS\d{1,2}E\d{1,3}\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex SeasonEpisodePattern();
+
+    [GeneratedRegex(@"\b(?:EP|E)(\d{1,3})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex EpTokenPattern();
 
     internal PlaybackRequest? ReadRequest() => System.Text.Json.JsonSerializer.Deserialize<PlaybackRequest>(RequestJson, JsonUtil.Options);
 

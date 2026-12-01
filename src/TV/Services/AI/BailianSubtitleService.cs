@@ -20,14 +20,12 @@ public sealed partial class BailianSubtitleService : IDisposable
     private static readonly int[] ParaformerChannelIds = [0];
 
     private readonly DatabaseService _database;
-    private readonly AudioExtractionService _extractor;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
 
     public BailianSubtitleService(DatabaseService database, DnsResolverService? dns = null)
     {
         _database = database;
-        _extractor = new AudioExtractionService();
         var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
@@ -44,7 +42,6 @@ public sealed partial class BailianSubtitleService : IDisposable
     internal BailianSubtitleService(DatabaseService database, HttpMessageHandler handler)
     {
         _database = database;
-        _extractor = new AudioExtractionService();
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(2) };
         _ownsHttp = true;
     }
@@ -140,7 +137,7 @@ public sealed partial class BailianSubtitleService : IDisposable
         string? extractedAudio = null;
         try
         {
-            extractedAudio = await _extractor.ExtractAudioAsync(mediaUrl, headers, progress, token).ConfigureAwait(false);
+            extractedAudio = await AudioExtractionService.ExtractAudioAsync(mediaUrl, headers, progress, token).ConfigureAwait(false);
 
             progress?.Report(new AiSubtitleProgress($"正在上传音轨至百炼临时存储（{config.AsrModel}）…", 10));
             var ossUri = await UploadTempFileAsync(extractedAudio, config.AsrModel, config, token).ConfigureAwait(false);

@@ -49,6 +49,7 @@ public sealed partial class DetailPage : Page
         if (IsLoaded) MotionService.BindCoverParallax(DetailScroller, HeroBackdropLayer, 0.22f);
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnEpisodeContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement button)

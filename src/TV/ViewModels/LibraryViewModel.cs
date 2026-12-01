@@ -7,13 +7,17 @@ using TV.Services.Library;
 
 namespace TV.ViewModels;
 
-public sealed partial class LibraryViewModel : ObservableObject
+public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _services;
     private readonly Action<PlaybackRequest> _play;
     private readonly Action<VodItem> _openDetail;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
+    private CancellationTokenSource? _mediaServerCts;
+    private CancellationTokenSource? _mediaServerSearchDebounce;
+    private bool _suppressMediaServerSelection;
+    private string? _mediaServerParentPath;
     private List<HistoryEntry> _history = [];
     private List<FavoriteEntry> _favorites = [];
     private List<DownloadEntry> _downloads = [];
@@ -26,7 +30,20 @@ public sealed partial class LibraryViewModel : ObservableObject
         _openDetail = openDetail;
         _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         _services.LocalMedia.Changed += OnLocalMediaChanged;
+        _services.MediaServers.ServersChanged += OnMediaServersChanged;
     }
+
+    public void Dispose()
+    {
+        _services.LocalMedia.Changed -= OnLocalMediaChanged;
+        _services.MediaServers.ServersChanged -= OnMediaServersChanged;
+        try { _mediaServerCts?.Cancel(); _mediaServerCts?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _mediaServerSearchDebounce?.Cancel(); _mediaServerSearchDebounce?.Dispose(); } catch (ObjectDisposedException) { }
+        _loadGate.Dispose();
+    }
+
+    private void OnMediaServersChanged(object? sender, EventArgs e) =>
+        _dispatcher.TryEnqueue(() => _ = ReloadMediaServersAsync());
 
     private void OnLocalMediaChanged(object? sender, EventArgs e) =>
         _dispatcher.TryEnqueue(() => _ = RefreshLocalFilesAsync());
@@ -49,22 +66,60 @@ public sealed partial class LibraryViewModel : ObservableObject
     public ObservableCollection<DownloadEntry> Downloads { get; } = [];
     public ObservableCollection<LocalMediaEntry> LocalFiles { get; } = [];
     public ObservableCollection<string> LocalFolders { get; } = [];
+    public ObservableCollection<MediaServerConfig> MediaServers { get; } = [];
+    public ObservableCollection<MediaServerView> MediaServerViews { get; } = [];
+    public ObservableCollection<MediaServerItem> MediaServerItems { get; } = [];
+    [ObservableProperty] private MediaServerConfig? _selectedMediaServer;
+    [ObservableProperty] private MediaServerView? _selectedMediaServerView;
+    [ObservableProperty] private string _mediaServerCurrentPath = string.Empty;
+    [ObservableProperty] private string _mediaServerSummary = string.Empty;
+    [ObservableProperty] private string _emptyMediaServer = string.Empty;
+    [ObservableProperty] private bool _isMediaServerLoading;
+    [ObservableProperty] private bool _hasMoreMediaServerItems;
+    [ObservableProperty] private bool _canGoUpMediaServer;
+    [ObservableProperty] private bool _mediaServerNeedsReauth;
+    public bool HasMediaServers => MediaServers.Count > 0;
+    public bool HasSelectedMediaServer => SelectedMediaServer is not null;
+    public bool IsSelectedServerEmbyFamily => SelectedMediaServer?.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin;
+    public bool IsSelectedServerFolderBased => SelectedMediaServer?.Kind is MediaServerKind.WebDav or MediaServerKind.Nas;
+    public bool IsSelectedServerNas => SelectedMediaServer?.Kind == MediaServerKind.Nas;
     [ObservableProperty] private string _searchQuery = string.Empty;
     [ObservableProperty] private int _selectedTab;
     [ObservableProperty] private string _emptyHistory = string.Empty;
     [ObservableProperty] private string _emptyLocal = string.Empty;
     [ObservableProperty] private bool _isLocalBusy;
-    /// <summary>分段控件可见性：继续观看 / 收藏 / 下载。</summary>
+    /// <summary>分段控件可见性：继续观看 / 收藏 / 下载 / 本地媒体 / 自建影视库。</summary>
     public bool IsHistoryTab => SelectedTab == 0;
     public bool IsFavoritesTab => SelectedTab == 1;
     public bool IsDownloadsTab => SelectedTab == 2;
     public bool IsLocalTab => SelectedTab == 3;
+    public bool IsMediaServerTab => SelectedTab == 4;
     partial void OnSelectedTabChanged(int value)
     {
         OnPropertyChanged(nameof(IsHistoryTab));
         OnPropertyChanged(nameof(IsFavoritesTab));
         OnPropertyChanged(nameof(IsDownloadsTab));
         OnPropertyChanged(nameof(IsLocalTab));
+        OnPropertyChanged(nameof(IsMediaServerTab));
+        if (value == 4 && SelectedMediaServer is not null && MediaServerItems.Count == 0 && !IsMediaServerLoading)
+            _ = OpenServerAsync(SelectedMediaServer);
+    }
+
+    partial void OnSelectedMediaServerChanged(MediaServerConfig? value)
+    {
+        OnPropertyChanged(nameof(HasSelectedMediaServer));
+        OnPropertyChanged(nameof(IsSelectedServerEmbyFamily));
+        OnPropertyChanged(nameof(IsSelectedServerFolderBased));
+        OnPropertyChanged(nameof(IsSelectedServerNas));
+        if (_suppressMediaServerSelection) return;
+        if (value is not null) _ = OpenServerAsync(value);
+        else ClearMediaServerBrowseState();
+    }
+
+    partial void OnSelectedMediaServerViewChanged(MediaServerView? value)
+    {
+        if (_suppressMediaServerSelection || SelectedMediaServer is null || !IsSelectedServerEmbyFamily) return;
+        _ = BrowseMediaServerAsync(SelectedMediaServer, value?.Id ?? string.Empty, reset: true);
     }
 
     [ObservableProperty] private string _emptyFavorites = string.Empty;
@@ -100,8 +155,10 @@ public sealed partial class LibraryViewModel : ObservableObject
             await Task.WhenAll(localFilesTask, foldersTask);
             _localFiles = await localFilesTask;
             var folders = await foldersTask;
+            var servers = await _services.MediaServers.GetServersAsync();
             LocalFolders.Clear();
             foreach (var folder in folders) LocalFolders.Add(folder);
+            SyncMediaServersList(servers);
             _history = history;
             _favorites = favorites;
             _downloads = downloads;
@@ -113,7 +170,18 @@ public sealed partial class LibraryViewModel : ObservableObject
         finally { _loadGate.Release(); }
     }
 
-    partial void OnSearchQueryChanged(string value) => ApplySearch();
+    partial void OnSearchQueryChanged(string value)
+    {
+        ApplySearch();
+        if (IsMediaServerTab && SelectedMediaServer is { } server)
+        {
+            _mediaServerSearchDebounce?.Cancel();
+            _mediaServerSearchDebounce?.Dispose();
+            var cts = new CancellationTokenSource();
+            _mediaServerSearchDebounce = cts;
+            _ = DebounceMediaServerSearchAsync(server, cts.Token);
+        }
+    }
 
     [ObservableProperty] private int _localMediaFilter;
     partial void OnLocalMediaFilterChanged(int value) => ApplySearch();
@@ -386,5 +454,267 @@ public sealed partial class LibraryViewModel : ObservableObject
             ApplySearch();
         }
         catch (Exception ex) { _statusIsError = true; StatusMessage = ex.Message; }
+    }
+
+    // -------------------------------------------------------------------------
+    // Self-Hosted Media Servers (Emby / Jellyfin / WebDAV / NAS)
+    // -------------------------------------------------------------------------
+
+    internal MediaServerService MediaServerService => _services.MediaServers;
+
+    internal async Task ReloadMediaServersAsync(string? selectServerId = null)
+    {
+        try
+        {
+            var servers = await _services.MediaServers.GetServersAsync();
+            SyncMediaServersList(servers, selectServerId);
+            if (SelectedMediaServer is { } active && (selectServerId is not null || IsMediaServerTab))
+                await OpenServerAsync(active);
+        }
+        catch (Exception ex) { ReportError("加载自建影视库配置失败：" + ex.Message); }
+    }
+
+    private void SyncMediaServersList(IReadOnlyList<MediaServerConfig> servers, string? preferredId = null)
+    {
+        var currentId = preferredId ?? SelectedMediaServer?.Id;
+        _suppressMediaServerSelection = true;
+        try
+        {
+            MediaServers.Clear();
+            foreach (var s in servers) MediaServers.Add(s);
+            OnPropertyChanged(nameof(HasMediaServers));
+            SelectedMediaServer = MediaServers.FirstOrDefault(s => string.Equals(s.Id, currentId, StringComparison.OrdinalIgnoreCase))
+                ?? MediaServers.FirstOrDefault();
+            if (SelectedMediaServer is null) ClearMediaServerBrowseState();
+        }
+        finally { _suppressMediaServerSelection = false; }
+    }
+
+    private void ClearMediaServerBrowseState()
+    {
+        MediaServerViews.Clear();
+        SelectedMediaServerView = null;
+        MediaServerItems.Clear();
+        MediaServerCurrentPath = string.Empty;
+        MediaServerSummary = string.Empty;
+        HasMoreMediaServerItems = false;
+        CanGoUpMediaServer = false;
+        MediaServerNeedsReauth = false;
+        _mediaServerParentPath = null;
+        EmptyMediaServer = MediaServers.Count == 0
+            ? "尚未添加自建影视库"
+            : "请选择上方影视库开始浏览";
+    }
+
+    private async Task DebounceMediaServerSearchAsync(MediaServerConfig server, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(320, token);
+            if (token.IsCancellationRequested || !ReferenceEquals(SelectedMediaServer, server)) return;
+            var path = IsSelectedServerEmbyFamily ? (SelectedMediaServerView?.Id ?? string.Empty) : MediaServerCurrentPath;
+            await BrowseMediaServerAsync(server, path, reset: true);
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    internal async Task OpenServerAsync(MediaServerConfig server)
+    {
+        _mediaServerCts?.Cancel();
+        _mediaServerCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _mediaServerCts = cts;
+        var token = cts.Token;
+
+        IsMediaServerLoading = true;
+        MediaServerNeedsReauth = false;
+        EmptyMediaServer = string.Empty;
+        MediaServerItems.Clear();
+        MediaServerViews.Clear();
+        MediaServerCurrentPath = string.Empty;
+        MediaServerSummary = string.Empty;
+        _mediaServerParentPath = null;
+        CanGoUpMediaServer = false;
+        HasMoreMediaServerItems = false;
+
+        try
+        {
+            if (server.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin)
+            {
+                var views = await _services.MediaServers.GetViewsAsync(server, token);
+                token.ThrowIfCancellationRequested();
+                _suppressMediaServerSelection = true;
+                try
+                {
+                    MediaServerViews.Clear();
+                    MediaServerViews.Add(new MediaServerView(string.Empty, "全部媒体库", string.Empty));
+                    foreach (var v in views) MediaServerViews.Add(v);
+                    SelectedMediaServerView = MediaServerViews[0];
+                }
+                finally { _suppressMediaServerSelection = false; }
+            }
+            await BrowseMediaServerCoreAsync(server, string.Empty, reset: true, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (MediaServerAuthException ex)
+        {
+            MediaServerNeedsReauth = true;
+            EmptyMediaServer = "认证已过期";
+            ReportError(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            EmptyMediaServer = "连接失败";
+            ReportError($"无法读取 {server.DisplayName}：{ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_mediaServerCts, cts)) IsMediaServerLoading = false;
+        }
+    }
+
+    internal async Task BrowseMediaServerAsync(MediaServerConfig server, string pathOrParentId, bool reset)
+    {
+        _mediaServerCts?.Cancel();
+        _mediaServerCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _mediaServerCts = cts;
+        IsMediaServerLoading = true;
+        MediaServerNeedsReauth = false;
+        try
+        {
+            await BrowseMediaServerCoreAsync(server, pathOrParentId, reset, cts.Token);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (MediaServerAuthException ex)
+        {
+            MediaServerNeedsReauth = true;
+            EmptyMediaServer = "认证已过期";
+            ReportError(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            if (reset) EmptyMediaServer = "读取失败";
+            ReportError($"读取 {server.DisplayName} 失败：{ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_mediaServerCts, cts)) IsMediaServerLoading = false;
+        }
+    }
+
+    private async Task BrowseMediaServerCoreAsync(MediaServerConfig server, string pathOrParentId, bool reset, CancellationToken token)
+    {
+        var startIndex = reset ? 0 : MediaServerItems.Count;
+        var page = await _services.MediaServers.BrowseAsync(server, pathOrParentId, SearchQuery, startIndex, 60, token);
+        token.ThrowIfCancellationRequested();
+        if (reset) MediaServerItems.Clear();
+        foreach (var item in page.Items) MediaServerItems.Add(item);
+        MediaServerCurrentPath = page.CurrentPath;
+        _mediaServerParentPath = page.ParentPath;
+        CanGoUpMediaServer = page.ParentPath is not null;
+        HasMoreMediaServerItems = page.HasMore;
+        MediaServerSummary = page.TotalCount > 0
+            ? $"共 {page.TotalCount} 项 · 已加载 {MediaServerItems.Count}"
+            : string.Empty;
+        EmptyMediaServer = MediaServerItems.Count == 0
+            ? (string.IsNullOrWhiteSpace(SearchQuery) ? "当前目录暂无可播放媒体" : "没有匹配的媒体项")
+            : string.Empty;
+        _statusIsError = false;
+        if (!string.IsNullOrWhiteSpace(page.Notice)) StatusMessage = page.Notice;
+        else if (StatusMessage.StartsWith("无法读取", StringComparison.Ordinal) || StatusMessage.StartsWith("读取 ", StringComparison.Ordinal))
+            StatusMessage = string.Empty;
+    }
+
+    [RelayCommand]
+    private async Task LoadMoreMediaServerItemsAsync()
+    {
+        if (SelectedMediaServer is not { } server || IsMediaServerLoading || !HasMoreMediaServerItems) return;
+        var path = IsSelectedServerEmbyFamily ? (SelectedMediaServerView?.Id ?? string.Empty) : MediaServerCurrentPath;
+        await BrowseMediaServerAsync(server, path, reset: false);
+    }
+
+    [RelayCommand]
+    private async Task GoUpMediaServerAsync()
+    {
+        if (SelectedMediaServer is not { } server || _mediaServerParentPath is null) return;
+        await BrowseMediaServerAsync(server, _mediaServerParentPath, reset: true);
+    }
+
+    internal async Task RefreshMediaServerAsync()
+    {
+        if (SelectedMediaServer is not { } server)
+        {
+            await ReloadMediaServersAsync();
+            return;
+        }
+        var path = IsSelectedServerEmbyFamily ? (SelectedMediaServerView?.Id ?? string.Empty) : MediaServerCurrentPath;
+        await BrowseMediaServerAsync(server, path, reset: true);
+    }
+
+    internal async Task OpenMediaServerItemAsync(MediaServerItem? item)
+    {
+        if (item is null || SelectedMediaServer is not { } server) return;
+        if (item.IsFolder)
+        {
+            await BrowseMediaServerAsync(server, item.PathOrUrl, reset: true);
+            return;
+        }
+        try
+        {
+            IsMediaServerLoading = true;
+            if (item.IsSeries && server.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin)
+            {
+                var vod = await _services.MediaServers.BuildSeriesVodItemAsync(server, item);
+                _openDetail(vod);
+                return;
+            }
+            var request = await _services.MediaServers.CreatePlaybackRequestAsync(server, item);
+            _play(request);
+        }
+        catch (MediaServerAuthException ex)
+        {
+            MediaServerNeedsReauth = true;
+            ReportError(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            ReportError($"无法打开「{item.Title}」：{ex.Message}");
+        }
+        finally
+        {
+            IsMediaServerLoading = false;
+        }
+    }
+
+    internal async Task ImportCurrentNasFolderToLocalAsync()
+    {
+        if (SelectedMediaServer is not { Kind: MediaServerKind.Nas } server) return;
+        var path = string.IsNullOrWhiteSpace(MediaServerCurrentPath) ? server.Address : MediaServerCurrentPath;
+        IsLocalBusy = true;
+        try
+        {
+            _statusIsError = false;
+            StatusMessage = $"正在导入 NAS 目录到本机媒体库：{path}…";
+            var count = await _services.LocalMedia.AddFolderAsync(path);
+            await LoadAsync();
+            _statusIsError = false;
+            StatusMessage = $"已将 NAS 目录导入本地媒体库（共 {count} 个媒体文件），后续变更将自动同步。";
+        }
+        catch (Exception ex) { ReportError("导入 NAS 目录失败：" + ex.Message); }
+        finally { IsLocalBusy = false; }
+    }
+
+    internal async Task RemoveMediaServerAsync(MediaServerConfig? server)
+    {
+        if (server is null) return;
+        try
+        {
+            await _services.MediaServers.RemoveServerAsync(server.Id);
+            await ReloadMediaServersAsync();
+            _statusIsError = false;
+            StatusMessage = $"已移除自建影视库「{server.DisplayName}」。";
+        }
+        catch (Exception ex) { ReportError("移除失败：" + ex.Message); }
     }
 }

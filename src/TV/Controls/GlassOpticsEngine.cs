@@ -33,22 +33,41 @@ public enum GlassOpticsProfile
     Control = 4
 }
 
+public enum OpticsGestureState
+{
+    Idle = 0,
+    HoverGlide = 1,
+    PressHold = 2,
+    DragFollow = 3
+}
+
 /// <summary>
 /// Dedicated GPU-composited physical sunlight &amp; optical glass engine (SHIRO · MA · OPTICAL GLASS).
 /// Simulates realistic sunlight interaction with beveled optical glass on WinUI 3's DWM Compositor thread:
-///   1. Resting global directional sunlight field (upper-left warm solar key + cool sky counter-bounce, zero idle loops)
-///   2. Dynamic Snell's Law crown-glass (n=1.52) volumetric transmission + convex lens caustic &amp; lateral parallax
-///   3. Schlick Fresnel chamfered rim reflection with subtle chromatic dispersion (warm solar / cool sky)
-///   4. Dual top &amp; bottom total-internal-reflection (TIR) caustic ridges tracking pointer glide
-///   5. Coupled external incident light diffuse wash + directional Fresnel rim catchlight (e.g. music player sunlight)
-///   6. Expanding click caustic refraction shockwave on pointer press
+///   1. Resting global directional sunlight/moonlight field (upper-left key + cool counter-bounce, zero idle loops)
+///   2. Dynamic Snell's Law crown-glass (n=1.52) 5-stop volumetric transmission + velocity-coupled caustic lens parallax
+///   3. Schlick Fresnel chamfered rim reflection with restrained chromatic dispersion
+///   4. Dual top &amp; bottom total-internal-reflection (TIR) caustic ridges tracking pointer glide &amp; wheel scroll
+///   5. Full mouse gesture feedback: hover bloom, velocity-aware glide, press-hold optical compression,
+///      inertial drag trail, smooth release recovery, and restrained right-click rim shimmer
+///   6. Coupled external incident light diffuse wash + directional Fresnel rim catchlight
 /// Strictly maintains 0% idle GPU/CPU cost, SwapChainPanel safety (zero ThemeShadow, zero extra AcrylicBrush),
-/// 120Hz pointer throttling, and HighContrast + MotionService compliance.
+/// 120Hz pointer throttling, zero production probe logging, and HighContrast + MotionService compliance.
 /// </summary>
 public static class GlassOpticsEngine
 {
+    private sealed class EasingCache(Compositor c)
+    {
+        public CubicBezierEasingFunction EaseOutExpo { get; } = c.CreateCubicBezierEasingFunction(new Vector2(0.16f, 1.0f), new Vector2(0.30f, 1.0f));
+        public CubicBezierEasingFunction EaseOutQuint { get; } = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+    }
+
     private static readonly AccessibilitySettings Accessibility = new();
     private static readonly ConditionalWeakTable<FrameworkElement, OpticsSession> Sessions = new();
+    private static readonly ConditionalWeakTable<Compositor, EasingCache> Easings = new();
+
+    private static EasingCache GetEasings(Compositor compositor) =>
+        Easings.GetValue(compositor, static c => new EasingCache(c));
 
     public static readonly DependencyProperty ModeProperty =
         DependencyProperty.RegisterAttached(
@@ -123,6 +142,15 @@ public static class GlassOpticsEngine
 
     internal static bool IsClickEffectHost(Type type) =>
         typeof(ButtonBase).IsAssignableFrom(type) || type == typeof(AnchoredChoice) || type == typeof(ToggleSwitch);
+
+    internal static bool SupportsPressEffect(Type type, GlassOpticsProfile profile) =>
+        IsClickEffectHost(type) || profile == GlassOpticsProfile.Card;
+
+    internal static OpticsGestureState ResolveGestureState(bool isHovering, bool isPressed, bool isDragging) =>
+        isDragging ? OpticsGestureState.DragFollow
+        : isPressed ? OpticsGestureState.PressHold
+        : isHovering ? OpticsGestureState.HoverGlide
+        : OpticsGestureState.Idle;
 
     internal static void SetIncidentLight(FrameworkElement host, Vector2 direction, float illuminance, float warmth = 0.65f)
     {
@@ -209,6 +237,7 @@ public static class GlassOpticsEngine
         private readonly PointerEventHandler _exitedHandler;
         private readonly PointerEventHandler _pressedHandler;
         private readonly PointerEventHandler _releasedHandler;
+        private readonly PointerEventHandler _wheelHandler;
 
         private bool _wired;
         private bool _watchingMotion;
@@ -218,12 +247,12 @@ public static class GlassOpticsEngine
         private bool _pressed;
         private bool _dragging;
         private bool _hasLightOrigin;
-        private int _moveMetricCount;
-        private double _moveMetricTotal;
-        private double _moveMetricMax;
         private long _lastMoveTick;
         private float _lastX = -1000f;
         private float _lastY = -1000f;
+        private Vector2 _velocity;
+        private Vector2 _baseTransRadius;
+        private Vector2 _baseLensRadius;
         private float _width;
         private float _height;
 
@@ -245,6 +274,7 @@ public static class GlassOpticsEngine
             _exitedHandler = OnPointerExited;
             _pressedHandler = OnPointerPressed;
             _releasedHandler = OnPointerReleased;
+            _wheelHandler = OnPointerWheelChanged;
 
             Wire();
         }
@@ -311,6 +341,7 @@ public static class GlassOpticsEngine
             _pointerHost.AddHandler(UIElement.PointerCaptureLostEvent, _exitedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerPressedEvent, _pressedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerReleasedEvent, _releasedHandler, handledEventsToo: true);
+            _pointerHost.AddHandler(UIElement.PointerWheelChangedEvent, _wheelHandler, handledEventsToo: true);
 
             if (ShouldEagerlyAttachSolarLayer && _visualHost.IsLoaded)
                 TryEnsureVisuals();
@@ -333,6 +364,7 @@ public static class GlassOpticsEngine
             _pointerHost.RemoveHandler(UIElement.PointerCaptureLostEvent, _exitedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerPressedEvent, _pressedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerReleasedEvent, _releasedHandler);
+            _pointerHost.RemoveHandler(UIElement.PointerWheelChangedEvent, _wheelHandler);
             StopWatchingMotion();
             ClearChildVisual();
         }
@@ -547,8 +579,9 @@ public static class GlassOpticsEngine
             var hostVisual = ElementCompositionPreview.GetElementVisual(_visualHost);
             var c = hostVisual.Compositor;
             _compositor = c;
-            _easeOutExpo = c.CreateCubicBezierEasingFunction(new Vector2(0.16f, 1.0f), new Vector2(0.30f, 1.0f));
-            _easeOutQuint = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+            var easings = GetEasings(c);
+            _easeOutExpo = easings.EaseOutExpo;
+            _easeOutQuint = easings.EaseOutQuint;
 
             _rootVisual = c.CreateContainerVisual();
             _rootVisual.Clip = c.CreateInsetClip();
@@ -650,7 +683,6 @@ public static class GlassOpticsEngine
 
             ElementCompositionPreview.SetElementChildVisual(_visualHost, _rootVisual);
             _visualsReady = true;
-            Diagnostics.Log($"玻璃光效初始化: profile={_profile}, mode={_mode}");
             SyncRestingLight();
             WatchMotion();
             ApplyPalette();
@@ -668,6 +700,7 @@ public static class GlassOpticsEngine
             _isHovering = false;
             _pressed = _dragging = _hasLightOrigin = false;
             _lastX = _lastY = -1000f;
+            _velocity = Vector2.Zero;
             _width = _height = 0f;
             _compositor = null;
             _easeOutExpo = _easeOutQuint = null;
@@ -765,13 +798,15 @@ public static class GlassOpticsEngine
             // Dark (moonlight + clear glass) focuses crisper and tighter;
             // Cinema stays fixed and theme-independent.
             var isFrostedLight = _pointerHost.ActualTheme == ElementTheme.Light && _profile != GlassOpticsProfile.Cinema;
-            var transFactor = isFrostedLight ? 0.60f : 0.48f;
-            var transRadius = Math.Clamp(MathF.Max(w, h) * transFactor, 96f, isFrostedLight ? 380f : 320f);
-            _transmissionBrush!.EllipseRadius = new Vector2(transRadius, transRadius * (isFrostedLight ? 0.94f : 0.84f));
+            var transFactor = isFrostedLight ? 0.64f : 0.50f;
+            var transRadius = Math.Clamp(MathF.Max(w, h) * transFactor, 100f, isFrostedLight ? 400f : 340f);
+            _baseTransRadius = new Vector2(transRadius, transRadius * (isFrostedLight ? 0.94f : 0.86f));
+            _transmissionBrush!.EllipseRadius = _baseTransRadius;
 
-            var lensFactor = isFrostedLight ? 0.76f : 0.52f;
-            var lensRadius = Math.Clamp(MathF.Min(w, h) * lensFactor, 28f, isFrostedLight ? 140f : 96f);
-            _lensCoreBrush!.EllipseRadius = new Vector2(lensRadius * 1.12f, lensRadius * 0.86f);
+            var lensFactor = isFrostedLight ? 0.78f : 0.54f;
+            var lensRadius = Math.Clamp(MathF.Min(w, h) * lensFactor, 30f, isFrostedLight ? 148f : 100f);
+            _baseLensRadius = new Vector2(lensRadius * 1.12f, lensRadius * 0.88f);
+            _lensCoreBrush!.EllipseRadius = _baseLensRadius;
 
             var rimRadius = Math.Clamp(MathF.Min(w, h) * (isFrostedLight ? 1.04f : 0.90f), 74f, 240f);
             _rimBrush!.EllipseRadius = new Vector2(rimRadius, rimRadius);
@@ -875,74 +910,84 @@ public static class GlassOpticsEngine
                 _solarBevelBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(AmbA(34), 174, 208, 252)));
             }
 
-            // 1. Volumetric Specular Transmission + chromatic dispersion
+            // 1. Volumetric Specular Transmission + 5-stop optical dispersion (eliminates 8-bit gradient banding)
             _transmissionBrush!.ColorStops.Clear();
             if (isLight)
             {
-                // Warm diffused sunlight through frosted glass
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(68), 255, 250, 236)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.34f, Color.FromArgb(ScaleA(34), 255, 240, 216)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(14), 212, 234, 255)));
+                // Warm diffused sunlight through frosted silica glass -> gentle sky-tint dispersion tail
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(62), 255, 251, 240)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.24f, Color.FromArgb(ScaleA(40), 255, 245, 224)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.52f, Color.FromArgb(ScaleA(20), 236, 240, 246)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.78f, Color.FromArgb(ScaleA(8), 206, 228, 250)));
                 _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else if (isCinema)
             {
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(38), 255, 250, 242)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.32f, Color.FromArgb(ScaleA(18), 192, 224, 255)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.66f, Color.FromArgb(ScaleA(10), 255, 214, 186)));
+                // Restrained neutral cinema optics (never distracts from video canvas)
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(30), 255, 251, 244)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.26f, Color.FromArgb(ScaleA(18), 220, 236, 255)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.56f, Color.FromArgb(ScaleA(9), 192, 222, 252)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.80f, Color.FromArgb(ScaleA(4), 240, 214, 194)));
                 _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else
             {
-                // Cool silver moonlight refracting cleanly through clear crystal glass
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(42), 236, 246, 255)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.30f, Color.FromArgb(ScaleA(20), 178, 216, 255)));
-                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.64f, Color.FromArgb(ScaleA(10), 194, 206, 255)));
+                // Cool silver moonlight refracting smoothly through clear crown glass
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(38), 238, 247, 255)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.24f, Color.FromArgb(ScaleA(24), 192, 224, 255)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.52f, Color.FromArgb(ScaleA(12), 182, 206, 252)));
+                _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.78f, Color.FromArgb(ScaleA(5), 200, 206, 250)));
                 _transmissionBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 220, 238, 255)));
             }
 
-            // 1b. Focused Convex Lens Specular Core (crisper on Dark clear glass, softer/warmer on Light frosted glass)
+            // 1b. Focused Convex Lens Specular Core (soft 4-stop refractive focus)
             _lensCoreBrush!.ColorStops.Clear();
             if (isLight)
             {
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(42), 255, 252, 240)));
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.46f, Color.FromArgb(ScaleA(16), 255, 242, 218)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(38), 255, 252, 242)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.32f, Color.FromArgb(ScaleA(20), 255, 245, 224)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(6), 238, 242, 248)));
                 _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else if (isCinema)
             {
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(26), 255, 253, 246)));
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.42f, Color.FromArgb(ScaleA(10), 226, 240, 255)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(22), 255, 253, 248)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.34f, Color.FromArgb(ScaleA(10), 224, 238, 255)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(3), 210, 228, 252)));
                 _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else
             {
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(34), 244, 250, 255)));
-                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.38f, Color.FromArgb(ScaleA(14), 186, 222, 255)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(32), 244, 250, 255)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.32f, Color.FromArgb(ScaleA(16), 192, 224, 255)));
+                _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(5), 188, 212, 250)));
                 _lensCoreBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 200, 228, 255)));
             }
 
-            // 2. Schlick Fresnel Chamfer Rim + Prismatic Grazing Dispersion
+            // 2. Schlick Fresnel Chamfer Rim + 5-stop Prismatic Grazing Dispersion
             _rimBrush!.ColorStops.Clear();
             if (isLight)
             {
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(234), 255, 252, 240)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.36f, Color.FromArgb(ScaleA(122), 255, 232, 198)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(62), 184, 216, 250)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(220), 255, 252, 242)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.24f, Color.FromArgb(ScaleA(142), 255, 238, 210)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.52f, Color.FromArgb(ScaleA(76), 212, 228, 248)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.78f, Color.FromArgb(ScaleA(26), 184, 214, 248)));
                 _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else if (isCinema)
             {
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(174), 255, 250, 242)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.36f, Color.FromArgb(ScaleA(90), 178, 218, 255)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(48), 246, 174, 144)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(148), 255, 251, 244)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.26f, Color.FromArgb(ScaleA(86), 192, 224, 255)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.56f, Color.FromArgb(ScaleA(42), 232, 188, 168)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.80f, Color.FromArgb(ScaleA(14), 196, 218, 248)));
                 _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 255, 255, 255)));
             }
             else
             {
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(198), 242, 249, 255)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.34f, Color.FromArgb(ScaleA(106), 172, 214, 255)));
-                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.68f, Color.FromArgb(ScaleA(52), 198, 206, 255)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.00f, Color.FromArgb(ScaleA(188), 244, 250, 255)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.24f, Color.FromArgb(ScaleA(118), 182, 220, 255)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.52f, Color.FromArgb(ScaleA(60), 192, 206, 252)));
+                _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(0.78f, Color.FromArgb(ScaleA(20), 212, 210, 252)));
                 _rimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 220, 238, 255)));
             }
 
@@ -993,7 +1038,6 @@ public static class GlassOpticsEngine
         private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
         {
             if (!CanAnimatePointer) return;
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var point = e.GetCurrentPoint(_visualHost);
             if (point.PointerDeviceType == PointerDeviceType.Touch) return;
             var x = (float)point.Position.X;
@@ -1003,6 +1047,7 @@ public static class GlassOpticsEngine
                 EndHover();
                 return;
             }
+            var wasDragging = _dragging;
             _dragging = _pressed && (point.Properties.IsLeftButtonPressed || point.IsInContact);
             var now = Environment.TickCount64;
             if (_isHovering && now - _lastMoveTick < 8) return;
@@ -1015,22 +1060,44 @@ public static class GlassOpticsEngine
             if (!_isHovering)
             {
                 _isHovering = true;
-                AnimateHoverOpacity(_dragging ? Behavior.Hover * 0.85f : Behavior.Hover, Behavior.EnterMs, _easeOutQuint!);
+                AnimateHoverOpacity(_dragging ? Behavior.Hover * 0.86f : Behavior.Hover, Behavior.EnterMs, _easeOutQuint!);
+            }
+            else if (_dragging != wasDragging)
+            {
+                AnimateHoverOpacity(_dragging ? Behavior.Hover * 0.90f : Behavior.Hover, 140, _easeOutQuint!);
             }
             UpdateLightOrigin(x, y);
-            RecordMoveMetric(started);
         }
 
         private void OnPointerExited(object sender, PointerRoutedEventArgs e)
         {
             _pressed = _dragging = false;
+            _velocity = Vector2.Zero;
+            RestoreLensFocus(180);
             EndHover();
         }
 
         private void OnPointerReleased(object sender, PointerRoutedEventArgs e)
         {
+            var wasPressed = _pressed || _dragging;
             _pressed = _dragging = false;
+            _velocity *= 0.35f;
+            if (wasPressed) RestoreLensFocus(170);
             if (_isHovering) AnimateHoverOpacity(Behavior.Hover, Behavior.EnterMs, _easeOutQuint!);
+        }
+
+        private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+        {
+            if (!CanAnimatePointer || !_visualsReady || !_isHovering || _width <= 1f || _height <= 1f) return;
+            var props = e.GetCurrentPoint(_visualHost).Properties;
+            var delta = props.MouseWheelDelta;
+            if (delta == 0) return;
+            // Restrained bevel caustic shift responding to scroll direction
+            var up = delta > 0;
+            if (_causticRidgeVisual is not null)
+                _causticRidgeVisual.Opacity = up ? 0.88f : 0.42f;
+            if (_bottomBounceVisual is not null)
+                _bottomBounceVisual.Opacity = up ? 0.32f : 0.78f;
         }
 
         private void EndHover()
@@ -1042,9 +1109,11 @@ public static class GlassOpticsEngine
 
         private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
         {
-            if (!IsClickEffectHost(_pointerHost.GetType()) || !CanAnimatePointer) return;
+            if (!CanAnimatePointer) return;
             var point = e.GetCurrentPoint(_visualHost);
-            if (!point.Properties.IsLeftButtonPressed && !(point.PointerDeviceType != PointerDeviceType.Mouse && point.IsInContact)) return;
+            var isPrimary = point.Properties.IsLeftButtonPressed || (point.PointerDeviceType != PointerDeviceType.Mouse && point.IsInContact);
+            var isSecondary = point.Properties.IsRightButtonPressed;
+            if (!isPrimary && !isSecondary) return;
             for (var element = e.OriginalSource as DependencyObject; element is not null && element != _pointerHost;
                 element = VisualTreeHelper.GetParent(element))
             {
@@ -1053,38 +1122,83 @@ public static class GlassOpticsEngine
             }
             if (!TryEnsureVisuals()) return;
             if (_width <= 1f || _height <= 1f) SyncGeometry();
-            _pressed = true;
-            _dragging = false;
-            if (_isHovering) AnimateHoverOpacity(Math.Min(Behavior.Hover, 0.72f), 120, _easeOutQuint!);
             var pt = point.Position;
             var x = (float)pt.X;
             var y = (float)pt.Y;
             UpdateLightOrigin(x, y);
+
+            if (isSecondary)
+            {
+                // Right-click / context menu: restrained Fresnel rim cue without primary shockwave
+                TriggerContextRimPulse();
+                return;
+            }
+
+            if (!SupportsPressEffect(_pointerHost.GetType(), _profile)) return;
+            _pressed = true;
+            _dragging = false;
+            if (_isHovering) AnimateHoverOpacity(Math.Min(Behavior.Hover, 0.76f), 110, _easeOutQuint!);
+            CompressLensFocus();
             TriggerCausticRipple(x, y);
         }
 
-        private void RecordMoveMetric(long started)
+        private void CompressLensFocus()
         {
-            var microseconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds * 1000;
-            _moveMetricTotal += microseconds;
-            _moveMetricMax = Math.Max(_moveMetricMax, microseconds);
-            if (++_moveMetricCount < 128) return;
-            Diagnostics.Log($"光效交互耗时: avg={_moveMetricTotal / _moveMetricCount:0.0}us, max={_moveMetricMax:0.0}us, profile={_profile}");
-            _moveMetricCount = 0;
-            _moveMetricTotal = _moveMetricMax = 0;
+            if (_compositor is null || _lensCoreBrush is null || _baseLensRadius == Vector2.Zero) return;
+            using var anim = _compositor.CreateVector2KeyFrameAnimation();
+            anim.InsertKeyFrame(1.0f, _baseLensRadius * 0.82f, _easeOutQuint!);
+            anim.Duration = TimeSpan.FromMilliseconds(110);
+            _lensCoreBrush.StartAnimation(nameof(CompositionRadialGradientBrush.EllipseRadius), anim);
+        }
+
+        private void RestoreLensFocus(int durationMs)
+        {
+            if (_compositor is null || _lensCoreBrush is null || _baseLensRadius == Vector2.Zero) return;
+            using var anim = _compositor.CreateVector2KeyFrameAnimation();
+            anim.InsertKeyFrame(1.0f, _baseLensRadius, _easeOutExpo!);
+            anim.Duration = TimeSpan.FromMilliseconds(durationMs);
+            _lensCoreBrush.StartAnimation(nameof(CompositionRadialGradientBrush.EllipseRadius), anim);
+        }
+
+        private void TriggerContextRimPulse()
+        {
+            if (_compositor is null || _fresnelRimVisual is null) return;
+            using var anim = _compositor.CreateScalarKeyFrameAnimation();
+            var rest = _fresnelRimVisual.Opacity;
+            anim.InsertKeyFrame(0.0f, rest);
+            anim.InsertKeyFrame(0.28f, Math.Clamp(rest + 0.26f, 0.5f, 1.0f), _easeOutQuint!);
+            anim.InsertKeyFrame(1.0f, rest, _easeOutExpo!);
+            anim.Duration = TimeSpan.FromMilliseconds(300);
+            _fresnelRimVisual.StartAnimation(nameof(Visual.Opacity), anim);
         }
 
         private void UpdateLightOrigin(float x, float y)
         {
             var previous = _hasLightOrigin ? new Vector2(_lastX, _lastY) : new Vector2(x, y);
+            var current = new Vector2(x, y);
+            var delta = _hasLightOrigin ? current - previous : Vector2.Zero;
+            _velocity = Vector2.Lerp(_velocity, Vector2.Clamp(delta, new Vector2(-48f, -48f), new Vector2(48f, 48f)), 0.35f);
             _hasLightOrigin = true;
             _lastX = x;
             _lastY = y;
             if (!_visualsReady) return;
 
-            var pos = Vector2.Lerp(previous, new Vector2(x, y), _dragging ? 0.22f : 0.45f);
+            var gesture = ResolveGestureState(_isHovering, _pressed, _dragging);
+            var follow = gesture == OpticsGestureState.DragFollow ? 0.24f : 0.46f;
+            var pos = Vector2.Lerp(previous, current, follow);
             _transmissionBrush!.EllipseCenter = pos;
             _rimBrush!.EllipseCenter = pos;
+
+            // Velocity-coupled subtle directional elongation during fast glide or drag
+            if (_baseTransRadius != Vector2.Zero)
+            {
+                var speedX = MathF.Min(MathF.Abs(_velocity.X) / 48f, 1f);
+                var speedY = MathF.Min(MathF.Abs(_velocity.Y) / 48f, 1f);
+                var dragBoost = gesture == OpticsGestureState.DragFollow ? 1.12f : 1.0f;
+                _transmissionBrush.EllipseRadius = new Vector2(
+                    _baseTransRadius.X * (1f + speedX * 0.14f) * dragBoost,
+                    _baseTransRadius.Y * (1f + speedY * 0.14f) * dragBoost);
+            }
 
             // Snell's Law crown glass (n = 1.52, n^2 = 2.3104) slab refraction & convex lens shift
             if (_width > 1f && _height > 1f)
@@ -1093,14 +1207,21 @@ public static class GlassOpticsEngine
                 var cosThetaI = 0.65f / MathF.Sqrt(0.4225f + lateral.LengthSquared());
                 var sinSqThetaI = Math.Max(0f, 1f - cosThetaI * cosThetaI);
                 var cosThetaT = MathF.Sqrt(Math.Max(0.01f, 1f - sinSqThetaI / 2.3104f));
-                var bend = (1f - cosThetaI / cosThetaT) * 34f * Behavior.Bend * (_dragging ? 0.68f : 1f);
+                var gestureScale = gesture switch
+                {
+                    OpticsGestureState.DragFollow => 0.72f,
+                    OpticsGestureState.PressHold => 0.86f,
+                    _ => 1f
+                };
+                var bend = (1f - cosThetaI / cosThetaT) * 34f * Behavior.Bend * gestureScale;
 
-                _transmissionBrush.GradientOriginOffset = -lateral * bend;
+                _transmissionBrush.GradientOriginOffset = -lateral * bend - _velocity * (gesture == OpticsGestureState.DragFollow ? 0.42f : 0.16f);
                 _lensCoreBrush!.EllipseCenter = pos - lateral * (bend * 0.35f);
                 _lensCoreBrush.GradientOriginOffset = new Vector2(-4f, -6f); // upper-left solar bias
                 _rimBrush.GradientOriginOffset = lateral * (4f + 32f * Fresnel(cosThetaI));
 
-                _fresnelRimVisual!.Opacity = Math.Clamp(0.56f + 2.95f * Fresnel(cosThetaI), 0f, 1f);
+                var pressRimBoost = gesture == OpticsGestureState.PressHold ? 0.12f : 0f;
+                _fresnelRimVisual!.Opacity = Math.Clamp(0.56f + 2.95f * Fresnel(cosThetaI) + pressRimBoost, 0f, 1f);
                 var normalizedY = Math.Clamp(y / _height, 0f, 1f);
                 _causticRidgeVisual!.Opacity = Math.Clamp(0.28f + (1f - normalizedY) * 0.68f, 0f, 1f);
                 _bottomBounceVisual!.Opacity = Math.Clamp(0.22f + normalizedY * 0.56f, 0f, 0.82f);
@@ -1123,20 +1244,19 @@ public static class GlassOpticsEngine
         private void TriggerCausticRipple(float x, float y)
         {
             if (_compositor is null || _rippleBrush is null || _rippleVisual is null) return;
-            Diagnostics.Log($"按钮光效反馈: profile={_profile}");
             var endRadius = Math.Clamp(MathF.Min(_width, _height) * 0.72f * Behavior.Ripple, 48f, 220f);
 
             _rippleBrush.EllipseCenter = new Vector2(x, y);
             _rippleBrush.GradientOriginOffset = Vector2.Zero;
 
-            var radiusAnim = _compositor.CreateVector2KeyFrameAnimation();
+            using var radiusAnim = _compositor.CreateVector2KeyFrameAnimation();
             radiusAnim.InsertKeyFrame(0.0f, new Vector2(10f, 10f));
             radiusAnim.InsertKeyFrame(1.0f, new Vector2(endRadius, endRadius), _easeOutExpo!);
             radiusAnim.Duration = TimeSpan.FromMilliseconds(400);
 
-            var opacityAnim = _compositor.CreateScalarKeyFrameAnimation();
+            using var opacityAnim = _compositor.CreateScalarKeyFrameAnimation();
             opacityAnim.InsertKeyFrame(0.0f, 0.0f);
-            opacityAnim.InsertKeyFrame(0.14f, 0.68f, _easeOutQuint!);
+            opacityAnim.InsertKeyFrame(0.14f, 0.64f, _easeOutQuint!);
             opacityAnim.InsertKeyFrame(1.0f, 0.0f, _easeOutExpo!);
             opacityAnim.Duration = TimeSpan.FromMilliseconds(420);
 

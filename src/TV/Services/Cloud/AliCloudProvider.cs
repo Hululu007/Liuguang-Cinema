@@ -6,7 +6,7 @@ using TV.Services.Persistence;
 
 namespace TV.Services.Cloud;
 
-public sealed class AliCloudProvider : ICloudDriveProvider
+public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
 {
     private const string VirtualDrivePrefix = "__drive__:";
 
@@ -909,8 +909,14 @@ public sealed class AliCloudProvider : ICloudDriveProvider
         mimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
         Path.GetExtension(name).ToLowerInvariant() is
             ".mp4" or ".mkv" or ".avi" or ".mov" or ".flv" or ".ts" or ".m2ts" or
-            ".webm" or ".rmvb" or ".wmv" or ".mpg" or ".mpeg" or ".m4v" or ".3gp" or
+            ".webm" or ".rmvb" or ".wmv" or ".mpg" or ".mpeg" or ".m4v" or ".iso" or ".3gp" or
             ".mp3" or ".m4a" or ".flac" or ".wav" or ".aac";
+
+    public void Dispose()
+    {
+        _saveLock.Dispose();
+        _accountLock.Dispose();
+    }
 
     private static string String(JsonElement element, string name) => element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : value.GetRawText().Trim('"') : string.Empty;
     private static long Long(JsonElement element, string name) => element.TryGetProperty(name, out var value) && value.TryGetInt64(out var number) ? number : 0;

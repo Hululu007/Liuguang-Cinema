@@ -28,11 +28,13 @@ public sealed partial class ImageCacheService : IDisposable
 
     private sealed record DecodedImage(BitmapImage Image, long Pixels);
 
-    private const int MaxMemoryItems = 240;
-    private const long MaxMemoryPixels = 54_000_000;
+    private const int MaxMemoryItems = 140;
+    private const long MaxMemoryPixels = 24_000_000;
     private const int MaxBytesPerImage = 8 * 1024 * 1024;
-    private const int DefaultCardDecodeWidth = 340;
-    private const int HighResDecodeWidth = 520;
+    private const int DefaultCardDecodeWidth = 280;
+    private const int HighResDecodeWidth = 480;
+    private const long MaxDiskCacheBytes = 160L * 1024 * 1024;
+    private const int MaxDiskCacheAgeDays = 14;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(2);
     private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
@@ -382,6 +384,35 @@ public sealed partial class ImageCacheService : IDisposable
         _failed[url] = DateTimeOffset.UtcNow.Add(NegativeCacheTtl);
     }
 
+    /// <summary>
+    /// Evicts oldest decoded bitmaps from in-memory LRU (e.g. when entering video playback or minimizing to tray)
+    /// to lower RAM footprint without deleting disk cache files.
+    /// </summary>
+    public int TrimMemory(int keepCount = 32)
+    {
+        if (_disposed) return 0;
+        var target = Math.Max(0, keepCount);
+        var evictedCount = 0;
+        lock (_memoryLock)
+        {
+            while (_memory.Count > target && _lru.Last is { } last)
+            {
+                _lru.RemoveLast();
+                if (_memory.Remove(last.Value, out var evicted))
+                {
+                    _memoryPixels = Math.Max(0, _memoryPixels - evicted.Pixels);
+                    evictedCount++;
+                }
+            }
+        }
+        return evictedCount;
+    }
+
+    internal (int Items, long Pixels) GetMemoryStats()
+    {
+        lock (_memoryLock) return (_memory.Count, _memoryPixels);
+    }
+
     public async Task ClearAsync()
     {
         lock (_memoryLock) { _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
@@ -460,17 +491,20 @@ public sealed partial class ImageCacheService : IDisposable
         catch { return null; }
     }
 
-    private static void CleanupDisk()
+    internal static void CleanupDisk()
     {
         try
         {
+            if (!Directory.Exists(AppPaths.Images)) return;
+            var cutoff = DateTime.UtcNow.AddDays(-MaxDiskCacheAgeDays);
             var files = new DirectoryInfo(AppPaths.Images).EnumerateFiles("*.img").OrderByDescending(file => file.LastAccessTimeUtc).ToList();
             long size = 0;
             foreach (var file in files)
             {
                 size += file.Length;
-                if (size <= 256 * 1024 * 1024 && file.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-30)) continue;
-                file.Delete();
+                if (size <= MaxDiskCacheBytes && file.LastWriteTimeUtc > cutoff) continue;
+                try { file.Delete(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -512,8 +546,11 @@ public sealed partial class ImageCacheService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        lock (_memoryLock) { _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
         _client.Dispose();
         _networkGate.Dispose();
+        _decodeGate.Dispose();
+        _diskGate.Dispose();
     }
 
     [GeneratedRegex(@"[?&]src=([^&]+)", RegexOptions.CultureInvariant)]

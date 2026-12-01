@@ -31,7 +31,7 @@ public sealed partial class LibraryPage : Page
     {
         MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, HeaderGrid, SegmentTrack, ContentHost);
         if (SegmentList.SelectedIndex != ViewModel.SelectedTab)
-            SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 3);
+            SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 4);
         _segmentNav.Sync(animate: false);
         UpdateVisibleCoverLayout();
         await ViewModel.LoadCommand.ExecuteAsync(null);
@@ -55,6 +55,7 @@ public sealed partial class LibraryPage : Page
             1 => FavoritesGrid,
             2 => DownloadsGrid,
             3 => LocalGrid,
+            4 => MediaServerGrid,
             _ => HistoryGrid
         };
         UpdateCoverLayout(grid);
@@ -64,10 +65,17 @@ public sealed partial class LibraryPage : Page
     {
         if (grid?.ItemsPanelRoot is not ItemsWrapGrid panel || grid.ActualWidth <= 20) return;
         var available = grid.ActualWidth - 12;
-        var columns = Math.Clamp((int)((available + 12) / 177), 1, 8);
+        // Keep card width bounded (<= 196 DIP) across narrow/high-DPI and ultrawide monitors
+        // so cards never balloon into oversized vertical billboards that push badges/titles off-screen.
+        var columns = Math.Clamp((int)Math.Ceiling(available / 196.0), 1, 10);
         var cellWidth = Math.Floor(available / columns);
+        if (cellWidth < 136 && columns > 1)
+        {
+            columns = Math.Max(1, (int)(available / 140.0));
+            cellWidth = Math.Floor(available / columns);
+        }
         var posterWidth = Math.Max(90, cellWidth - 12);
-        var cellHeight = Math.Round(posterWidth * 1.5) + 80;
+        var cellHeight = Math.Round(posterWidth * 1.45) + 72;
         if (Math.Abs(panel.ItemWidth - cellWidth) > 0.5) panel.ItemWidth = cellWidth;
         if (Math.Abs(panel.ItemHeight - cellHeight) > 0.5) panel.ItemHeight = cellHeight;
     }
@@ -125,13 +133,14 @@ public sealed partial class LibraryPage : Page
     private async void OnDeleteSelectedHistoryClick(object sender, RoutedEventArgs e)
     {
         var selected = HistoryGrid.SelectedItems.OfType<HistoryEntry>().ToArray();
-        if (selected.Length == 0) return;
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot, RequestedTheme = ActualTheme, Title = $"删除 {selected.Length} 条观看记录？",
-            Content = "这些记录的播放进度将一并清除。",
-            PrimaryButtonText = "删除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close
-        };
+        if (selected.Length == 0 || XamlRoot is null) return;
+        var dialog = DialogKit.CreateConfirm(
+            XamlRoot,
+            $"删除 {selected.Length} 条观看记录？",
+            "这些记录的播放进度与已看集数将一并清除。",
+            "删除",
+            eyebrow: "COLLECTION · 观看记录",
+            theme: ActualTheme);
         if (await dialog.ShowAsync() == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
             SetHistoryEditMode(false);
     }
@@ -184,23 +193,82 @@ public sealed partial class LibraryPage : Page
 
     private void OnRemoveLocalFolderClick(object sender, RoutedEventArgs e) => ViewModel.RemoveLocalFolderCommand.Execute((sender as Button)?.Tag as string);
 
+    private async void OnAddMediaServerClick(object sender, RoutedEventArgs e) => await OpenMediaServerDialogAsync(null);
+
+    private async void OnEditMediaServerClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.SelectedMediaServer is { } current)
+            await OpenMediaServerDialogAsync(current);
+    }
+
+    private async Task OpenMediaServerDialogAsync(MediaServerConfig? editing)
+    {
+        var dialog = new MediaServerDialog(ViewModel.MediaServerService, editing);
+        DialogKit.Configure(dialog, XamlRoot, ActualTheme, maxWidth: 540);
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedServer is { } saved)
+        {
+            SegmentList.SelectedIndex = 4;
+            ViewModel.SelectedTab = 4;
+            await ViewModel.ReloadMediaServersAsync(saved.Id);
+            DispatcherQueue.TryEnqueue(UpdateVisibleCoverLayout);
+        }
+    }
+
+    private async void OnRemoveMediaServerClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.SelectedMediaServer is not { } server || XamlRoot is null) return;
+        var confirm = DialogKit.CreateConfirm(
+            XamlRoot,
+            $"移除「{server.DisplayName}」？",
+            "仅删除本机保存的连接与加密凭据，不会影响远程服务器或 NAS 上的任何文件。",
+            "移除",
+            eyebrow: "MEDIA SERVER · 移除连接",
+            theme: ActualTheme);
+        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+            await ViewModel.RemoveMediaServerAsync(server);
+    }
+
+    private async void OnImportNasFolderClick(object sender, RoutedEventArgs e) =>
+        await ViewModel.ImportCurrentNasFolderToLocalAsync();
+
+    private async void OnMediaServerItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is MediaServerItem item)
+            await ViewModel.OpenMediaServerItemAsync(item);
+    }
+
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var narrow = e.NewSize.Width < 760;
-        RootLayout.Padding = e.NewSize.Width < 560 ? new Thickness(16, 8, 16, 20) : new Thickness(36, 10, 36, 28);
-        HeaderSubtitle.Visibility = e.NewSize.Width < 560 ? Visibility.Collapsed : Visibility.Visible;
-        HeaderGrid.RowSpacing = narrow ? 12 : 0;
-        SearchBox.Width = narrow ? double.NaN : 240;
+        var width = e.NewSize.Width;
+        var narrow = width < 700;
+        var mediaToolbarNarrow = width < 620;
+        var veryNarrow = width < 540;
+        RootLayout.Padding = veryNarrow ? new Thickness(16, 8, 16, 20) : new Thickness(32, 10, 32, 24);
+        HeaderSubtitle.Visibility = veryNarrow ? Visibility.Collapsed : Visibility.Visible;
+        HeaderGrid.RowSpacing = narrow ? 10 : 0;
+        SearchBox.Width = narrow ? double.NaN : 220;
         SearchBox.HorizontalAlignment = narrow ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
         Grid.SetRow(SearchBox, narrow ? 1 : 0);
         Grid.SetColumn(SearchBox, narrow ? 0 : 1);
         Grid.SetColumnSpan(SearchBox, narrow ? 4 : 1);
+
+        // Multi-DPI / narrow-window stacking for Self-Hosted Media Server header & toolbar
+        Grid.SetRow(AddMediaServerButton, veryNarrow ? 1 : 0);
+        Grid.SetColumn(AddMediaServerButton, veryNarrow ? 0 : 1);
+        AddMediaServerButton.HorizontalAlignment = veryNarrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+
+        Grid.SetRow(MediaServerOpsPane, mediaToolbarNarrow ? 1 : 0);
+        Grid.SetColumn(MediaServerOpsPane, mediaToolbarNarrow ? 0 : 1);
+        Grid.SetColumnSpan(MediaServerOpsPane, mediaToolbarNarrow ? 2 : 1);
+        MediaServerOpsPane.HorizontalAlignment = mediaToolbarNarrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+
         DispatcherQueue.TryEnqueue(() => UpdateVisibleCoverLayout());
     }
 
     private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
         if (ViewModel.IsLocalTab) await ViewModel.RefreshLocalCommand.ExecuteAsync(null);
+        else if (ViewModel.IsMediaServerTab) await ViewModel.RefreshMediaServerAsync();
         else await ViewModel.LoadCommand.ExecuteAsync(null);
     }
 

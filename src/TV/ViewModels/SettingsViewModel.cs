@@ -17,7 +17,7 @@ using TV.Views;
 
 namespace TV.ViewModels;
 
-public sealed partial class SettingsViewModel : ObservableObject
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _services;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
@@ -37,6 +37,13 @@ public sealed partial class SettingsViewModel : ObservableObject
         _saveTimer.IsRepeating = false;
         _saveTimer.Tick += async (_, _) => await FlushPendingWritesAsync();
         _services.Config.Changed += OnSourceConfigChanged;
+    }
+
+    public void Dispose()
+    {
+        _services.Config.Changed -= OnSourceConfigChanged;
+        try { _saveTimer.Stop(); } catch { }
+        _settingsWriteGate.Dispose();
     }
 
     private void OnSourceConfigChanged(object? sender, EventArgs e)
@@ -134,12 +141,23 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _sourceNotice = string.Empty;
     [ObservableProperty] private string _lastSourceRefresh = string.Empty;
     [ObservableProperty] private string _storageSummary = string.Empty;
+    [ObservableProperty] private string _storageDetailBreakdown = string.Empty;
+    [ObservableProperty] private string _imageCacheBadge = "0 MB";
+    [ObservableProperty] private string _metadataCacheBadge = "0 项";
+    [ObservableProperty] private string _logsAndUpdatesBadge = "0 MB";
+    [ObservableProperty] private string _historyCountBadge = "0 项";
+    [ObservableProperty] private string _favoritesCountBadge = "0 项";
+    [ObservableProperty] private string _searchHistoryBadge = "0 条";
+    [ObservableProperty] private string _skipTimingsBadge = "0 项";
+    [ObservableProperty] private string _localIndexBadge = "0 项";
+    [ObservableProperty] private string _mediaServersBadge = "0 个";
+    [ObservableProperty] private string _downloadsCountBadge = "0 项";
     [ObservableProperty] private string _downloadFolder = string.Empty;
     [ObservableProperty] private int _networkCache = 2000;
     [ObservableProperty] private int _liveCache = 1500;
     [ObservableProperty] private bool _adaptiveQuality = true;
     [ObservableProperty] private bool _nativeAdvancedColor = true;
-    [ObservableProperty] private bool _colorRestoration;
+    [ObservableProperty] private bool _colorRestoration = true;
     [ObservableProperty] private bool _clarityEnhancement;
     [ObservableProperty] private bool _smartPrefetch = true;
     [ObservableProperty] private bool _cleanHls = true;
@@ -825,7 +843,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void OpenCloudDrive() => App.Window.Navigate("cloud");
+    private static void OpenCloudDrive() => App.Window.Navigate("cloud");
 
     [RelayCommand]
     private void ResetCloudAcceleration()
@@ -841,21 +859,36 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         try
         {
-            long images = 0;
-            long database = 0;
-            await Task.Run(() =>
-            {
-                if (Directory.Exists(AppPaths.Images))
-                    images = Directory.EnumerateFiles(AppPaths.Images, "*.img").Sum(path => new FileInfo(path).Length);
-                if (File.Exists(AppPaths.Database)) database = new FileInfo(AppPaths.Database).Length;
-                var wal = AppPaths.Database + "-wal";
-                if (File.Exists(wal)) database += new FileInfo(wal).Length;
-            });
+            var usage = await CleanupService.MeasureStorageAsync(CancellationToken.None);
             var history = await _services.Database.CountRowsAsync("history");
             var favorites = await _services.Database.CountRowsAsync("favorites");
             var downloads = await _services.Database.CountRowsAsync("downloads");
             var metadata = await _services.Database.CountRowsAsync("metadata");
-            StorageSummary = $"图片缓存 {FormatSize(images)} · 元数据 {metadata} 项 · 数据库 {FormatSize(database)}\n播放记录 {history} 项 · 收藏 {favorites} 项 · 下载 {downloads} 项";
+            var localFiles = await _services.Database.CountRowsAsync("local_files");
+            var skipTimings = await _services.Database.CountSettingsByPrefixAsync("playback.timing.");
+            var cloudSaved = await _services.Database.CountSettingsByPrefixAsync("cloud.saved.");
+            var servers = (await _services.MediaServers.GetServersAsync()).Count;
+            var searchCount = 0;
+            if (await _services.Database.GetSettingAsync("search.history") is { Length: > 2 } searchJson)
+            {
+                try { searchCount = System.Text.Json.JsonSerializer.Deserialize<string[]>(searchJson)?.Length ?? 0; }
+                catch (System.Text.Json.JsonException) { }
+            }
+
+            ImageCacheBadge = FormatSize(usage.ImageCacheBytes);
+            MetadataCacheBadge = $"{metadata + cloudSaved} 项";
+            LogsAndUpdatesBadge = FormatSize(usage.UpdateCacheBytes + usage.LogsBytes + usage.OtherCacheBytes);
+            HistoryCountBadge = $"{history} 项";
+            FavoritesCountBadge = $"{favorites} 项";
+            SearchHistoryBadge = $"{searchCount} 条";
+            SkipTimingsBadge = $"{skipTimings} 项";
+            LocalIndexBadge = $"{localFiles} 项";
+            MediaServersBadge = $"{servers} 个";
+            DownloadsCountBadge = $"{downloads} 项";
+
+            var subtitleAndDanmaku = usage.DanmakuCacheBytes + usage.SubtitleCacheBytes;
+            StorageSummary = $"数据目录总占用 {FormatSize(usage.TotalRootBytes)}（数据库 {FormatSize(usage.DatabaseBytes)} · 图片 {FormatSize(usage.ImageCacheBytes)} · 更新包 {FormatSize(usage.UpdateCacheBytes)} · 浏览器缓存 {FormatSize(usage.WebView2CacheBytes)}）";
+            StorageDetailBreakdown = $"弹幕与字幕 {FormatSize(subtitleAndDanmaku)} · 扩展引擎 {FormatSize(usage.SpiderCacheBytes)} · 日志 {FormatSize(usage.LogsBytes)} · 播放记录 {history} 项 · 收藏 {favorites} 项 · 本地索引 {localFiles} 项 · 自建影视库 {servers} 个";
         }
         catch (Exception ex) { StorageSummary = "存储统计暂不可用：" + ex.Message; }
     }
@@ -873,7 +906,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private async Task OpenDataFolderAsync()
+    private static async Task OpenDataFolderAsync()
     {
         var folder = await Windows.Storage.StorageFolder.GetFolderFromPathAsync(AppPaths.Root);
         await Windows.System.Launcher.LaunchFolderAsync(folder);
@@ -888,7 +921,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         await Windows.System.Launcher.LaunchFileAsync(file);
     }
 
-    private static string FormatSize(long bytes) => bytes >= 1024 * 1024 * 1024 ? $"{bytes / 1024d / 1024 / 1024:0.##} GB" : $"{bytes / 1024d / 1024:0.##} MB";
+    private static string FormatSize(long bytes) => CleanupCategory.FormatSize(bytes);
 
     [RelayCommand]
     private async Task SaveCloudAsync()
@@ -949,12 +982,13 @@ public sealed partial class SettingsViewModel : ObservableObject
             finally { _settingsWriteGate.Release(); }
             await LoadPreferencesAsync();
             MotionService.Enabled = AnimationsEnabled;
+            _services.KeepAwake.Enabled = PreventSleep;
             App.Window.SetTheme(ThemeIndex switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
             App.Window.SetMinimizeToTray(MinimizeToTray);
             App.Window.SetCloseBehavior((WindowCloseBehavior)CloseBehaviorIndex);
             App.Window.ViewModel.Vod.UseRecommendationSource(RecommendationSourceIndex == 1);
             await RefreshStorageAsync();
-            StatusMessage = "播放、界面和网络偏好已恢复默认；片源、历史、收藏、下载及登录凭据均已保留";
+            StatusMessage = "播放、画质、界面、网络偏好与分集跳过时间已恢复默认；片源、自建影视库、历史、收藏、下载与登录凭据均已保留";
         }
         catch (Exception ex)
         {
@@ -977,10 +1011,24 @@ public sealed partial class SettingsViewModel : ObservableObject
             CleanupCategories.Clear();
             foreach (var category in categories) CleanupCategories.Add(category);
             HasCleanupResults = CleanupCategories.Count > 0;
-            CleanupSummary = $"共扫描到 {CleanupCategories.Sum(category => category.Bytes) / 1024d / 1024:0.##} MB；高风险项目默认不选中。";
+            var totalBytes = CleanupCategories.Sum(category => category.Bytes);
+            var safeBytes = CleanupCategories.Where(category => category.IsSafe).Sum(category => category.Bytes);
+            CleanupSummary = $"共扫描到 {FormatSize(totalBytes)}（其中安全可清理项 {FormatSize(safeBytes)}）；高风险项目默认不勾选。";
         }
         catch (Exception ex) { CleanupSummary = "扫描失败：" + ex.Message; }
         finally { IsCleaning = false; }
+    }
+
+    [RelayCommand]
+    private void SelectSafeCleanupCategories()
+    {
+        foreach (var category in CleanupCategories) category.Selected = category.IsSafe;
+    }
+
+    [RelayCommand]
+    private void ClearCleanupSelection()
+    {
+        foreach (var category in CleanupCategories) category.Selected = false;
     }
 
     [RelayCommand]
@@ -992,6 +1040,8 @@ public sealed partial class SettingsViewModel : ObservableObject
         IsCleaning = true;
         try
         {
+            if (selected.Contains(CleanupService.Images)) await _services.Images.ClearAsync();
+            if (selected.Contains(CleanupService.Metadata)) _services.Cloud.ClearShareCache();
             var result = await _services.Cleanup.CleanAsync(selected, new Progress<string>(value => StatusMessage = value), CancellationToken.None);
             StatusMessage = result.Summary;
             IsCleaning = false;
@@ -1003,26 +1053,182 @@ public sealed partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private async Task QuickCleanSafeCachesAsync()
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            await _services.Images.ClearAsync();
+            _services.Cloud.ClearShareCache();
+            var result = await _services.Cleanup.CleanSafeCachesAsync(new Progress<string>(value => StatusMessage = value), CancellationToken.None);
+            StatusMessage = "安全清理完成：" + result.Summary;
+            await RefreshStorageAsync();
+            if (HasCleanupResults)
+            {
+                IsCleaning = false;
+                await ScanCleanupAsync();
+            }
+        }
+        catch (Exception ex) { StatusMessage = "一键安全清理失败：" + ex.Message; }
+        finally { IsCleaning = false; }
+    }
+
+    [RelayCommand]
     private async Task ClearCachesAsync()
     {
         await _services.Images.ClearAsync();
         await _services.Database.ClearTableAsync("metadata");
+        await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
         _services.Cloud.ClearShareCache();
+        await _services.Cleanup.CleanAsync([CleanupService.Danmaku, CleanupService.Subtitles, CleanupService.AppTemporary], null, CancellationToken.None);
+        await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "缓存已清理";
+        StatusMessage = "图片、元数据、弹幕、字幕与临时缓存已全部清理";
     }
 
     [RelayCommand]
-    private async Task ClearImagesAsync() { await _services.Images.ClearAsync(); await RefreshStorageAsync(); StatusMessage = "图片缓存已清除"; }
+    private async Task ClearImagesAsync()
+    {
+        await _services.Images.ClearAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "图片缓存已清除";
+    }
 
     [RelayCommand]
-    private async Task ClearHistoryAsync() { await _services.Database.ClearTableAsync("history"); StatusMessage = "播放记录已清除"; }
+    private async Task ClearMetadataAsync()
+    {
+        await _services.Database.ClearTableAsync("metadata");
+        await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
+        _services.Cloud.ClearShareCache();
+        await _services.Database.CompactDatabaseAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "元数据与网盘转存索引缓存已清除";
+    }
 
     [RelayCommand]
-    private async Task ClearFavoritesAsync() { await _services.Database.ClearTableAsync("favorites"); StatusMessage = "收藏已清除"; }
+    private async Task ClearLogsAndUpdatesAsync()
+    {
+        var result = await _services.Cleanup.CleanAsync([CleanupService.Updates, CleanupService.Logs, CleanupService.AppTemporary], null, CancellationToken.None);
+        await RefreshStorageAsync();
+        StatusMessage = "日志与更新包缓存清理完成：" + result.Summary;
+    }
 
     [RelayCommand]
-    private async Task ClearMetadataAsync() { await _services.Database.ClearTableAsync("metadata"); await RefreshStorageAsync(); StatusMessage = "元数据缓存已清除"; }
+    private async Task ClearHistoryAsync()
+    {
+        await _services.Database.ClearTableAsync("history");
+        await _services.Database.CompactDatabaseAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "播放记录已清除";
+    }
+
+    [RelayCommand]
+    private async Task ClearFavoritesAsync()
+    {
+        await _services.Database.ClearTableAsync("favorites");
+        await _services.Database.CompactDatabaseAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "收藏已清除";
+    }
+
+    [RelayCommand]
+    private async Task ClearSearchHistoryAsync()
+    {
+        await _services.Database.DeleteSettingAsync("search.history");
+        App.Window.ViewModel.Search.RecentSearches.Clear();
+        App.Window.ViewModel.Search.HasHistory = false;
+        await RefreshStorageAsync();
+        StatusMessage = "搜索历史已清除";
+    }
+
+    [RelayCommand]
+    private async Task ClearSkipTimingsAsync()
+    {
+        var count = await _services.Database.DeleteSettingsByPrefixAsync("playback.timing.");
+        await RefreshStorageAsync();
+        StatusMessage = count > 0 ? $"已清除 {count} 条分集片头片尾跳过记录" : "当前没有分集跳过记录";
+    }
+
+    [RelayCommand]
+    private async Task ClearLocalLibraryIndexAsync()
+    {
+        await _services.LocalMedia.ClearIndexAsync();
+        await _services.Database.CompactDatabaseAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "本地媒体库索引与监视列表已清除（磁盘上的原始视频文件未受影响）";
+    }
+
+    [RelayCommand]
+    private async Task ClearMediaServersAsync()
+    {
+        await _services.MediaServers.ClearAllAsync();
+        await RefreshStorageAsync();
+        StatusMessage = "自建影视库配置与对应加密凭据已清除";
+    }
+
+    [RelayCommand]
+    private async Task ClearDownloadRecordsAsync()
+    {
+        await _services.Database.ClearTableAsync("downloads");
+        await RefreshStorageAsync();
+        StatusMessage = "下载记录列表已清空（磁盘上已下载的视频文件已保留）";
+    }
+
+    [RelayCommand]
+    private async Task CompactDatabaseAsync()
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            var (before, after) = await _services.Database.CompactDatabaseAsync();
+            await RefreshStorageAsync();
+            var saved = Math.Max(0, before - after);
+            StatusMessage = saved > 0
+                ? $"数据库压缩优化完成：{FormatSize(before)} → {FormatSize(after)}（释放 {FormatSize(saved)}）"
+                : $"数据库已处于紧凑状态（当前 {FormatSize(after)}）";
+        }
+        catch (Exception ex) { StatusMessage = "数据库压缩失败：" + ex.Message; }
+        finally { IsCleaning = false; }
+    }
+
+    public async Task ExportUserDataBackupAsync(string destinationPath)
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            await FlushAsync();
+            var summary = await _services.Database.ExportUserDataBackupAsync(destinationPath);
+            StatusMessage = $"已导出备份（{summary.SettingsCount} 项配置 · {summary.HistoryCount} 条历史 · {summary.FavoritesCount} 条收藏；所有敏感凭据已自动排除）";
+        }
+        catch (Exception ex) { StatusMessage = "导出备份失败：" + ex.Message; }
+        finally { IsCleaning = false; }
+    }
+
+    public async Task ImportUserDataBackupAsync(string sourcePath)
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            await FlushAsync();
+            var summary = await _services.Database.ImportUserDataBackupAsync(sourcePath);
+            await LoadImportsAsync();
+            await LoadPreferencesAsync();
+            MotionService.Enabled = AnimationsEnabled;
+            _services.KeepAwake.Enabled = PreventSleep;
+            App.Window.SetTheme(ThemeIndex switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
+            App.Window.SetMinimizeToTray(MinimizeToTray);
+            App.Window.SetCloseBehavior((WindowCloseBehavior)CloseBehaviorIndex);
+            App.Window.ViewModel.Vod.UseRecommendationSource(RecommendationSourceIndex == 1);
+            await RefreshStorageAsync();
+            StatusMessage = $"已恢复备份（{summary.SettingsCount} 项配置 · {summary.HistoryCount} 条历史 · {summary.FavoritesCount} 条收藏）";
+        }
+        catch (Exception ex) { StatusMessage = "导入备份失败：" + ex.Message; }
+        finally { IsCleaning = false; }
+    }
 
     partial void OnDoubanEnabledChanged(bool value) => Save("douban.enabled", value);
     partial void OnRecommendationSourceIndexChanged(int value)

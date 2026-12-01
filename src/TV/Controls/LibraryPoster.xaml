@@ -2,29 +2,60 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="using:TV.Controls"
-             Loaded="OnLoaded" Unloaded="OnUnloaded">
-    <Grid RowSpacing="8">
-        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="56" /></Grid.RowDefinitions>
-        <Border CornerRadius="{StaticResource RadiusCard}" BorderThickness="1"
+             Loaded="OnLoaded" Unloaded="OnUnloaded"
+             PointerEntered="OnPointerEntered" PointerExited="OnPointerExited"
+             PointerPressed="OnPointerPressed" PointerReleased="OnPointerReleased" PointerCanceled="OnPointerReleased">
+    <Grid x:Name="CardRoot" RowSpacing="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" MinHeight="52" />
+        </Grid.RowDefinitions>
+        <Border x:Name="PosterFrame" Style="{StaticResource GlassOpticalPanelBorderStyle}"
+                controls:GlassOpticsEngine.Profile="Card"
+                CornerRadius="{StaticResource RadiusCard}" BorderThickness="1"
                 BorderBrush="{ThemeResource GlassEdgeBrush}" Background="{ThemeResource PosterPlaceholderBrush}">
             <Grid>
                 <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="28"
                                    Foreground="{ThemeResource TertiaryTextBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                <Image x:Name="Artwork" Stretch="Uniform" />
+                <Image x:Name="Artwork" Stretch="UniformToFill" />
+
+                <!-- 底部柔暗护底渐变：确保浅色海报与不同 DPI 下右下角集数角标与进度条均清晰可读 -->
+                <Border VerticalAlignment="Bottom" Height="62" IsHitTestVisible="False">
+                    <Border.Background>
+                        <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                            <GradientStop Color="#00000000" Offset="0" />
+                            <GradientStop Color="#B808090C" Offset="1" />
+                        </LinearGradientBrush>
+                    </Border.Background>
+                </Border>
+
+                <!-- 底部自适应双列角标带：左列“已看完” + 右下角“观看集数”严格分列，任意 DPI / 窄屏均永不重叠或裁切 -->
+                <Grid VerticalAlignment="Bottom" Margin="8,0,8,15" ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" HorizontalAlignment="Left" VerticalAlignment="Bottom" Padding="7,2.5"
+                            CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
+                            BorderBrush="#36FFFFFF" BorderThickness="0.8"
+                            Visibility="{Binding IsCompleted, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}">
+                        <TextBlock Text="已看完" FontSize="11" FontWeight="SemiBold" Foreground="#FFF8F7F2"
+                                   MaxLines="1" AutomationProperties.Name="已看完" />
+                    </Border>
+                    <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Padding="7,2.5"
+                            CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
+                            BorderBrush="#36FFFFFF" BorderThickness="0.8"
+                            Visibility="{Binding EpisodeLabel, ElementName=PosterRoot, Converter={StaticResource StringToVisibility}}">
+                        <TextBlock Text="{Binding EpisodeLabel, ElementName=PosterRoot}" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="#FFF8F7F2" MaxLines="1" TextTrimming="CharacterEllipsis"
+                                   ToolTipService.ToolTip="{Binding EpisodeLabel, ElementName=PosterRoot}"
+                                   AutomationProperties.Name="{Binding EpisodeLabel, ElementName=PosterRoot}" />
+                    </Border>
+                </Grid>
+
                 <ProgressBar Value="{Binding Progress, ElementName=PosterRoot}" Maximum="100" Height="3"
-                             VerticalAlignment="Bottom" Margin="8,0,8,7" Foreground="{ThemeResource VermilionBrush}"
+                             VerticalAlignment="Bottom" Margin="8,0,8,6" Foreground="{ThemeResource VermilionBrush}"
                              Visibility="{Binding HasProgress, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}" />
-                <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="8,0,0,16" Padding="8,3"
-                        CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
-                        Visibility="{Binding IsCompleted, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}">
-                    <TextBlock Text="已看完" Style="{StaticResource MetaText}" Foreground="#FFF4F3EE" AutomationProperties.Name="已看完" />
-                </Border>
-                <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,8,16" Padding="8,3"
-                        CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
-                        Visibility="{Binding EpisodeLabel, ElementName=PosterRoot, Converter={StaticResource StringToVisibility}}">
-                    <TextBlock Text="{Binding EpisodeLabel, ElementName=PosterRoot}" Style="{StaticResource MetaText}"
-                               Foreground="#FFF4F3EE" AutomationProperties.Name="{Binding EpisodeLabel, ElementName=PosterRoot}" />
-                </Border>
             </Grid>
         </Border>
         <StackPanel Grid.Row="1" Spacing="3" Padding="2,0,3,0">

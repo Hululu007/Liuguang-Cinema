@@ -12,6 +12,9 @@ internal sealed record HlsSelection(string? Playlist, IReadOnlySet<int> Heights,
     public QualityOption? SelectedQuality { get; init; }
     public string? ColorNotice { get; init; }
     public bool EnhancedColorAvailable { get; init; }
+    public bool IsDolbyProfile5 { get; init; }
+    public long SelectedBandwidthBps { get; init; }
+    public IReadOnlyList<long> SameResolutionBitratesBps { get; init; } = [];
 }
 
 internal static partial class HlsManifest
@@ -53,6 +56,7 @@ internal static partial class HlsManifest
             ".mkv" => "video/x-matroska",
             ".flv" => "video/x-flv",
             ".mov" => "video/quicktime",
+            ".iso" => "application/x-iso9660-image",
             ".mp3" => "audio/mpeg",
             ".m4a" => "audio/mp4",
             ".aac" => "audio/aac",
@@ -69,7 +73,7 @@ internal static partial class HlsManifest
     public static HlsSelection? ResolveVariants(string master, int height, bool? hdrDisplay)
         => SelectQualities(master, new QualityOption(string.Empty, height), hdrDisplay);
 
-    internal static HlsSelection? SelectQualities(string master, QualityOption quality, bool? hdrDisplay, bool colorRestoration = false)
+    internal static HlsSelection? SelectQualities(string master, QualityOption quality, bool? hdrDisplay, bool colorRestoration = false, long? maxBandwidthBps = null)
     {
         if (!IsManifest(master)) return null;
         var lines = master.TrimStart('\uFEFF').Split('\n').Select(line => line.Trim()).ToArray();
@@ -94,41 +98,48 @@ internal static partial class HlsManifest
         if (variants.Count == 0) return null;
         var original = variants.ToArray();
         var originalVariantCount = original.Length;
-        if (hdrDisplay.HasValue)
-        {
-            // Profile 5 has no compatible base color space in the current decoder.
-            variants.RemoveAll(variant => variant.RequiresDolbyVision);
-            if (variants.Count == 0) return new HlsSelection(null, new HashSet<int>(), HlsVideoRange.DolbyVision, 0, true);
-        }
         var heights = variants.Where(item => item.Format.Height > 0).Select(item => item.Format.Height).ToHashSet();
-        var options = VideoFormat.ToOptions(variants.Select(item => item.Format));
+        var options = VideoFormat.ToOptions(variants.Select(item => item.Format))
+            .Select(option =>
+            {
+                var bw = original.Where(item => item.Format.Matches(option) && item.Bandwidth > 0).Select(item => item.Bandwidth).DefaultIfEmpty(0).Max();
+                return bw > 0 ? option with { BandwidthBps = bw } : option;
+            }).ToArray();
         var candidates = variants.Where(item => item.Format.Matches(quality)).ToArray();
         var requested = original.Where(item => item.Format.Matches(quality)).ToArray();
         string? colorNotice = null;
-        if (hdrDisplay.HasValue && candidates.Length == 0 && requested.Any(item => item.RequiresDolbyVision))
-        {
-            candidates = [.. variants];
-            colorNotice = VideoColorCompatibility.UseBaseLayerNotice;
-        }
         if (candidates.Length == 0) return new HlsSelection(null, heights, HlsVideoRange.Unknown, 0) { QualityOptions = options };
         var automatic = !quality.IsSpecific && !quality.RequestsOriginal;
 
         if (hdrDisplay.HasValue)
         {
-            var baseLayer = candidates.Where(item => item.Range != HlsVideoRange.DolbyVision).ToArray();
-            if (baseLayer.Length > 0) candidates = baseLayer;
             if (!hdrDisplay.Value)
             {
-                var enhanced = colorRestoration
-                    ? candidates.Where(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg).ToArray()
-                    : [];
-                if (enhanced.Length > 0)
+                if (colorRestoration)
                 {
-                    candidates = enhanced;
-                    colorNotice = VideoColorCompatibility.ToneMapNotice;
+                    var hdrBase = candidates.Where(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg).ToArray();
+                    var dolbyCompat = candidates.Where(item => item.Range == HlsVideoRange.DolbyVision && !item.RequiresDolbyVision).ToArray();
+                    var dolbyP5 = candidates.Where(item => item.RequiresDolbyVision).ToArray();
+                    if (hdrBase.Length > 0)
+                    {
+                        candidates = hdrBase;
+                        colorNotice = VideoColorCompatibility.ToneMapNotice;
+                    }
+                    else if (dolbyCompat.Length > 0)
+                    {
+                        candidates = dolbyCompat;
+                        colorNotice = VideoColorCompatibility.DolbyCompatNotice;
+                    }
+                    else if (dolbyP5.Length > 0)
+                    {
+                        candidates = dolbyP5;
+                        colorNotice = VideoColorCompatibility.DolbyCompatNotice;
+                    }
                 }
                 else
                 {
+                    var baseLayer = candidates.Where(item => item.Range != HlsVideoRange.DolbyVision).ToArray();
+                    if (baseLayer.Length > 0) candidates = baseLayer;
                     var sdr = candidates.Where(item => item.Range is HlsVideoRange.Sdr or HlsVideoRange.Unknown).ToArray();
                     if (sdr.Length == 0)
                         sdr = variants.Where(item => item.Range == HlsVideoRange.Sdr).ToArray();
@@ -139,39 +150,89 @@ internal static partial class HlsManifest
                         candidates = sdr;
                     }
                     else if (candidates.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg))
-                        colorNotice = colorRestoration ? VideoColorCompatibility.ToneMapNotice : VideoColorCompatibility.NativeToneMapNotice;
+                        colorNotice = VideoColorCompatibility.NativeToneMapNotice;
+                    else if (candidates.Any(item => item.RequiresDolbyVision))
+                        colorNotice = VideoColorCompatibility.DolbyCompatNotice;
                     else if (requested.Any(item => item.Range == HlsVideoRange.DolbyVision))
                         colorNotice = VideoColorCompatibility.UseBaseLayerNotice;
                 }
             }
-            else if (requested.Any(item => item.RequiresDolbyVision) &&
-                     candidates.All(item => item.Range != HlsVideoRange.DolbyVision))
-                colorNotice = VideoColorCompatibility.UseBaseLayerNotice;
-            if (automatic && hdrDisplay.Value)
+            else
             {
-                var hdrHeights = candidates.Where(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg)
-                    .Select(item => item.Format.Height).ToHashSet();
-                candidates = candidates.Where(item => item.Format.Height == 0 || !hdrHeights.Contains(item.Format.Height) ||
-                    item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg).ToArray();
+                // Native HDR display: prefer compatible HDR10/HLG/DV Profile 8 over Profile 5 at the same height,
+                // while retaining Profile 5 cleanly whenever it is the only Dolby/HDR variant available.
+                var nonProfile5 = candidates.Where(item => !item.RequiresDolbyVision).ToArray();
+                if (nonProfile5.Length > 0)
+                {
+                    var nativeHdrHeights = nonProfile5.Where(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision)
+                        .Select(item => item.Format.Height).ToHashSet();
+                    if (nativeHdrHeights.Count > 0)
+                        candidates = nonProfile5;
+                }
+                if (automatic)
+                {
+                    var hdrHeights = candidates.Where(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision)
+                        .Select(item => item.Format.Height).ToHashSet();
+                    candidates = candidates.Where(item => item.Format.Height == 0 || !hdrHeights.Contains(item.Format.Height) ||
+                        item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision).ToArray();
+                }
+                if (candidates.All(item => item.Range == HlsVideoRange.DolbyVision))
+                    colorNotice = VideoColorCompatibility.DolbyNativeNotice;
+            }
+        }
+
+        // Capture all distinct same-resolution bitrates within the active color-compatible candidate pool
+        // so the unified stepless bitrate controller can step down bitrate at the SAME resolution before dropping resolution.
+        var activeHeight = candidates.Max(item => item.Format.Height);
+        var sameResBitrates = candidates
+            .Where(item => item.Format.Height == activeHeight && item.Bandwidth > 0)
+            .Select(item => item.Bandwidth)
+            .Distinct()
+            .OrderDescending()
+            .ToArray();
+
+        // Apply stepless bitrate ceiling if requested by the unified adaptive controller.
+        var bitrateCapped = false;
+        if (maxBandwidthBps is > 0 && candidates.Length > 1)
+        {
+            var withinBudget = candidates.Where(item => item.Bandwidth > 0 && item.Bandwidth <= maxBandwidthBps.Value).ToArray();
+            if (withinBudget.Length > 0)
+            {
+                var bestUnderCap = withinBudget.OrderByDescending(item => item.Format.Height)
+                    .ThenByDescending(item => item.Format.FrameRate)
+                    .ThenByDescending(item => item.Bandwidth)
+                    .First();
+                candidates = [bestUnderCap];
+                bitrateCapped = true;
             }
         }
 
         QualityOption? selected = null;
         if (!automatic)
         {
-            var top = candidates.OrderByDescending(item => item.Format.Height)
+            var pool = maxBandwidthBps is > 0
+                ? candidates.Where(item => item.Bandwidth <= 0 || item.Bandwidth <= maxBandwidthBps.Value).DefaultIfEmpty(candidates[0]).ToArray()
+                : candidates;
+            var top = pool.OrderByDescending(item => item.Format.Height)
                 .ThenByDescending(item => item.Format.FrameRate)
-                .ThenByDescending(item => hdrDisplay.HasValue && MatchesDisplay(item.Range, hdrDisplay.Value))
+                .ThenByDescending(item => hdrDisplay.HasValue && MatchesDisplay(item.Range, hdrDisplay.Value, colorRestoration))
+                .ThenByDescending(item => !item.RequiresDolbyVision)
                 .ThenByDescending(item => item.Bandwidth).First();
             candidates = [top];
             selected = options.FirstOrDefault(top.Format.Matches);
         }
+        else if (bitrateCapped)
+        {
+            selected = options.FirstOrDefault(candidates[0].Format.Matches);
+        }
 
+        var selectedBandwidth = candidates.Where(item => item.Bandwidth > 0).Select(item => item.Bandwidth).DefaultIfEmpty(0).Max();
         var range = candidates.Select(item => item.Range).Distinct().Take(2).ToArray();
+        var isProfile5 = candidates.Length > 0 && candidates.All(item => item.RequiresDolbyVision);
         var variantCount = candidates.Length;
         var preservesRouting = !tags.Any(tag => tag.StartsWith("#EXT-X-CONTENT-STEERING:", StringComparison.Ordinal) ||
             tag.StartsWith("#EXT-X-DEFINE:", StringComparison.Ordinal));
-        var rewrite = !automatic || variantCount < originalVariantCount && (preservesRouting || colorNotice is not null);
+        var rewrite = !automatic || bitrateCapped || variantCount < originalVariantCount && (preservesRouting || colorNotice is not null);
         var playlist = rewrite ? WritePlaylist(tags, candidates) : null;
         return new HlsSelection(playlist, heights, range.Length == 1 && (rewrite || variantCount == originalVariantCount)
             ? range[0] : HlsVideoRange.Unknown, rewrite ? variantCount : originalVariantCount)
@@ -179,12 +240,15 @@ internal static partial class HlsManifest
             QualityOptions = options,
             SelectedQuality = selected,
             ColorNotice = colorNotice,
-            EnhancedColorAvailable = original.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision)
+            EnhancedColorAvailable = original.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision),
+            IsDolbyProfile5 = isProfile5,
+            SelectedBandwidthBps = selectedBandwidth,
+            SameResolutionBitratesBps = sameResBitrates
         };
     }
 
-    private static bool MatchesDisplay(HlsVideoRange range, bool hdr) => hdr
-        ? range is HlsVideoRange.Pq or HlsVideoRange.Hlg
+    private static bool MatchesDisplay(HlsVideoRange range, bool hdr, bool colorRestoration) => hdr || colorRestoration
+        ? range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision
         : range is HlsVideoRange.Sdr or HlsVideoRange.Unknown;
 
     private static string WritePlaylist(List<string> tags, Variant[] variants)

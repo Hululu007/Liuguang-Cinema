@@ -5,7 +5,8 @@ using TV.Models;
 
 namespace TV.Services.Playback;
 
-internal sealed record DashSelection(IReadOnlyList<QualityOption> Options, string? Manifest, QualityOption? SelectedQuality);
+internal sealed record DashSelection(IReadOnlyList<QualityOption> Options, string? Manifest, QualityOption? SelectedQuality,
+    VideoColorKind ColorKind = VideoColorKind.Unknown, long SelectedBandwidthBps = 0);
 
 internal static class DashManifest
 {
@@ -15,7 +16,7 @@ internal static class DashManifest
         string.Equals(contentType, ContentType, StringComparison.OrdinalIgnoreCase) ||
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.AbsolutePath.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase);
 
-    internal static DashSelection? SelectQualities(string manifest, Uri address, QualityOption quality)
+    internal static DashSelection? SelectQualities(string manifest, Uri address, QualityOption quality, long? maxBandwidthBps = null)
     {
         XElement? root;
         try
@@ -41,10 +42,20 @@ internal static class DashManifest
 
         var shared = periods[0].Select(item => item.Format).ToHashSet();
         foreach (var period in periods.Skip(1)) shared.IntersectWith(period.Select(item => item.Format));
-        var options = VideoFormat.ToOptions(shared);
-        if (!quality.IsSpecific && !quality.RequestsOriginal) return new DashSelection(options, null, null);
-        var selected = options.FirstOrDefault(option => new VideoFormat(option.Height, option.FrameRate ?? 0).Matches(quality));
-        if (selected is null) return new DashSelection(options, null, null);
+        var options = VideoFormat.ToOptions(shared)
+            .Select(option =>
+            {
+                var bw = periods.SelectMany(p => p).Where(r => r.Format.Matches(option) && r.Bandwidth > 0)
+                    .Select(r => r.Bandwidth).DefaultIfEmpty(0).Max();
+                return bw > 0 ? option with { BandwidthBps = bw } : option;
+            }).ToArray();
+        var detectedColor = DetectColorKind(periods.SelectMany(period => period));
+        if (!quality.IsSpecific && !quality.RequestsOriginal && maxBandwidthBps is not > 0)
+            return new DashSelection(options, null, null, detectedColor, options.FirstOrDefault()?.BandwidthBps ?? 0);
+        var selected = quality.IsSpecific || quality.RequestsOriginal
+            ? options.FirstOrDefault(option => new VideoFormat(option.Height, option.FrameRate ?? 0).Matches(quality))
+            : options.FirstOrDefault(option => !maxBandwidthBps.HasValue || option.BandwidthBps <= maxBandwidthBps.Value) ?? options.LastOrDefault();
+        if (selected is null) return new DashSelection(options, null, null, detectedColor);
 
         var baseUrls = root.Elements(ns + "BaseURL").ToArray();
         if (baseUrls.Length == 0) root.AddFirst(new XElement(ns + "BaseURL", new Uri(address, ".").AbsoluteUri));
@@ -54,14 +65,19 @@ internal static class DashManifest
                 origin.UserInfo.Length > 0) return null;
             baseUrl.Value = origin.AbsoluteUri;
         }
+        var chosenList = new List<Representation>();
         foreach (var period in periods)
         {
-            var chosen = period.Where(item => item.Format.Matches(selected)).MaxBy(item => item.Bandwidth)!;
+            var matching = period.Where(item => item.Format.Matches(selected)).ToArray();
+            var underCap = maxBandwidthBps is > 0 ? matching.Where(item => item.Bandwidth > 0 && item.Bandwidth <= maxBandwidthBps.Value).ToArray() : [];
+            var chosen = (underCap.Length > 0 ? underCap : matching).MaxBy(item => item.Bandwidth)!;
+            chosenList.Add(chosen);
             foreach (var other in period.Where(item => item != chosen)) other.Element.Remove();
             foreach (var set in period.Select(item => item.Set).Distinct())
                 if (!set.Elements(ns + "Representation").Any()) set.Remove();
         }
-        return new DashSelection(options, root.ToString(SaveOptions.DisableFormatting), selected);
+        return new DashSelection(options, root.ToString(SaveOptions.DisableFormatting), selected, DetectColorKind(chosenList),
+            chosenList.Select(r => r.Bandwidth).DefaultIfEmpty(0).Max());
     }
 
     private static Representation? ReadVideo(XElement element, XElement set)
@@ -73,8 +89,38 @@ internal static class DashManifest
         _ = int.TryParse(Attribute("height"), NumberStyles.None, CultureInfo.InvariantCulture, out var height);
         if (type is null && mime is null && height == 0) return null;
         _ = long.TryParse(Attribute("bandwidth"), NumberStyles.None, CultureInfo.InvariantCulture, out var bandwidth);
-        return new Representation(element, set, new VideoFormat(height, VideoFormat.ReadFrameRate(Attribute("frameRate"))), bandwidth);
+        return new Representation(element, set, new VideoFormat(height, VideoFormat.ReadFrameRate(Attribute("frameRate"))),
+            bandwidth, ReadColorKind(element, set, Attribute("codecs") ?? string.Empty));
     }
 
-    private sealed record Representation(XElement Element, XElement Set, VideoFormat Format, long Bandwidth);
+    private static VideoColorKind ReadColorKind(XElement element, XElement set, string codecs)
+    {
+        var codecColor = VideoColorCompatibility.ClassifyCodec(codecs);
+        if (codecColor != VideoColorKind.Unknown) return codecColor;
+        int primaries = 0, transfer = 0;
+        var ns = element.Name.Namespace;
+        foreach (var container in new[] { element, set })
+        {
+            foreach (var prop in container.Elements(ns + "EssentialProperty").Concat(container.Elements(ns + "SupplementalProperty")))
+            {
+                var scheme = (string?)prop.Attribute("schemeIdUri") ?? string.Empty;
+                var val = (string?)prop.Attribute("value") ?? string.Empty;
+                if (!int.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out var num)) continue;
+                if (scheme.EndsWith(":TransferCharacteristics", StringComparison.OrdinalIgnoreCase)) transfer = num;
+                else if (scheme.EndsWith(":ColourPrimaries", StringComparison.OrdinalIgnoreCase)) primaries = num;
+            }
+        }
+        if (transfer == 16) return VideoColorKind.Hdr10;
+        if (transfer == 18) return VideoColorKind.Hlg;
+        if (primaries == 9 && transfer is 1 or 6 or 13 or 14 or 15 or 0) return VideoColorKind.WideColorSdr;
+        return VideoColorKind.Unknown;
+    }
+
+    private static VideoColorKind DetectColorKind(IEnumerable<Representation> reps)
+    {
+        var kinds = reps.Select(rep => rep.ColorKind).Where(kind => kind != VideoColorKind.Unknown).Distinct().ToArray();
+        return kinds.Length == 1 ? kinds[0] : VideoColorKind.Unknown;
+    }
+
+    private sealed record Representation(XElement Element, XElement Set, VideoFormat Format, long Bandwidth, VideoColorKind ColorKind);
 }

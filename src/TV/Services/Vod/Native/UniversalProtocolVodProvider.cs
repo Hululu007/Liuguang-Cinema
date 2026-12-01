@@ -345,7 +345,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
 
     private sealed record AListDrive(string Name, Uri Server, string RootPath, string Password);
 
-    private static readonly string[] VideoExtensions = [".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m3u8", ".webm", ".wmv", ".rmvb", ".mpg", ".mpeg", ".m4v"];
+    private static readonly string[] VideoExtensions = [".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".m2ts", ".m3u8", ".webm", ".wmv", ".rmvb", ".mpg", ".mpeg", ".m4v", ".iso"];
 
     private static List<AListDrive> ParseAListDrives(SourceSite site)
     {
@@ -890,7 +890,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         };
     }
 
-    private Task<SpiderPlayResult> Kan360PlayAsync(SourceSite site, string flag, string id, CancellationToken token)
+    private static Task<SpiderPlayResult> Kan360PlayAsync(SourceSite site, string flag, string id, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var headers = NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders());

@@ -598,7 +598,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         }
     }
 
-    private IReadOnlyList<string> MergeAndRankSuggestions(string query, IEnumerable<string> remoteTitles)
+    private string[] MergeAndRankSuggestions(string query, IEnumerable<string> remoteTitles)
     {
         var seen = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase);
         var scored = new List<(string Title, int Tier, int Length)>(16);

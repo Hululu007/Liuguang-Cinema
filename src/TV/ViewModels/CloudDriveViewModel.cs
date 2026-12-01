@@ -7,7 +7,7 @@ using TV.Services.Cloud;
 
 namespace TV.ViewModels;
 
-public sealed partial class CloudDriveViewModel : ObservableObject
+public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _services;
     private readonly Action<PlaybackRequest> _play;
@@ -22,6 +22,12 @@ public sealed partial class CloudDriveViewModel : ObservableObject
     {
         _services = services;
         _play = play;
+    }
+
+    public void Dispose()
+    {
+        try { _load.Cancel(); } catch (ObjectDisposedException) { }
+        try { _load.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public ObservableCollection<CloudAccountInfo> Accounts { get; } = [];
@@ -272,6 +278,6 @@ public sealed partial class CloudDriveViewModel : ObservableObject
     }
 
     private static bool IsMedia(string name) => Path.GetExtension(name).ToLowerInvariant() is
-        ".mp4" or ".m4v" or ".mkv" or ".avi" or ".mov" or ".webm" or ".flv" or ".ts" or ".m2ts" or
+        ".mp4" or ".m4v" or ".mkv" or ".avi" or ".mov" or ".webm" or ".flv" or ".ts" or ".m2ts" or ".iso" or
         ".rmvb" or ".wmv" or ".mpg" or ".mpeg" or ".3gp" or ".mp3" or ".m4a" or ".aac" or ".flac" or ".wav";
 }

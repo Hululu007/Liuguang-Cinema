@@ -1073,8 +1073,10 @@ public sealed partial class JsSpiderClient
             try { return Encoding.Latin1.GetString(Convert.FromBase64String((s ?? "").Trim())); }
             catch { return string.Empty; }
         }));
+#pragma warning disable CA5351, CA5350 // Third-party CatVod/drpy JS spiders require md5()/sha1() globals for site request signatures
         engine.SetValue("md5", new Func<string, string>(s => Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(s ?? ""))).ToLowerInvariant()));
         engine.SetValue("sha1", new Func<string, string>(s => Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(s ?? ""))).ToLowerInvariant()));
+#pragma warning restore CA5351, CA5350
         engine.SetValue("sha256", new Func<string, string>(s => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s ?? ""))).ToLowerInvariant()));
 
         // Synchronous HTTP bridge matching CatVod-JS `req(url, options)` / drpy `request(url, options)`

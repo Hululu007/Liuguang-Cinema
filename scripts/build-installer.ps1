@@ -6,6 +6,7 @@ param(
     [switch]$NoRestore,
     [switch]$SkipPortableZip,
     [switch]$ForceFullUpdate,
+    [switch]$KeepPublish,
     [string]$IncrementalBaseZip,
     [string]$IncrementalBaseDir,
     [string]$IncrementalBaseVersion,
@@ -393,7 +394,7 @@ try {
     Move-Item -LiteralPath $setupOutput -Destination $installer -Force
     Assert-ReleaseIntegrity $installer
 } finally {
-    if (Test-Path -LiteralPath $setupOutput -PathType Leaf) { Remove-Item -LiteralPath $setupOutput }
+    if (Test-Path -LiteralPath $setupStage) { Remove-Item -LiteralPath $setupStage -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($shouldSign) {
     $finalSig = Get-AuthenticodeSignature -LiteralPath $installer
@@ -536,4 +537,9 @@ if ($ForceFullUpdate) {
     }
 }
 
-Write-Host "Publish directory: $publish"
+if ($KeepPublish) {
+    Write-Host "Publish directory kept: $publish"
+} else {
+    if (Test-Path -LiteralPath $publish) { Remove-Item -LiteralPath $publish -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "Cleaned temporary publish staging directory." -ForegroundColor DarkGray
+}

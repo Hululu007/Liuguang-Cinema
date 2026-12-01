@@ -362,6 +362,7 @@ public sealed partial class SearchPage : Page
         if (sender is Button { DataContext: VodCardViewModel card }) ViewModel.OpenResultCommand.Execute(card);
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnScopeContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
         if (!e.InRecycleQueue && e.Item is SearchScope scope)

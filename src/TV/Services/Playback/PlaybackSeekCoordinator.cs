@@ -34,6 +34,8 @@ internal sealed class PlaybackSeekCoordinator
     private long _lastProgressAtMs;
     private int _stallEvents;
     private long _stallWindowStartMs;
+    private int _rollingStallCount;
+    private long _rollingStallWindowStartMs;
     private bool _stallCountedForCurrentBuffering;
 
     public bool IsDragging => _isDragging;
@@ -59,6 +61,8 @@ internal sealed class PlaybackSeekCoordinator
         _lastProgressAtMs = nowMs;
         _stallEvents = 0;
         _stallWindowStartMs = 0;
+        _rollingStallCount = 0;
+        _rollingStallWindowStartMs = 0;
         _stallCountedForCurrentBuffering = false;
     }
 
@@ -109,7 +113,8 @@ internal sealed class PlaybackSeekCoordinator
         bool ShowBuffering,
         long DisplayPositionMs,
         bool ShouldUpdatePosition,
-        bool SuggestLowerQuality);
+        bool SuggestLowerQuality,
+        int StallEventsInWindow = 0);
 
     public TickDecision EvaluateTick(PlayerSnapshot snapshot, long currentUiPositionMs, long nowMs, bool isLocalFile)
     {
@@ -162,13 +167,31 @@ internal sealed class PlaybackSeekCoordinator
             }
         }
 
-        // 3. Debounce buffering indicator slightly after seeks so fast cached seeks don't flash a spinner
-        var rawBuffering = snapshot.State is VLCState.Opening or VLCState.Buffering;
+        // 3. Detect BOTH explicit VLC Buffering AND silent HTTP mid-segment starvation
+        //    (LibVLC 3.x often stays VLCState.Playing while TimeMs freezes completely during HTTP stalls!).
+        var stalledWhilePlaying = false;
+        if (_hasPlayedMedia && !_manualPaused && !_isDragging && !isLocalFile &&
+            snapshot.State == VLCState.Playing)
+        {
+            if (Math.Abs(snapshot.TimeMs - _lastProgressMs) > 40)
+            {
+                _lastProgressMs = snapshot.TimeMs;
+                _lastProgressAtMs = nowMs;
+                _stallCountedForCurrentBuffering = false;
+            }
+            else if (snapshot.LengthMs > 0 && nowMs >= _postSeekGraceUntilMs && nowMs - _lastProgressAtMs >= 1800)
+            {
+                stalledWhilePlaying = true;
+            }
+        }
+
+        // 4. Debounce buffering indicator slightly after seeks so fast cached seeks don't flash a spinner
+        var rawBuffering = snapshot.State is VLCState.Opening or VLCState.Buffering || stalledWhilePlaying;
         bool showBuffering;
         if (rawBuffering)
         {
             if (_bufferingStartedMs < 0) _bufferingStartedMs = nowMs;
-            showBuffering = !_hasPlayedMedia || (nowMs - _bufferingStartedMs >= BufferingIndicatorDelayMs);
+            showBuffering = !_hasPlayedMedia || stalledWhilePlaying || (nowMs - _bufferingStartedMs >= BufferingIndicatorDelayMs);
         }
         else
         {
@@ -176,40 +199,47 @@ internal sealed class PlaybackSeekCoordinator
             showBuffering = false;
         }
 
-        // 4. Non-invasive stall detection (ONLY for adaptive quality downgrade; NEVER forces SetPause!)
+        // 5. Non-invasive stall telemetry (fed to unified AdaptivePlaybackController; NEVER forces SetPause!)
         var suggestLowerQuality = false;
-        if (_hasPlayedMedia && !_manualPaused && !_isDragging && !isLocalFile)
+        if (_rollingStallWindowStartMs > 0 && nowMs - _rollingStallWindowStartMs > 60_000)
         {
-            if (Math.Abs(snapshot.TimeMs - _lastProgressMs) > 40 && snapshot.State == VLCState.Playing)
+            _rollingStallCount = 0;
+            _rollingStallWindowStartMs = 0;
+        }
+        if (_hasPlayedMedia && !_manualPaused && !_isDragging && !isLocalFile &&
+            (snapshot.State == VLCState.Buffering || stalledWhilePlaying) &&
+            nowMs >= _postSeekGraceUntilMs &&
+            nowMs - _lastProgressAtMs >= 3500 &&
+            !_stallCountedForCurrentBuffering)
+        {
+            _stallCountedForCurrentBuffering = true;
+            if (_rollingStallWindowStartMs == 0 || nowMs - _rollingStallWindowStartMs > 60_000)
             {
-                _lastProgressMs = snapshot.TimeMs;
-                _lastProgressAtMs = nowMs;
-                _stallCountedForCurrentBuffering = false;
+                _rollingStallCount = 1;
+                _rollingStallWindowStartMs = nowMs;
             }
-            else if (snapshot.State == VLCState.Buffering &&
-                     nowMs >= _postSeekGraceUntilMs &&
-                     nowMs - _lastProgressAtMs >= 4500 &&
-                     !_stallCountedForCurrentBuffering)
+            else
             {
-                _stallCountedForCurrentBuffering = true;
-                if (nowMs - _stallWindowStartMs > 90_000)
-                {
-                    _stallEvents = 1;
-                    _stallWindowStartMs = nowMs;
-                }
-                else
-                {
-                    _stallEvents++;
-                }
-                if (_stallEvents >= 3)
-                {
-                    _stallEvents = 0;
-                    suggestLowerQuality = true;
-                }
+                _rollingStallCount++;
+            }
+
+            if (nowMs - _stallWindowStartMs > 90_000)
+            {
+                _stallEvents = 1;
+                _stallWindowStartMs = nowMs;
+            }
+            else
+            {
+                _stallEvents++;
+            }
+            if (_stallEvents >= 3)
+            {
+                _stallEvents = 0;
+                suggestLowerQuality = true;
             }
         }
 
-        return new TickDecision(effectivePlaying, showBuffering, displayPos, shouldUpdatePos, suggestLowerQuality);
+        return new TickDecision(effectivePlaying, showBuffering, displayPos, shouldUpdatePos, suggestLowerQuality, _rollingStallCount);
     }
 
     public static long NowMs() => Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;

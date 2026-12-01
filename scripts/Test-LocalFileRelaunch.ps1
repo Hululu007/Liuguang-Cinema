@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$AppDirectory,
     [string]$OutputDirectory = 'artifacts/qa-local-relaunch'
@@ -80,12 +80,51 @@ function Wait-ForLog([Diagnostics.Process]$Process, [string]$Expected) {
     throw "TV did not record `"$Expected`". See $log"
 }
 
+function Close-AppMainWindow([Diagnostics.Process]$Process) {
+    if (-not ('TV.TestRelaunch.Win32WindowHelper' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace TV.TestRelaunch {
+    public static class Win32WindowHelper {
+        private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int maxCount);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        public static bool CloseWinUiMainWindow(uint targetPid) {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((hwnd, _) => {
+                GetWindowThreadProcessId(hwnd, out var pid);
+                if (pid == targetPid && IsWindowVisible(hwnd)) {
+                    var cls = new StringBuilder(128);
+                    GetClassName(hwnd, cls, cls.Capacity);
+                    if (cls.ToString() == "WinUIDesktopWin32WindowClass") {
+                        found = hwnd;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found != IntPtr.Zero && PostMessage(found, 0x0010, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+}
+"@
+    }
+    if ([TV.TestRelaunch.Win32WindowHelper]::CloseWinUiMainWindow([uint32]$Process.Id)) { return $true }
+    return $Process.CloseMainWindow()
+}
+
 $player = $main = $redirected = $null
 try {
     $player = Start-TestApp $sample
     Wait-ForLog $player 'VideoView output attached'
     Wait-ForLog $player 'KeepAwake acquired'
-    if (-not $player.CloseMainWindow()) { throw 'The local player did not accept the window close request.' }
+    if (-not (Close-AppMainWindow $player)) { throw 'The local player did not accept the window close request.' }
     if (-not $player.WaitForExit(15000) -or $player.ExitCode -ne 0) { throw "The closed local player did not exit cleanly. See $log" }
     if ((Get-Content -LiteralPath $log -Raw) -notlike '*Activation key released*') {
         throw 'The local player exited without unregistering its activation key.'

@@ -53,7 +53,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
         return new AggregateDanmakuResult(DisplayName, series.Title, episode.Title, comments);
     }
 
-    private static IReadOnlyDictionary<string, string> BaseHeaders(string timestamp, string sign) => new Dictionary<string, string>
+    private static Dictionary<string, string> BaseHeaders(string timestamp, string sign) => new()
     {
         ["clientVersion"] = "1.2.2",
         ["p"] = "Android",
@@ -78,7 +78,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
 
     private async Task<List<AggregateSeries>> SearchAsync(string query, CancellationToken token)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         var sign = Md5Hex("/qwtv/search" + "t" + timestamp + "num" + "30" + "searchNext" + "" +
             "searchWord" + query + "well" + "match" + Salt);
         var payload = await GetStringAsync(
@@ -99,7 +99,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
 
     private async Task<List<AggregateEpisode>> LoadEpisodesAsync(string seriesId, CancellationToken token)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         var sign = Md5Hex("/qwtv/drama/details" + "t" + timestamp +
             "caption" + "0" + "clarity" + "HD" + "episodeId" + "" + "hevcOpen" + "1" +
             "isAgeLimit" + "false" + "seriesId" + seriesId + Salt);
@@ -125,7 +125,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
 
     private async Task<DanmakuEntry[]> LoadCommentsAsync(string sid, CancellationToken token)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = "/v1/produce/danmu/EPISODE/" + sid;
         var sign = Md5Hex(path + "t" + timestamp + Salt);
         var payload = await GetStringAsync(DanmakuBase + path, BaseHeaders(timestamp, sign), token).ConfigureAwait(false);

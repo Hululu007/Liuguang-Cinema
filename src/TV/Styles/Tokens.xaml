@@ -26,16 +26,25 @@
                 <GradientStop Color="#0A0B0F" Offset="0.55" />
                 <GradientStop Color="#0B0C11" Offset="1" />
             </LinearGradientBrush>
-            <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush">
+            <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.12,0.05" GradientOrigin="0.08,0.03" RadiusX="0.62" RadiusY="0.66">
                 <GradientStop Color="#1CE4F0FF" Offset="0" />
+                <GradientStop Color="#10B8D4F8" Offset="0.36" />
+                <GradientStop Color="#0588B4EC" Offset="0.72" />
                 <GradientStop Color="#00E4F0FF" Offset="1" />
             </RadialGradientBrush>
-            <RadialGradientBrush x:Key="BackdropGlowSecondaryBrush">
-                <GradientStop Color="#1476A2EA" Offset="0" />
+            <RadialGradientBrush x:Key="BackdropGlowSecondaryBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.64,0.10" GradientOrigin="0.64,0.08" RadiusX="0.54" RadiusY="0.58">
+                <GradientStop Color="#1376A2EA" Offset="0" />
+                <GradientStop Color="#0A6E9CE2" Offset="0.38" />
+                <GradientStop Color="#036A96DC" Offset="0.72" />
                 <GradientStop Color="#0076A2EA" Offset="1" />
             </RadialGradientBrush>
-            <RadialGradientBrush x:Key="BackdropGlowAccentBrush">
+            <RadialGradientBrush x:Key="BackdropGlowAccentBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.88,0.92" GradientOrigin="0.90,0.94" RadiusX="0.54" RadiusY="0.58">
                 <GradientStop Color="#0D8C9CE0" Offset="0" />
+                <GradientStop Color="#078292D6" Offset="0.38" />
+                <GradientStop Color="#027A8ACC" Offset="0.74" />
                 <GradientStop Color="#008C9CE0" Offset="1" />
             </RadialGradientBrush>
 
@@ -188,17 +197,26 @@
                 <GradientStop Color="#EAE6DD" Offset="0.54" />
                 <GradientStop Color="#E4DFD4" Offset="1" />
             </LinearGradientBrush>
-            <!-- 浅色环境柔光场：晨光暖白 + 淡青瓷雾 + 柔杏陶土，为浅色玻璃提供真实透光介质 -->
-            <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush">
-                <GradientStop Color="#66FFFDF7" Offset="0" />
+            <!-- 浅色环境柔光场（全视口相对坐标多段衰减：晨光暖白 + 淡青瓷雾 + 柔杏陶土，杜绝边缘裁剪割裂） -->
+            <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.12,0.06" GradientOrigin="0.08,0.04" RadiusX="0.64" RadiusY="0.68">
+                <GradientStop Color="#56FFFDF7" Offset="0" />
+                <GradientStop Color="#2CFFFBF0" Offset="0.36" />
+                <GradientStop Color="#0DFFF8E8" Offset="0.72" />
                 <GradientStop Color="#00FFFDF7" Offset="1" />
             </RadialGradientBrush>
-            <RadialGradientBrush x:Key="BackdropGlowSecondaryBrush">
-                <GradientStop Color="#1F7E9EBC" Offset="0" />
+            <RadialGradientBrush x:Key="BackdropGlowSecondaryBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.66,0.10" GradientOrigin="0.66,0.08" RadiusX="0.54" RadiusY="0.58">
+                <GradientStop Color="#167E9EBC" Offset="0" />
+                <GradientStop Color="#0C82A2C0" Offset="0.38" />
+                <GradientStop Color="#0486A6C4" Offset="0.72" />
                 <GradientStop Color="#007E9EBC" Offset="1" />
             </RadialGradientBrush>
-            <RadialGradientBrush x:Key="BackdropGlowAccentBrush">
-                <GradientStop Color="#1AD2907A" Offset="0" />
+            <RadialGradientBrush x:Key="BackdropGlowAccentBrush" MappingMode="RelativeToBoundingBox"
+                                 Center="0.88,0.92" GradientOrigin="0.90,0.94" RadiusX="0.56" RadiusY="0.58">
+                <GradientStop Color="#14D2907A" Offset="0" />
+                <GradientStop Color="#0AD2947E" Offset="0.38" />
+                <GradientStop Color="#03D29882" Offset="0.72" />
                 <GradientStop Color="#00D2907A" Offset="1" />
             </RadialGradientBrush>
 

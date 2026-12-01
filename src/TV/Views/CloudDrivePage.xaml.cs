@@ -120,6 +120,7 @@ public sealed partial class CloudDrivePage : Page
         ViewModel.OpenEntryCommand.Execute(e.ClickedItem as CloudDriveItem);
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnAccountContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
         if (!e.InRecycleQueue && e.Item is CloudAccountInfo account)
@@ -151,11 +152,13 @@ public sealed partial class CloudDrivePage : Page
         if (_loginDialog is not null || ViewModel.RequiredLoginProvider is not { } provider || XamlRoot is null) return;
         var coordinator = App.Services.CloudLogin;
         var panel = new CloudLoginPanel { DataContext = coordinator };
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot, Title = $"{CloudAccountInfo.DisplayName(provider)}登录", Content = panel,
-            CloseButtonText = "稍后", DefaultButton = ContentDialogButton.Close
-        };
+            Title = DialogKit.BuildHeader($"{CloudAccountInfo.DisplayName(provider)}登录", "CLOUD · 账号认证"),
+            Content = panel,
+            CloseButtonText = "稍后",
+            DefaultButton = ContentDialogButton.Close
+        }, XamlRoot, ActualTheme, maxWidth: 420);
         _loginDialog = dialog;
         coordinator.Succeeded += OnCloudLoginSucceeded;
         panel.CloseRequested += (_, _) => dialog.Hide();

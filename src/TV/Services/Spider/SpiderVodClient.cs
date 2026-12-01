@@ -148,7 +148,7 @@ public sealed class SpiderVodClient
     private static string? ReadMusicField(JsonElement obj, string name) =>
         StringValue(obj, name).Trim() is { Length: > 0 and <= 200 } value ? value : null;
 
-    private static IReadOnlyList<AudioVariant> ReadAudioVariants(JsonElement data, string url)
+    private static List<AudioVariant> ReadAudioVariants(JsonElement data, string url)
     {
         if ((!data.TryGetProperty("audioQualities", out var entries) && !data.TryGetProperty("audio_qualities", out entries)) ||
             entries.ValueKind != JsonValueKind.Array) return [];
@@ -254,7 +254,7 @@ public sealed class SpiderVodClient
         return PostProcess(site, response, normalizePagination: true);
     }
 
-    private CmsResponse PostProcess(SourceSite site, CmsResponse response, bool normalizePagination = false)
+    private static CmsResponse PostProcess(SourceSite site, CmsResponse response, bool normalizePagination = false)
     {
         if (normalizePagination)
         {

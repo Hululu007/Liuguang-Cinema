@@ -1,9 +1,18 @@
 <ContentDialog x:Class="TV.Controls.BilibiliLoginDialog"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="B 站账号" CloseButtonText="关闭" DefaultButton="Close"
+    CloseButtonText="关闭" DefaultButton="Close"
     Opened="OnOpened" Closed="OnClosed">
-    <StackPanel Spacing="{StaticResource SpaceSmall}">
+    <ContentDialog.Title>
+        <StackPanel Spacing="3">
+            <StackPanel Orientation="Horizontal" Spacing="7">
+                <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="ACCOUNT · BILIBILI" Style="{StaticResource EyebrowText}" />
+            </StackPanel>
+            <TextBlock Text="B 站账号" Style="{StaticResource SectionTitleText}" />
+        </StackPanel>
+    </ContentDialog.Title>
+    <StackPanel MinWidth="300" MaxWidth="400" Spacing="{StaticResource SpaceSmall}">
         <TextBlock x:Name="AccountStatus" Style="{StaticResource BodyText}" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
         <Border x:Name="QrFrame" Width="224" Height="224" HorizontalAlignment="Center" Visibility="Collapsed" Padding="10"

@@ -21,13 +21,18 @@ using TV.Services.Updates;
 
 namespace TV;
 
-public sealed partial class MainWindow : Window
+public sealed partial class MainWindow : Window, IDisposable
 {
     private string _currentTag = string.Empty;
     private PageTransitionKind _pendingTransition = PageTransitionKind.TopLevel;
     private readonly NavigationRailController? _navRail;
     private bool _fullScreen;
     private bool _compact;
+    private OverlappedPresenterState? _overlappedState;
+    private SystemBackdrop? _defaultSystemBackdrop;
+    private bool _borderlessWindowStyle;
+    private bool _restoringWindowState;
+    private nint _savedWindowStyle;
     private bool _leavingPlayer;
     private Task? _leavePlayerTask;
     private readonly WindowTray? _tray;
@@ -38,15 +43,26 @@ public sealed partial class MainWindow : Window
     private static readonly SolidColorBrush PlayerBlackBrush = new(Colors.Black);
     private const int DwmWindowCornerPreference = 33;
     private const int DwmBorderColor = 34;
+    private const int DwmCaptionColor = 35;
     private const int DwmCornerDefault = 0;
     private const int DwmCornerDoNotRound = 1;
     private const int DwmColorDefault = -1;
     private const int DwmColorNone = -2;
+    private const nint WindowChromeStyleMask = 0x00CF0000;
+    private const uint SwpFrameChangedNoActivate = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
     private sealed record NavigationEntry(string Tag, VodCardViewModel? Detail = null, PlaybackRequest? Playback = null);
     private readonly Stack<NavigationEntry> _back = new();
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern nint GetWindowLongPtr(nint hwnd, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(nint hwnd);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WindowFlash
@@ -80,6 +96,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex) { Diagnostics.Log($"Mica 背景不可用，已降级纯色背景: {ex.GetType().Name}"); }
         }
+        _defaultSystemBackdrop = SystemBackdrop;
         ExtendsContentIntoTitleBar = true;
         try
         {
@@ -91,9 +108,13 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += (_, args) =>
         {
             CapturePlacement();
-            var minimized = AppWindow.Presenter is OverlappedPresenter p && p.State == OverlappedPresenterState.Minimized;
+            var overlappedState = (AppWindow.Presenter as OverlappedPresenter)?.State;
+            var stateChanged = overlappedState != _overlappedState;
+            _overlappedState = overlappedState;
+            var minimized = overlappedState == OverlappedPresenterState.Minimized;
             MotionService.SetWindowMinimized(minimized);
-            if (args.DidPresenterChange)
+            if (minimized && stateChanged) App.Services.TrimIdleMemory(24);
+            if (args.DidPresenterChange || stateChanged)
             {
                 UpdateWindowChrome();
                 UpdatePaneLayout();
@@ -111,7 +132,7 @@ public sealed partial class MainWindow : Window
         {
             _navRail = NavigationMotion.AttachVerticalCustom(NavPaneContent, FloatingNavIndicator, ResolveActiveNavTarget);
             MotionService.AttachTactile(NavSearchButton, 1.015f, 0.975f, 0f);
-            App.Services.Sniffer.Attach(BackgroundBrowserHost);
+            App.Services.AttachSnifferHost(BackgroundBrowserHost);
         }
         ViewModel = new MainViewModel(App.Services, DispatcherQueue);
         Diagnostics.Log("ViewModel initialized");
@@ -158,8 +179,13 @@ public sealed partial class MainWindow : Window
             };
             searchShortcut.Invoked += (_, args) => { OpenSearch(); args.Handled = true; };
             ShellRoot.KeyboardAccelerators.Add(searchShortcut);
-            _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate, () => _ = ShutdownAsync());
+
+            var refreshShortcut = new KeyboardAccelerator { Key = Windows.System.VirtualKey.F5 };
+            refreshShortcut.Invoked += (_, args) => { RefreshCurrentPage(); args.Handled = true; };
+            ShellRoot.KeyboardAccelerators.Add(refreshShortcut);
         }
+        _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,
+            () => _ = ShutdownAsync(), PrepareWindowRestore, allowTrayIcon: !App.PlayerOnly);
         AppWindow.Closing += OnClosing;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
@@ -172,8 +198,59 @@ public sealed partial class MainWindow : Window
             }
             else Navigate("vod");
             _ = LoadPreferencesAsync();
-            if (!App.PlayerOnly) _ = ViewModel.Settings.CheckUpdatesOnStartupAsync();
+            if (!App.PlayerOnly) _ = RunDeferredStartupTasksAsync();
         });
+    }
+
+    private void RefreshCurrentPage()
+    {
+        if (_closing || App.PlayerOnly) return;
+        switch (_currentTag)
+        {
+            case "vod": ViewModel.Vod.ReloadCommand.Execute(null); break;
+            case "library": ViewModel.Library.LoadCommand.Execute(null); break;
+            case "live": ViewModel.Live.ReloadCommand.Execute(null); break;
+            case "cloud": ViewModel.CloudDrive.LoadFolderCommand.Execute(null); break;
+        }
+    }
+
+    private async Task RunDeferredStartupTasksAsync()
+    {
+        try
+        {
+            // Defer background update check so it never competes with first-frame render or Vod home loading.
+            await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+            if (_closing) return;
+            var autoCheck = await App.Services.Database.GetSettingAsync("updates.autoCheck").ConfigureAwait(false);
+            if (autoCheck != "false")
+            {
+                var lastCheck = await App.Services.Database.GetSettingAsync("updates.lastCheck").ConfigureAwait(false);
+                var due = !DateTimeOffset.TryParse(lastCheck, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var checkedAt)
+                    || DateTimeOffset.UtcNow - checkedAt >= TimeSpan.FromHours(12);
+                if (due && !_closing)
+                    DispatcherQueue.TryEnqueue(() => { if (!_closing) _ = ViewModel.Settings.CheckUpdatesOnStartupAsync(); });
+            }
+
+            // Low-priority throttled idle maintenance (at most once per 24h) to keep SQLite & cache lean.
+            await Task.Delay(TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            if (_closing) return;
+            var lastMaint = await App.Services.Database.GetSettingAsync("maintenance.lastRun").ConfigureAwait(false);
+            var maintDue = !DateTimeOffset.TryParse(lastMaint, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind, out var ranAt)
+                || DateTimeOffset.UtcNow - ranAt >= TimeSpan.FromHours(24);
+            if (!maintDue || _closing) return;
+
+            await TV.Services.Spider.ExternalSpiderPolicy.RemoveLegacyCredentialFilesAsync(App.Services.Database).ConfigureAwait(false);
+            await App.Services.Database.PruneExpiredMetadataAsync().ConfigureAwait(false);
+            await Task.Run(TV.Services.Imaging.ImageCacheService.CleanupDisk).ConfigureAwait(false);
+            if (!_closing)
+            {
+                await App.Services.Database.SetSettingAsync("maintenance.lastRun",
+                    DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception) { }
     }
 
     public void SetTheme(ElementTheme theme)
@@ -291,6 +368,7 @@ public sealed partial class MainWindow : Window
         Diagnostics.Log($"NavigateCore tag={tag} prev={_currentTag}");
         var previous = _currentTag;
         _currentTag = tag;
+        if (tag == "player") App.Services.TrimIdleMemory(24);
         _pendingTransition = tag == "player"
             ? PageTransitionKind.Immersive
             : goingBack
@@ -396,10 +474,7 @@ public sealed partial class MainWindow : Window
     {
         if (_syncingNav) return;
         if (NavList.SelectedItem is ListViewItem { Tag: string tag })
-        {
-            Diagnostics.Log($"Nav selection changed tag={tag}");
             ViewModel.NavigateCommand.Execute(tag);
-        }
     }
 
     private void OnSettingsClick(object sender, RoutedEventArgs e) => ViewModel.NavigateCommand.Execute("settings");
@@ -480,15 +555,15 @@ public sealed partial class MainWindow : Window
     {
         if (_closing || ContentFrame.XamlRoot is not { } root) return;
         var input = new TextBox { Header = "磁力链接", PlaceholderText = "magnet:?xt=urn:btih:…", MaxLength = MagnetPlayback.MaxLinkLength };
-        var help = new TextBlock { Text = PeerPlaybackNotice, TextWrapping = TextWrapping.Wrap };
-        var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(input);
-        panel.Children.Add(help);
-        var dialog = new ContentDialog
-        {
-            XamlRoot = root, Title = "打开磁力链接", Content = panel,
-            PrimaryButtonText = "连接并播放", CloseButtonText = "取消", IsPrimaryButtonEnabled = false
-        };
+        var dialog = DialogKit.CreatePrompt(
+            root,
+            "打开磁力链接",
+            input,
+            PeerPlaybackNotice,
+            "连接并播放",
+            eyebrow: "MAGNET · 磁力播放",
+            theme: ShellRoot.ActualTheme,
+            primaryEnabled: false);
         input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = MagnetPlayback.TryParse(input.Text.Trim(), out _);
         if (await dialog.ShowAsync() == ContentDialogResult.Primary &&
             MagnetPlayback.TryParse(input.Text.Trim(), out var magnet))
@@ -505,15 +580,13 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> ConfirmMagnetPlaybackAsync(CancellationToken token, bool download = false)
     {
         if (token.IsCancellationRequested || _closing || ContentFrame.XamlRoot is not { } root) return false;
-        var dialog = new ContentDialog
-        {
-            XamlRoot = root, Title = "使用磁力线路", Content = new TextBlock
-            {
-                Text = download ? "下载期间会连接其他节点并交换文件分片。完成后仅保留保存的媒体文件。" : PeerPlaybackNotice,
-                TextWrapping = TextWrapping.Wrap
-            },
-            PrimaryButtonText = download ? "连接并下载" : "连接并播放", CloseButtonText = "取消"
-        };
+        var dialog = DialogKit.CreateConfirm(
+            root,
+            "使用磁力线路",
+            download ? "下载期间会连接其他节点并交换文件分片。完成后仅保留保存的媒体文件。" : PeerPlaybackNotice,
+            download ? "连接并下载" : "连接并播放",
+            eyebrow: "MAGNET · 连接确认",
+            theme: ShellRoot.ActualTheme);
         using var cancel = token.Register(() => DispatcherQueue.TryEnqueue(() => dialog.Hide()));
         return await dialog.ShowAsync() == ContentDialogResult.Primary && !token.IsCancellationRequested;
     }
@@ -600,6 +673,8 @@ public sealed partial class MainWindow : Window
         if (ContentFrame.Content is CastPage cast && _currentTag == "cast")
             cast.SetFullScreenLayout(isCastFullScreen);
         AppBackdrop.Visibility = isPlayer ? Visibility.Collapsed : Visibility.Visible;
+        var systemBackdrop = isPlayer ? null : _defaultSystemBackdrop;
+        if (!ReferenceEquals(SystemBackdrop, systemBackdrop)) SystemBackdrop = systemBackdrop;
 
         AppTitleBar.Visibility = hideTitleBar ? Visibility.Collapsed : Visibility.Visible;
         TitleBarRow.Height = hideTitleBar ? new GridLength(0) : new GridLength(48);
@@ -614,25 +689,80 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                var caption = AppWindow.TitleBar;
+                var titleBar = AppWindow.TitleBar;
                 if (ExtendsContentIntoTitleBar == _fullScreen)
                     ExtendsContentIntoTitleBar = !_fullScreen;
                 if (!_fullScreen)
-                    caption.PreferredHeightOption = _compact ? TitleBarHeightOption.Collapsed : TitleBarHeightOption.Tall;
+                    titleBar.PreferredHeightOption = _compact ? TitleBarHeightOption.Collapsed : TitleBarHeightOption.Tall;
             }
             catch (Exception ex) { Diagnostics.Log($"标题栏模式更新跳过: {ex.GetType().Name}"); }
         }
 
         UpdateCaptionTheme();
         SyncDwmDarkMode(isPlayer || ShellRoot.ActualTheme != ElementTheme.Light);
-        // 关闭 DWM 绘制的非客户区描边和圆角。它们位于 XAML 黑色画布之外，
-        // 在超宽屏或分数缩放下仍可能露出一条亮边。
+        // 关闭 DWM 绘制的非客户区描边、浅色标题栏细线和圆角。它们位于 XAML 黑色画布之外，
+        // 在超宽屏、最大化或分数缩放下仍可能露出一条细微亮边。
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var border = _fullScreen ? DwmColorNone : DwmColorDefault;
-        var corners = _fullScreen ? DwmCornerDoNotRound : DwmCornerDefault;
+        var overlappedState = (AppWindow.Presenter as OverlappedPresenter)?.State;
+        _overlappedState = overlappedState;
+        var isMaximized = overlappedState == OverlappedPresenterState.Maximized ||
+            presenterKind == AppWindowPresenterKind.Overlapped && IsZoomed(hwnd);
+        if (overlappedState == OverlappedPresenterState.Restored && !isMaximized) _restoringWindowState = false;
+        var isBorderlessPlayer = _fullScreen || isPlayer && isMaximized;
+        if (_tray is not null) _tray.UseBlackBackground = isPlayer || _fullScreen;
+        var border = isPlayer || _fullScreen ? DwmColorNone : DwmColorDefault;
+        var caption = isPlayer || _fullScreen ? 0 : DwmColorDefault;
+        var corners = isBorderlessPlayer ? DwmCornerDoNotRound : DwmCornerDefault;
         _ = DwmSetWindowAttribute(hwnd, DwmBorderColor, ref border, sizeof(int));
+        _ = DwmSetWindowAttribute(hwnd, DwmCaptionColor, ref caption, sizeof(int));
         _ = DwmSetWindowAttribute(hwnd, DwmWindowCornerPreference, ref corners, sizeof(int));
+        ApplyWindowStyle(isBorderlessPlayer);
         ScheduleTitleBarInput();
+    }
+
+    private void PrepareWindowRestore()
+    {
+        _restoringWindowState = true;
+        ApplyWindowStyle(false);
+    }
+
+    private void ApplyWindowStyle(bool borderless)
+    {
+        if (borderless && _restoringWindowState) return;
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == 0) return;
+        var style = GetWindowLongPtr(hwnd, -16);
+        if (borderless)
+        {
+            if ((style & WindowChromeStyleMask) == 0 && _borderlessWindowStyle) return;
+            if (!_borderlessWindowStyle && (style & WindowChromeStyleMask) != 0)
+                _savedWindowStyle = style & WindowChromeStyleMask;
+            Marshal.SetLastPInvokeError(0);
+            if (SetWindowLongPtr(hwnd, -16, style & ~WindowChromeStyleMask) == 0 && Marshal.GetLastWin32Error() != 0)
+            {
+                Diagnostics.Log($"移除播放器窗口边框失败: Win32={Marshal.GetLastWin32Error()}");
+                return;
+            }
+            _borderlessWindowStyle = true;
+        }
+        else
+        {
+            if (!_borderlessWindowStyle)
+            {
+                if ((style & WindowChromeStyleMask) != 0) _savedWindowStyle = style & WindowChromeStyleMask;
+                return;
+            }
+            var chrome = _savedWindowStyle != 0 ? _savedWindowStyle : WindowChromeStyleMask;
+            var restored = (style & ~WindowChromeStyleMask) | chrome;
+            Marshal.SetLastPInvokeError(0);
+            if (SetWindowLongPtr(hwnd, -16, restored) == 0 && Marshal.GetLastWin32Error() != 0)
+            {
+                Diagnostics.Log($"恢复窗口边框失败: Win32={Marshal.GetLastWin32Error()}");
+                return;
+            }
+            _borderlessWindowStyle = false;
+        }
+        _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, SwpFrameChangedNoActivate);
     }
 
     private void SyncDwmDarkMode(bool dark)
@@ -754,7 +884,8 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_updateDialog is not null || ContentFrame.XamlRoot is not { } root) return;
-        var dialog = new UpdateDialog(release, App.Services.Updates) { XamlRoot = root };
+        using var dialog = new UpdateDialog(release, App.Services.Updates);
+        DialogKit.Configure(dialog, root, ShellRoot.ActualTheme, maxWidth: 560);
         _updateDialog = dialog;
         try { await dialog.ShowAsync(); }
         catch (Exception ex)
@@ -827,6 +958,7 @@ public sealed partial class MainWindow : Window
             }
             if (behavior == WindowCloseBehavior.MinimizeToTray)
             {
+                if (_currentTag == "player") ViewModel.Player.FlushHistoryOnExit();
                 if (_tray?.TryMinimizeFromClose() != true && AppWindow.Presenter is OverlappedPresenter presenter)
                     presenter.Minimize();
             }
@@ -873,19 +1005,22 @@ public sealed partial class MainWindow : Window
         {
             if (!App.PlayerOnly)
             {
-                ViewModel.Search.CancelPending();
-                if (ViewModel.Search.SubmitCommand.ExecutionTask is { IsCompleted: false } pendingSearch)
-                    await pendingSearch.WaitAsync(TimeSpan.FromSeconds(2))
-                        .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                if (ViewModel.HasSearch)
+                {
+                    ViewModel.Search.CancelPending();
+                    if (ViewModel.Search.SubmitCommand.ExecutionTask is { IsCompleted: false } pendingSearch)
+                        await pendingSearch.WaitAsync(TimeSpan.FromSeconds(2))
+                            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                }
                 if (ContentFrame.Content is SearchPage search) search.CloseTransientUI(true);
-                var download = ViewModel.Vod.CancelPendingWork();
-                ViewModel.Settings.CancelCloudLoginCommand.Execute(null);
+                var download = ViewModel.HasVod ? ViewModel.Vod.CancelPendingWork() : null;
+                if (ViewModel.HasSettings) ViewModel.Settings.CancelCloudLoginCommand.Execute(null);
                 if (_currentTag == "player")
                     await (_leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync());
                 if (ContentFrame.Content is CastPage cast) await cast.StopAsync();
                 if (download is { IsCompleted: false })
                     await download.WaitAsync(TimeSpan.FromMilliseconds(750));
-                await ViewModel.Settings.FlushAsync();
+                if (ViewModel.HasSettings) await ViewModel.Settings.FlushAsync();
             }
             else if (_currentTag == "player")
                 await (_leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync());
@@ -897,13 +1032,20 @@ public sealed partial class MainWindow : Window
             {
                 ViewModel.Player.Service.ReleaseVideoOutput();
                 player.DetachVideoOutput();
+                player.Dispose();
+            }
+            else if (ContentFrame.Content is CastPage castPage)
+            {
+                castPage.Dispose();
             }
             ContentFrame.Content = null;
-            if (!App.PlayerOnly) App.Services.Sniffer.Detach();
+            if (!App.PlayerOnly) App.Services.DetachSnifferHost();
         }
         catch (Exception ex) { Diagnostics.Log($"卸载窗口内容失败: {ex.Message}"); }
         try
         {
+            ViewModel.Dispose();
+            App.Services.Database.CheckpointWalSynchronously();
             await Task.Run(App.Services.Dispose);
             Diagnostics.Log("Application services disposed");
             ViewModel.Player.DisposeRetainedVideoOutputs();
@@ -918,5 +1060,11 @@ public sealed partial class MainWindow : Window
             _allowClose = true;
             Close();
         }
+    }
+
+    public void Dispose()
+    {
+        _tray?.Dispose();
+        ViewModel.Dispose();
     }
 }

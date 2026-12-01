@@ -16,6 +16,7 @@ jobs:
     runs-on: windows-latest
     outputs:
       base_version: ${{ steps.baseline.outputs.version }}
+      force_full: ${{ steps.baseline.outputs.force_full }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -74,14 +75,22 @@ jobs:
           "version=$baseVersion" >> $env:GITHUB_OUTPUT
           "zip=$(Join-Path $directory "TV-$baseVersion-win-x64-portable.zip")" >> $env:GITHUB_OUTPUT
           "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
+          $forceFull = $false
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $releaseJson = gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json body
+            if ($LASTEXITCODE -ne 0) { throw "Could not read release notes for $env:GITHUB_REF_NAME." }
+            $forceFull = (($releaseJson | ConvertFrom-Json).body -match '(?i)\[FORCE-FULL-UPDATE\]')
+          }
+          "force_full=$forceFull" >> $env:GITHUB_OUTPUT
 
-      - name: Build full, portable and incremental packages
+      - name: Build release packages
         shell: pwsh
         env:
           DANDANPLAY_RELAY_URL: ${{ vars.DANDANPLAY_RELAY_URL }}
           TV_SIGN_PFX: ${{ steps.cert.outputs.pfx_path }}
           TV_SIGN_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
           BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
+          FORCE_FULL_UPDATE: ${{ steps.baseline.outputs.force_full }}
         run: |
           $rawRelays = if ($env:DANDANPLAY_RELAY_URL) { $env:DANDANPLAY_RELAY_URL } else { '' }
           $relayEntries = @($rawRelays -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -97,9 +106,22 @@ jobs:
               throw "Invalid DANDANPLAY_RELAY_URL entry: $entry (must be a public HTTPS URL without query/fragment)."
             }
           }
-          pwsh -NoProfile -File ./scripts/build-installer.ps1 -NoRestore -IncrementalBaseZip $env:BASE_PORTABLE_ZIP
+          $packageArgs = @()
+          if ($env:FORCE_FULL_UPDATE -eq 'true') { $packageArgs += '-ForceFullUpdate' }
+          pwsh -NoProfile -File ./scripts/build-installer.ps1 -NoRestore -IncrementalBaseZip $env:BASE_PORTABLE_ZIP @packageArgs
+
+      - name: Verify full upgrade from the previous release
+        shell: pwsh
+        env:
+          BASE_INSTALLER: ${{ steps.baseline.outputs.installer }}
+        run: |
+          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
+          ./scripts/Test-FullInstallerUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Setup-$version-x64.exe" `
+            -BaseInstallerPath $env:BASE_INSTALLER -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'full upgrade')
 
       - name: Verify incremental upgrade matches the new portable package
+        if: steps.baseline.outputs.force_full != 'true'
         shell: pwsh
         env:
           BASE_VERSION: ${{ steps.baseline.outputs.version }}
@@ -208,6 +230,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_VERSION: ${{ needs.build-windows.outputs.base_version }}
+          FORCE_FULL_UPDATE: ${{ needs.build-windows.outputs.force_full }}
         shell: bash
         run: |
           set -euo pipefail
@@ -219,12 +242,19 @@ jobs:
           gh run download "$GITHUB_RUN_ID" -R "$repo" --name liuguang-cinema-win-x64 --dir dist
           cd dist
           files=()
-          for name in "TV-Setup-${tag#v}-x64.exe" "TV-${tag#v}-win-x64-portable.zip" "TV-Update-${tag#v}-from-$BASE_VERSION-x64.exe"; do
+          verify_asset() {
+            local name="$1"
             sha256sum --check --strict "$name.sha256"
             gh attestation verify "$name" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
               --source-ref "$GITHUB_REF" --source-digest "$commit"
             files+=("$name" "$name.sha256")
+          }
+          for name in "TV-Setup-${tag#v}-x64.exe" "TV-${tag#v}-win-x64-portable.zip"; do
+            verify_asset "$name"
           done
+          if [[ "$FORCE_FULL_UPDATE" != "true" ]]; then
+            verify_asset "TV-Update-${tag#v}-from-$BASE_VERSION-x64.exe"
+          fi
           gh release upload "$tag" -R "$repo" "${files[@]}"
           uploaded="$(gh release view "$tag" -R "$repo" --json isDraft,assets)"
           jq -e --argjson count "${#files[@]}" '.isDraft and (.assets | length == $count)' <<< "$uploaded"

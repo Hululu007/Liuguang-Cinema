@@ -12,7 +12,7 @@ internal sealed record SniffedMedia(string Url, string ContentType, IReadOnlyDic
 /// WebView2 嗅探器：当爬虫返回 parse=1 的播放页（HTML 播放器）时，
 /// 用隐藏的 WebView2 真实加载页面，从网络请求与 video 元素里抓出真实媒体地址。
 /// </summary>
-public sealed partial class SniffService
+public sealed partial class SniffService : IDisposable
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(22);
     private readonly DispatcherQueue _dispatcher;
@@ -26,6 +26,12 @@ public sealed partial class SniffService
         bool AudioOnly, SniffedMedia Media, DateTimeOffset ExpiresAt);
 
     public SniffService(DispatcherQueue dispatcher) => _dispatcher = dispatcher;
+
+    public void Dispose()
+    {
+        Detach();
+        _gate.Dispose();
+    }
 
     public void Attach(Canvas host) => _host = host;
 

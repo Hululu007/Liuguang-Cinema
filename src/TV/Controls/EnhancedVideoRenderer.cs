@@ -1,10 +1,11 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using LibVLCSharp.Shared;
-using SharpDX;
-using SharpDX.Direct3D;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
+using SharpDX;
+using SharpDX.Direct3D;
 using SharpDX.Direct3D11;
 using SharpDX.DXGI;
 using SharpDX.Mathematics.Interop;
@@ -17,31 +18,73 @@ namespace TV.Controls;
 
 public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 {
+    private const int InitialPoolFrames = 4;
+    private const int MaxPoolFrames = 10;
+    private const int HrDeviceRemoved = unchecked((int)0x887A0005);
+    private const int HrDeviceReset = unchecked((int)0x887A0007);
+    private const int HrDeviceHung = unchecked((int)0x887A0006);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct RenderSettings
     {
-        internal float SourceX, SourceY, OutputX, OutputY, PeakNits, Enhancement;
-        internal int InputMode, ColorMode, Clarity, FullRange;
-        internal float Width, Height, Reserved0, Reserved1, Reserved2, Reserved3;
+        internal float SourceX, SourceY, OutputX, OutputY;
+        internal float PeakNits, Enhancement;
+        internal int InputMode, ColorMode;
+        internal int Clarity, FullRange;
+        internal float OutputWidth, OutputHeight;
+        internal float SourceWidth, SourceHeight, ContentScaleX, ContentScaleY;
+        internal float VisibleUvX, VisibleUvY, TargetNits;
+        internal int OutputHdr;
+    }
+
+    private enum InputPixelFormat
+    {
+        Rv32 = 0,
+        P010 = 1,
+        Nv12 = 2
+    }
+
+    private enum FrameState
+    {
+        Free = 0,
+        LockedByVlc = 1,
+        PendingRender = 2,
+        Rendering = 3,
+        LastPresented = 4
     }
 
     private sealed class FrameBuffer : IDisposable
     {
-        internal unsafe FrameBuffer(int[] planeSizes)
+        internal unsafe FrameBuffer(int[] planeSizes, int generation)
         {
+            Generation = generation;
             Planes = new nint[planeSizes.Length];
             for (var i = 0; i < planeSizes.Length; i++)
-                Planes[i] = (nint)NativeMemory.AlignedAlloc((nuint)Math.Max(32, planeSizes[i]), 32);
+                Planes[i] = (nint)NativeMemory.AlignedAlloc((nuint)Math.Max(64, planeSizes[i]), 64);
             Handle = GCHandle.Alloc(this);
         }
 
+        internal int Generation { get; }
         internal nint[] Planes { get; }
         internal GCHandle Handle { get; }
-        internal bool InUse;
+        internal FrameState State;
+        internal bool Unlocked;
+        internal bool Retired;
+        internal long UnlockTick;
+        private bool _disposed;
 
         public unsafe void Dispose()
         {
-            foreach (var plane in Planes) if (plane != 0) NativeMemory.AlignedFree((void*)plane);
+            if (_disposed) return;
+            _disposed = true;
+            for (var i = 0; i < Planes.Length; i++)
+            {
+                if (Planes[i] != 0)
+                {
+                    NativeMemory.AlignedFree((void*)Planes[i]);
+                    Planes[i] = 0;
+                }
+            }
             if (Handle.IsAllocated) Handle.Free();
         }
     }
@@ -49,6 +92,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private readonly object _frameSync = new();
     private readonly object _renderSync = new();
     private readonly ManualResetEventSlim _callbacksIdle = new(true);
+    private readonly AutoResetEvent _renderSignal = new(false);
     private readonly VideoColorRestorer _restorer = new();
     private readonly SwapChainPanel _panel = new();
     private readonly MediaPlayer.LibVLCVideoLockCb _lock;
@@ -57,26 +101,50 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private readonly MediaPlayer.LibVLCVideoFormatCb _format;
     private readonly MediaPlayer.LibVLCVideoCleanupCb _cleanup;
     private readonly List<FrameBuffer> _frames = [];
+    private readonly List<FrameBuffer> _retiredFrames = [];
+
+    private Thread? _renderThread;
     private MediaPlayer? _player;
     private GCHandle _opaque;
     private VideoColorKind _color;
-    private bool _clarity = true;
+    private InputPixelFormat _inputFormat = InputPixelFormat.Nv12;
+    private volatile bool _clarity = true;
+    private volatile bool _outputHdrRequested;
+    private bool _swapChainIsHdr;
+    private int _swapChainBufferCount = 3;
+    private bool? _knownFullRange;
+    private double? _masteringPeakNits;
     private double _enhancementScale = 1;
     private double _frameCostMs;
+    private double _presentedFps;
+    private long _droppedFrames;
+    private long _fpsWindowStartTick;
+    private int _fpsWindowFrames;
+    private int _aspectModeIndex;
     private int _outputWidth = 1;
     private int _outputHeight = 1;
     private int _width;
     private int _height;
+    private int _visibleWidth;
+    private int _visibleHeight;
     private int _pitchY;
     private int _pitchUv;
     private int _linesY;
     private int _linesUv;
-    private bool _disposed;
+    private int[] _planeSizes = [];
+    private int _formatGeneration;
+    private int _redrawRequested;
+    private int _seamlessTransition;
+    private int _deviceRecoveries;
+    private int _recoveryQueued;
+    private volatile bool _disposed;
     private bool _swapChainBound;
-    private int _activeDisplayCallbacks;
+    private int _activeRenderPasses;
     private int _presentedFrames;
     private FrameBuffer? _pendingFrame;
+    private FrameBuffer? _lastPresentedFrame;
     private string _initializationStage = "device";
+    private string _deviceKind = "D3D11";
 
     private D3DDevice? _device;
     private DeviceContext? _context;
@@ -92,18 +160,48 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private ShaderResourceView? _sourceView0;
     private ShaderResourceView? _sourceView1;
     private ShaderResourceView[]? _sourceViews;
+    private int _sourceWidth;
+    private int _sourceHeight;
+    private InputPixelFormat _sourceFormat;
 
     internal event EventHandler? Failed;
     internal double FrameCostMs => Volatile.Read(ref _frameCostMs);
+    internal double PresentedFps => Volatile.Read(ref _presentedFps);
+    internal long DroppedFrames => Interlocked.Read(ref _droppedFrames);
     internal bool IsReady => _device is not null && _swapChain is not null && _renderTarget is not null;
     internal UIElement VideoPanel => _panel;
+
+    internal string TelemetrySummary
+    {
+        get
+        {
+            var fmt = _inputFormat switch
+            {
+                InputPixelFormat.P010 => "P010",
+                InputPixelFormat.Nv12 => "NV12",
+                _ => "RV32"
+            };
+            var hdrOut = _swapChainIsHdr ? "10-bit PQ" : "sRGB";
+            var fps = PresentedFps;
+            var cost = FrameCostMs;
+            var colorLabel = VideoColorCompatibility.DescribeColorKind(_color);
+            var clarityLabel = _clarity ? " · 清晰度增强" : "";
+            var fpsLabel = fps > 0.5 ? $" · {fps:0.#}fps" : "";
+            return $"自研渲染({fmt}->{hdrOut}·{_deviceKind}) · {cost:0.00}ms{fpsLabel} · {colorLabel}{clarityLabel}";
+        }
+    }
 
     public EnhancedVideoRenderer()
     {
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
         VerticalContentAlignment = VerticalAlignment.Stretch;
+        HorizontalAlignment = HorizontalAlignment.Stretch;
+        VerticalAlignment = VerticalAlignment.Stretch;
+        Margin = new Thickness(0);
+        Padding = new Thickness(0);
         _panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         _panel.VerticalAlignment = VerticalAlignment.Stretch;
+        _panel.Margin = new Thickness(0);
         Content = _panel;
         _lock = LockFrame;
         _unlock = UnlockFrame;
@@ -113,29 +211,231 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         Loaded += (_, _) => Initialize();
         Unloaded += (_, _) => UnbindSwapChain();
         SizeChanged += (_, _) => Resize();
-        _panel.CompositionScaleChanged += (_, _) => UpdateCompositionScale();
+        _panel.CompositionScaleChanged += (_, _) => Resize();
     }
 
-    internal void Attach(MediaPlayer player, VideoColorKind color, bool clarity)
+    internal void Attach(
+        MediaPlayer player,
+        VideoColorKind color,
+        bool clarity,
+        bool outputHdr = false,
+        bool? fullColorRange = null,
+        double? masteringPeakNits = null,
+        int aspectModeIndex = 0,
+        int visibleWidth = 0,
+        int visibleHeight = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _player = player;
         _color = color;
         _clarity = clarity;
+        _knownFullRange = fullColorRange;
+        _masteringPeakNits = masteringPeakNits;
+        Volatile.Write(ref _aspectModeIndex, Math.Clamp(aspectModeIndex, 0, 4));
+        Volatile.Write(ref _visibleWidth, Math.Max(0, visibleWidth));
+        Volatile.Write(ref _visibleHeight, Math.Max(0, visibleHeight));
+        _restorer.Reset(masteringPeakNits, fullColorRange);
         Interlocked.Exchange(ref _presentedFrames, 0);
+        Interlocked.Exchange(ref _droppedFrames, 0);
+        Volatile.Write(ref _frameCostMs, 0);
+        Volatile.Write(ref _presentedFps, 0);
+        _fpsWindowStartTick = 0;
+        _fpsWindowFrames = 0;
         if (!_opaque.IsAllocated) _opaque = GCHandle.Alloc(this);
+
+        var wantHdr = outputHdr && VideoColorCompatibility.IsTenBitColor(color);
+        var hdrChanged = _outputHdrRequested != wantHdr;
+        _outputHdrRequested = wantHdr;
+
         Initialize();
-        CompositionTarget.Rendering -= RenderPendingFrame;
-        CompositionTarget.Rendering += RenderPendingFrame;
+        if (hdrChanged && _device is not null && _swapChain is not null && IsLoaded && ActualWidth > 0 && ActualHeight > 0)
+            RecreateSwapChain();
+
+        EnsureRenderThread();
         player.Scale = 1f;
         player.SetVideoCallbacks(_lock, _unlock, _display);
         player.SetVideoFormatCallbacks(_format, _cleanup);
     }
 
+    internal void BeginSeamlessTransition() => Volatile.Write(ref _seamlessTransition, 1);
+
+    internal void EndSeamlessTransition() => Volatile.Write(ref _seamlessTransition, 0);
+
     internal void SetEnhancementScale(double value) =>
         Volatile.Write(ref _enhancementScale, double.IsFinite(value) ? Math.Clamp(value, 0, 1) : 1);
 
-    internal void SetClarity(bool enabled) => _clarity = enabled;
+    internal void SetClarity(bool enabled)
+    {
+        if (_clarity == enabled) return;
+        _clarity = enabled;
+        RequestRedraw();
+    }
+
+    internal void SetAspectMode(int aspectModeIndex)
+    {
+        var clamped = Math.Clamp(aspectModeIndex, 0, 4);
+        if (Interlocked.Exchange(ref _aspectModeIndex, clamped) == clamped) return;
+        RequestRedraw();
+    }
+
+    internal void SetVisibleVideoSize(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return;
+        var prevW = Interlocked.Exchange(ref _visibleWidth, width);
+        var prevH = Interlocked.Exchange(ref _visibleHeight, height);
+        if (prevW != width || prevH != height) RequestRedraw();
+    }
+
+    private void RequestRedraw()
+    {
+        if (_disposed) return;
+        Volatile.Write(ref _redrawRequested, 1);
+        _renderSignal.Set();
+    }
+
+    private void EnsureRenderThread()
+    {
+        if (_renderThread is not null || _disposed) return;
+        _renderThread = new Thread(RenderLoop)
+        {
+            Name = "EnhancedVideoRender",
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal
+        };
+        _renderThread.Start();
+    }
+
+    private void RenderLoop()
+    {
+        while (!_disposed)
+        {
+            _renderSignal.WaitOne(250);
+            if (_disposed) break;
+
+            while (!_disposed)
+            {
+                FrameBuffer? frame = null;
+                var isRedraw = false;
+                lock (_frameSync)
+                {
+                    if (_pendingFrame is not null)
+                    {
+                        frame = _pendingFrame;
+                        _pendingFrame = null;
+                        frame.State = FrameState.Rendering;
+                        Volatile.Write(ref _redrawRequested, 0);
+                    }
+                    else if (Interlocked.Exchange(ref _redrawRequested, 0) != 0 && _lastPresentedFrame is not null)
+                    {
+                        frame = _lastPresentedFrame;
+                        frame.State = FrameState.Rendering;
+                        isRedraw = true;
+                    }
+                }
+                if (frame is null) break;
+
+                Interlocked.Increment(ref _activeRenderPasses);
+                _callbacksIdle.Reset();
+                var rendered = false;
+                try
+                {
+                    rendered = RenderFrame(frame);
+                }
+                catch (SharpDXException ex) when (IsDeviceLost(ex.HResult))
+                {
+                    Diagnostics.Log($"增强视频 GPU 设备丢失 (0x{ex.HResult:X8})，尝试自动重建管线");
+                    TriggerDeviceRecovery();
+                }
+                catch (Exception ex)
+                {
+                    Diagnostics.Log($"增强视频渲染失败: {ex}");
+                    NotifyFailure();
+                }
+                finally
+                {
+                    lock (_frameSync)
+                    {
+                        if (frame.Retired || _disposed)
+                        {
+                            if (ReferenceEquals(_lastPresentedFrame, frame)) _lastPresentedFrame = null;
+                            _retiredFrames.Remove(frame);
+                            frame.Dispose();
+                        }
+                        else if (isRedraw)
+                        {
+                            frame.State = ReferenceEquals(_lastPresentedFrame, frame)
+                                ? FrameState.LastPresented
+                                : FrameState.Free;
+                        }
+                        else
+                        {
+                            // Keep latest frame retained (even if swapchain wasn't ready yet) so first Resize/Loaded paints immediately.
+                            if (_lastPresentedFrame is { } previous && !ReferenceEquals(previous, frame))
+                            {
+                                if (previous.Retired)
+                                {
+                                    _retiredFrames.Remove(previous);
+                                    previous.Dispose();
+                                }
+                                else if (previous.State == FrameState.LastPresented)
+                                {
+                                    previous.State = FrameState.Free;
+                                }
+                            }
+                            _lastPresentedFrame = frame;
+                            frame.State = FrameState.LastPresented;
+                        }
+                    }
+                    if (Interlocked.Decrement(ref _activeRenderPasses) == 0 && !_disposed)
+                        _callbacksIdle.Set();
+                }
+
+                if (!rendered) break;
+            }
+        }
+    }
+
+    private static bool IsDeviceLost(int hr) => hr is HrDeviceRemoved or HrDeviceReset or HrDeviceHung;
+
+    private void TriggerDeviceRecovery()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _recoveryQueued, 1, 0) != 0) return;
+        if (Interlocked.Increment(ref _deviceRecoveries) > 2)
+        {
+            NotifyFailure();
+            return;
+        }
+        if (!DispatcherQueue.TryEnqueue(RecoverDeviceOnUiThread))
+            NotifyFailure();
+    }
+
+    private void RecoverDeviceOnUiThread()
+    {
+        try
+        {
+            if (_disposed) return;
+            UnbindSwapChain();
+            lock (_renderSync) ReleaseDeviceResources();
+            Initialize();
+            RequestRedraw();
+            Diagnostics.Log($"增强视频 D3D11 管线重建完成 (attempt={_deviceRecoveries}, device={_deviceKind})");
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频管线重建失败: {ex.GetType().Name} 0x{ex.HResult:X8}");
+            NotifyFailure();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _recoveryQueued, 0);
+        }
+    }
+
+    private void NotifyFailure()
+    {
+        if (_disposed) return;
+        Failed?.Invoke(this, EventArgs.Empty);
+    }
 
     private uint ConfigureFormat(ref nint opaque, nint chroma, ref uint width, ref uint height, ref uint pitches, ref uint lines)
     {
@@ -144,32 +444,50 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             if (_disposed || _player is null) return 0;
             width = Math.Max(2, (width + 1) & ~1u);
             height = Math.Max(2, (height + 1) & ~1u);
-            var hdr = _color is VideoColorKind.Hdr10 or VideoColorKind.Hlg;
-            _width = (int)width;
-            _height = (int)height;
-            if (hdr)
+
+            var useP010 = VideoColorCompatibility.IsTenBitColor(_color);
+            var format = useP010 ? InputPixelFormat.P010 : InputPixelFormat.Nv12;
+
+            lock (_frameSync)
             {
-                WriteFourCc(chroma, "P010");
-                _pitchY = Align(_width * 2);
-                _pitchUv = Align(_width);
-                _linesY = Align(_height);
-                _linesUv = Align((_height + 1) / 2);
-                pitches = (uint)_pitchY;
-                lines = (uint)_linesY;
-                var pitchPlanes = MemoryMarshal.CreateSpan(ref pitches, 2);
-                var linePlanes = MemoryMarshal.CreateSpan(ref lines, 2);
-                pitchPlanes[1] = (uint)_pitchUv;
-                linePlanes[1] = (uint)_linesUv;
+                _width = (int)width;
+                _height = (int)height;
+                _inputFormat = format;
+                if (format == InputPixelFormat.P010)
+                {
+                    WriteFourCc(chroma, "P010");
+                    _pitchY = Align(_width * 2);
+                    // P010 UV plane is interleaved 16-bit U + 16-bit V = 4 bytes per 2 luma pixels (2 bytes per luma pixel).
+                    _pitchUv = Align(((_width + 1) / 2) * 4);
+                    _linesY = Align(_height);
+                    _linesUv = Align((_height + 1) / 2);
+                    pitches = (uint)_pitchY;
+                    lines = (uint)_linesY;
+                    var pitchPlanes = MemoryMarshal.CreateSpan(ref pitches, 2);
+                    var linePlanes = MemoryMarshal.CreateSpan(ref lines, 2);
+                    pitchPlanes[1] = (uint)_pitchUv;
+                    linePlanes[1] = (uint)_linesUv;
+                    _planeSizes = [_pitchY * _linesY, _pitchUv * _linesUv];
+                }
+                else
+                {
+                    WriteFourCc(chroma, "NV12");
+                    _pitchY = Align(_width);
+                    // NV12 UV plane is interleaved 8-bit U + 8-bit V = 2 bytes per 2 luma pixels (= width bytes).
+                    _pitchUv = Align(((_width + 1) / 2) * 2);
+                    _linesY = Align(_height);
+                    _linesUv = Align((_height + 1) / 2);
+                    pitches = (uint)_pitchY;
+                    lines = (uint)_linesY;
+                    var pitchPlanes = MemoryMarshal.CreateSpan(ref pitches, 2);
+                    var linePlanes = MemoryMarshal.CreateSpan(ref lines, 2);
+                    pitchPlanes[1] = (uint)_pitchUv;
+                    linePlanes[1] = (uint)_linesUv;
+                    _planeSizes = [_pitchY * _linesY, _pitchUv * _linesUv];
+                }
             }
-            else
-            {
-                WriteFourCc(chroma, "RV32");
-                _pitchY = Align(_width * 4);
-                _linesY = Align(_height);
-                pitches = (uint)_pitchY;
-                lines = (uint)_linesY;
-            }
-            Diagnostics.Log($"增强视频格式: input={width}x{height}, pitch={_pitchY}, lines={_linesY}, hdr={hdr}");
+
+            Diagnostics.Log($"增强视频格式: input={width}x{height}, format={format}, color={_color}, pitchY={_pitchY}, pitchUv={_pitchUv}, lines={_linesY}/{_linesUv}");
             opaque = GCHandle.ToIntPtr(_opaque);
             AllocateFrames();
             return 1;
@@ -181,11 +499,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         }
     }
 
-    private static int Align(int value) => (value + 31) & ~31;
+    private static int Align(int value) => (value + 63) & ~63;
 
     private static void WriteFourCc(nint destination, string value)
     {
-        var bytes = System.Text.Encoding.ASCII.GetBytes(value);
+        var bytes = Encoding.ASCII.GetBytes(value);
         Marshal.Copy(bytes, 0, destination, 4);
     }
 
@@ -193,121 +511,278 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     {
         lock (_frameSync)
         {
-            foreach (var frame in _frames) frame.Dispose();
-            _frames.Clear();
-            var sizes = _color is VideoColorKind.Hdr10 or VideoColorKind.Hlg
-                ? new[] { _pitchY * _linesY, _pitchUv * _linesUv }
-                : new[] { _pitchY * _linesY };
-            for (var i = 0; i < 3; i++) _frames.Add(new FrameBuffer(sizes));
+            RetireAllFramesLocked();
+            _formatGeneration++;
+            for (var i = 0; i < InitialPoolFrames; i++)
+                _frames.Add(new FrameBuffer(_planeSizes, _formatGeneration));
         }
         lock (_renderSync) ReleaseSources();
+    }
+
+    private void RetireAllFramesLocked()
+    {
+        _pendingFrame = null;
+        _lastPresentedFrame = null;
+        foreach (var frame in _frames)
+        {
+            frame.Retired = true;
+            if (frame.State is FrameState.LockedByVlc or FrameState.Rendering)
+                _retiredFrames.Add(frame);
+            else
+                frame.Dispose();
+        }
+        _frames.Clear();
     }
 
     private nint LockFrame(nint opaque, nint planes)
     {
         lock (_frameSync)
         {
-            if (_disposed) return 0;
-            var frame = _frames.FirstOrDefault(item => !item.InUse);
+            if (_disposed || _planeSizes.Length == 0) return 0;
+
+            FrameBuffer? frame = null;
+            for (var i = 0; i < _frames.Count; i++)
+            {
+                if (_frames[i].State == FrameState.Free)
+                {
+                    frame = _frames[i];
+                    break;
+                }
+            }
+
+            // Reclaim any picture that LibVLC unlocked >120ms ago without calling Display (dropped during seek/flush).
+            if (frame is null)
+            {
+                var now = Environment.TickCount64;
+                for (var i = 0; i < _frames.Count; i++)
+                {
+                    var candidate = _frames[i];
+                    if (candidate.State == FrameState.LockedByVlc && candidate.Unlocked && now - candidate.UnlockTick >= 120)
+                    {
+                        frame = candidate;
+                        break;
+                    }
+                }
+            }
+
+            // Grow pool dynamically up to MaxPoolFrames so deep HEVC/AV1 decoder pipelines never starve.
+            if (frame is null && _frames.Count < MaxPoolFrames)
+            {
+                frame = new FrameBuffer(_planeSizes, _formatGeneration);
+                _frames.Add(frame);
+            }
+
+            // Last resort at MaxPoolFrames: drop oldest unrendered pending frame rather than returning 0 (which causes black frames).
+            if (frame is null && _pendingFrame is { } pending)
+            {
+                _pendingFrame = null;
+                frame = pending;
+                Interlocked.Increment(ref _droppedFrames);
+            }
+
             if (frame is null) return 0;
-            frame.InUse = true;
-            for (var i = 0; i < frame.Planes.Length; i++) Marshal.WriteIntPtr(planes, i * nint.Size, frame.Planes[i]);
+
+            frame.State = FrameState.LockedByVlc;
+            frame.Unlocked = false;
+            for (var i = 0; i < frame.Planes.Length; i++)
+                Marshal.WriteIntPtr(planes, i * nint.Size, frame.Planes[i]);
             return GCHandle.ToIntPtr(frame.Handle);
         }
     }
 
-    private void UnlockFrame(nint opaque, nint picture, nint planes) { }
-
-    private void DisplayFrame(nint opaque, nint picture)
+    private void UnlockFrame(nint opaque, nint picture, nint planes)
     {
         if (picture == 0 || GCHandle.FromIntPtr(picture).Target is not FrameBuffer frame) return;
         lock (_frameSync)
         {
-            if (_disposed)
+            frame.Unlocked = true;
+            frame.UnlockTick = Environment.TickCount64;
+            if (frame.Retired && frame.State == FrameState.LockedByVlc)
             {
-                frame.InUse = false;
-                return;
+                // Keep valid until Display or pool cleanup; if already disposed, dispose now.
+                if (_disposed)
+                {
+                    _retiredFrames.Remove(frame);
+                    frame.Dispose();
+                }
             }
-            if (_pendingFrame is { } obsolete)
-            {
-                obsolete.InUse = false;
-                _pendingFrame = null;
-            }
-            _pendingFrame = frame;
         }
     }
 
-    private void RenderPendingFrame(object? sender, object e)
+    private void DisplayFrame(nint opaque, nint picture)
     {
-        if (_disposed) return;
-        FrameBuffer? frame;
+        if (picture == 0 || GCHandle.FromIntPtr(picture).Target is not FrameBuffer frame) return;
+        var shouldSignal = false;
         lock (_frameSync)
         {
-            frame = _pendingFrame;
-            _pendingFrame = null;
+            if (_disposed || frame.Retired || frame.Generation != _formatGeneration)
+            {
+                if (frame.Retired)
+                {
+                    _retiredFrames.Remove(frame);
+                    frame.Dispose();
+                }
+                else
+                {
+                    frame.State = FrameState.Free;
+                }
+                return;
+            }
+            if (_pendingFrame is { } obsolete && !ReferenceEquals(obsolete, frame))
+            {
+                obsolete.State = FrameState.Free;
+                Interlocked.Increment(ref _droppedFrames);
+            }
+            frame.State = FrameState.PendingRender;
+            _pendingFrame = frame;
+            shouldSignal = true;
         }
-        if (frame is null) return;
-        Interlocked.Increment(ref _activeDisplayCallbacks);
-        _callbacksIdle.Reset();
-        try { RenderFrame(frame); }
-        catch (Exception ex)
-        {
-            Diagnostics.Log($"增强视频渲染失败: {ex}");
-            Failed?.Invoke(this, EventArgs.Empty);
-        }
-        finally
-        {
-            lock (_frameSync) frame.InUse = false;
-            if (Interlocked.Decrement(ref _activeDisplayCallbacks) == 0 && !_disposed) _callbacksIdle.Set();
-        }
+        if (shouldSignal) _renderSignal.Set();
     }
 
     private void DropPendingFrame()
     {
         lock (_frameSync)
         {
-            if (_pendingFrame is { } frame) frame.InUse = false;
-            _pendingFrame = null;
+            if (_pendingFrame is { } frame)
+            {
+                if (frame.Retired)
+                {
+                    _retiredFrames.Remove(frame);
+                    frame.Dispose();
+                }
+                else
+                {
+                    frame.State = FrameState.Free;
+                }
+                _pendingFrame = null;
+            }
+            Volatile.Write(ref _redrawRequested, 0);
         }
     }
 
-    private void RenderFrame(FrameBuffer frame)
+    private bool RenderFrame(FrameBuffer frame)
     {
-        if (_disposed) return;
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_disposed) return false;
+        int width, height, pitchY, pitchUv;
+        InputPixelFormat inputFormat;
+        lock (_frameSync)
+        {
+            if (frame.Retired || frame.Generation != _formatGeneration || _width <= 0 || _height <= 0)
+                return false;
+            width = _width;
+            height = _height;
+            pitchY = _pitchY;
+            pitchUv = _pitchUv;
+            inputFormat = _inputFormat;
+        }
+
+        var started = Stopwatch.GetTimestamp();
         lock (_renderSync)
         {
-            if (_device is null || _context is null || _swapChain is null || _renderTarget is null || _settings is null) return;
-            EnsureSources();
-            var p010 = _color is VideoColorKind.Hdr10 or VideoColorKind.Hlg;
-            if (_sourceView0 is null || _sourceViews is null || (p010 && _sourceView1 is null)) return;
-            if (p010)
+            if (_device is null || _context is null || _swapChain is null || _renderTarget is null || _settings is null)
+                return false;
+
+            EnsureSources(width, height, inputFormat);
+            if (_sourceView0 is null || _sourceViews is null || (inputFormat != InputPixelFormat.Rv32 && _sourceView1 is null))
+                return false;
+
+            if (inputFormat == InputPixelFormat.P010)
             {
-                _context.UpdateSubresource(new DataBox(frame.Planes[0], _pitchY, 0), _sourceTexture0, 0);
-                _context.UpdateSubresource(new DataBox(frame.Planes[1], _pitchUv, 0), _sourceTexture1, 0);
+                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 2, height);
+                UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 4, (height + 1) / 2);
             }
-            else _context.UpdateSubresource(new DataBox(frame.Planes[0], _pitchY, 0), _sourceTexture0, 0);
-            var tone = p010
-                ? _restorer.ObserveP010(frame.Planes[0], _pitchY, _width, _height, _color, Volatile.Read(ref _enhancementScale), Environment.TickCount64)
-                : new VideoToneMapSettings(1000, 100, Volatile.Read(ref _enhancementScale));
+            else if (inputFormat == InputPixelFormat.Nv12)
+            {
+                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width, height);
+                UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 2, (height + 1) / 2);
+            }
+            else
+            {
+                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 4, height);
+            }
+
+            var visW = Volatile.Read(ref _visibleWidth);
+            var visH = Volatile.Read(ref _visibleHeight);
+            if (visW <= 0 || visW > width) visW = width;
+            if (visH <= 0 || visH > height) visH = height;
+
+            var enhancementScale = Volatile.Read(ref _enhancementScale);
+            var color = _color;
+            VideoToneMapSettings tone;
+            if (inputFormat == InputPixelFormat.P010 &&
+                color is VideoColorKind.Hdr10 or VideoColorKind.Hlg or VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5)
+            {
+                tone = _restorer.ObserveP010(frame.Planes[0], pitchY, visW, visH, color, enhancementScale,
+                    Environment.TickCount64, _knownFullRange, _masteringPeakNits);
+            }
+            else
+            {
+                tone = new VideoToneMapSettings(_masteringPeakNits ?? 1000, 100, enhancementScale, 203, _knownFullRange == true);
+            }
+
             var outputWidth = Math.Max(1, Volatile.Read(ref _outputWidth));
             var outputHeight = Math.Max(1, Volatile.Read(ref _outputHeight));
-            var sourceAspect = _width / (float)Math.Max(1, _height);
+            var aspectMode = Volatile.Read(ref _aspectModeIndex);
+            var sourceAspect = aspectMode switch
+            {
+                1 => 16f / 9f,
+                2 => 4f / 3f,
+                3 => 21f / 9f,
+                _ => visW / (float)Math.Max(1, visH)
+            };
             var outputAspect = outputWidth / (float)outputHeight;
-            var scaleX = sourceAspect < outputAspect ? sourceAspect / outputAspect : 1f;
-            var scaleY = sourceAspect > outputAspect ? outputAspect / sourceAspect : 1f;
+            float scaleX, scaleY;
+            if (aspectMode == 4)
+            {
+                // 填充裁剪 (Fill & Crop): zoom along the shorter fit axis (< 1.0 magnifies UV window).
+                scaleX = sourceAspect > outputAspect ? outputAspect / sourceAspect : 1f;
+                scaleY = sourceAspect < outputAspect ? sourceAspect / outputAspect : 1f;
+            }
+            else
+            {
+                // 保持比例 (Letterbox / Pillarbox): ContentScale > 1.0 shrinks frame cleanly inside viewport.
+                scaleX = sourceAspect < outputAspect ? outputAspect / sourceAspect : 1f;
+                scaleY = sourceAspect > outputAspect ? sourceAspect / outputAspect : 1f;
+            }
+
+            var colorMode = color switch
+            {
+                VideoColorKind.DolbyVisionProfile5 => 3,
+                VideoColorKind.Hdr10 or VideoColorKind.DolbyVision => 1,
+                VideoColorKind.Hlg => 2,
+                VideoColorKind.WideColorSdr => 4,
+                _ => 0
+            };
+
             var settings = new RenderSettings
             {
-                SourceX = 1f / Math.Max(1, _width), SourceY = 1f / Math.Max(1, _height),
-                OutputX = 1f / outputWidth, OutputY = 1f / outputHeight,
-                PeakNits = (float)tone.PeakNits, Enhancement = (float)tone.EnhancementScale,
-                InputMode = p010 ? 1 : 0, ColorMode = _color == VideoColorKind.Hlg ? 2 : 1,
-                Clarity = _clarity ? 1 : 0, FullRange = 0, Width = outputWidth, Height = outputHeight,
-                Reserved0 = _width, Reserved1 = _height, Reserved2 = scaleX, Reserved3 = scaleY
+                SourceX = 1f / Math.Max(1, width),
+                SourceY = 1f / Math.Max(1, height),
+                OutputX = 1f / outputWidth,
+                OutputY = 1f / outputHeight,
+                PeakNits = (float)tone.PeakNits,
+                Enhancement = (float)tone.EnhancementScale,
+                InputMode = (int)inputFormat,
+                ColorMode = colorMode,
+                Clarity = _clarity ? 1 : 0,
+                FullRange = tone.FullRange ? 1 : 0,
+                OutputWidth = outputWidth,
+                OutputHeight = outputHeight,
+                SourceWidth = visW,
+                SourceHeight = visH,
+                ContentScaleX = scaleX,
+                ContentScaleY = scaleY,
+                VisibleUvX = Math.Clamp(visW / (float)Math.Max(1, width), 0.1f, 1f),
+                VisibleUvY = Math.Clamp(visH / (float)Math.Max(1, height), 0.1f, 1f),
+                TargetNits = (float)tone.TargetNits,
+                OutputHdr = _swapChainIsHdr ? 1 : 0
             };
+
             var mappedSettings = _context.MapSubresource(_settings, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
             try { Marshal.StructureToPtr(settings, mappedSettings.DataPointer, false); }
             finally { _context.UnmapSubresource(_settings, 0); }
+
             _context.ClearRenderTargetView(_renderTarget, new RawColor4(0, 0, 0, 1));
             _context.Rasterizer.SetViewport(0, 0, outputWidth, outputHeight, 0, 1);
             _context.Rasterizer.State = _rasterizer;
@@ -317,35 +792,123 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             _context.PixelShader.SetConstantBuffer(0, _settings);
             _context.PixelShader.SetShaderResources(0, _sourceViews);
             _context.PixelShader.SetSampler(0, _sampler);
-            _context.InputAssembler.PrimitiveTopology = SharpDX.Direct3D.PrimitiveTopology.TriangleList;
+            _context.InputAssembler.PrimitiveTopology = PrimitiveTopology.TriangleList;
             _context.Draw(3, 0);
-            _swapChain.Present(1, PresentFlags.None);
+
+            // DWM already synchronizes SwapChainPanel composition to monitor VSync; syncInterval=0 avoids 16ms stall.
+            _swapChain.Present(0, PresentFlags.None);
+
+            var costMs = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
+            var prevCost = Volatile.Read(ref _frameCostMs);
+            Volatile.Write(ref _frameCostMs, prevCost <= 0.001 ? costMs : prevCost * 0.8 + costMs * 0.2);
+
+            UpdateFpsCounter();
+
             if (Interlocked.Increment(ref _presentedFrames) == 1)
-                Diagnostics.Log($"增强视频首帧已提交: {_width}x{_height} -> {outputWidth}x{outputHeight}, mode={(p010 ? "P010" : "RV32")}");
-            Volatile.Write(ref _frameCostMs, (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000d / System.Diagnostics.Stopwatch.Frequency);
+            {
+                Volatile.Write(ref _seamlessTransition, 0);
+                Diagnostics.Log($"增强视频首帧已提交: {visW}x{visH} (coded {width}x{height}) -> {outputWidth}x{outputHeight}, " +
+                    $"mode={inputFormat}, color={color}(mode={colorMode}), hdrOut={_swapChainIsHdr}, cost={costMs:0.00}ms");
+            }
+            return true;
         }
     }
 
-    private void EnsureSources()
+    private void UpdateFpsCounter()
     {
-        if (_device is null || _sourceView0 is not null || _width <= 0 || _height <= 0) return;
-        var hdr = _color is VideoColorKind.Hdr10 or VideoColorKind.Hlg;
-        _sourceTexture0 = CreateTexture(_device, hdr ? Format.R16_UNorm : Format.B8G8R8A8_UNorm, _width, _height);
-        _sourceView0 = new ShaderResourceView(_device, _sourceTexture0);
-        if (hdr)
+        var now = Environment.TickCount64;
+        if (_fpsWindowStartTick == 0)
         {
-            _sourceTexture1 = CreateTexture(_device, Format.R16G16_UNorm, (_width + 1) / 2, (_height + 1) / 2);
-            _sourceView1 = new ShaderResourceView(_device, _sourceTexture1);
+            _fpsWindowStartTick = now;
+            _fpsWindowFrames = 1;
+            return;
         }
-        _sourceViews = hdr ? [_sourceView0, _sourceView1!] : [_sourceView0];
+        _fpsWindowFrames++;
+        var elapsed = now - _fpsWindowStartTick;
+        if (elapsed >= 1000)
+        {
+            Volatile.Write(ref _presentedFps, _fpsWindowFrames * 1000d / elapsed);
+            _fpsWindowStartTick = now;
+            _fpsWindowFrames = 0;
+        }
     }
 
-    private static Texture2D CreateTexture(D3DDevice device, Format format, int width, int height) =>
+    private void UploadPlane(Texture2D texture, nint sourcePtr, int sourcePitch, int rowBytes, int rows)
+    {
+        if (_context is null || sourcePtr == 0 || rows <= 0 || rowBytes <= 0) return;
+        var box = _context.MapSubresource(texture, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
+        try
+        {
+            unsafe
+            {
+                var src = (byte*)sourcePtr;
+                var dst = (byte*)box.DataPointer;
+                if (box.RowPitch == sourcePitch)
+                {
+                    var total = (long)sourcePitch * rows;
+                    System.Buffer.MemoryCopy(src, dst, total, total);
+                }
+                else
+                {
+                    var copyBytes = Math.Min(rowBytes, Math.Min(sourcePitch, box.RowPitch));
+                    for (var row = 0; row < rows; row++)
+                        System.Buffer.MemoryCopy(src + (nint)row * sourcePitch, dst + (nint)row * box.RowPitch, box.RowPitch, copyBytes);
+                }
+            }
+        }
+        finally
+        {
+            _context.UnmapSubresource(texture, 0);
+        }
+    }
+
+    private void EnsureSources(int width, int height, InputPixelFormat format)
+    {
+        if (_device is null || width <= 0 || height <= 0) return;
+        if (_sourceView0 is not null && _sourceWidth == width && _sourceHeight == height && _sourceFormat == format) return;
+
+        ReleaseSources();
+        _sourceWidth = width;
+        _sourceHeight = height;
+        _sourceFormat = format;
+
+        if (format == InputPixelFormat.P010)
+        {
+            _sourceTexture0 = CreateDynamicTexture(_device, Format.R16_UNorm, width, height);
+            _sourceView0 = new ShaderResourceView(_device, _sourceTexture0);
+            _sourceTexture1 = CreateDynamicTexture(_device, Format.R16G16_UNorm, (width + 1) / 2, (height + 1) / 2);
+            _sourceView1 = new ShaderResourceView(_device, _sourceTexture1);
+            _sourceViews = [_sourceView0, _sourceView1];
+        }
+        else if (format == InputPixelFormat.Nv12)
+        {
+            _sourceTexture0 = CreateDynamicTexture(_device, Format.R8_UNorm, width, height);
+            _sourceView0 = new ShaderResourceView(_device, _sourceTexture0);
+            _sourceTexture1 = CreateDynamicTexture(_device, Format.R8G8_UNorm, (width + 1) / 2, (height + 1) / 2);
+            _sourceView1 = new ShaderResourceView(_device, _sourceTexture1);
+            _sourceViews = [_sourceView0, _sourceView1];
+        }
+        else
+        {
+            _sourceTexture0 = CreateDynamicTexture(_device, Format.B8G8R8A8_UNorm, width, height);
+            _sourceView0 = new ShaderResourceView(_device, _sourceTexture0);
+            _sourceViews = [_sourceView0];
+        }
+    }
+
+    private static Texture2D CreateDynamicTexture(D3DDevice device, Format format, int width, int height) =>
         new(device, new Texture2DDescription
         {
-            Width = width, Height = height, ArraySize = 1, MipLevels = 1, Format = format,
-            SampleDescription = new SampleDescription(1, 0), Usage = ResourceUsage.Default,
-            BindFlags = BindFlags.ShaderResource, CpuAccessFlags = CpuAccessFlags.None, OptionFlags = ResourceOptionFlags.None
+            Width = width,
+            Height = height,
+            ArraySize = 1,
+            MipLevels = 1,
+            Format = format,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Dynamic,
+            BindFlags = BindFlags.ShaderResource,
+            CpuAccessFlags = CpuAccessFlags.Write,
+            OptionFlags = ResourceOptionFlags.None
         });
 
     private void Initialize()
@@ -360,7 +923,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         try
         {
             _initializationStage = "device";
-            _device = new D3DDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport);
+            _device = CreateDeviceWithFallback(out _deviceKind);
             _context = _device.ImmediateContext;
             _initializationStage = "shader";
             _vertexShader = new VertexShader(_device, NativeShaderCompiler.VertexShader);
@@ -376,8 +939,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             _initializationStage = "constant-buffer";
             _settings = new D3DBuffer(_device, new BufferDescription
             {
-                SizeInBytes = Marshal.SizeOf<RenderSettings>(), BindFlags = BindFlags.ConstantBuffer,
-                Usage = ResourceUsage.Dynamic, CpuAccessFlags = CpuAccessFlags.Write, OptionFlags = ResourceOptionFlags.None
+                SizeInBytes = Marshal.SizeOf<RenderSettings>(),
+                BindFlags = BindFlags.ConstantBuffer,
+                Usage = ResourceUsage.Dynamic,
+                CpuAccessFlags = CpuAccessFlags.Write,
+                OptionFlags = ResourceOptionFlags.None
             });
             _initializationStage = "swapchain";
             if (IsLoaded && ActualWidth > 0 && ActualHeight > 0) CreateSwapChain();
@@ -385,29 +951,154 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         catch (Exception ex)
         {
             Diagnostics.Log($"增强视频设备初始化失败 stage={_initializationStage}: {ex}");
-            Failed?.Invoke(this, EventArgs.Empty);
+            NotifyFailure();
         }
+    }
+
+    private static D3DDevice CreateDeviceWithFallback(out string kind)
+    {
+        FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0];
+        try
+        {
+            kind = "D3D11";
+            return new D3DDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport, levels);
+        }
+        catch (SharpDXException) { }
+
+        try
+        {
+            kind = "D3D11-Compat";
+            return new D3DDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport, levels);
+        }
+        catch (SharpDXException) { }
+
+        kind = "WARP";
+        return new D3DDevice(DriverType.Warp, DeviceCreationFlags.BgraSupport, levels);
+    }
+
+    private void RecreateSwapChain()
+    {
+        UnbindSwapChain();
+        lock (_renderSync)
+        {
+            _renderTarget?.Dispose();
+            _renderTarget = null;
+            _swapChain?.Dispose();
+            _swapChain = null;
+            _swapChainIsHdr = false;
+        }
+        CreateSwapChain();
     }
 
     private void CreateSwapChain()
     {
         if (_device is null || !IsLoaded || ActualWidth <= 0 || ActualHeight <= 0) return;
         UpdateOutputSize();
-        var description = new SwapChainDescription1
-        {
-            Width = Volatile.Read(ref _outputWidth), Height = Volatile.Read(ref _outputHeight),
-            Format = Format.B8G8R8A8_UNorm, Stereo = false, SampleDescription = new SampleDescription(1, 0),
-            Usage = Usage.RenderTargetOutput, BufferCount = 2, SwapEffect = SwapEffect.FlipSequential,
-            Scaling = Scaling.Stretch, AlphaMode = AlphaMode.Unspecified, Flags = SwapChainFlags.None
-        };
+        var width = Volatile.Read(ref _outputWidth);
+        var height = Volatile.Read(ref _outputHeight);
+
         using var dxgiDevice = _device.QueryInterface<SharpDX.DXGI.Device>();
         using var adapter = dxgiDevice.Adapter;
         using var factory = adapter.GetParent<Factory2>();
-        _swapChain = new SwapChain1(CreateCompositionSwapChain(factory, dxgiDevice, in description));
-        BindSwapChain(_swapChain.NativePointer);
+
+        SwapChain1? swapChain = null;
+        var isHdr = false;
+        var bufferCount = 3;
+
+        if (_outputHdrRequested)
+        {
+            if (TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.R10G10B10A2_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore) is { } hdrSc)
+            {
+                if (TryEnablePqColorSpace(hdrSc))
+                {
+                    swapChain = hdrSc;
+                    isHdr = true;
+                    bufferCount = 3;
+                }
+                else
+                {
+                    hdrSc.Dispose();
+                }
+            }
+        }
+
+        if (swapChain is null)
+        {
+            swapChain = TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore);
+            bufferCount = 3;
+        }
+        if (swapChain is null)
+        {
+            swapChain = TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 2, SwapEffect.FlipSequential, AlphaMode.Unspecified);
+            bufferCount = 2;
+        }
+        if (swapChain is null)
+            throw new InvalidOperationException("无法创建合成视频交换链。");
+
+        lock (_renderSync)
+        {
+            _swapChain = swapChain;
+            _swapChainIsHdr = isHdr;
+            _swapChainBufferCount = bufferCount;
+            CreateRenderTarget();
+        }
+        BindSwapChain(swapChain.NativePointer);
         UpdateCompositionScale();
-        CreateRenderTarget();
-        Diagnostics.Log($"增强视频交换链已绑定: {description.Width}x{description.Height}");
+        RequestRedraw();
+        Diagnostics.Log($"增强视频交换链已绑定: {width}x{height}, buffers={bufferCount}, hdr={isHdr}, device={_deviceKind}");
+    }
+
+    private static SwapChain1? TryCreateCompositionSwapChain(
+        Factory2 factory,
+        SharpDX.DXGI.Device device,
+        int width,
+        int height,
+        Format format,
+        int bufferCount,
+        SwapEffect swapEffect,
+        AlphaMode alphaMode)
+    {
+        var description = new SwapChainDescription1
+        {
+            Width = width,
+            Height = height,
+            Format = format,
+            Stereo = false,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = Usage.RenderTargetOutput,
+            BufferCount = bufferCount,
+            SwapEffect = swapEffect,
+            Scaling = Scaling.Stretch,
+            AlphaMode = alphaMode,
+            Flags = SwapChainFlags.None
+        };
+        try
+        {
+            var ptr = CreateCompositionSwapChain(factory, device, in description);
+            return new SwapChain1(ptr);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryEnablePqColorSpace(SwapChain1 swapChain)
+    {
+        try
+        {
+            using var swapChain3 = swapChain.QueryInterfaceOrNull<SwapChain3>();
+            if (swapChain3 is null) return false;
+            var support = swapChain3.CheckColorSpaceSupport(ColorSpaceType.RgbFullG2084NoneP2020);
+            if ((support & SwapChainColorSpaceSupportFlags.Present) == 0) return false;
+            swapChain3.ColorSpace1 = ColorSpaceType.RgbFullG2084NoneP2020;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"10-bit PQ 交换链色彩空间设置回退至 sRGB: {ex.GetType().Name}");
+            return false;
+        }
     }
 
     private static nint CreateCompositionSwapChain(Factory2 factory, SharpDX.DXGI.Device device, in SwapChainDescription1 description)
@@ -423,23 +1114,30 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private delegate int CreateSwapChainForComposition(nint factory, nint device, in SwapChainDescription1 description,
         nint restrictToOutput, out nint swapChain);
 
+    private (float ScaleX, float ScaleY) ReadCompositionScale()
+    {
+        var fallback = (float)(XamlRoot?.RasterizationScale ?? 1.0);
+        if (fallback <= 0 || !float.IsFinite(fallback)) fallback = 1f;
+        var sx = _panel.CompositionScaleX;
+        var sy = _panel.CompositionScaleY;
+        if (sx <= 0 || !float.IsFinite(sx)) sx = fallback;
+        if (sy <= 0 || !float.IsFinite(sy)) sy = fallback;
+        return (sx, sy);
+    }
+
     private void UpdateCompositionScale()
     {
         if (_swapChain is null) return;
         try
         {
-            var scaleX = _panel.CompositionScaleX;
-            var scaleY = _panel.CompositionScaleY;
-            if (scaleX <= 0 || !float.IsFinite(scaleX)) scaleX = 1;
-            if (scaleY <= 0 || !float.IsFinite(scaleY)) scaleY = 1;
+            var (scaleX, scaleY) = ReadCompositionScale();
             using var swapChain = _swapChain.QueryInterface<SwapChain2>();
             swapChain.MatrixTransform = new RawMatrix3x2 { M11 = 1f / scaleX, M22 = 1f / scaleY };
-            Diagnostics.Log($"增强视频输出比例: composition={scaleX:0.###}x{scaleY:0.###}, matrix={swapChain.MatrixTransform.M11:0.###}x{swapChain.MatrixTransform.M22:0.###}");
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"增强视频输出比例更新失败: {ex.GetType().Name}");
-            Failed?.Invoke(this, EventArgs.Empty);
+            NotifyFailure();
         }
     }
 
@@ -467,7 +1165,6 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int SetSwapChain(nint panel, nint swapChain);
 
-
     private void UnbindSwapChain()
     {
         if (!_swapChainBound) return;
@@ -485,29 +1182,50 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
     private void UpdateOutputSize()
     {
-        var scale = XamlRoot?.RasterizationScale ?? 1;
-        Volatile.Write(ref _outputWidth, Math.Max(1, (int)(ActualWidth * scale)));
-        Volatile.Write(ref _outputHeight, Math.Max(1, (int)(ActualHeight * scale)));
+        var (scaleX, scaleY) = ReadCompositionScale();
+        Volatile.Write(ref _outputWidth, Math.Max(1, (int)Math.Ceiling(ActualWidth * scaleX)));
+        Volatile.Write(ref _outputHeight, Math.Max(1, (int)Math.Ceiling(ActualHeight * scaleY)));
     }
 
     private void Resize()
     {
+        if (_disposed) return;
         if (_swapChain is null || ActualWidth <= 0 || ActualHeight <= 0)
         {
             Initialize();
             return;
         }
         UpdateOutputSize();
+        UpdateCompositionScale();
         var width = Volatile.Read(ref _outputWidth);
         var height = Volatile.Read(ref _outputHeight);
-        if (_swapChain.Description1.Width == width && _swapChain.Description1.Height == height) return;
-        lock (_renderSync)
+        if (_swapChain.Description1.Width == width && _swapChain.Description1.Height == height)
         {
-            _renderTarget?.Dispose();
-            _renderTarget = null;
-            _swapChain.ResizeBuffers(2, width, height, Format.Unknown, SwapChainFlags.None);
-            UpdateCompositionScale();
-            CreateRenderTarget();
+            if (Volatile.Read(ref _seamlessTransition) == 0) RequestRedraw();
+            return;
+        }
+        try
+        {
+            lock (_renderSync)
+            {
+                if (_swapChain is null) return;
+                _context?.OutputMerger.ResetTargets();
+                _renderTarget?.Dispose();
+                _renderTarget = null;
+                _swapChain.ResizeBuffers(_swapChainBufferCount, width, height, Format.Unknown, SwapChainFlags.None);
+                CreateRenderTarget();
+            }
+            RequestRedraw();
+        }
+        catch (SharpDXException ex) when (IsDeviceLost(ex.HResult))
+        {
+            Diagnostics.Log($"增强视频尺寸调整时 GPU 设备丢失 (0x{ex.HResult:X8})，触发重建");
+            TriggerDeviceRecovery();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频交换链尺寸调整失败: {ex.GetType().Name} 0x{ex.HResult:X8}");
+            NotifyFailure();
         }
     }
 
@@ -515,8 +1233,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     {
         lock (_frameSync)
         {
-            foreach (var frame in _frames) frame.Dispose();
-            _frames.Clear();
+            RetireAllFramesLocked();
+            _planeSizes = [];
         }
         lock (_renderSync) ReleaseSources();
     }
@@ -530,11 +1248,35 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         _sourceView0 = _sourceView1 = null;
         _sourceTexture0 = _sourceTexture1 = null;
         _sourceViews = null;
+        _sourceWidth = _sourceHeight = 0;
+    }
+
+    private void ReleaseDeviceResources()
+    {
+        ReleaseSources();
+        _renderTarget?.Dispose();
+        _settings?.Dispose();
+        _rasterizer?.Dispose();
+        _sampler?.Dispose();
+        _vertexShader?.Dispose();
+        _pixelShader?.Dispose();
+        _swapChain?.Dispose();
+        _context?.Dispose();
+        _device?.Dispose();
+        _renderTarget = null;
+        _settings = null;
+        _rasterizer = null;
+        _sampler = null;
+        _vertexShader = null;
+        _pixelShader = null;
+        _swapChain = null;
+        _context = null;
+        _device = null;
+        _swapChainIsHdr = false;
     }
 
     internal void DetachCallbacks()
     {
-        CompositionTarget.Rendering -= RenderPendingFrame;
         var player = _player;
         _player = null;
         if (player is not null)
@@ -545,9 +1287,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             try { libvlc_video_set_format_callbacks(player.NativeReference, 0, 0); }
             catch (Exception ex) { Diagnostics.Log("增强视频格式分离: " + ex.GetType().Name); }
         }
-        if (!_callbacksIdle.Wait(TimeSpan.FromSeconds(2)))
-            Diagnostics.Log("增强视频回调退出等待超时。");
         DropPendingFrame();
+        if (!_callbacksIdle.Wait(TimeSpan.FromSeconds(2)))
+            Diagnostics.Log("增强视频渲染退出等待超时。");
     }
 
     private void Detach()
@@ -562,27 +1304,29 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         if (_disposed) return;
         _disposed = true;
         Diagnostics.Log("Enhanced video dispose: detach");
+        _renderSignal.Set();
         Detach();
-        UnbindSwapChain();
-        lock (_renderSync)
+        var threadExited = true;
+        if (_renderThread is { IsAlive: true } thread && thread != Thread.CurrentThread)
         {
-            ReleaseSources();
-            _renderTarget?.Dispose();
-            _settings?.Dispose();
-            _rasterizer?.Dispose();
-            _sampler?.Dispose();
-            _vertexShader?.Dispose();
-            _pixelShader?.Dispose();
-            _swapChain?.Dispose();
-            _context?.Dispose();
-            _device?.Dispose();
-            _renderTarget = null;
-            _swapChain = null;
-            _context = null;
-            _device = null;
+            threadExited = thread.Join(TimeSpan.FromSeconds(2));
+            if (!threadExited) Diagnostics.Log("增强视频渲染线程退出等待超时。");
         }
+        _renderThread = null;
+        UnbindSwapChain();
+        lock (_frameSync)
+        {
+            foreach (var retired in _retiredFrames) retired.Dispose();
+            _retiredFrames.Clear();
+            foreach (var frame in _frames) frame.Dispose();
+            _frames.Clear();
+            _pendingFrame = null;
+            _lastPresentedFrame = null;
+        }
+        lock (_renderSync) ReleaseDeviceResources();
         if (_opaque.IsAllocated) _opaque.Free();
-        if (Volatile.Read(ref _activeDisplayCallbacks) == 0) _callbacksIdle.Dispose();
+        if (Volatile.Read(ref _activeRenderPasses) == 0) _callbacksIdle.Dispose();
+        if (threadExited) _renderSignal.Dispose();
         Diagnostics.Log("Enhanced video dispose: completed");
     }
 

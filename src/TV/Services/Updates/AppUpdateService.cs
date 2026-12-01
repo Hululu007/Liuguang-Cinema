@@ -106,6 +106,11 @@ public sealed partial class AppUpdateService : IDisposable
                     lastError = null;
                     break;
                 }
+                catch (HttpRequestException ex) when (!token.IsCancellationRequested && ex.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    lastError = ex;
+                    break;
+                }
                 catch (Exception ex) when (!token.IsCancellationRequested && attempt == 0 && ex is HttpRequestException or TaskCanceledException)
                 {
                     lastError = ex;

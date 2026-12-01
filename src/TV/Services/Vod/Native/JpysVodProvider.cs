@@ -198,8 +198,10 @@ public sealed class JpysVodProvider(SourceHttpClient http) : INativePlaybackProv
             : string.Empty;
 
         var signInput = (rawQs.Length > 0 ? rawQs + "&" : string.Empty) + $"key={SignKey}&t={t}";
+#pragma warning disable CA5351, CA5350 // Third-party site API protocol mandates SHA1(MD5(signInput)) signature
         var md5Hex = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(signInput))).ToLowerInvariant();
         var sign = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(md5Hex))).ToLowerInvariant();
+#pragma warning restore CA5351, CA5350
 
         Exception? lastError = null;
         foreach (var origin in NativeSiteToolkit.MergeConfiguredOrigins(site, Origins))

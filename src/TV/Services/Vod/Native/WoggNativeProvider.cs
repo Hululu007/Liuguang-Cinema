@@ -12,7 +12,7 @@ using TV.Services.Http;
 
 namespace TV.Services.Vod.Native;
 
-public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider
+public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDisposable
 {
     private sealed record FilterField(string Key, string Name, int Slot);
     private static readonly FilterField[] FilterFields =
@@ -27,6 +27,12 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider
     private readonly ConcurrentDictionary<string, DateTimeOffset> _forbiddenUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _requestGate = new(3, 3);
     private readonly SemaphoreSlim _searchGate = new(1);
+
+    public void Dispose()
+    {
+        _requestGate.Dispose();
+        _searchGate.Dispose();
+    }
     private long _lastSearchEnd;
     private static readonly TimeSpan SearchInterval = TimeSpan.FromMilliseconds(3100);
     private static readonly Uri LegacyOrigin = new("https://www.wogg.net/");

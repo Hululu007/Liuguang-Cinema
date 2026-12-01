@@ -38,18 +38,20 @@ public sealed partial class PlayerPage
         if (XamlRoot is not { } root || _liveGuide is not null || ViewModel.CurrentLiveChannel is not { } channel) return;
         _hideTimer.Stop();
         using var cancellation = new CancellationTokenSource();
-        var status = new TextBlock { Text = "正在获取节目单…", TextWrapping = TextWrapping.Wrap };
+        var status = new TextBlock { Text = "正在获取节目单…", Style = (Style)Application.Current.Resources["MetaText"], TextWrapping = TextWrapping.Wrap };
         var timeline = new StackPanel { Spacing = 4 };
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = root, Title = channel.Name + " · 节目单", CloseButtonText = "关闭",
+            Title = DialogKit.BuildHeader(channel.Name + " · 节目单", "EPG · 直播节目单"),
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Close,
             Content = new ScrollViewer
             {
                 MaxHeight = Math.Clamp(ActualHeight - 190, 160, 520),
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Content = new StackPanel { Spacing = 8, Children = { status, timeline } }
             }
-        };
+        }, root, ElementTheme.Dark, maxWidth: 520);
         _liveGuide = dialog;
 
         async Task FillAsync(LiveChannel current, CancellationToken token)

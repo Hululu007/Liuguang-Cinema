@@ -4,13 +4,14 @@ using TV.Models;
 
 namespace TV.Services.Persistence;
 
-public sealed class DatabaseService
+public sealed class DatabaseService : IDisposable
 {
     private readonly string _connectionString = $"Data Source={AppPaths.Database};Pooling=True";
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private readonly ConcurrentDictionary<string, string?> _settings = new(StringComparer.OrdinalIgnoreCase);
     private volatile bool _initialized;
+    private int _disposed;
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -25,7 +26,7 @@ public sealed class DatabaseService
             command.CommandText = """
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
-                PRAGMA cache_size=-8000;
+                PRAGMA cache_size=-3000;
                 PRAGMA temp_store=MEMORY;
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS history (
@@ -123,16 +124,35 @@ public sealed class DatabaseService
         finally { _writeLock.Release(); }
     }
 
-    private static readonly string[] RetainedSettingPrefixes = ["cloud.", "site.session.", "source."];
+    private static readonly string[] RetainedSettingPrefixes = ["cloud.", "site.session.", "source.", "mediaserver."];
+    private static readonly string[] PreferenceOverrideSettings =
+    [
+        "source.autoRefresh",
+        "source.allowExternalExecutables"
+    ];
     private static readonly string[] RetainedSettings =
     [
         "ai.bailian.apiKey", "danmaku.dandanplay.appId", "danmaku.dandanplay.appSecret",
         "danmaku.dandanplay.relayUrl", "vod.bilibili.session", "local.folders", "search.history"
     ];
+    private static readonly string[] SensitiveCredentialPrefixes =
+    [
+        "cloud.", "site.session.", "mediaserver."
+    ];
+    private static readonly string[] SensitiveCredentialSettings =
+    [
+        "ai.bailian.apiKey", "danmaku.dandanplay.appId", "danmaku.dandanplay.appSecret",
+        "vod.bilibili.session"
+    ];
 
     internal static bool IsUserDataSetting(string key) =>
-        RetainedSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
-        RetainedSettingPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        !PreferenceOverrideSettings.Contains(key, StringComparer.OrdinalIgnoreCase) &&
+        (RetainedSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
+         RetainedSettingPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)));
+
+    internal static bool IsSensitiveCredentialKey(string key) =>
+        SensitiveCredentialSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
+        SensitiveCredentialPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     public async Task ResetCustomSettingsAsync(CancellationToken cancellationToken = default)
     {
@@ -157,6 +177,58 @@ public sealed class DatabaseService
             foreach (var key in keys) _settings.TryRemove(key, out _);
         }
         finally { _writeLock.Release(); }
+    }
+
+    public async Task<bool> DeleteSettingAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "DELETE FROM settings WHERE key=$key";
+            command.Parameters.AddWithValue("$key", key);
+            var affected = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            _settings.TryRemove(key, out _);
+            return affected > 0;
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    public async Task<int> DeleteSettingsByPrefixAsync(string prefix, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(prefix)) return 0;
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var keys = _settings.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (keys.Length == 0) return 0;
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = connection.BeginTransaction();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM settings WHERE key=$key";
+            var parameter = command.Parameters.Add("$key", SqliteType.Text);
+            var deleted = 0;
+            foreach (var key in keys)
+            {
+                parameter.Value = key;
+                deleted += await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var key in keys) _settings.TryRemove(key, out _);
+            return deleted;
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    public async Task<int> CountSettingsByPrefixAsync(string prefix, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(prefix)) return 0;
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        return _settings.Keys.Count(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
     public async Task<List<HistoryEntry>> GetHistoryAsync(CancellationToken cancellationToken = default)
@@ -469,7 +541,8 @@ public sealed class DatabaseService
 
     public async Task ClearTableAsync(string table, CancellationToken cancellationToken = default)
     {
-        if (table is not ("history" or "favorites" or "metadata")) throw new ArgumentOutOfRangeException(nameof(table));
+        if (table is not ("history" or "favorites" or "metadata" or "downloads" or "local_files"))
+            throw new ArgumentOutOfRangeException(nameof(table));
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -484,7 +557,8 @@ public sealed class DatabaseService
 
     public async Task<int> CountRowsAsync(string table, CancellationToken cancellationToken = default)
     {
-        if (table is not ("history" or "favorites" or "metadata" or "downloads")) throw new ArgumentOutOfRangeException(nameof(table));
+        if (table is not ("history" or "favorites" or "metadata" or "downloads" or "local_files"))
+            throw new ArgumentOutOfRangeException(nameof(table));
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -492,11 +566,257 @@ public sealed class DatabaseService
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    /// <summary>
+    /// Runs WAL truncation and VACUUM to reclaim freed SQLite pages back to the OS file system.
+    /// </summary>
+    public async Task<(long BeforeBytes, long AfterBytes)> CompactDatabaseAsync(CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var before = MeasureDatabaseDiskBytes();
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);";
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            var after = MeasureDatabaseDiskBytes();
+            return (before, after);
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    internal static long MeasureDatabaseDiskBytes()
+    {
+        long total = 0;
+        foreach (var path in new[] { AppPaths.Database, AppPaths.Database + "-wal", AppPaths.Database + "-shm" })
+        {
+            try { if (File.Exists(path)) total += new FileInfo(path).Length; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return total;
+    }
+
+    public sealed record UserDataBackupSummary(int SettingsCount, int HistoryCount, int FavoritesCount);
+
+    private static readonly System.Text.Json.JsonSerializerOptions BackupJsonOptions = new(JsonUtil.Options)
+    {
+        WriteIndented = true
+    };
+
+    private sealed class UserDataBackupDocument
+    {
+        public int SchemaVersion { get; set; } = 1;
+        public DateTimeOffset ExportedAt { get; set; } = DateTimeOffset.UtcNow;
+        public Dictionary<string, string> Settings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<HistoryEntry> History { get; set; } = [];
+        public List<FavoriteEntry> Favorites { get; set; } = [];
+    }
+
+    /// <summary>
+    /// Exports a portable user data snapshot (preferences, repositories, history, favorites, skip timings,
+    /// search history, local folder list) while strictly excluding all encrypted credentials and session cookies.
+    /// </summary>
+    public async Task<UserDataBackupSummary> ExportUserDataBackupAsync(string destinationPath, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentException("备份路径不能为空。", nameof(destinationPath));
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        var doc = new UserDataBackupDocument
+        {
+            ExportedAt = DateTimeOffset.UtcNow,
+            History = await GetHistoryAsync(cancellationToken).ConfigureAwait(false),
+            Favorites = await GetFavoritesAsync(cancellationToken).ConfigureAwait(false)
+        };
+        foreach (var (key, value) in _settings)
+        {
+            if (value is null || IsSensitiveCredentialKey(key)) continue;
+            doc.Settings[key] = value;
+        }
+        var dir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        var json = System.Text.Json.JsonSerializer.Serialize(doc, BackupJsonOptions);
+        await File.WriteAllTextAsync(destinationPath, json, System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        return new UserDataBackupSummary(doc.Settings.Count, doc.History.Count, doc.Favorites.Count);
+    }
+
+    /// <summary>
+    /// Imports a previously exported non-secret user data backup, skipping any sensitive credential keys
+    /// so external JSON files can never overwrite local DPAPI secrets.
+    /// </summary>
+    public async Task<UserDataBackupSummary> ImportUserDataBackupAsync(string sourcePath, CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(sourcePath)) throw new FileNotFoundException("找不到备份文件。", sourcePath);
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        var json = await File.ReadAllTextAsync(sourcePath, System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        var doc = System.Text.Json.JsonSerializer.Deserialize<UserDataBackupDocument>(json, JsonUtil.Options)
+            ?? throw new InvalidDataException("备份文件格式无效。");
+        if (doc.SchemaVersion != 1)
+            throw new InvalidDataException($"不支持的备份版本（Schema v{doc.SchemaVersion}）。");
+
+        var settingsCount = 0;
+        var historyCount = 0;
+        var favoritesCount = 0;
+
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = connection.BeginTransaction();
+
+            if (doc.Settings is { Count: > 0 })
+            {
+                await using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "INSERT INTO settings(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+                var pKey = cmd.Parameters.Add("$key", SqliteType.Text);
+                var pVal = cmd.Parameters.Add("$value", SqliteType.Text);
+                foreach (var (key, value) in doc.Settings)
+                {
+                    if (string.IsNullOrWhiteSpace(key) || value is null || IsSensitiveCredentialKey(key)) continue;
+                    pKey.Value = key;
+                    pVal.Value = value;
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    _settings[key] = value;
+                    settingsCount++;
+                }
+            }
+
+            if (doc.History is { Count: > 0 })
+            {
+                await using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = """
+                    INSERT INTO history(id,title,picture,kind,subtitle,position,duration,updated,request)
+                    VALUES($id,$title,$picture,$kind,$subtitle,$position,$duration,$updated,$request)
+                    ON CONFLICT(id) DO UPDATE SET title=excluded.title,picture=excluded.picture,kind=excluded.kind,
+                        subtitle=excluded.subtitle,position=excluded.position,duration=excluded.duration,
+                        updated=excluded.updated,request=excluded.request
+                    """;
+                var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+                var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
+                var pPic = cmd.Parameters.Add("$picture", SqliteType.Text);
+                var pKind = cmd.Parameters.Add("$kind", SqliteType.Text);
+                var pSub = cmd.Parameters.Add("$subtitle", SqliteType.Text);
+                var pPos = cmd.Parameters.Add("$position", SqliteType.Integer);
+                var pDur = cmd.Parameters.Add("$duration", SqliteType.Integer);
+                var pUpd = cmd.Parameters.Add("$updated", SqliteType.Integer);
+                var pReq = cmd.Parameters.Add("$request", SqliteType.Text);
+                foreach (var entry in doc.History.Take(200))
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
+                    pId.Value = entry.Id;
+                    pTitle.Value = entry.Title;
+                    pPic.Value = entry.Picture ?? string.Empty;
+                    pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
+                    pSub.Value = entry.Subtitle ?? string.Empty;
+                    pPos.Value = Math.Max(0, entry.PositionMs);
+                    pDur.Value = Math.Max(0, entry.DurationMs);
+                    pUpd.Value = entry.UpdatedAt.ToUnixTimeMilliseconds();
+                    pReq.Value = string.IsNullOrWhiteSpace(entry.RequestJson) ? "{}" : entry.RequestJson;
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    historyCount++;
+                }
+            }
+
+            if (doc.Favorites is { Count: > 0 })
+            {
+                await using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = """
+                    INSERT INTO favorites(id,title,picture,kind,subtitle,added,data)
+                    VALUES($id,$title,$picture,$kind,$subtitle,$added,$data)
+                    ON CONFLICT(id) DO UPDATE SET title=excluded.title,picture=excluded.picture,
+                        kind=excluded.kind,subtitle=excluded.subtitle,data=excluded.data
+                    """;
+                var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+                var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
+                var pPic = cmd.Parameters.Add("$picture", SqliteType.Text);
+                var pKind = cmd.Parameters.Add("$kind", SqliteType.Text);
+                var pSub = cmd.Parameters.Add("$subtitle", SqliteType.Text);
+                var pAdd = cmd.Parameters.Add("$added", SqliteType.Integer);
+                var pData = cmd.Parameters.Add("$data", SqliteType.Text);
+                foreach (var entry in doc.Favorites.Take(200))
+                {
+                    if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
+                    pId.Value = entry.Id;
+                    pTitle.Value = entry.Title;
+                    pPic.Value = entry.Picture ?? string.Empty;
+                    pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
+                    pSub.Value = entry.Subtitle ?? string.Empty;
+                    pAdd.Value = entry.AddedAt.ToUnixTimeMilliseconds();
+                    pData.Value = string.IsNullOrWhiteSpace(entry.DataJson) ? "{}" : entry.DataJson;
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    favoritesCount++;
+                }
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally { _writeLock.Release(); }
+
+        return new UserDataBackupSummary(settingsCount, historyCount, favoritesCount);
+    }
+
     public static string GetVodId(string siteKey, string vodId) => $"vod:{siteKey}:{vodId}";
     public static string GetLiveId(string url) => $"live:{url}";
     public static string GetRequestId(PlaybackRequest request) => request.Kind == PlaybackKind.Vod
         ? GetVodId(request.SiteKey, request.VodId)
         : GetLiveId(request.Url);
+
+    /// <summary>
+    /// Removes expired metadata cache rows in the background so tv.db remains compact over long-term usage.
+    /// Keeps stale vod.home:* entries for up to 7 days past expiry so offline cold-start fallback stays fast.
+    /// </summary>
+    public async Task<int> PruneExpiredMetadataAsync(CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var homeCutoff = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
+            command.CommandText = """
+                DELETE FROM metadata
+                WHERE (key NOT LIKE 'vod.home:%' AND expires < $now)
+                   OR (key LIKE 'vod.home:%' AND expires < $homeCutoff)
+                """;
+            command.Parameters.AddWithValue("$now", now);
+            command.Parameters.AddWithValue("$homeCutoff", homeCutoff);
+            return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally { _writeLock.Release(); }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { CheckpointWalSynchronously(); } catch { }
+        try { SqliteConnection.ClearAllPools(); } catch { }
+        _writeLock.Dispose();
+        _initLock.Dispose();
+    }
+
+    /// <summary>
+    /// Checkpoints WAL pages back into the main database file cleanly on shutdown / crash recovery
+    /// so portable folders and abrupt exits never lose recent playback history.
+    /// </summary>
+    internal void CheckpointWalSynchronously()
+    {
+        if (!_initialized) return;
+        try
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            connection.Open();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "PRAGMA busy_timeout=1000; PRAGMA wal_checkpoint(PASSIVE);";
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception) { }
+    }
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {

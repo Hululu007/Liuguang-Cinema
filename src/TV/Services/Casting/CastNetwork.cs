@@ -27,7 +27,7 @@ internal sealed class CastNetwork : IAsyncDisposable
 {
     private const long MaximumVideoBytes = 2L * 1024 * 1024 * 1024;
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp" };
+        { ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".mpeg", ".mpg", ".3gp", ".iso" };
     private readonly string _session = Convert.ToHexString(RandomNumberGenerator.GetBytes(18)).ToLowerInvariant();
     private readonly object _gate = new();
     private readonly WebApplication _host;

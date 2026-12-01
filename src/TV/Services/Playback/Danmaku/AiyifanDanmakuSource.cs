@@ -11,7 +11,7 @@ namespace TV.Services.Playback;
 #pragma warning disable CA5351
 
 /// <summary>爱壹帆（yfsp.tv）聚合弹幕源：标题搜索 → 分集 → 弹幕，签名口径与 dango-manifests/aiyifan 一致。</summary>
-internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDanmakuSource
+internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDanmakuSource, IDisposable
 {
     public string Id => "aiyifan";
     public string DisplayName => "爱壹帆";
@@ -21,6 +21,9 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
     private static readonly TimeSpan ConfigLifetime = TimeSpan.FromMinutes(10);
     private readonly SemaphoreSlim _configGate = new(1, 1);
     private (string PublicKey, string PrivateKey)? _config;
+    private DateTimeOffset _configExpiresAt = DateTimeOffset.MinValue;
+
+    public void Dispose() => _configGate.Dispose();
 
     public async Task<AggregateDanmakuResult> MatchAndLoadAsync(MediaIdentity identity, string episodeName, int episodeIndex, CancellationToken token)
     {
@@ -58,22 +61,18 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
 
     private async Task<(string PublicKey, string PrivateKey)> GetConfigAsync(CancellationToken token)
     {
-        if (_config is { } cached) return cached;
+        if (_config is { } cached && DateTimeOffset.UtcNow < _configExpiresAt) return cached;
         await _configGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (_config is { } fresh) return fresh;
+            if (_config is { } fresh && DateTimeOffset.UtcNow < _configExpiresAt) return fresh;
             var page = await GetStringAsync(HomePage, token).ConfigureAwait(false);
             var publicKey = Regex.Match(page, "\"pConfig\"\\s*:\\s*\\{\\s*\"publicKey\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
             var privateKey = Regex.Match(page, "\"privateKey\"\\s*:\\s*\\[\\s*\"([^\"]+)\"").Groups[1].Value;
             if (publicKey.Length == 0 || privateKey.Length == 0)
                 throw new InvalidDataException("无法从爱壹帆页面提取签名密钥。");
             _config = (publicKey, privateKey);
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(ConfigLifetime).ConfigureAwait(false);
-                _config = null;
-            });
+            _configExpiresAt = DateTimeOffset.UtcNow + ConfigLifetime;
             return _config.Value;
         }
         finally { _configGate.Release(); }

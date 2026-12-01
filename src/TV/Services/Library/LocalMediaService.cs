@@ -12,7 +12,7 @@ public sealed class LocalMediaService : IDisposable
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".ts", ".m2ts", ".mts", ".flv", ".f4v",
-        ".wmv", ".asf", ".mpg", ".mpeg", ".vob", ".3gp", ".3g2", ".rm", ".rmvb", ".ogv"
+        ".wmv", ".asf", ".mpg", ".mpeg", ".vob", ".iso", ".3gp", ".3g2", ".rm", ".rmvb", ".ogv"
     };
     private static readonly HashSet<string> SupportedExtensions = new(VideoExtensions.Concat(AudioMedia.Extensions), StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FileSystemWatcher> _watchers = new(StringComparer.OrdinalIgnoreCase);
@@ -87,6 +87,18 @@ public sealed class LocalMediaService : IDisposable
     {
         path = Path.GetFullPath(path);
         await database.RemoveLocalFileAsync(path, token: token).ConfigureAwait(false);
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Clears all watched folder registrations and indexed local file entries without deleting any media files on disk.
+    /// </summary>
+    public async Task ClearIndexAsync(CancellationToken token = default)
+    {
+        foreach (var (_, watcher) in _watchers) watcher.Dispose();
+        _watchers.Clear();
+        await database.DeleteSettingAsync("local.folders", token).ConfigureAwait(false);
+        await database.ClearTableAsync("local_files", token).ConfigureAwait(false);
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -184,9 +196,10 @@ public sealed class LocalMediaService : IDisposable
 
     private static string ValidateFolder(string path)
     {
-        var folder = Path.GetFullPath(path);
+        var folder = Path.GetFullPath(NasShareConnector.NormalizePath(path));
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("选择的文件夹不存在。");
-        if (folder.TrimEnd(Path.DirectorySeparatorChar).Equals(Path.GetPathRoot(folder)?.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+        var isUncShare = folder.StartsWith(@"\\", StringComparison.Ordinal);
+        if (!isUncShare && folder.TrimEnd(Path.DirectorySeparatorChar).Equals(Path.GetPathRoot(folder)?.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("不能直接监视整个磁盘，请选择视频所在的文件夹。");
         return folder;
     }

@@ -29,10 +29,11 @@ public sealed partial class UniversalAutoHtmlVodProvider(SourceHttpClient http, 
         internal ConcurrentDictionary<(string Query, int Page), Uri> NextPages { get; } = new();
     }
 
-    private sealed class DiscoveryState
+    private sealed class DiscoveryState : IDisposable
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal volatile SiteDiscovery? Current;
+        public void Dispose() => Gate.Dispose();
     }
 
     private readonly ConditionalWeakTable<SourceSite, DiscoveryState> _discoveries = new();

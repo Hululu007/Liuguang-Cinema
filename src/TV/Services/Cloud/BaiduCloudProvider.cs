@@ -9,7 +9,7 @@ using TV.Services.Persistence;
 
 namespace TV.Services.Cloud;
 
-public sealed class BaiduCloudProvider : ICloudDriveProvider
+public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 {
     private const string AppId = "250528";
     private const string SaveDirectory = "/流光影院";
@@ -25,6 +25,8 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider
         _credential = credential;
         _database = database;
     }
+
+    public void Dispose() => _saveLock.Dispose();
 
     private sealed record ShareContext(string NumericShareId, string Uk, string Sign, string Timestamp, string BdsToken, string Cookie);
 
@@ -293,5 +295,5 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider
             .FirstOrDefault(part => part.StartsWith("BDUSS=", StringComparison.OrdinalIgnoreCase)) ?? credential;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bduss)))[..12];
     }
-    private static bool IsMedia(string name) => Path.GetExtension(name).ToLowerInvariant() is ".mp4" or ".m4v" or ".mkv" or ".avi" or ".mov" or ".webm" or ".flv" or ".ts" or ".mp3" or ".m4a" or ".aac";
+    private static bool IsMedia(string name) => Path.GetExtension(name).ToLowerInvariant() is ".mp4" or ".m4v" or ".mkv" or ".avi" or ".mov" or ".webm" or ".flv" or ".ts" or ".m2ts" or ".iso" or ".mp3" or ".m4a" or ".aac";
 }

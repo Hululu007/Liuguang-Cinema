@@ -1,12 +1,16 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using TV.Services;
+using TV.Views;
 
 namespace TV.Controls;
 
-public sealed partial class LibraryPoster : UserControl
+public sealed partial class LibraryPoster : UserControl, IDisposable
 {
     private CancellationTokenSource? _load;
+
+    public void Dispose() => CancelPendingLoad();
 
     public static readonly DependencyProperty TitleProperty = DependencyProperty.Register(nameof(Title), typeof(string), typeof(LibraryPoster), new PropertyMetadata("", OnArtworkChanged));
     public static readonly DependencyProperty SubtitleProperty = DependencyProperty.Register(nameof(Subtitle), typeof(string), typeof(LibraryPoster), new PropertyMetadata(""));
@@ -33,16 +37,49 @@ public sealed partial class LibraryPoster : UserControl
         if (sender is LibraryPoster { IsLoaded: true } card) card.QueueArtwork();
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs e) => QueueArtwork();
-    private void OnUnloaded(object sender, RoutedEventArgs e) => _load?.Cancel();
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        MotionService.ResetCard(CardRoot, artworkZoom: Artwork);
+        QueueArtwork();
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        CancelPendingLoad();
+        MotionService.ResetCard(CardRoot, artworkZoom: Artwork);
+    }
+
+    private void OnPointerEntered(object sender, PointerRoutedEventArgs e) =>
+        MotionService.SetCardHover(CardRoot, null, null, Artwork, hovered: true);
+
+    private void OnPointerExited(object sender, PointerRoutedEventArgs e) =>
+        MotionService.SetCardHover(CardRoot, null, null, Artwork, hovered: false);
+
+    private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            MotionService.SetCardPressed(CardRoot, pressed: true);
+    }
+
+    private void OnPointerReleased(object sender, PointerRoutedEventArgs e) =>
+        MotionService.SetCardPressed(CardRoot, pressed: false);
+
+    private void CancelPendingLoad()
+    {
+        var pending = Interlocked.Exchange(ref _load, null);
+        if (pending is null) return;
+        try { pending.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
 
     private void QueueArtwork()
     {
-        _load?.Cancel();
-        _load = new CancellationTokenSource();
+        CancelPendingLoad();
+        var work = new CancellationTokenSource();
+        _load = work;
         Artwork.Source = null;
         TitleBlock.Text = Title;
-        _ = LoadArtworkAsync(_load);
+        _ = LoadArtworkAsync(work);
     }
 
     private async Task LoadArtworkAsync(CancellationTokenSource work)
@@ -68,7 +105,7 @@ public sealed partial class LibraryPoster : UserControl
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) { Diagnostics.Log("媒体库封面: " + ex.GetType().Name); }
-            finally { if (ReferenceEquals(_load, work)) _load = null; }
+            finally { Interlocked.CompareExchange(ref _load, null, work); }
         }
     }
 }

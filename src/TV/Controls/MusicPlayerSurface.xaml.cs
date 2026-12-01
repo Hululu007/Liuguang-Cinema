@@ -20,8 +20,19 @@ using Windows.UI;
 
 namespace TV.Controls;
 
-public sealed partial class MusicPlayerSurface : UserControl
+public sealed partial class MusicPlayerSurface : UserControl, IDisposable
 {
+    public void Dispose()
+    {
+        _capture?.Dispose();
+        _capture = null;
+        var track = Interlocked.Exchange(ref _track, null);
+        if (track is not null)
+        {
+            try { track.Cancel(); } catch (ObjectDisposedException) { }
+            try { track.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
     private readonly PlayerViewModel _player;
     private readonly MusicMetadataService _metadata;
     private static readonly Windows.UI.ViewManagement.AccessibilitySettings Accessibility = new();
@@ -669,11 +680,14 @@ public sealed partial class MusicPlayerSurface : UserControl
         panel.Children.Add(artist);
         var replace = new CheckBox { Content = "重新匹配已有封面和歌词" };
         if (current.Cover is not null || current.Lyrics is not null) panel.Children.Add(replace);
-        var dialog = new ContentDialog
+        var dialog = DialogKit.Configure(new ContentDialog
         {
-            XamlRoot = XamlRoot, Title = "匹配封面与歌词", Content = panel,
-            PrimaryButtonText = "匹配", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary
-        };
+            Title = DialogKit.BuildHeader("匹配封面与歌词", "METADATA · 音乐匹配"),
+            Content = panel,
+            PrimaryButtonText = "匹配",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        }, XamlRoot, ActualTheme, maxWidth: 440);
         try
         {
             if (await dialog.ShowAsync() != ContentDialogResult.Primary || token.IsCancellationRequested ||

@@ -29,16 +29,38 @@
                     VerticalAlignment="Center" ValueChanged="OnValueChanged"
                     PointerExited="OnPointerExited"
                     StepFrequency="100" SmallChange="5000" LargeChange="30000" AutomationProperties.Name="播放进度" />
-            <Popup x:Name="PreviewPopup" VerticalOffset="-30" IsLightDismissEnabled="False" IsHitTestVisible="False">
-                <Border x:Name="Preview" Width="52" Height="24" CornerRadius="8" Background="#F2141418"
-                        BorderBrush="#70FFFFFF" BorderThickness="1" IsHitTestVisible="False"
-                        AutomationProperties.AccessibilityView="Raw">
-                    <StackPanel>
-                        <Image x:Name="PreviewImage" Width="192" Height="108" Stretch="UniformToFill" Visibility="Collapsed" AutomationProperties.Name="进度缩略图" />
-                        <TextBlock x:Name="PreviewTime" Text="00:00" Style="{StaticResource MonoMetaText}" Foreground="#FFF8F7F2" Height="24"
-                                   FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </StackPanel>
-                </Border>
+            <Popup x:Name="PreviewPopup" VerticalOffset="-38" IsLightDismissEnabled="False" IsHitTestVisible="False">
+                <Grid x:Name="PreviewShell" IsHitTestVisible="False">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="8" />
+                    </Grid.RowDefinitions>
+                    <Border x:Name="Preview" Width="58" Height="26" CornerRadius="10" Background="#F4141519"
+                            BorderBrush="#68FFFFFF" BorderThickness="1" IsHitTestVisible="False"
+                            AutomationProperties.AccessibilityView="Raw">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="26" />
+                            </Grid.RowDefinitions>
+                            <Border x:Name="PreviewImageHost" Grid.Row="0" CornerRadius="9,9,0,0" Background="#FF0B0C0F"
+                                    Visibility="Collapsed">
+                                <Grid>
+                                    <Image x:Name="PreviewImage" Stretch="UniformToFill" AutomationProperties.Name="进度缩略图" />
+                                    <ProgressBar x:Name="PreviewLoadingBar" IsIndeterminate="True" Height="2"
+                                                 VerticalAlignment="Bottom" Foreground="#FFE8503E"
+                                                 Background="Transparent" Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+                            <TextBlock x:Name="PreviewTime" Grid.Row="1" Text="00:00" Style="{StaticResource MonoMetaText}"
+                                       Foreground="#FFF8F7F2" FontWeight="SemiBold"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <Polygon x:Name="PreviewCaret" Grid.Row="1" Points="0,0 8,0 4,6" Fill="#F4141519"
+                             Stroke="#68FFFFFF" StrokeThickness="0.8" HorizontalAlignment="Left" VerticalAlignment="Top"
+                             Margin="25,0,0,0" IsHitTestVisible="False" />
+                </Grid>
             </Popup>
         </Grid>
         <TextBlock Grid.Column="2" x:Name="TotalTime" Text="—" Style="{StaticResource MonoMetaText}"

@@ -8,11 +8,14 @@ internal sealed class WindowTray : IDisposable
     private const uint CallbackMessage = 0x8001;
     private const uint IconId = 1;
     private const uint WmSize = 0x0005;
+    private const uint WmEraseBkgnd = 0x0014;
     private const uint WmQueryEndSession = 0x0011;
     private const uint WmEndSession = 0x0016;
     private const uint WmSystemCommand = 0x0112;
     private const uint MinimizeCommand = 0xF020;
+    private const uint RestoreCommand = 0xF120;
     private const uint SizeMinimized = 1;
+    private const int BlackBrush = 4;
     private const uint WmContextMenu = 0x007B;
     private const uint NinSelect = 0x0400;
     private const uint NinKeySelect = 0x0401;
@@ -31,22 +34,28 @@ internal sealed class WindowTray : IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _restore;
     private readonly Action _exit;
+    private readonly Action? _restoreWindowChrome;
+    private readonly bool _allowTrayIcon;
     private NotifyIconData _data;
     private bool _registered;
     private bool _disposed;
     private bool _subclassed;
     private bool _hidden;
     private bool _wasMaximized;
+    private volatile bool _useBlackBackground;
 
-    public WindowTray(nint window, DispatcherQueue dispatcher, string title, Action restore, Action exit)
+    public WindowTray(nint window, DispatcherQueue dispatcher, string title, Action restore, Action exit,
+        Action? restoreWindowChrome = null, bool allowTrayIcon = true)
     {
         _window = window;
         _dispatcher = dispatcher;
         _restore = restore;
         _exit = exit;
+        _restoreWindowChrome = restoreWindowChrome;
+        _allowTrayIcon = allowTrayIcon;
         _callback = OnMessage;
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
-        if (Environment.ProcessPath is { } executable)
+        if (_allowTrayIcon && Environment.ProcessPath is { } executable)
             _ = ExtractIconEx(executable, 0, nint.Zero, out _icon, 1); // 返回值为提取数量，失败时 _icon 为空由托盘回退处理
         _data = new NotifyIconData
         {
@@ -55,6 +64,7 @@ internal sealed class WindowTray : IDisposable
             Icon = _icon, ToolTip = title, Info = string.Empty, InfoTitle = string.Empty
         };
         _subclassed = SetWindowSubclass(window, _callback, IconId, 0);
+        if (!_allowTrayIcon) Enabled = false;
     }
 
     /// <summary>备用托盘宿主窗口：某些窗口（如 WinUI 顶层窗）在某些会话下不被 Shell 接受。</summary>
@@ -72,6 +82,7 @@ internal sealed class WindowTray : IDisposable
     }
 
     public bool Enabled { get; set; } = true;
+    public bool UseBlackBackground { get => _useBlackBackground; set => _useBlackBackground = value; }
     public bool IsHidden => _hidden;
     public bool IsEndingSession { get; private set; }
     public event EventHandler? VisibilityChanged;
@@ -106,7 +117,7 @@ internal sealed class WindowTray : IDisposable
 
     private bool Hide(bool requireMinimizeSetting = true)
     {
-        if (_disposed || _hidden || requireMinimizeSetting && !Enabled || !AddIcon())
+        if (!_allowTrayIcon || _disposed || _hidden || requireMinimizeSetting && !Enabled || !AddIcon())
         {
             if (!_disposed && !_hidden)
                 Diagnostics.Log($"窗口未收起到托盘: enabled={Enabled} subclassed={_subclassed} icon={_icon != 0}");
@@ -169,6 +180,13 @@ internal sealed class WindowTray : IDisposable
             if (IsEndingSession) _dispatcher.TryEnqueue(() => _exit());
             return 0;
         }
+        if (message == WmEraseBkgnd && _useBlackBackground && window == _window && wParam != 0)
+        {
+            if (GetClientRect(window, out var rect))
+                _ = FillRect((nint)wParam, in rect, GetStockObject(BlackBrush));
+            return 1;
+        }
+        if (message == WmSystemCommand && (wParam & 0xfff0) == RestoreCommand) _restoreWindowChrome?.Invoke();
         if (message == WmSystemCommand && (wParam & 0xfff0) == MinimizeCommand && Hide())
             return 0;
         if (message == WmSize && wParam == SizeMinimized && Enabled)
@@ -246,9 +264,15 @@ internal sealed class WindowTray : IDisposable
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate nint SubclassProc(nint window, uint msg, nuint wParam, nint lParam, nuint id, nuint data);
+
+    [DllImport("user32.dll")] private static extern bool GetClientRect(nint window, out Rect rect);
+    [DllImport("user32.dll")] private static extern int FillRect(nint hdc, in Rect rect, nint brush);
+    [DllImport("gdi32.dll")] private static extern nint GetStockObject(int stockObject);
 
     [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(nint window, SubclassProc callback, nuint id, nuint data);
     [DllImport("comctl32.dll")] private static extern bool RemoveWindowSubclass(nint window, SubclassProc callback, nuint id);

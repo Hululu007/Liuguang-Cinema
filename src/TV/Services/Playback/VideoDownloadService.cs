@@ -32,11 +32,11 @@ public sealed partial class VideoDownloadService : IDisposable
         var extension = Path.GetExtension(filename.Trim('"')).ToLowerInvariant();
         return extension switch
         {
-            ".mp4" or ".mkv" or ".webm" or ".mov" or ".ts" or ".avi" or ".mp3" or ".m4a" or ".flv" => extension,
+            ".mp4" or ".mkv" or ".webm" or ".mov" or ".ts" or ".avi" or ".iso" or ".mp3" or ".m4a" or ".flv" => extension,
             _ => contentType switch
             {
                 "video/mp4" => ".mp4", "video/webm" => ".webm", "video/x-matroska" => ".mkv",
-                "video/quicktime" => ".mov", "video/mp2t" => ".ts", "audio/mpeg" => ".mp3",
+                "video/quicktime" => ".mov", "video/mp2t" => ".ts", "application/x-iso9660-image" => ".iso", "audio/mpeg" => ".mp3",
                 _ => ".media"
             }
         };

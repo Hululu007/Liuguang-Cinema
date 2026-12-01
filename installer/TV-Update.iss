@@ -50,8 +50,8 @@ VersionInfoProductName={#MyAppName} (Liuguang Cinema)
 VersionInfoDescription={#MyAppName}增量更新程序
 VersionInfoCopyright=Copyright (c) {#MyAppPublisher}
 MinVersion=10.0.17763
-CloseApplications=yes
-CloseApplicationsFilter=TV.exe,TV.dll,java.exe,python.exe,catvod-engine.jar
+CloseApplications=force
+CloseApplicationsFilter=TV.exe,TV.dll,clrjit.dll,coreclr.dll,hostfxr.dll,hostpolicy.dll,catvod-engine.jar,java.exe,python.exe,libvlc.dll,libvlccore.dll
 RestartApplications=no
 SetupLogging=no
 #ifdef EnableSignTool
@@ -225,36 +225,147 @@ begin
   end;
 end;
 
+function HasDirCommandLineSwitch: Boolean;
+var
+  I: Integer;
+  Arg: String;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    Arg := Uppercase(Trim(ParamStr(I)));
+    if Pos('/DIR=', Arg) = 1 then
+    begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
+function IsPollutedOrTempInstallDir(const Dir: String): Boolean;
+var
+  Lower: String;
+begin
+  Lower := Lowercase(AddBackslash(Trim(Dir)));
+  Result :=
+    (Pos('\artifacts\qa-', Lower) > 0) or
+    (Pos('\artifacts\publish-', Lower) > 0) or
+    (Pos('\artifacts\installer-', Lower) > 0) or
+    (Pos('\artifacts\tmp\', Lower) > 0) or
+    (Pos('\appdata\local\temp\', Lower) > 0) or
+    (Pos('\windows\temp\', Lower) > 0) or
+    (Pos('\qa-211-installer-results', Lower) > 0);
+end;
+
+function TryResolveInstallDirFromShortcut(const LinkPath: String; var FoundDir: String): Boolean;
+var
+  ShellObj, ShortcutObj: Variant;
+  TargetExe, CandidateDir: String;
+begin
+  Result := False;
+  if not FileExists(LinkPath) then exit;
+  try
+    ShellObj := CreateOleObject('WScript.Shell');
+    ShortcutObj := ShellObj.CreateShortcut(LinkPath);
+    TargetExe := Trim(String(ShortcutObj.TargetPath));
+    if (TargetExe <> '') and FileExists(TargetExe) and
+       (CompareText(ExtractFileName(TargetExe), '{#MyAppExeName}') = 0) then
+    begin
+      CandidateDir := RemoveBackslash(ExtractFileDir(TargetExe));
+      if (CandidateDir <> '') and (not IsPollutedOrTempInstallDir(CandidateDir)) then
+      begin
+        FoundDir := CandidateDir;
+        Result := True;
+      end;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
+procedure InitializeWizard;
+var
+  CurrentDir, DefaultDir, RecoveredDir: String;
+begin
+  if HasDirCommandLineSwitch then exit;
+  CurrentDir := RemoveBackslash(Trim(WizardForm.DirEdit.Text));
+  DefaultDir := RemoveBackslash(ExpandConstant('{localappdata}\Programs\{#MyAppName}'));
+  if IsPollutedOrTempInstallDir(CurrentDir) or
+     ((CompareText(CurrentDir, DefaultDir) <> 0) and (not FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}'))) then
+  begin
+    RecoveredDir := '';
+    if not TryResolveInstallDirFromShortcut(ExpandConstant('{userprograms}\{#MyAppName}\{#MyAppName}.lnk'), RecoveredDir) then
+      TryResolveInstallDirFromShortcut(ExpandConstant('{autodesktop}\{#MyAppName}.lnk'), RecoveredDir);
+    if RecoveredDir = '' then
+      RecoveredDir := DefaultDir;
+    Log('Sanitized stale/temporary previous install directory "' + CurrentDir + '" -> "' + RecoveredDir + '"');
+    WizardForm.DirEdit.Text := RecoveredDir;
+  end;
+end;
+
 function ShouldRelaunchAfterUpdate: Boolean;
 begin
   Result := (not HasCommandLineSwitch('/VERYSILENT')) and (not HasCommandLineSwitch('/NORELAUNCH'));
 end;
 
-procedure WaitForSingleFileUnlock(const FilePath: String);
+function CheckFileUnlocked(const FilePath: String; out ErrorCode: Integer): Boolean;
 var
   Handle: THandle;
-  Attempt: Integer;
 begin
+  Result := True;
+  ErrorCode := 0;
   if not FileExists(FilePath) then exit;
-  for Attempt := 1 to 40 do
+  Handle := CreateFileW(FilePath, GenericWrite or DeleteAccess, 0, 0, OpenExisting, 0, 0);
+  if Handle = THandle(-1) then
   begin
-    Handle := CreateFileW(FilePath, GenericWrite, 0, 0, OpenExisting, 0, 0);
-    if Handle <> THandle(-1) then
-    begin
-      CloseHandle(Handle);
-      exit;
-    end;
-    Sleep(160);
+    ErrorCode := DLLGetLastError;
+    Result := False;
+    exit;
   end;
+  CloseHandle(Handle);
 end;
 
-procedure WaitForAppExecutableUnlock;
+function WaitForAppExecutableUnlock: String;
+var
+  Files: TArrayOfString;
+  AppDir, LockedPath: String;
+  Attempt, I, ErrorCode, LockedError: Integer;
 begin
-  WaitForSingleFileUnlock(ExpandConstant('{app}\{#MyAppExeName}'));
-  WaitForSingleFileUnlock(ExpandConstant('{app}\TV.dll'));
-  WaitForSingleFileUnlock(ExpandConstant('{app}\runtime\catvod-engine.jar'));
-  WaitForSingleFileUnlock(ExpandConstant('{app}\runtime\java\bin\java.exe'));
-  WaitForSingleFileUnlock(ExpandConstant('{app}\runtime\python\python.exe'));
+  Result := '';
+  AppDir := AddBackslash(ExpandConstant('{app}'));
+  SetArrayLength(Files, 11);
+  Files[0] := '{#MyAppExeName}';
+  Files[1] := 'TV.dll';
+  Files[2] := 'clrjit.dll';
+  Files[3] := 'coreclr.dll';
+  Files[4] := 'hostfxr.dll';
+  Files[5] := 'hostpolicy.dll';
+  Files[6] := 'runtime\catvod-engine.jar';
+  Files[7] := 'runtime\java\bin\java.exe';
+  Files[8] := 'runtime\python\python.exe';
+  Files[9] := 'libvlc\win-x64\libvlc.dll';
+  Files[10] := 'libvlc\win-x64\libvlccore.dll';
+
+  for Attempt := 1 to 40 do
+  begin
+    LockedPath := '';
+    LockedError := 0;
+    for I := 0 to GetArrayLength(Files) - 1 do
+    begin
+      if (LockedPath = '') and not CheckFileUnlocked(AppDir + Files[I], ErrorCode) then
+      begin
+        LockedPath := Files[I];
+        LockedError := ErrorCode;
+      end;
+    end;
+    if LockedPath = '' then exit;
+    if Attempt < 40 then Sleep(160);
+  end;
+
+  Result := '无法替换仍被占用或不可写的文件：' + AppDir + LockedPath + #13#10 +
+    'Windows 错误 ' + IntToStr(LockedError) + '（' + SysErrorMessage(LockedError) + '）。' + #13#10 +
+    '请关闭占用该文件的程序后重试。';
+  Log(Result);
 end;
 
 function ReadManifestVersion(const ManifestPath: String): String;
@@ -331,12 +442,18 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  WaitForAppExecutableUnlock;
   Result := CheckInstallDirectory;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  LockError: String;
 begin
+  if (CurStep = ssInstall) and HasCommandLineSwitch('/NOCLOSEAPPLICATIONS') then
+  begin
+    LockError := WaitForAppExecutableUnlock;
+    if LockError <> '' then RaiseException(LockError);
+  end;
   if CurStep = ssPostInstall then
   begin
     UpdateExistingUninstallMetadata;

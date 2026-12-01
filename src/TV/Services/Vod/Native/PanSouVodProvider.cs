@@ -14,7 +14,7 @@ public sealed class PanSouVodProvider(SourceHttpClient http, CloudDriveService c
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_S_zpsGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_PanSou", StringComparison.OrdinalIgnoreCase)) &&
-        GetEndpoints(site.Ext).Count > 0;
+        GetEndpoints(site.Ext).Length > 0;
 
     public bool CanHandle(SourceSite site) => Supports(site);
 
@@ -28,7 +28,7 @@ public sealed class PanSouVodProvider(SourceHttpClient http, CloudDriveService c
     {
         if (page > 1 || string.IsNullOrWhiteSpace(keyword)) return new CmsResponse();
         var endpoints = GetEndpoints(site.Ext);
-        if (endpoints.Count == 0) throw new InvalidDataException("盘搜接口地址无效。");
+        if (endpoints.Length == 0) throw new InvalidDataException("盘搜接口地址无效。");
         var key = site.Key + "\n" + site.Name + "\n" + string.Join('\n', endpoints) + "\n" + keyword.Trim();
         var now = DateTimeOffset.UtcNow;
         if (_cache.Count >= 128)
@@ -159,7 +159,7 @@ public sealed class PanSouVodProvider(SourceHttpClient http, CloudDriveService c
             ?? throw new InvalidDataException("搜索结果没有可播放的网盘地址。");
     }
 
-    private static IReadOnlyList<Uri> GetEndpoints(JsonElement extension)
+    private static Uri[] GetEndpoints(JsonElement extension)
     {
         var values = new List<string?> { extension.ValueKind == JsonValueKind.String ? extension.GetString() : ReadString(extension, "siteUrl") };
         if (Property(extension, "siteUrls") is { ValueKind: JsonValueKind.Array } mirrors)

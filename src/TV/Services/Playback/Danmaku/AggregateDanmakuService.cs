@@ -22,13 +22,19 @@ internal interface IAggregateDanmakuSource
 }
 
 /// <summary>聚合弹幕源编排器：按注册顺序逐源尝试，第一个命中分集弹幕的来源即返回。</summary>
-public sealed class AggregateDanmakuService(SourceHttpClient http)
+public sealed class AggregateDanmakuService(SourceHttpClient http) : IDisposable
 {
     private readonly IAggregateDanmakuSource[] _sources =
     [
         new AiyifanDanmakuSource(http),
         new RenrenDanmakuSource(http)
     ];
+
+    public void Dispose()
+    {
+        foreach (var source in _sources)
+            (source as IDisposable)?.Dispose();
+    }
 
     public IReadOnlyList<string> SourceNames => _sources.Select(source => source.DisplayName).ToArray();
 

@@ -10,7 +10,12 @@ public sealed partial class App : Application
     {
         InitializeComponent();
         UnhandledException += OnUnhandledException;
-        AppDomain.CurrentDomain.UnhandledException += (_, args) => Diagnostics.Log(args.ExceptionObject?.ToString() ?? "Unknown unhandled exception");
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            TryFlushPlaybackHistoryOnExit();
+            Diagnostics.Log(args.ExceptionObject?.ToString() ?? "Unknown unhandled exception");
+        };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => TryFlushPlaybackHistoryOnExit();
         TaskScheduler.UnobservedTaskException += (_, args) =>
         {
             Diagnostics.Log($"未观察的后台任务异常: {args.Exception?.GetBaseException().GetType().Name} {args.Exception?.GetBaseException().Message}");
@@ -45,12 +50,19 @@ public sealed partial class App : Application
 
     private static void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+        TryFlushPlaybackHistoryOnExit();
         try
         {
             AppPaths.EnsureCreated();
             var path = Path.Combine(AppPaths.Root, "last-error.log");
             File.AppendAllText(path, $"[{DateTimeOffset.Now:O}] {e.Exception}\n");
         }
+        catch { }
+    }
+
+    private static void TryFlushPlaybackHistoryOnExit()
+    {
+        try { Window?.ViewModel.Player.FlushHistoryOnExit(); }
         catch { }
     }
 }

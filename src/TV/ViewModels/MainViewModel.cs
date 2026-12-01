@@ -6,56 +6,70 @@ using TV.Services;
 
 namespace TV.ViewModels;
 
-public sealed partial class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject, IDisposable
 {
+    private readonly Lazy<VodViewModel>? _vod;
+    private readonly Lazy<SearchViewModel>? _search;
+    private readonly Lazy<LiveViewModel>? _live;
+    private readonly Lazy<LibraryViewModel>? _library;
+    private readonly Lazy<CloudDriveViewModel>? _cloudDrive;
+    private readonly Lazy<SettingsViewModel>? _settings;
+
     public MainViewModel(AppServices services, DispatcherQueue dispatcher)
     {
         Services = services;
         Player = new PlayerViewModel(services, dispatcher);
-        if (services.PlayerOnly)
+        if (services.PlayerOnly) return;
+
+        _vod = new Lazy<VodViewModel>(() =>
         {
-            Vod = null!;
-            Search = null!;
-            Live = null!;
-            Library = null!;
-            CloudDrive = null!;
-            Settings = null!;
-            return;
-        }
-        Vod = new VodViewModel(services, Play);
-        Vod.DetailRequested += (_, _) => Navigate("detail");
-        Live = new LiveViewModel(services, Play);
-        Library = new LibraryViewModel(services, Play, Vod.OpenFavorite);
-        Search = new SearchViewModel(services, card => Vod.SelectedCard = card)
+            var vm = new VodViewModel(services, Play);
+            vm.DetailRequested += (_, _) => Navigate("detail");
+            return vm;
+        });
+        _live = new Lazy<LiveViewModel>(() => new LiveViewModel(services, Play));
+        _library = new Lazy<LibraryViewModel>(() => new LibraryViewModel(services, Play, item => Vod.OpenFavorite(item)));
+        _search = new Lazy<SearchViewModel>(() => new SearchViewModel(services, card => Vod.SelectedCard = card)
         {
             SuggestionCatalog = CollectSuggestionCatalog
-        };
-        CloudDrive = new CloudDriveViewModel(services, Play);
-        Settings = new SettingsViewModel(services);
+        });
+        _cloudDrive = new Lazy<CloudDriveViewModel>(() => new CloudDriveViewModel(services, Play));
+        _settings = new Lazy<SettingsViewModel>(() => new SettingsViewModel(services));
     }
 
     private IEnumerable<string> CollectSuggestionCatalog()
     {
-        foreach (var card in Vod.Items)
-            if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
-        foreach (var card in Vod.GalleryItems)
-            if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
-        foreach (var item in Library.History)
-            if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
-        foreach (var item in Library.Favorites)
-            if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
-        foreach (var item in Library.LocalFiles)
-            if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
+        if (_vod is { IsValueCreated: true })
+        {
+            foreach (var card in _vod.Value.Items)
+                if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
+            foreach (var card in _vod.Value.GalleryItems)
+                if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
+        }
+        if (_library is { IsValueCreated: true })
+        {
+            foreach (var item in _library.Value.History)
+                if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
+            foreach (var item in _library.Value.Favorites)
+                if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
+            foreach (var item in _library.Value.LocalFiles)
+                if (!string.IsNullOrWhiteSpace(item.Title)) yield return item.Title;
+        }
     }
 
     public AppServices Services { get; }
-    public VodViewModel Vod { get; }
-    public SearchViewModel Search { get; }
-    public LiveViewModel Live { get; }
+    public VodViewModel Vod => _vod!.Value;
+    public SearchViewModel Search => _search!.Value;
+    public LiveViewModel Live => _live!.Value;
     public PlayerViewModel Player { get; }
-    public LibraryViewModel Library { get; }
-    public CloudDriveViewModel CloudDrive { get; }
-    public SettingsViewModel Settings { get; }
+    public LibraryViewModel Library => _library!.Value;
+    public CloudDriveViewModel CloudDrive => _cloudDrive!.Value;
+    public SettingsViewModel Settings => _settings!.Value;
+
+    internal bool HasVod => _vod is { IsValueCreated: true };
+    internal bool HasSearch => _search is { IsValueCreated: true };
+    internal bool HasSettings => _settings is { IsValueCreated: true };
+
     [ObservableProperty] private string _pageTitle = "点播";
     public event EventHandler<string>? NavigationRequested;
 
@@ -72,5 +86,15 @@ public sealed partial class MainViewModel : ObservableObject
         Diagnostics.Log($"Play requested: {request.Kind}; site={request.SiteKey}");
         Navigate("player");
         _ = Player.LoadAsync(request);
+    }
+
+    public void Dispose()
+    {
+        (Player as IDisposable)?.Dispose();
+        if (_vod is { IsValueCreated: true }) (_vod.Value as IDisposable)?.Dispose();
+        if (_live is { IsValueCreated: true }) (_live.Value as IDisposable)?.Dispose();
+        if (_library is { IsValueCreated: true }) (_library.Value as IDisposable)?.Dispose();
+        if (_cloudDrive is { IsValueCreated: true }) (_cloudDrive.Value as IDisposable)?.Dispose();
+        if (_settings is { IsValueCreated: true }) (_settings.Value as IDisposable)?.Dispose();
     }
 }

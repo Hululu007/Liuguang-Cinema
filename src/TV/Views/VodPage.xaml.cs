@@ -135,11 +135,7 @@ public sealed partial class VodPage : Page
                 break;
             case SourceTool.Push when XamlRoot is not null:
                 var input = new TextBox { Header = "媒体直链或网盘分享地址", PlaceholderText = "https://", MaxLength = 4096 };
-                var dialog = new ContentDialog
-                {
-                    XamlRoot = XamlRoot, Title = "播放推送链接", Content = input,
-                    PrimaryButtonText = "播放", CloseButtonText = "取消"
-                };
+                var dialog = DialogKit.CreatePrompt(XamlRoot, "播放推送链接", input, null, "播放", eyebrow: "STREAM · 推送直链", theme: ActualTheme);
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
                 if (Uri.TryCreate(input.Text.Trim(), UriKind.Absolute, out var uri) && TV.Services.Http.MediaRequestHeaders.IsHttpAddress(uri))
                     ViewModel.PlayPushedLink(uri);
@@ -350,6 +346,7 @@ public sealed partial class VodPage : Page
         }
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnCategoryContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (!args.InRecycleQueue && args.Item is VodCategory category)

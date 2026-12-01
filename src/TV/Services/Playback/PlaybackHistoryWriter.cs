@@ -69,4 +69,22 @@ internal sealed class PlaybackHistoryWriter
             await drain.WaitAsync(token).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Bounded synchronous flush used during abnormal process exit / unhandled exception / OS session end
+    /// so the latest playback position is committed to SQLite before termination.
+    /// </summary>
+    internal bool FlushSynchronously(TimeSpan timeout)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            FlushAsync(cts.Token).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 }

@@ -10,23 +10,17 @@ internal static class PlaybackFeatures
     internal const string SmartPrefetchKey = "playback.smartPrefetch";
     internal const string AdaptiveQualityKey = "playback.adaptiveQuality";
 
-    internal const bool ColorRestorationAvailable = false;
+    internal const bool ColorRestorationAvailable = true;
 
-    internal static bool DefaultValue(string key) => key is not (ColorRestorationKey or ClarityEnhancementKey);
+    internal static bool DefaultValue(string key) => key != ClarityEnhancementKey;
 
-    internal static bool IsEnabled(DatabaseService database, string key)
-    {
-        if (key == ColorRestorationKey && !ColorRestorationAvailable) return false;
-        return database.TryGetCachedSetting(key) is { } value
+    internal static bool IsEnabled(DatabaseService database, string key) =>
+        database.TryGetCachedSetting(key) is { } value
             ? !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase)
             : DefaultValue(key);
-    }
 
-    internal static async Task<bool> IsEnabledAsync(DatabaseService database, string key, CancellationToken token)
-    {
-        if (key == ColorRestorationKey && !ColorRestorationAvailable) return false;
-        return await database.GetSettingAsync(key, token).ConfigureAwait(false) is { } value
+    internal static async Task<bool> IsEnabledAsync(DatabaseService database, string key, CancellationToken token) =>
+        await database.GetSettingAsync(key, token).ConfigureAwait(false) is { } value
             ? !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase)
             : DefaultValue(key);
-    }
 }

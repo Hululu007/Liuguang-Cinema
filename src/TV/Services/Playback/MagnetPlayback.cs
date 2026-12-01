@@ -287,7 +287,13 @@ internal sealed class MagnetPlayback : IAsyncDisposable
         return (bytes[0] & 0xe0) == 0x20 && !address.IsIPv6Teredo;
     }
 
-    internal MediaInput CreateInput() => new TorrentInput(this);
+    internal MediaInput CreateInput()
+    {
+        if (IsoMediaReader.IsIsoPath(FileName) && TryGetCompleteFile(out var completePath) &&
+            IsoMediaReader.InspectFile(completePath) is { } isoEntry)
+            return new IsoExtentMediaInput(completePath, isoEntry);
+        return new TorrentInput(this);
+    }
     internal void CancelReads()
     {
         try { _reading.Cancel(); }

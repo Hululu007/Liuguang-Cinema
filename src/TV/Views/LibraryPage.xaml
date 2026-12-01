@@ -61,17 +61,19 @@
                         <TextBlock Text="03 · COLLECTION" Style="{StaticResource EyebrowText}" />
                     </StackPanel>
                     <TextBlock Text="媒体库" Style="{StaticResource PageTitleText}" />
-                    <TextBlock x:Name="HeaderSubtitle" Text="继续观看、收藏、离线下载与本地影片的个人片库" Style="{StaticResource SecondaryText}" />
+                    <TextBlock x:Name="HeaderSubtitle" Text="继续观看、收藏、离线下载、本地与自建影视库" Style="{StaticResource SecondaryText}" />
                 </StackPanel>
                 <TextBox x:Name="SearchBox" Grid.Column="1" Width="240" Height="40" MinHeight="40" Padding="12,8" VerticalAlignment="Center"
                          PlaceholderText="搜索媒体库" AutomationProperties.Name="搜索媒体库"
                          Text="{Binding SearchQuery, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                <DropDownButton x:Name="LocalMediaButton" Grid.Column="2" Content="本地媒体" Style="{StaticResource GlassDropDownButtonStyle}" VerticalAlignment="Center"
+                <DropDownButton x:Name="LocalMediaButton" Grid.Column="2" Content="导入媒体" Style="{StaticResource GlassDropDownButtonStyle}" VerticalAlignment="Center"
                                 AutomationProperties.Name="本地媒体">
                     <DropDownButton.Flyout>
                         <MenuFlyout>
-                            <MenuFlyoutItem Text="导入媒体文件（可多选）" Command="{Binding ImportFilesCommand}" />
-                            <MenuFlyoutItem Text="导入文件夹并自动更新" Command="{Binding ImportFolderCommand}" />
+                            <MenuFlyoutItem Text="添加自建影视库（Emby / Jellyfin / WebDAV / NAS）…" Click="OnAddMediaServerClick" />
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="导入本地媒体文件（可多选）" Command="{Binding ImportFilesCommand}" />
+                            <MenuFlyoutItem Text="导入本地文件夹并自动更新" Command="{Binding ImportFolderCommand}" />
                             <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="直接打开文件" Command="{Binding OpenFileCommand}" />
                             <MenuFlyoutItem Text="打开磁力链接…" Click="OnOpenMagnetClick" />
@@ -79,7 +81,7 @@
                     </DropDownButton.Flyout>
                 </DropDownButton>
                 <Button x:Name="LibraryRefreshButton" Grid.Column="3" Style="{StaticResource IconButtonStyle}" VerticalAlignment="Center"
-                        Click="OnRefreshClick" ToolTipService.ToolTip="刷新"
+                        Click="OnRefreshClick" ToolTipService.ToolTip="刷新 (F5)"
                         AutomationProperties.Name="刷新">
                     <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="17" />
                 </Button>
@@ -144,6 +146,9 @@
                         </ListViewItem>
                         <ListViewItem AutomationProperties.Name="本地媒体" ToolTipService.ToolTip="本地媒体">
                             <TextBlock Text="本地媒体" Style="{StaticResource NavSegmentTextStyle}" />
+                        </ListViewItem>
+                        <ListViewItem AutomationProperties.Name="自建影视库" ToolTipService.ToolTip="Emby / Jellyfin / WebDAV / NAS 自建影视库">
+                            <TextBlock Text="自建影视库" Style="{StaticResource NavSegmentTextStyle}" />
                         </ListViewItem>
                     </ListView>
                 </Grid>
@@ -344,6 +349,167 @@
                             <Button Content="导入文件夹" Command="{Binding ImportFolderCommand}" Style="{StaticResource SecondaryButtonStyle}"
                                     Height="{StaticResource PrimaryButtonHeight}" MinHeight="{StaticResource PrimaryButtonHeight}" />
                         </StackPanel>
+                    </StackPanel>
+                </Grid>
+            </Grid>
+
+            <!-- 自建影视库（Emby / Jellyfin / WebDAV / NAS，全 DPI 与多屏自适应） -->
+            <Grid Visibility="{Binding IsMediaServerTab, Converter={StaticResource BoolToVisibility}}" RowSpacing="10">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- 顶部服务器横向选择带 + 添加按钮 -->
+                <Grid x:Name="MediaServerHeaderRow" ColumnSpacing="10" RowSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <ScrollViewer x:Name="MediaServerScroller"
+                                  controls:ScrollWheelBehavior.HorizontalWheelMode="Direct"
+                                  HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                                  Visibility="{Binding HasMediaServers, Converter={StaticResource BoolToVisibility}}">
+                        <ListView x:Name="MediaServerList" ItemsSource="{Binding MediaServers}"
+                                  SelectedItem="{Binding SelectedMediaServer, Mode=TwoWay}"
+                                  SelectionMode="Single" Background="Transparent" BorderThickness="0" Padding="0"
+                                  ItemContainerStyle="{StaticResource HorizontalNavCardItemStyle}"
+                                  AutomationProperties.Name="已连接自建影视库"
+                                  ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                  ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                            <ListView.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ListView.ItemsPanel>
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel VerticalAlignment="Center" Spacing="2" MaxWidth="220">
+                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                            <Border CornerRadius="4" Padding="5,1" Background="{ThemeResource GlassChipBrush}"
+                                                    BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1">
+                                                <TextBlock Text="{Binding KindLabel}" FontSize="10.5" FontWeight="SemiBold"
+                                                           Foreground="{ThemeResource VermilionBrush}" />
+                                            </Border>
+                                            <TextBlock Text="{Binding DisplayName}" Style="{StaticResource NavItemTextStyle}"
+                                                       FontWeight="SemiBold" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding DisplayEndpoint}" Style="{StaticResource MetaText}"
+                                                   MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </ScrollViewer>
+                    <Button x:Name="AddMediaServerButton" Grid.Column="1" Content="+ 添加影视库"
+                            Style="{StaticResource PrimaryButtonStyle}" VerticalAlignment="Center"
+                            Click="OnAddMediaServerClick" AutomationProperties.Name="添加自建影视库" />
+                </Grid>
+
+                <!-- 选中服务器工具条（分类/目录导航 + 编辑/移除/导入本地库，自适应换行防裁切） -->
+                <controls:GlassSurface x:Name="MediaServerToolbar" Grid.Row="1" Style="{StaticResource AppBarGlassStyle}" Padding="12,8"
+                                       Visibility="{Binding HasSelectedMediaServer, Converter={StaticResource BoolToVisibility}}">
+                    <Grid RowSpacing="4">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid x:Name="MediaServerActionGrid" ColumnSpacing="10" RowSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <!-- 左侧：Emby/Jellyfin 分类下拉 或 WebDAV/NAS 返回上级与路径 -->
+                            <StackPanel x:Name="MediaServerNavPane" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <controls:AnchoredChoice Header="媒体库分类" ShowHeader="False"
+                                                         ItemsSource="{Binding MediaServerViews}"
+                                                         SelectedItem="{Binding SelectedMediaServerView, Mode=TwoWay}"
+                                                         DisplayMemberPath="Name" PlaceholderText="全部媒体库"
+                                                         MinWidth="136" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                         VerticalAlignment="Center"
+                                                         Visibility="{Binding IsSelectedServerEmbyFamily, Converter={StaticResource BoolToVisibility}}"
+                                                         AutomationProperties.Name="筛选自建库分类" />
+                                <Button Content="返回上级" Command="{Binding GoUpMediaServerCommand}" IsEnabled="{Binding CanGoUpMediaServer}"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Visibility="{Binding IsSelectedServerFolderBased, Converter={StaticResource BoolToVisibility}}"
+                                        AutomationProperties.Name="返回上级目录" />
+                                <TextBlock Text="{Binding MediaServerCurrentPath}" Style="{StaticResource MetaText}"
+                                           VerticalAlignment="Center" MaxWidth="360" TextTrimming="CharacterEllipsis"
+                                           ToolTipService.ToolTip="{Binding MediaServerCurrentPath}"
+                                           Visibility="{Binding IsSelectedServerFolderBased, Converter={StaticResource BoolToVisibility}}" />
+                                <TextBlock Text="{Binding MediaServerSummary}" Style="{StaticResource MetaText}"
+                                           VerticalAlignment="Center"
+                                           Visibility="{Binding MediaServerSummary, Converter={StaticResource StringToVisibility}}" />
+                            </StackPanel>
+
+                            <!-- 右侧：操作按钮组 -->
+                            <StackPanel x:Name="MediaServerOpsPane" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <Button Content="导入到本地库" Click="OnImportNasFolderClick" Style="{StaticResource GhostButtonStyle}"
+                                        Visibility="{Binding IsSelectedServerNas, Converter={StaticResource BoolToVisibility}}"
+                                        AutomationProperties.Name="导入NAS目录到本地库" />
+                                <Button Content="重新登录" Click="OnEditMediaServerClick" Style="{StaticResource PrimaryButtonStyle}"
+                                        Visibility="{Binding MediaServerNeedsReauth, Converter={StaticResource BoolToVisibility}}"
+                                        AutomationProperties.Name="重新登录影视库" />
+                                <Button Content="编辑配置" Click="OnEditMediaServerClick" Style="{StaticResource GhostButtonStyle}"
+                                        AutomationProperties.Name="编辑影视库配置" />
+                                <Button Content="移除" Click="OnRemoveMediaServerClick" Style="{StaticResource GhostButtonStyle}"
+                                        AutomationProperties.Name="移除影视库" />
+                            </StackPanel>
+                        </Grid>
+                        <ProgressBar Grid.Row="1" IsIndeterminate="True" Height="2" Margin="0,4,0,0"
+                                     Visibility="{Binding IsMediaServerLoading, Converter={StaticResource BoolToVisibility}}" />
+                    </Grid>
+                </controls:GlassSurface>
+
+                <!-- 自建影视库封面网格 + 分页加载更多 + 空态 -->
+                <Grid Grid.Row="2">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <GridView x:Name="MediaServerGrid" ItemsSource="{Binding MediaServerItems}" ItemClick="OnMediaServerItemClick"
+                              Style="{StaticResource LibraryCoverGridStyle}" ItemContainerStyle="{StaticResource LibraryCoverItemStyle}"
+                              Loaded="OnCoverGridLoaded" SizeChanged="OnCoverGridSizeChanged" AutomationProperties.Name="自建影视库内容">
+                        <GridView.ItemTemplate>
+                            <DataTemplate>
+                                <Grid>
+                                    <controls:LibraryPoster Title="{Binding Title}" Subtitle="{Binding CardSubtitle}"
+                                                            Picture="{Binding Picture}" LocalPath="{Binding NasLocalPath}"
+                                                            EpisodeLabel="{Binding BadgeText}" />
+                                </Grid>
+                            </DataTemplate>
+                        </GridView.ItemTemplate>
+                    </GridView>
+                    <Button Grid.Row="1" Content="加载更多媒体" Command="{Binding LoadMoreMediaServerItemsCommand}"
+                            Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,2"
+                            Visibility="{Binding HasMoreMediaServerItems, Converter={StaticResource BoolToVisibility}}"
+                            AutomationProperties.Name="加载更多媒体" />
+
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460"
+                                Spacing="{StaticResource SpaceSmall}" Visibility="{Binding EmptyMediaServer, Converter={StaticResource StringToVisibility}}">
+                        <Border Style="{StaticResource GlassOpticalPanelBorderStyle}" Width="64" Height="64" CornerRadius="32"
+                                Background="{ThemeResource GlassPanelBrush}"
+                                BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                                HorizontalAlignment="Center">
+                            <controls:LineIcon PathData="{StaticResource IconFolder}" IconSize="28"
+                                               Foreground="{ThemeResource SecondaryTextBrush}" />
+                        </Border>
+                        <TextBlock Text="{Binding EmptyMediaServer}" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
+                        <TextBlock Text="支持直连 Emby、Jellyfin、WebDAV 与局域网 NAS（SMB/映射盘），加密凭据并自动导入海报与剧集元数据。"
+                                   Style="{StaticResource SecondaryText}" TextAlignment="Center" TextWrapping="Wrap" />
+                        <Button Content="添加自建影视库" Click="OnAddMediaServerClick" Style="{StaticResource PrimaryButtonStyle}"
+                                HorizontalAlignment="Center" AutomationProperties.Name="空态添加自建影视库" />
                     </StackPanel>
                 </Grid>
             </Grid>

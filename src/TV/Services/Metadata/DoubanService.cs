@@ -9,7 +9,7 @@ using TV.Services.Playback;
 
 namespace TV.Services.Metadata;
 
-public sealed class DoubanService
+public sealed class DoubanService : IDisposable
 {
     private static readonly Dictionary<string, string> BrowserHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -182,7 +182,6 @@ public sealed class DoubanService
                 if (cached is not null && !string.IsNullOrWhiteSpace(cached.Json))
                     return JsonSerializer.Deserialize<DoubanMetadata>(cached.Json, JsonUtil.Options);
                 await _database.SaveMetadataAsync(key, string.Empty, DateTimeOffset.UtcNow.AddHours(3), cancellationToken).ConfigureAwait(false);
-                System.Diagnostics.Debug.WriteLine($"豆瓣元数据获取失败: {ex.Message}");
                 return null;
             }
         }
@@ -303,6 +302,8 @@ public sealed class DoubanService
         var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
         return query["url"] ?? href;
     }
+
+    public void Dispose() => _requestLock.Dispose();
 
     private sealed record SubjectCandidate(string Id, string Title, string Year, string Picture);
 }

@@ -69,12 +69,14 @@ public sealed partial class MusicPlayerSurface
                 TextWrapping = TextWrapping.Wrap
             });
             if (!generate) panel.Children.Add(language);
-            var dialog = new ContentDialog
+            var dialog = DialogKit.Configure(new ContentDialog
             {
-                XamlRoot = root, RequestedTheme = ActualTheme, Title = generate ? "生成滚动歌词" : "翻译歌词", Content = panel,
-                PrimaryButtonText = generate ? "识别音轨" : "翻译", CloseButtonText = "取消",
+                Title = DialogKit.BuildHeader(generate ? "生成滚动歌词" : "翻译歌词", "AI · 歌词服务"),
+                Content = panel,
+                PrimaryButtonText = generate ? "识别音轨" : "翻译",
+                CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close
-            };
+            }, root, ActualTheme, maxWidth: 460);
             using var closeOnCancel = token.Register(() => DispatcherQueue.TryEnqueue(() => dialog.Hide()));
             if (await dialog.ShowAsync() != ContentDialogResult.Primary || token.IsCancellationRequested) return;
 

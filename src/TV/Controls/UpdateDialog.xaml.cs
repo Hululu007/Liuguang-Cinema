@@ -6,7 +6,7 @@ using TV.Services.Updates;
 
 namespace TV.Controls;
 
-public sealed partial class UpdateDialog : ContentDialog
+public sealed partial class UpdateDialog : ContentDialog, IDisposable
 {
     private readonly AppUpdateRelease _release;
     private readonly AppUpdateService _updates;
@@ -32,10 +32,25 @@ public sealed partial class UpdateDialog : ContentDialog
         {
             PackageText.Text = ex.Message;
         }
+        Opened += (_, _) =>
+        {
+            ContentRoot.Width = DialogKit.ComputeResponsiveWidth(XamlRoot, preferred: 480, min: 300, max: 500);
+            NotesScroller.MaxHeight = DialogKit.ComputeResponsiveHeight(XamlRoot?.Size.Height ?? 0, preferred: 260, min: 140, max: 280);
+        };
         PrimaryButtonClick += OnPrimaryClick;
         SecondaryButtonClick += OnSecondaryClick;
         CloseButtonClick += (_, _) => CancelDownload();
         Closing += (_, _) => CancelDownload();
+    }
+
+    public void Dispose()
+    {
+        var pending = Interlocked.Exchange(ref _download, null);
+        if (pending is null) return;
+        try { pending.Cancel(); }
+        catch (ObjectDisposedException) { }
+        try { pending.Dispose(); }
+        catch (ObjectDisposedException) { }
     }
 
     private async void OnPrimaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
@@ -126,6 +141,10 @@ public sealed partial class UpdateDialog : ContentDialog
                 if (output.Length > 0 && output[^1] != '\n') output.AppendLine();
                 continue;
             }
+            if (line.StartsWith("<!--", StringComparison.Ordinal) && line.EndsWith("-->", StringComparison.Ordinal))
+                continue;
+            line = line.Replace("[FORCE-FULL-UPDATE]", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
+            if (line.Length == 0) continue;
             line = Regex.Replace(line, @"^#{1,6}\s*", string.Empty, RegexOptions.CultureInvariant);
             if (line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("* ", StringComparison.Ordinal)) line = "• " + line[2..];
             line = line.Replace("**", string.Empty, StringComparison.Ordinal).Replace("`", string.Empty, StringComparison.Ordinal);

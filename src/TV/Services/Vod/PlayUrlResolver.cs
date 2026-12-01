@@ -55,7 +55,6 @@ public sealed class PlayUrlResolver
         catch (Exception ex) when (!token.IsCancellationRequested &&
             ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
         {
-            System.Diagnostics.Debug.WriteLine($"解析线路失败: {ex.GetType().Name}");
             return null;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
@@ -88,6 +87,7 @@ public sealed class PlayUrlResolver
             || path.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".avi", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".iso", StringComparison.OrdinalIgnoreCase)
             || TV.Models.AudioMedia.IsAudio(url)
             || url.StartsWith("rtmp://", StringComparison.OrdinalIgnoreCase)
             || url.StartsWith("rtsp://", StringComparison.OrdinalIgnoreCase);

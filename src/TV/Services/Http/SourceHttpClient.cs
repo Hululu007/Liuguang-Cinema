@@ -182,7 +182,47 @@ public sealed class SourceHttpClient : IDisposable
         }
     }
 
-    private static IReadOnlyList<string> ReadSetCookies(HttpResponseMessage response) =>
+    /// <summary>
+    /// Reads at most <paramref name="maxBytes"/> from the start of a remote media segment (using HTTP Range when supported)
+    /// without downloading the full object. Used for fast bounded container/bitstream color probing.
+    /// </summary>
+    public async Task<byte[]?> ReadHeadBytesAsync(
+        Uri uri,
+        IReadOnlyDictionary<string, string>? headers = null,
+        int maxBytes = 128 * 1024,
+        TimeSpan? requestTimeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (uri.Scheme is not ("http" or "https") || maxBytes <= 0) return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(requestTimeout ?? TimeSpan.FromMilliseconds(1200));
+        try
+        {
+            var scopedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (headers is not null)
+                foreach (var (k, v) in headers) scopedHeaders[k] = v;
+            scopedHeaders["Range"] = $"bytes=0-{maxBytes - 1}";
+            using var response = await SendFollowingAsync(HttpMethod.Get, uri, scopedHeaders, null, true, timeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return null;
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            var buffer = new byte[maxBytes];
+            var total = 0;
+            while (total < buffer.Length)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), timeout.Token).ConfigureAwait(false);
+                if (read == 0) break;
+                total += read;
+            }
+            if (total == 0) return null;
+            return total == buffer.Length ? buffer : buffer[..total];
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException)
+        {
+            return null;
+        }
+    }
+
+    private static string[] ReadSetCookies(HttpResponseMessage response) =>
         response.Headers.TryGetValues("Set-Cookie", out var values) ? values.ToArray() : [];
 
     private static async Task<HttpPayload> ReadPayloadAsync(HttpResponseMessage response, Uri fallbackUri, int maxBytes, CancellationToken token)

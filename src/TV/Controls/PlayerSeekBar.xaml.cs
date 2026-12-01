@@ -1,11 +1,11 @@
 using System.Globalization;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
-using System.Runtime.InteropServices.WindowsRuntime;
 using TV.Services;
 using TV.Services.Playback;
 
@@ -16,11 +16,14 @@ public sealed partial class PlayerSeekBar : UserControl
     private bool _updating;
     private int _inputVersion;
     private int _thumbnailGeneration;
-    private long _thumbnailBucket = -1;
+    private long _thumbnailBucketMs = -1;
     private CancellationTokenSource? _thumbnailRequest;
+    private WriteableBitmap? _reusableBitmap;
+    private bool _hasPreviewImage;
     private double _previewX;
 
-    internal Func<long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { get; set; }
+    internal Func<long, long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { get; set; }
+    internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { get; set; }
 
     public PlayerSeekBar()
     {
@@ -89,8 +92,7 @@ public sealed partial class PlayerSeekBar : UserControl
         if (!IsScrubbing) return;
         IsScrubbing = false;
         _inputVersion++;
-        PreviewPopup.IsOpen = false;
-        CancelThumbnail();
+        HidePreview();
         if (Track.IsEnabled) SeekRequested?.Invoke(this, Track.Value);
     }
 
@@ -98,21 +100,20 @@ public sealed partial class PlayerSeekBar : UserControl
     {
         if (!Track.IsEnabled || Track.ActualWidth < 1) return;
         var x = args.GetCurrentPoint(Track).Position.X;
-        ShowPreview(x, Math.Clamp(x / Track.ActualWidth, 0, 1) * Duration);
+        ShowPreview(x, explicitTimeMs: null);
     }
 
     private void OnPointerMoved(object sender, PointerRoutedEventArgs args)
     {
         if (!Track.IsEnabled || Track.ActualWidth < 1) return;
         var x = args.GetCurrentPoint(Track).Position.X;
-        ShowPreview(x, IsScrubbing ? Track.Value : Math.Clamp(x / Track.ActualWidth, 0, 1) * Duration);
+        ShowPreview(x, explicitTimeMs: IsScrubbing ? Track.Value : null);
     }
 
     private void OnPointerExited(object sender, PointerRoutedEventArgs args)
     {
         if (IsScrubbing) return;
-        PreviewPopup.IsOpen = false;
-        CancelThumbnail();
+        HidePreview();
     }
 
     private void OnValueChanged(object sender, RangeBaseValueChangedEventArgs args)
@@ -123,7 +124,8 @@ public sealed partial class PlayerSeekBar : UserControl
         if (IsScrubbing)
         {
             ScrubMoved?.Invoke(this, target);
-            ShowPreview(target / Track.Maximum * Track.ActualWidth, target);
+            var pointerX = SeekPreviewPlacement.PointerFromPosition(target, Track.ActualWidth, Duration);
+            ShowPreview(pointerX, explicitTimeMs: target);
             return;
         }
         // 某些点击先产生 ValueChanged，再路由 PointerPressed。等待当前输入结束，避免提交两次。
@@ -134,81 +136,151 @@ public sealed partial class PlayerSeekBar : UserControl
         });
     }
 
-    private void ShowPreview(double x, double milliseconds)
+    private void ShowPreview(double x, double? explicitTimeMs)
     {
-        if (XamlRoot is null) return;
-        var time = FormatTime(TimeSpan.FromMilliseconds(milliseconds));
-        var width = time.Length > 5 ? 72 : 52;
-        if (PreviewTime.Text != time) PreviewTime.Text = time;
-        if (Preview.Width != width) Preview.Width = width;
+        if (XamlRoot is null || Track.ActualWidth < 1 || Duration <= 0) return;
         _previewX = x;
-        PreviewPopup.HorizontalOffset = Math.Clamp(x - width / 2d, 0, Math.Max(0, Track.ActualWidth - width));
-        PreviewPopup.IsOpen = true;
-        QueueThumbnail((long)Math.Max(0, milliseconds));
+        var rawMs = explicitTimeMs ?? SeekPreviewPlacement.PositionFromPointer(x, Track.ActualWidth, Duration);
+        var timeText = FormatTime(TimeSpan.FromMilliseconds(Math.Max(0, rawMs)));
+        if (PreviewTime.Text != timeText) PreviewTime.Text = timeText;
+
+        ApplyPreviewLayout(x, rawMs, timeText);
+        if (!PreviewPopup.IsOpen) PreviewPopup.IsOpen = true;
+
+        QueueThumbnail((long)Math.Max(0, rawMs));
+    }
+
+    private void ApplyPreviewLayout(double pointerX, double timeMs, string timeText)
+    {
+        var leftSlack = Math.Max(48.0, CurrentTime.ActualWidth + 8.0);
+        var rightSlack = Math.Max(48.0, TotalTime.ActualWidth + 8.0);
+        var layout = SeekPreviewPlacement.Compute(
+            pointerX, Track.ActualWidth, Duration, _hasPreviewImage, timeText,
+            leftSlack, rightSlack, explicitTimeMs: timeMs);
+
+        if (Math.Abs(Preview.Width - layout.PreviewWidth) > 0.5) Preview.Width = layout.PreviewWidth;
+        if (Math.Abs(Preview.Height - layout.PreviewHeight) > 0.5) Preview.Height = layout.PreviewHeight;
+        PreviewPopup.HorizontalOffset = layout.HorizontalOffset;
+        PreviewPopup.VerticalOffset = layout.VerticalOffset;
+        PreviewCaret.Margin = new Thickness(layout.CaretOffsetX, 0, 0, 0);
     }
 
     private void QueueThumbnail(long milliseconds)
     {
-        if (ThumbnailProvider is not { } provider || !Track.IsEnabled) return;
-        var bucket = milliseconds / 1000;
-        if (bucket == _thumbnailBucket && (_thumbnailRequest is not null || PreviewImage.Source is not null)) return;
-        _thumbnailBucket = bucket;
-        _thumbnailRequest?.Cancel();
-        _thumbnailRequest?.Dispose();
+        if (ThumbnailProvider is not { } provider || !Track.IsEnabled || Duration <= 0) return;
+        var durationMs = (long)Math.Max(0, Duration);
+        var bucketMs = SeekThumbnailService.QuantizeBucketMs(milliseconds, durationMs);
+        if (bucketMs == _thumbnailBucketMs && (_thumbnailRequest is not null || _hasPreviewImage)) return;
+
+        // Instant zero-latency fast path when target bucket is already warm in LRU cache!
+        if (ThumbnailCachePeek?.Invoke(milliseconds, durationMs) is { } cached)
+        {
+            _thumbnailBucketMs = bucketMs;
+            CancelPendingRequestOnly();
+            DisplayThumbnail(cached);
+            return;
+        }
+
+        _thumbnailBucketMs = bucketMs;
+        CancelPendingRequestOnly();
         var request = new CancellationTokenSource();
         _thumbnailRequest = request;
         var generation = ++_thumbnailGeneration;
-        PreviewImage.Source = null;
-        PreviewImage.Visibility = Visibility.Collapsed;
-        Preview.Height = 24;
-        PreviewPopup.VerticalOffset = -30;
-        _ = LoadThumbnailAsync(provider, milliseconds, generation, request);
+        // Keep the existing thumbnail image visible (with subtle progress filament) while next bucket loads -> ZERO flicker!
+        if (_hasPreviewImage) PreviewLoadingBar.Visibility = Visibility.Visible;
+        _ = LoadThumbnailAsync(provider, milliseconds, durationMs, generation, request);
     }
 
-    private async Task LoadThumbnailAsync(Func<long, CancellationToken, Task<SeekThumbnail?>> provider, long milliseconds,
-        int generation, CancellationTokenSource request)
+    private async Task LoadThumbnailAsync(
+        Func<long, long, CancellationToken, Task<SeekThumbnail?>> provider,
+        long milliseconds,
+        long durationMs,
+        int generation,
+        CancellationTokenSource request)
     {
         try
         {
-            await Task.Delay(180, request.Token);
-            var frame = await provider(milliseconds, request.Token);
-            if (frame is null || generation != _thumbnailGeneration || request.IsCancellationRequested) return;
-            var bitmap = new WriteableBitmap(frame.Width, frame.Height);
-            using (var stream = bitmap.PixelBuffer.AsStream()) stream.Write(frame.Bgra, 0, frame.Bgra.Length);
-            bitmap.Invalidate();
-            PreviewImage.Source = bitmap;
-            PreviewImage.Visibility = Visibility.Visible;
-            Preview.Width = 192;
-            Preview.Height = 132;
-            PreviewPopup.HorizontalOffset = Math.Clamp(_previewX - 96, 0, Math.Max(0, Track.ActualWidth - 192));
-            PreviewPopup.VerticalOffset = -140;
+            await Task.Delay(IsScrubbing ? 120 : 85, request.Token);
+            var frame = await provider(milliseconds, durationMs, request.Token);
+            if (generation != _thumbnailGeneration || request.IsCancellationRequested || !PreviewPopup.IsOpen) return;
+            PreviewLoadingBar.Visibility = Visibility.Collapsed;
+            if (frame is null) return;
+            DisplayThumbnail(frame);
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (Exception ex) { Diagnostics.Log($"进度缩略图显示失败: {ex.GetType().Name}"); }
         finally
         {
-            if (ReferenceEquals(_thumbnailRequest, request)) _thumbnailRequest = null;
+            if (ReferenceEquals(_thumbnailRequest, request))
+            {
+                _thumbnailRequest = null;
+                PreviewLoadingBar.Visibility = Visibility.Collapsed;
+            }
             request.Dispose();
         }
     }
 
-    private void CancelThumbnail()
+    private void DisplayThumbnail(SeekThumbnail frame)
     {
-        _thumbnailGeneration++;
-        _thumbnailBucket = -1;
+        if (_reusableBitmap is null || _reusableBitmap.PixelWidth != frame.Width || _reusableBitmap.PixelHeight != frame.Height)
+        {
+            _reusableBitmap = new WriteableBitmap(frame.Width, frame.Height);
+            PreviewImage.Source = _reusableBitmap;
+        }
+        using (var stream = _reusableBitmap.PixelBuffer.AsStream())
+            stream.Write(frame.Bgra, 0, frame.Bgra.Length);
+        _reusableBitmap.Invalidate();
+
+        if (!_hasPreviewImage)
+        {
+            _hasPreviewImage = true;
+            PreviewImageHost.Visibility = Visibility.Visible;
+        }
+        PreviewLoadingBar.Visibility = Visibility.Collapsed;
+        var currentMs = SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
+        ApplyPreviewLayout(_previewX, IsScrubbing ? Track.Value : currentMs, PreviewTime.Text);
+    }
+
+    private void CancelPendingRequestOnly()
+    {
         _thumbnailRequest?.Cancel();
         _thumbnailRequest?.Dispose();
         _thumbnailRequest = null;
-        PreviewImage.Source = null;
-        PreviewImage.Visibility = Visibility.Collapsed;
+    }
+
+    private void HidePreview()
+    {
+        PreviewPopup.IsOpen = false;
+        CancelThumbnail(releaseBitmap: false);
+    }
+
+    private void CancelThumbnail(bool releaseBitmap)
+    {
+        _thumbnailGeneration++;
+        _thumbnailBucketMs = -1;
+        CancelPendingRequestOnly();
+        PreviewLoadingBar.Visibility = Visibility.Collapsed;
+        if (releaseBitmap)
+        {
+            _hasPreviewImage = false;
+            PreviewImageHost.Visibility = Visibility.Collapsed;
+            PreviewImage.Source = null;
+            _reusableBitmap = null;
+        }
+    }
+
+    /// <summary>Called on episode/media/quality change or page unload to drop stale thumbnails immediately.</summary>
+    internal void ResetPreview()
+    {
+        PreviewPopup.IsOpen = false;
+        CancelThumbnail(releaseBitmap: true);
     }
 
     internal void CancelScrub()
     {
         _inputVersion++;
         IsScrubbing = false;
-        PreviewPopup.IsOpen = false;
-        CancelThumbnail();
+        ResetPreview();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args) => CancelScrub();

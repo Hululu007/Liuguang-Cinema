@@ -10,7 +10,7 @@ namespace TV.Services.Live;
 
 internal sealed record EpgProgram(string ChannelId, string Title, string Description, DateTimeOffset Start, DateTimeOffset End);
 
-public sealed class EpgService
+public sealed class EpgService : IDisposable
 {
     private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs);
     private readonly SourceHttpClient _http;
@@ -19,6 +19,8 @@ public sealed class EpgService
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     public EpgService(SourceHttpClient http) => _http = http;
+
+    public void Dispose() => _lock.Dispose();
 
     public async Task<string?> GetCurrentProgramAsync(LiveChannel channel, CancellationToken cancellationToken = default)
     {

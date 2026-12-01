@@ -14,7 +14,7 @@ namespace TV.Services.Vod.Native;
 /// with shared caching, gentle rate pacing, and PanSo.vip fallback on HTTP 429/5xx.
 /// Powers 🐌盘她┃夸父 (csp_YpanSoGuard), 🌶️抠抠┃搜搜 (csp_KkSsGuard), and 🌈优汐┃搜搜 (csp_UuSsGuard).
 /// </summary>
-public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDriveService cloud) : INativeVodProvider
+public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDriveService cloud) : INativeVodProvider, IDisposable
 {
     private sealed record RawHit(string ShareUrl, CloudProviderKind Provider, string Title, string Content);
     private sealed record CachedRawSearch(List<RawHit> Hits, int Total, DateTimeOffset ExpiresAt);
@@ -30,6 +30,12 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
     private DateTimeOffset _buildIdExpiresAt;
     private DateTimeOffset _nextPanSearchAllowedAt;
     private DateTimeOffset _panSearchCooldownUntil;
+
+    public void Dispose()
+    {
+        _buildIdGate.Dispose();
+        _paceGate.Dispose();
+    }
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_YpanSoGuard", StringComparison.OrdinalIgnoreCase) ||

@@ -9,13 +9,13 @@ using TV.Services.Playback;
 namespace TV.Services.Cloud;
 
 /// <summary>
-/// Shared, bounded, progressive-streaming block cache for a single cloud media session.
-/// Features seek-aware demand priority and epoch-based cancellation of stale lookahead prefetches
-/// so seeking immediately frees upstream concurrency slots for the new playback position.
+/// Shared, bounded, progressive-streaming block cache for a single cloud/DASH/direct media session.
+/// Features seek-aware demand priority, adaptive weak-network concurrency &amp; lookahead horizon,
+/// incremental real-time throughput/TTFB metering, and forward buffer telemetry reporting.
 /// </summary>
 internal sealed class CloudBlockCache : IDisposable
 {
-    private const int DefaultMaxCacheBytes = 96 * 1024 * 1024;
+    private const int DefaultMaxCacheBytes = 128 * 1024 * 1024;
     private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(15);
 
@@ -140,7 +140,9 @@ internal sealed class CloudBlockCache : IDisposable
 
     private CancellationTokenSource _prefetchCts;
     private long _lastDemandBlock = -1;
+    private int _lastDemandOffsetInBlock;
     private int _prefetchCancellations;
+    private int _inflightPrefetches;
 
     private Uri _originUri;
     private Uri _resolvedUri;
@@ -153,6 +155,12 @@ internal sealed class CloudBlockCache : IDisposable
     private readonly int _maxThreads;
     private readonly NetworkThroughputMeter? _throughput;
     private int _activeThreads;
+    private int _preferredConcurrency;
+    private double _targetBufferSeconds = 12;
+    private double _hintedBitrateBytesPerSec;
+    private double _observedConsumptionBytesPerSec;
+    private long _consumptionWindowStartTick;
+    private long _consumptionWindowBytes;
     private int _fastBlocks;
     private int _disposed;
 
@@ -180,10 +188,11 @@ internal sealed class CloudBlockCache : IDisposable
         _contentType = contentType;
         _entityTag = entityTag;
         _blockSize = Math.Clamp(blockSize, 512 * 1024, 4 * 1024 * 1024);
-        _maxBlocks = Math.Clamp(DefaultMaxCacheBytes / _blockSize, 8, 96);
+        _maxBlocks = Math.Clamp(DefaultMaxCacheBytes / _blockSize, 8, 128);
         _maxThreads = Math.Clamp(maxThreads, 1, 6);
         _throughput = throughput;
         _activeThreads = _maxThreads;
+        _preferredConcurrency = _maxThreads;
         _providerGate = providerGate;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
         _prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
@@ -196,6 +205,74 @@ internal sealed class CloudBlockCache : IDisposable
     public EntityTagHeaderValue? EntityTag => _entityTag;
     public int BlockSize => _blockSize;
     internal int PrefetchCancellations => Volatile.Read(ref _prefetchCancellations);
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal void SetAdaptiveProfile(double targetBufferSeconds, int preferredConcurrency, double streamBitrateBytesPerSec = 0)
+    {
+        if (double.IsFinite(targetBufferSeconds))
+            Volatile.Write(ref _targetBufferSeconds, Math.Clamp(targetBufferSeconds, 6, 36));
+        Volatile.Write(ref _preferredConcurrency, Math.Clamp(preferredConcurrency, 1, _maxThreads));
+        if (double.IsFinite(streamBitrateBytesPerSec) && streamBitrateBytesPerSec > 0)
+            Volatile.Write(ref _hintedBitrateBytesPerSec, streamBitrateBytesPerSec);
+    }
+
+    /// <summary>Returns consecutive forward cached bytes ahead of the active playback read cursor.</summary>
+    internal long GetBufferedBytesAhead()
+    {
+        if (IsDisposed || _totalLength <= 0) return 0;
+        var demandBlock = Volatile.Read(ref _lastDemandBlock);
+        if (demandBlock < 0) demandBlock = 0;
+        var offsetInBlock = Math.Max(0, Volatile.Read(ref _lastDemandOffsetInBlock));
+        var maxBlock = (_totalLength - 1) / _blockSize;
+        long total = 0;
+
+        for (var idx = demandBlock; idx <= maxBlock && idx <= demandBlock + 32; idx++)
+        {
+            if (!_blocks.TryGetValue(idx, out var block) || block.Error is not null) break;
+            var written = block.Written;
+            if (idx == demandBlock)
+            {
+                if (written > offsetInBlock) total += written - offsetInBlock;
+            }
+            else
+            {
+                total += written;
+            }
+            if (!block.IsCompleted) break;
+        }
+        return total;
+    }
+
+    internal double EstimatedBitrateBytesPerSec
+    {
+        get
+        {
+            var hinted = Volatile.Read(ref _hintedBitrateBytesPerSec);
+            if (hinted > 0) return hinted;
+            var observed = Volatile.Read(ref _observedConsumptionBytesPerSec);
+            return observed > 0 ? observed : 0;
+        }
+    }
+
+    internal double GetBufferedSeconds(double fallbackBitrateBytesPerSec = 0)
+    {
+        var bytes = GetBufferedBytesAhead();
+        if (bytes <= 0) return 0;
+        var rate = EstimatedBitrateBytesPerSec;
+        if (rate <= 0) rate = fallbackBitrateBytesPerSec > 0 ? fallbackBitrateBytesPerSec : 1_250_000; // ~10 Mbps conservative default
+        return Math.Clamp(bytes / Math.Max(64_000, rate), 0, 120);
+    }
+
+    internal void PrewarmOffset(long byteOffset)
+    {
+        if (IsDisposed || _totalLength <= 0) return;
+        var clamped = Math.Clamp(byteOffset, 0, _totalLength - 1);
+        var blockIndex = clamped / _blockSize;
+        var maxBlock = (_totalLength - 1) / _blockSize;
+        _ = GetOrStartBlock(blockIndex, isDemand: false);
+        if (blockIndex + 1 <= maxBlock)
+            _ = GetOrStartBlock(blockIndex + 1, isDemand: false);
+    }
 
     public void SeedFromStream(long blockIndex, Stream initialStream, int expectedLength, IDisposable responseOwner)
     {
@@ -217,7 +294,7 @@ internal sealed class CloudBlockCache : IDisposable
             {
                 try
                 {
-                    await PumpStreamIntoBlockAsync(initialStream, block, _lifetime.Token).ConfigureAwait(false);
+                    await PumpStreamIntoBlockAsync(initialStream, block, _throughput, _lifetime.Token).ConfigureAwait(false);
                     block.Complete();
                 }
                 catch (Exception ex)
@@ -232,11 +309,45 @@ internal sealed class CloudBlockCache : IDisposable
     public Stream OpenRangeStream(long start, long endInclusive) =>
         new RangeReaderStream(this, start, endInclusive);
 
-    internal void NotifyDemandBlock(long blockIndex)
+    internal void NotifyDemandBlock(long blockIndex, int offsetInBlock = 0)
     {
+        Volatile.Write(ref _lastDemandOffsetInBlock, Math.Max(0, offsetInBlock));
         var previous = Interlocked.Exchange(ref _lastDemandBlock, blockIndex);
-        if (previous >= 0 && Math.Abs(blockIndex - previous) > 3)
+        if (previous < 0) return;
+        var lastBlockIndex = _totalLength > 0 ? (_totalLength - 1) / _blockSize : 0;
+        // Do NOT wipe startup block 1 prefetch when an MP4 demuxer probes the tail moov atom at file open.
+        var isInitialMoovProbe = previous <= 1 && blockIndex >= lastBlockIndex - 1 && lastBlockIndex > 4;
+        if (Math.Abs(blockIndex - previous) > 3 && !isInitialMoovProbe)
             CancelStalePrefetches();
+    }
+
+    private void RecordConsumption(int bytesRead)
+    {
+        if (bytesRead <= 0) return;
+        var now = Environment.TickCount64;
+        lock (_adaptSync)
+        {
+            if (_consumptionWindowStartTick == 0)
+            {
+                _consumptionWindowStartTick = now;
+                _consumptionWindowBytes = bytesRead;
+                return;
+            }
+            _consumptionWindowBytes += bytesRead;
+            var elapsedMs = now - _consumptionWindowStartTick;
+            if (elapsedMs >= 2000)
+            {
+                var rate = _consumptionWindowBytes * 1000.0 / elapsedMs;
+                // Ignore unrealistic fast local seek-burst spikes (>40 MB/s) when estimating media playback bitrate.
+                if (rate is >= 32_000 and <= 35_000_000)
+                {
+                    var prev = _observedConsumptionBytesPerSec;
+                    _observedConsumptionBytesPerSec = prev <= 0 ? rate : prev * 0.75 + rate * 0.25;
+                }
+                _consumptionWindowStartTick = now;
+                _consumptionWindowBytes = 0;
+            }
+        }
     }
 
     private void CancelStalePrefetches()
@@ -260,9 +371,9 @@ internal sealed class CloudBlockCache : IDisposable
             return _prefetchCts.Token;
     }
 
-    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand)
+    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0)
     {
-        if (isDemand) NotifyDemandBlock(blockIndex);
+        if (isDemand) NotifyDemandBlock(blockIndex, offsetInBlock);
 
         if (_blocks.TryGetValue(blockIndex, out var existing))
         {
@@ -290,15 +401,27 @@ internal sealed class CloudBlockCache : IDisposable
     private void ScheduleLookahead(long currentBlockIndex, long maxBlockIndex)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        var lookahead = Math.Clamp(_activeThreads + 1, 2, 6);
+
+        var targetSec = Volatile.Read(ref _targetBufferSeconds);
+        var bitrate = EstimatedBitrateBytesPerSec;
+        var effectiveBitrate = bitrate > 0 ? Math.Clamp(bitrate, 250_000, 15_000_000) : 1_500_000;
+        var targetBlocks = (int)Math.Ceiling(targetSec * effectiveBitrate / _blockSize);
+        var lookahead = Math.Clamp(targetBlocks, 2, Math.Min(16, _maxBlocks / 2));
+
+        // On weak/jittery links preferredConcurrency=1 ensures sequential N+1 priority without TCP self-contention.
+        var prefetchLimit = Math.Clamp(Math.Min(Volatile.Read(ref _activeThreads), Volatile.Read(ref _preferredConcurrency)), 1, _maxThreads);
+        var inflight = Volatile.Read(ref _inflightPrefetches);
+
         for (var i = 1; i <= lookahead; i++)
         {
+            if (inflight >= prefetchLimit) break;
             var target = currentBlockIndex + i;
             if (target > maxBlockIndex) break;
             if (_blocks.ContainsKey(target)) continue;
             // Reserve at least 1 slot in _providerGate for instant interactive seek demands
             if (_providerGate.CurrentCount <= 1 && i > 1) break;
             _ = GetOrStartBlock(target, isDemand: false);
+            inflight++;
         }
     }
 
@@ -311,7 +434,7 @@ internal sealed class CloudBlockCache : IDisposable
                 && b.BlockIndex != protectedBlockIndex
                 && b.BlockIndex != 0
                 && b.BlockIndex != lastBlockIndex
-                && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + 8))
+                && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + 16))
             .OrderBy(b => b.LastAccessTick)
             .Take(_blocks.Count - _maxBlocks + 2)
             .ToArray();
@@ -326,11 +449,12 @@ internal sealed class CloudBlockCache : IDisposable
         var blockEnd = blockStart + block.ExpectedLength - 1;
 
         var acquired = false;
+        if (!isDemand) Interlocked.Increment(ref _inflightPrefetches);
         try
         {
             await _providerGate.WaitAsync(token).ConfigureAwait(false);
             acquired = true;
-            var maxAttempts = isDemand ? 4 : 2;
+            var maxAttempts = isDemand ? 4 : 3;
             for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
                 try
@@ -358,6 +482,7 @@ internal sealed class CloudBlockCache : IDisposable
                         request.Headers.IfRange = new RangeConditionHeaderValue(_entityTag);
 
                     using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerDeadline.Token).ConfigureAwait(false);
+                    _throughput?.RecordLatency(sw.Elapsed);
 
                     if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
                     {
@@ -393,9 +518,8 @@ internal sealed class CloudBlockCache : IDisposable
                         throw new InvalidDataException("网盘服务器返回了不一致的分块范围。");
 
                     await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                    await PumpStreamIntoBlockAsync(stream, block, token).ConfigureAwait(false);
+                    await PumpStreamIntoBlockAsync(stream, block, _throughput, token).ConfigureAwait(false);
                     AdjustSpeed(sw.Elapsed);
-                    _throughput?.Record(block.ExpectedLength, sw.Elapsed);
                     block.Complete();
                     return;
                 }
@@ -415,12 +539,24 @@ internal sealed class CloudBlockCache : IDisposable
         finally
         {
             if (acquired) _providerGate.Release();
+            if (!isDemand)
+            {
+                Interlocked.Decrement(ref _inflightPrefetches);
+                // Chain next lookahead block cleanly in order once a sequential prefetch finishes.
+                if (!token.IsCancellationRequested && !IsDisposed && block.Error is null && _totalLength > 0)
+                {
+                    var demand = Volatile.Read(ref _lastDemandBlock);
+                    if (demand >= 0) ScheduleLookahead(demand, (_totalLength - 1) / _blockSize);
+                }
+            }
         }
     }
 
-    private static async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, CancellationToken token)
+    private static async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, NetworkThroughputMeter? throughput, CancellationToken token)
     {
         var temp = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+        long windowBytes = 0;
+        var windowStarted = Stopwatch.GetTimestamp();
         try
         {
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -436,6 +572,24 @@ internal sealed class CloudBlockCache : IDisposable
                     break;
                 }
                 block.Append(temp.AsSpan(0, read));
+
+                if (throughput is not null)
+                {
+                    windowBytes += read;
+                    var elapsedTicks = Stopwatch.GetTimestamp() - windowStarted;
+                    var elapsedSec = (double)elapsedTicks / Stopwatch.Frequency;
+                    if (windowBytes >= 256 * 1024 || elapsedSec >= 0.5)
+                    {
+                        throughput.Record(windowBytes, TimeSpan.FromSeconds(elapsedSec));
+                        windowBytes = 0;
+                        windowStarted = Stopwatch.GetTimestamp();
+                    }
+                }
+            }
+            if (throughput is not null && windowBytes > 0)
+            {
+                var elapsedSec = (double)(Stopwatch.GetTimestamp() - windowStarted) / Stopwatch.Frequency;
+                if (elapsedSec > 0) throughput.Record(windowBytes, TimeSpan.FromSeconds(elapsedSec));
             }
         }
         finally
@@ -468,8 +622,8 @@ internal sealed class CloudBlockCache : IDisposable
     {
         var milliseconds = retryAfter is { } value
             ? Math.Clamp(value.TotalMilliseconds, 300, 4000)
-            : Math.Min(4000, 350 * (1 << attempt));
-        return TimeSpan.FromMilliseconds(Math.Clamp(milliseconds * (0.85 + Random.Shared.NextDouble() * 0.3), 250, 4000));
+            : Math.Min(4000, 300 * (1 << attempt));
+        return TimeSpan.FromMilliseconds(Math.Clamp(milliseconds * (0.85 + Random.Shared.NextDouble() * 0.3), 200, 4000));
     }
 
     private void ThrottleDown()
@@ -485,12 +639,12 @@ internal sealed class CloudBlockCache : IDisposable
     {
         lock (_adaptSync)
         {
-            if (elapsed > TimeSpan.FromSeconds(6))
+            if (elapsed > TimeSpan.FromSeconds(5))
             {
                 _fastBlocks = 0;
                 if (_activeThreads > 1) _activeThreads--;
             }
-            else if (elapsed < TimeSpan.FromMilliseconds(1500))
+            else if (elapsed < TimeSpan.FromMilliseconds(1400))
             {
                 if (++_fastBlocks >= 3 && _activeThreads < _maxThreads)
                 {
@@ -533,7 +687,7 @@ internal sealed class CloudBlockCache : IDisposable
             var slice = buffer.Length > remainingInRange ? buffer[..(int)remainingInRange] : buffer;
 
             // Start/verify demand block FIRST so any stale prefetches are cancelled before scheduling new lookahead
-            var block = cache.GetOrStartBlock(blockIndex, isDemand: true);
+            var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
 
             if (blockIndex != _lastLookaheadBlock)
             {
@@ -545,14 +699,16 @@ internal sealed class CloudBlockCache : IDisposable
             {
                 var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                 _position += read;
+                cache.RecordConsumption(read);
                 return read;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && block.IsPrefetch)
             {
                 // The block was a speculative prefetch cancelled by a concurrent seek; retry cleanly as a demand block
-                block = cache.GetOrStartBlock(blockIndex, isDemand: true);
+                block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
                 var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                 _position += read;
+                cache.RecordConsumption(read);
                 return read;
             }
         }

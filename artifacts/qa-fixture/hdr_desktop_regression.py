@@ -1,3 +1,4 @@
+import ctypes as c
 from contextlib import closing
 from functools import partial
 import json
@@ -72,6 +73,42 @@ def qualities(hwnd):
             for label in ("自动", "原画（720p）")}
 
 
+def verify_maximized_frame(hwnd, capture_root):
+    from PIL import ImageGrab
+
+    dwm = c.WinDLL("dwmapi", use_last_error=True)
+    q.user.GetWindowLongPtrW.argtypes = [q.w.HWND, c.c_int]
+    q.user.GetWindowLongPtrW.restype = c.c_longlong
+    original_style = q.user.GetWindowLongPtrW(hwnd, -16)
+    q.user.ShowWindow(hwnd, 3)
+    q.wait_for(lambda: q.user.IsZoomed(hwnd), "maximized player window")
+    time.sleep(3.5)
+    rect = q.w.RECT()
+    q.user.GetWindowRect(hwnd, q.c.byref(rect))
+    image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
+    capture = Path(capture_root) / "maximized-fixed.png"
+    image.save(capture)
+    frame = q.w.RECT()
+    frame_result = dwm.DwmGetWindowAttribute(hwnd, 9, c.byref(frame), c.sizeof(frame))
+    x = (frame.right - rect.left - 1) if frame_result == 0 else image.width - 1
+    band = image.crop((x, image.height // 4, x + 1, image.height * 3 // 4)).convert("RGB")
+    pixels = list(band.getdata())
+    bright = sum(min(pixel) >= 180 and max(pixel) - min(pixel) <= 35 for pixel in pixels) / max(1, len(pixels))
+    style = q.user.GetWindowLongPtrW(hwnd, -16)
+    result = {"presenter": "overlapped-maximized", "capture": str(capture),
+              "rect": [rect.left, rect.top, rect.right, rect.bottom], "style": style,
+              "right_edge_light_fraction": bright}
+    print(json.dumps({"maximized_frame": result}, ensure_ascii=False))
+    assert style & 0x00CF0000 == 0, f"maximized player retains Win32 borders: {result}"
+    assert bright <= .05, f"maximized player has a bright outer edge: {result}"
+    q.user.PostMessageW(hwnd, 0x0112, 0xF120, 0)
+    q.wait_for(lambda: not q.user.IsZoomed(hwnd), "restored player window")
+    time.sleep(.5)
+    restored_style = q.user.GetWindowLongPtrW(hwnd, -16)
+    assert restored_style == original_style or restored_style == (original_style | 0x01000000), (original_style, restored_style)
+    return result
+
+
 def danmaku_value(profile):
     with closing(sqlite3.connect(profile / "tv.db")) as db:
         row = db.execute("SELECT value FROM settings WHERE key='playback.danmaku'").fetchone()
@@ -109,10 +146,12 @@ def exercise(app, directory, server):
         if os.environ.get("TV_TEST_DIRECT_COLOR") == "1":
             ui(hwnd, "静音" if os.environ.get("TV_TEST_SILENT") == "1" else "彩条", "invoke")
             if custom:
-                q.log_after(profile, "增强视频首帧已提交。")
+                q.log_after(profile, "增强视频首帧已提交:")
             else:
                 time.sleep(1)
             q.wait_for(lambda: progress(profile) > 2000, "direct SDR playback history advances", 8)
+            if os.environ.get("TV_TEST_MAXIMIZED_FRAME") == "1":
+                verify_maximized_frame(hwnd, os.environ["TV_TEST_CAPTURE_ROOT"])
             if os.environ.get("TV_TEST_RESUME") == "1":
                 saved = progress(profile)
                 ui(hwnd, "返回", "invoke")
@@ -146,6 +185,10 @@ def exercise(app, directory, server):
                 q.user.GetWindowRect(hwnd, q.c.byref(restored))
                 assert abs(restored.left - before.left) <= 2 and abs(restored.top - before.top) <= 2
                 assert abs(restored.right - before.right) <= 2 and abs(restored.bottom - before.bottom) <= 2
+                if "Playing->Ended" in q.log(profile):
+                    ui(hwnd, "播放进度", "set", "0")
+                    ui(hwnd, "播放暂停", "invoke")
+                    time.sleep(.5)
                 client = q.w.RECT()
                 q.user.GetClientRect(hwnd, q.c.byref(client))
                 point = q.w.POINT(client.right // 2, round(client.bottom * .35))
@@ -249,11 +292,12 @@ def exercise(app, directory, server):
             print(q.log(profile))
             q.close(proc, hwnd)
             return
-        range_name, path_prefix = ("Pq", "pq") if hdr or custom or native_compat and os.environ.get("TV_TEST_HDR_PATTERN") == "1" else ("Sdr", "sdr")
+        default_restoration = not native_compat
+        range_name, path_prefix = ("Pq", "pq") if hdr or custom or default_restoration or native_compat and os.environ.get("TV_TEST_HDR_PATTERN") == "1" else ("Sdr", "sdr")
         assert selection[1] == range_name
         q.wait_for(lambda: progress(profile) > 2000, "decoded sample advances", 20)
-        if custom and not native_compat:
-            q.log_after(profile, "增强视频首帧已提交。")
+        if (custom or (default_restoration and not hdr)) and not native_compat:
+            q.log_after(profile, "增强视频首帧已提交:")
         expected_playlist = "/pattern/index.m3u8" if os.environ.get("TV_TEST_HDR_PATTERN") == "1" else f"/{path_prefix}/test.m3u8"
         assert ("GET", expected_playlist) in server.requests, server.requests
         assert all(not path.startswith("/dolby/") for _, path in server.requests), server.requests
@@ -320,10 +364,22 @@ def exercise(app, directory, server):
         q.log_after(profile, f"HLS selected: 原画（720p）, {range_name}, 1 variants, HDR output={hdr}", offset)
         wait_ui(hwnd, "已切换至 原画（720p）")
         ui(hwnd, "返回", "invoke")
+        dolby_offset = len(q.log(profile))
         ui(hwnd, "杜比单线路", "invoke")
-        q.log_after(profile, DECODER_ERROR)
-        ui(hwnd, "播放失败：" + DECODER_ERROR)
-        assert all(not path.startswith("/dolby/") for _, path in server.requests), server.requests
+        q.log_after(profile, "增强视频首帧已提交:", dolby_offset)
+        q.wait_for(lambda: any(path.startswith("/dolby/") for _, path in server.requests), "dolby profile 5 segment requested", 12)
+        q.wait_for(lambda: progress(profile, "杜比单线路") > 1200, "dolby profile 5 playback advances smoothly", 20)
+        dolby_capture = os.environ.get("TV_TEST_DOLBY_CAPTURE")
+        if dolby_capture:
+            from PIL import ImageGrab
+            from shot import set_topmost
+            rect = q.w.RECT()
+            q.user.GetWindowRect(hwnd, q.c.byref(rect))
+            set_topmost(hwnd, True)
+            try:
+                ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True).save(dolby_capture)
+            finally:
+                set_topmost(hwnd, False)
         ui(hwnd, "返回", "invoke")
         audio_history = os.environ.get("TV_TEST_AUDIO_HISTORY") == "1"
         episode = "彩条" if audio_history else "单文件"
@@ -339,7 +395,7 @@ def exercise(app, directory, server):
         assert server.requests.count(("GET", f"/{media_file}")) == mark
         assert q.close(proc, hwnd) < 4000
         print(json.dumps({"hdr_output": hdr, "hls_range": range_name, "native_output": native_output,
-                          "forced_quality": "原画（720p）", "dolby_profile5_without_base_reports_error": True,
+                          "forced_quality": "原画（720p）", "dolby_profile5_played_cleanly": True,
                           "single_file_qualities": expected, "single_file_quality_caused_new_get": False,
                           "history_position_ms": progress(profile)}, ensure_ascii=False))
     except Exception:

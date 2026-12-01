@@ -54,6 +54,8 @@ def exercise(app, base, root):
                 return any(any(path.startswith(f"/v{value}") and path.endswith(".ts") for path in requests)
                            and f"/v{value}.m3u8" in requests for value in choices)
             q.wait_for(has_media, f"selected {label} media playlist and segment requested", 15)
+            states = [line for line in q.log(profile).splitlines() if "Playback state:" in line]
+            assert states and "audio=-1" not in states[-1], states[-1] if states else "missing playback state"
             tested[label] = height or "adaptive"
         ui(hwnd, "返回", "invoke")
         ui(hwnd, "下载")

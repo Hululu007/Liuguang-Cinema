@@ -173,6 +173,14 @@ public sealed class CloudDriveService : IDisposable
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetTargetBufferSeconds(seconds);
     }
 
+    internal void SetAdaptiveProfile(double targetBufferSeconds, int recommendedConcurrency, double streamBitrateBytesPerSec = 0)
+    {
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetAdaptiveProfile(targetBufferSeconds, recommendedConcurrency, streamBitrateBytesPerSec);
+    }
+
+    internal Task PrewarmMediaAsync(string? address, long startPositionMs, long durationMs, CancellationToken token) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrewarmAddressAsync(address, startPositionMs, durationMs, token) : Task.CompletedTask;
+
     public void ReleaseMedia(string? address)
     {
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ReleaseAddress(address);
@@ -320,6 +328,7 @@ public sealed class CloudDriveService : IDisposable
         _lifetime.Cancel();
         _lifetime.Dispose();
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.Dispose();
+        foreach (var provider in _providers.Values) (provider as IDisposable)?.Dispose();
         _apiHttp.Dispose();
         _loginHttp.Dispose();
     }

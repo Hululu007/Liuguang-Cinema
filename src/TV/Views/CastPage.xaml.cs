@@ -15,8 +15,15 @@ using TV.ViewModels;
 
 namespace TV.Views;
 
-public sealed partial class CastPage : Page
+public sealed partial class CastPage : Page, IDisposable
 {
+    public void Dispose()
+    {
+        _music?.Dispose();
+        _music = null;
+        try { _startCancellation?.Cancel(); _startCancellation?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _saveCancellation?.Cancel(); _saveCancellation?.Dispose(); } catch (ObjectDisposedException) { }
+    }
     private readonly DispatcherQueueTimer _statusClock;
     private readonly DispatcherQueueTimer _hideClock;
     private readonly Thickness _pagePadding;
@@ -44,7 +51,7 @@ public sealed partial class CastPage : Page
     private bool _overDock;
     private bool _showingVolume;
     private bool _volumeOpen;
-    private PlayerViewModel Player => App.Window.ViewModel.Player;
+    private static PlayerViewModel Player => App.Window.ViewModel.Player;
 
     public CastPage()
     {
@@ -475,7 +482,9 @@ public sealed partial class CastPage : Page
     }
 
     private void OnCastScrubStarted(object? sender, EventArgs args) => Player.BeginSeek();
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnCastScrubMoved(object? sender, double milliseconds) => Player.PreviewSeek(milliseconds);
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnSeekRequested(object? sender, double milliseconds) => Player.EndSeek(milliseconds);
 
     private void OnVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs args)

@@ -166,14 +166,14 @@
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                         <Button x:Name="HeaderSearchButton" Style="{StaticResource SecondaryButtonStyle}" Click="OnSearchClick"
-                                AutomationProperties.Name="打开搜索">
+                                ToolTipService.ToolTip="全站搜索 (Ctrl+F)" AutomationProperties.Name="打开搜索">
                             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                 <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="15" />
                                 <TextBlock Text="搜索" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
                         <Button x:Name="HeaderReloadButton" Style="{StaticResource IconButtonStyle}" Command="{Binding ReloadCommand}"
-                                ToolTipService.ToolTip="重新加载" AutomationProperties.Name="重新加载">
+                                ToolTipService.ToolTip="重新加载 (F5)" AutomationProperties.Name="重新加载">
                             <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="17" />
                         </Button>
                     </StackPanel>

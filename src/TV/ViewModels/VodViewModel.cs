@@ -12,7 +12,7 @@ using TV.Services.Playback;
 
 namespace TV.ViewModels;
 
-public sealed partial class VodViewModel : ObservableObject
+public sealed partial class VodViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _services;
     private readonly Action<PlaybackRequest> _play;
@@ -33,6 +33,13 @@ public sealed partial class VodViewModel : ObservableObject
         _services = services;
         _play = play;
         _services.Config.Changed += OnConfigChanged;
+    }
+
+    public void Dispose()
+    {
+        _services.Config.Changed -= OnConfigChanged;
+        try { _cts.Cancel(); _cts.Dispose(); } catch (ObjectDisposedException) { }
+        try { _detailCts.Cancel(); _detailCts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public event EventHandler? DetailRequested;
@@ -153,7 +160,7 @@ public sealed partial class VodViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private Task ReloadAsync() => ReloadCoreAsync(allowFallback: false);
+    private Task<bool> ReloadAsync() => ReloadCoreAsync(allowFallback: false);
 
     /// <summary>右键仓库切换按钮：强制重新拉取当前仓库配置并刷新点播内容。</summary>
     [RelayCommand]

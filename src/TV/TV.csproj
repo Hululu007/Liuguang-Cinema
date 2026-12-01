@@ -22,6 +22,8 @@
     <PublishTrimmed>false</PublishTrimmed>
     <PublishSingleFile>false</PublishSingleFile>
     <SelfContained>true</SelfContained>
+    <!-- Non-AOT CoreCLR WinUI 3 desktop build (PublishTrimmed=false); MVVMTK0045 AOT-only field notice is not applicable. -->
+    <NoWarn>$(NoWarn);MVVMTK0045</NoWarn>
     <DanDanPlayRelayUrl Condition="'$(DanDanPlayRelayUrl)' == ''">$(DANDANPLAY_RELAY_URL)</DanDanPlayRelayUrl>
   </PropertyGroup>
   <ItemGroup>

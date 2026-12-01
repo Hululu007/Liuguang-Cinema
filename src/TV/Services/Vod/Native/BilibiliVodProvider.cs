@@ -266,36 +266,49 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                     id == directId || id == actualDirect || track?.IsPlayable == true);
             }).ToArray();
         var restoreHdr = hdrOutput == false && colorRestoration;
-        var colorFallback = hdrOutput == false && quality.IsSpecific && (requested is 125 or 126 ||
-            tracks.TryGetValue(requested, out var requestedTrack) && requestedTrack.HasEnhancedColor) &&
-            (requested == 126 || !colorRestoration);
-        var playbackTracks = availableTracks.Where(track => track.Id != 126 && (hdrOutput == true || !track.HasEnhancedColor ||
-            restoreHdr && (track.Id == 125 || track.Id == 126 && !VideoColorCompatibility.RequiresDolbyDecoder(track.Codec)))).ToArray();
-        var video = quality.IsSpecific && !colorFallback ? playbackTracks.FirstOrDefault(track => track.Id == requested)
-            : playbackTracks.Where(track => (hdrOutput.HasValue || !track.HasEnhancedColor || colorFallback) && track.Id >= actualDirect)
+        var explicitDolbyOrHdr = quality.IsSpecific && (requested is 125 or 126 ||
+            tracks.TryGetValue(requested, out var requestedTrack) && requestedTrack.HasEnhancedColor);
+        var colorFallback = hdrOutput == false && !colorRestoration && !explicitDolbyOrHdr;
+        var playbackTracks = availableTracks.Where(track =>
+            hdrOutput == true || !track.HasEnhancedColor || restoreHdr || explicitDolbyOrHdr && track.Id == requested).ToArray();
+        var video = quality.IsSpecific ? playbackTracks.FirstOrDefault(track => track.Id == requested)
+            : playbackTracks.Where(track => (hdrOutput.HasValue || !track.HasEnhancedColor) && track.Id >= actualDirect)
                 .OrderByDescending(track => track.Id).FirstOrDefault();
-        if (video is null && (!quality.IsSpecific || colorFallback) && (actualDirect == 0 || hdrOutput == false && actualDirect is 125 or 126))
+        if (video is null && !quality.IsSpecific && (actualDirect == 0 || hdrOutput == false && !colorRestoration && actualDirect is 125 or 126))
             video = playbackTracks.OrderByDescending(track => track.Id).FirstOrDefault();
-        var colorNotice = colorFallback || hdrOutput == false && video is null && tracks.Values.Any(track => track.HasEnhancedColor)
-            ? VideoColorCompatibility.UseSdrNotice
-            : restoreHdr && video is { Id: 125 } ? VideoColorCompatibility.ToneMapNotice : null;
-        var colorKind = (video?.Id ?? actualDirect) switch
+        if (video is null && quality.IsSpecific && hdrOutput == false && !colorRestoration && explicitDolbyOrHdr)
+            video = availableTracks.FirstOrDefault(track => track.Id == requested);
+        var selectedTrack = video ?? (tracks.TryGetValue(actualDirect, out var directTrack) ? directTrack : null);
+        var colorKind = (selectedTrack?.Id ?? actualDirect) switch
         {
             125 => VideoColorKind.Hdr10,
-            126 => VideoColorKind.DolbyVision,
-            _ => VideoColorKind.Unknown
+            126 => selectedTrack is not null && VideoColorCompatibility.RequiresDolbyDecoder(selectedTrack.Codec)
+                ? VideoColorKind.DolbyVisionProfile5 : VideoColorKind.DolbyVision,
+            _ => selectedTrack is not null && VideoColorCompatibility.IsDolbyCodec(selectedTrack.Codec)
+                ? VideoColorCompatibility.ClassifyCodec(selectedTrack.Codec) : VideoColorKind.Unknown
         };
-        var customColorSupported = colorKind == VideoColorKind.Hdr10 || colorKind == VideoColorKind.DolbyVision &&
-            tracks.TryGetValue(video?.Id ?? actualDirect, out var colorTrack) && !VideoColorCompatibility.RequiresDolbyDecoder(colorTrack.Codec);
-        var enhancedColorSource = colorKind is VideoColorKind.Hdr10 or VideoColorKind.DolbyVision ||
-            tracks.Values.Any(track => track.HasEnhancedColor);
+        var customColorSupported = VideoColorCompatibility.IsEnhancedColor(colorKind);
+        var enhancedColorSource = customColorSupported || tracks.Values.Any(track => track.HasEnhancedColor);
+        var colorNotice = hdrOutput == true && colorKind is VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5
+            ? VideoColorCompatibility.DolbyNativeNotice
+            : hdrOutput == false && colorKind is VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5
+                ? (colorRestoration || colorKind == VideoColorKind.DolbyVisionProfile5
+                    ? VideoColorCompatibility.DolbyCompatNotice : VideoColorCompatibility.UseBaseLayerNotice)
+                : hdrOutput == false && colorKind == VideoColorKind.Hdr10
+                    ? (colorRestoration ? VideoColorCompatibility.ToneMapNotice : VideoColorCompatibility.NativeToneMapNotice)
+                    : colorFallback && tracks.Values.Any(track => track.HasEnhancedColor)
+                        ? VideoColorCompatibility.UseSdrNotice : null;
 
         // Prefer a complete progressive file when it delivers the same tier as DASH.
         if (video?.Id == actualDirect) video = null;
         if (video?.Address is { } address)
         {
+            var dolbyAudio = Array(Value(dash, "dolby"), "audio");
+            var flacAudio = Value(Value(dash, "flac"), "audio");
+            var extraAudio = flacAudio.ValueKind == JsonValueKind.Object ? dolbyAudio.Append(flacAudio) : dolbyAudio;
             var audio = Array(dash, "audio").OrderByDescending(track => Int(track, "bandwidth"))
-                .Select(track => (Track: track, Address: ReadTrackAddress(track, "audio/mp4")))
+                .Concat(extraAudio.OrderByDescending(track => Int(track, "bandwidth")))
+                .Select(track => (Track: track, Address: ReadAudioTrackAddress(track)))
                 .Where(track => track.Address is not null).DistinctBy(track => track.Address)
                 .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, "audio/mp4", ".m4a"), track.Track)))
                 .ToArray();
@@ -316,7 +329,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 PlaybackNotice = colorNotice
             };
         }
-        if (quality.IsSpecific && actualDirect != requested && !colorFallback) throw UnavailableQuality(quality);
+        if (quality.IsSpecific && actualDirect != requested) throw UnavailableQuality(quality);
         if (directError is not null)
             throw new InvalidOperationException(directError.Message, directError);
         if (actualDirect == 0 && tracks.Count > 0 && (availableTracks.Length == 0 || playbackTracks.Length == 0))
@@ -379,7 +392,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         Array(dash, "video")
             .Select(track => new DashVideo(Int(track, "id"), ReadTrackAddress(track, "video/mp4"), Text(track, "codecs"), track))
             .Where(track => track.Id > 0 && track.Address is not null)
-            .GroupBy(track => track.Id).ToDictionary(group => group.Key, group => group.OrderByDescending(track => track.IsPlayable)
+            .GroupBy(track => track.Id).ToDictionary(group => group.Key, group => group.OrderByDescending(track => track.HasCompatibleBaseLayer)
                 .ThenByDescending(track => track.Codec.StartsWith("avc1.", StringComparison.OrdinalIgnoreCase)).First());
 
     private static QualityOption ReadQuality(int id, JsonElement format, JsonElement track, bool available)
@@ -391,9 +404,11 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (name.Length == 0) name = label ?? $"B 站画质 {id}";
         var fps = VideoFormat.ReadFrameRate(Text(track, "frameRate"));
         if (fps == 0) fps = VideoFormat.ReadFrameRate(Text(track, "frame_rate"));
+        var bandwidth = Int(track, "bandwidth");
         return new QualityOption(name, height > 0 ? height : Int(track, "height"))
         {
             FrameRate = fps,
+            BandwidthBps = bandwidth > 0 ? bandwidth : null,
             ProviderId = id,
             IsAvailable = available
         };
@@ -407,8 +422,17 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     private sealed record DashVideo(int Id, Uri? Address, string Codec, JsonElement Metadata)
     {
-        public bool IsPlayable => !VideoColorCompatibility.RequiresDolbyDecoder(Codec);
+        public bool IsPlayable => Address is not null || Id > 0;
+        public bool HasCompatibleBaseLayer => !VideoColorCompatibility.RequiresDolbyDecoder(Codec);
         public bool HasEnhancedColor => Id is 125 or 126 || VideoColorCompatibility.IsDolbyCodec(Codec);
+    }
+
+    private static Uri? ReadAudioTrackAddress(JsonElement track)
+    {
+        var type = Text(track, "mime_type");
+        if (type.Length == 0) type = Text(track, "mimeType");
+        if (type.Length > 0 && !type.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return null;
+        return AsHttpUri(Text(track, "base_url")) ?? AsHttpUri(Text(track, "baseUrl"));
     }
 
     private static Uri? ReadTrackAddress(JsonElement track, string mediaType)

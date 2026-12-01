@@ -16,7 +16,7 @@ public sealed class AudioExtractionService
 
     public static string CacheDirectory => Path.Combine(AppPaths.Root, "cache", "ai-subtitles");
 
-    public async Task<string> ExtractAudioAsync(
+    public static async Task<string> ExtractAudioAsync(
         string mediaUrl,
         IReadOnlyDictionary<string, string>? headers,
         IProgress<AiSubtitleProgress>? progress,

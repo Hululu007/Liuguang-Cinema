@@ -10,7 +10,7 @@ namespace TV.Services.Http;
 public sealed class DnsResolverService : IDisposable
 {
     private sealed record Entry(Lazy<Task<IPAddress[]>> Task, DateTimeOffset ExpiresAt);
-    private static readonly IReadOnlyDictionary<int, string[]> UdpProviders = new Dictionary<int, string[]>
+    private static readonly Dictionary<int, string[]> UdpProviders = new()
     {
         [3] = ["114.114.114.114", "114.114.115.115"],
         [4] = ["101.198.198.198", "101.198.199.200"],

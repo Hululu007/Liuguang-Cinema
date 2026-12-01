@@ -10,8 +10,11 @@ namespace TV.Views;
 
 public sealed partial class SettingsPage : Page
 {
-    private readonly (ListViewItem Section, FrameworkElement Pane)[] _sections;
+    private readonly (ListViewItem Section, FrameworkElement Pane, TextBlock Label)[] _sections;
+    private readonly NavigationRailController _navRail;
     private Flyout? _loginFlyout;
+    private int _activeSectionIndex;
+    private bool _compactNav;
 
     public SettingsPage()
     {
@@ -19,13 +22,43 @@ public sealed partial class SettingsPage : Page
         DanmakuOrderCombo.ItemsSource = DanmakuSourceOrder.Presets.Select(preset => preset.Label).ToArray();
         _sections =
         [
-            (SourceSection, SourcePane), (PlaybackSection, PlaybackPane), (AiSection, AiPane), (CloudSection, CloudPane),
-            (NetworkSection, NetworkPane), (AppearanceSection, AppearancePane), (StorageSection, StoragePane), (AboutSection, AboutPane)
+            (SourceSection, SourcePane, SourceSectionLabel),
+            (PlaybackSection, PlaybackPane, PlaybackSectionLabel),
+            (AiSection, AiPane, AiSectionLabel),
+            (CloudSection, CloudPane, CloudSectionLabel),
+            (NetworkSection, NetworkPane, NetworkSectionLabel),
+            (AppearanceSection, AppearancePane, AppearanceSectionLabel),
+            (StorageSection, StoragePane, StorageSectionLabel),
+            (AboutSection, AboutPane, AboutSectionLabel)
         ];
-        NavigationMotion.AttachVerticalList(SettingsSections, SettingsNavHost, SettingsNavIndicator);
+        _navRail = NavigationMotion.AttachVerticalList(SettingsSections, SettingsNavHost, SettingsNavIndicator);
         SettingsSections.SelectionChanged += OnSectionSelectionChanged;
         AddHandler(PointerPressedEvent, new PointerEventHandler(OnSettingsPointerPressed), true);
         Unloaded += (_, _) => _loginFlyout?.Hide();
+    }
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var width = e.NewSize.Width;
+        var compact = width > 0 && width < 660;
+        var veryNarrow = width > 0 && width < 520;
+        SettingsRootGrid.Padding = veryNarrow
+            ? new Thickness(16, 12, 16, 18)
+            : compact
+                ? new Thickness(22, 16, 20, 22)
+                : (Thickness)Application.Current.Resources["PagePaddingWide"];
+        SettingsBody.ColumnSpacing = compact ? 12 : 24;
+        SettingsSubtitle.Visibility = veryNarrow ? Visibility.Collapsed : Visibility.Visible;
+        SettingsScroller.Padding = compact ? new Thickness(2, 0, 10, 20) : new Thickness(4, 0, 20, 24);
+        if (_compactNav != compact)
+        {
+            _compactNav = compact;
+            SettingsNavRail.Width = compact ? 60 : 188;
+            SettingsNavRail.Padding = compact ? new Thickness(5, 8, 5, 8) : new Thickness(8, 10, 8, 10);
+            var labelVis = compact ? Visibility.Collapsed : Visibility.Visible;
+            foreach (var (_, _, label) in _sections) label.Visibility = labelVis;
+            DispatcherQueue.TryEnqueue(() => _navRail.Sync(animate: false));
+        }
     }
 
     private SettingsViewModel ViewModel => (SettingsViewModel)DataContext;
@@ -62,15 +95,23 @@ public sealed partial class SettingsPage : Page
     {
         if (SettingsSections.SelectedItem is not ListViewItem selected) return;
         FrameworkElement? activePane = null;
-        foreach (var (section, pane) in _sections)
+        var nextIndex = _activeSectionIndex;
+        for (var i = 0; i < _sections.Length; i++)
         {
+            var (section, pane, _) = _sections[i];
             var active = ReferenceEquals(section, selected);
             pane.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-            if (active) activePane = pane;
+            if (active)
+            {
+                activePane = pane;
+                nextIndex = i;
+            }
         }
         if (activePane is null) return;
+        var direction = nextIndex >= _activeSectionIndex ? 1 : -1;
+        _activeSectionIndex = nextIndex;
         SettingsScroller.ChangeView(null, 0, null, true);
-        MotionService.EnterSection(activePane, offsetY: 12);
+        MotionService.EnterSection(activePane, offsetY: direction * 14);
     }
 
     private async void OnSelectImportedRepoClick(object sender, RoutedEventArgs e)
@@ -93,22 +134,14 @@ public sealed partial class SettingsPage : Page
             }
         };
         input.SelectAll();
-        var hint = new TextBlock
-        {
-            Text = "同一仓库的镜像或加速地址。主地址刷新失败时自动改用备用地址拉取并提示。",
-            Style = (Style)Application.Current.Resources["MetaText"],
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 4, 0, 0)
-        };
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = $"设置「{repository.Name}」备用地址",
-            Content = new StackPanel { Spacing = 8, Children = { input, hint } },
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary
-        };
+        var dialog = DialogKit.CreatePrompt(
+            XamlRoot,
+            $"设置「{repository.Name}」备用地址",
+            input,
+            "同一仓库的镜像或加速地址。主地址刷新失败时自动改用备用地址拉取并提示。",
+            "保存",
+            eyebrow: "SOURCE · 备用线路",
+            theme: ActualTheme);
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await ViewModel.SetBackupUrlAsync(repository, string.IsNullOrWhiteSpace(input.Text) ? null : input.Text.Trim());
     }
@@ -124,15 +157,14 @@ public sealed partial class SettingsPage : Page
             MaxLength = 60
         };
         input.SelectAll();
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = "重命名仓库",
-            Content = input,
-            PrimaryButtonText = "保存",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary
-        };
+        var dialog = DialogKit.CreatePrompt(
+            XamlRoot,
+            "重命名仓库",
+            input,
+            null,
+            "保存",
+            eyebrow: "SOURCE · 仓库名称",
+            theme: ActualTheme);
         if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
             await ViewModel.RenameSourceAsync(repository, input.Text);
     }
@@ -205,11 +237,7 @@ public sealed partial class SettingsPage : Page
     private async Task<bool> ConfirmAsync(string title, string message, string action)
     {
         if (XamlRoot is null) return false;
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot, Title = title, Content = message,
-            PrimaryButtonText = action, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close
-        };
+        var dialog = DialogKit.CreateConfirm(XamlRoot, title, message, action, eyebrow: "CONFIRM · 确认操作", theme: ActualTheme);
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
@@ -224,25 +252,79 @@ public sealed partial class SettingsPage : Page
 
     private async void OnClearHistoryClick(object sender, RoutedEventArgs e)
     {
-        if (await ConfirmAsync("清空播放记录", "此操作会删除继续观看进度，且无法撤销。", "清空"))
-        {
+        if (await ConfirmAsync("清空播放记录", "此操作会删除继续观看进度与已看集数，且无法撤销。", "清空"))
             await ViewModel.ClearHistoryCommand.ExecuteAsync(null);
-            await ViewModel.RefreshStorageCommand.ExecuteAsync(null);
-        }
     }
 
     private async void OnClearFavoritesClick(object sender, RoutedEventArgs e)
     {
-        if (await ConfirmAsync("清空收藏", "此操作会删除所有收藏，且无法撤销。", "清空"))
-        {
+        if (await ConfirmAsync("清空收藏", "此操作会删除所有跨站点收藏，且无法撤销。", "清空"))
             await ViewModel.ClearFavoritesCommand.ExecuteAsync(null);
-            await ViewModel.RefreshStorageCommand.ExecuteAsync(null);
+    }
+
+    private async void OnClearSearchHistoryClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("清空搜索历史", "此操作会删除全部最近搜索词记录，且无法撤销。", "清空"))
+            await ViewModel.ClearSearchHistoryCommand.ExecuteAsync(null);
+    }
+
+    private async void OnClearSkipTimingsClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("清空分集跳过记录", "此操作会移除全部已记录的片头/片尾跳过时间点。", "清空"))
+            await ViewModel.ClearSkipTimingsCommand.ExecuteAsync(null);
+    }
+
+    private async void OnClearLocalIndexClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("清空本地媒体库索引", "仅移除已添加的监视文件夹与扫描索引，不会删除磁盘上的任何视频文件。", "清空索引"))
+            await ViewModel.ClearLocalLibraryIndexCommand.ExecuteAsync(null);
+    }
+
+    private async void OnClearMediaServersClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("清空自建影视库配置", "将删除所有已添加的 Emby、Jellyfin、WebDAV 与 NAS 连接配置及对应加密凭据，且无法撤销。", "清空配置"))
+            await ViewModel.ClearMediaServersCommand.ExecuteAsync(null);
+    }
+
+    private async void OnClearDownloadRecordsClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("清空下载记录", "仅移除媒体库中的下载记录条目，磁盘上已下载的视频文件会完整保留。", "清空记录"))
+            await ViewModel.ClearDownloadRecordsCommand.ExecuteAsync(null);
+    }
+
+    private async void OnExportBackupClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(App.Window.AppWindow.Id)
+            {
+                SuggestedFileName = $"liuguang-backup-{DateTime.Now:yyyyMMdd}"
+            };
+            picker.FileTypeChoices.Add("流光影院数据备份", [".json"]);
+            if (await picker.PickSaveFileAsync() is { } file)
+                await ViewModel.ExportUserDataBackupAsync(file.Path);
         }
+        catch (Exception ex) { ViewModel.StatusMessage = "选择导出路径失败：" + ex.Message; }
+    }
+
+    private async void OnImportBackupClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+            picker.FileTypeFilter.Add(".json");
+            if (await picker.PickSingleFileAsync() is { } file &&
+                await ConfirmAsync("从备份恢复数据", $"将从「{System.IO.Path.GetFileName(file.Path)}」合并恢复偏好设置、片源、观看历史与收藏。\n\n本机已保存的网盘、AI 与自建影视库凭据不会被覆盖。", "开始恢复"))
+            {
+                await ViewModel.ImportUserDataBackupAsync(file.Path);
+            }
+        }
+        catch (Exception ex) { ViewModel.StatusMessage = "选择备份文件失败：" + ex.Message; }
     }
 
     private async void OnResetCustomSettingsClick(object sender, RoutedEventArgs e)
     {
-        if (await ConfirmAsync("恢复默认设置", "将清除播放、界面、网络等自定义偏好和分集跳过时间。\n\n片源、观看历史、收藏、下载记录、已下载文件和登录凭据都会保留。此操作无法撤销。", "恢复默认"))
+        if (await ConfirmAsync("恢复默认设置", "将重置播放、画质、界面、网络等自定义偏好与分集跳过时间。\n\n片源仓库、自建影视库、观看历史、收藏、下载记录、本地目录、搜索历史与登录凭据都会保留。此操作无法撤销。", "恢复默认"))
             await ViewModel.ResetCustomSettingsCommand.ExecuteAsync(null);
     }
 }

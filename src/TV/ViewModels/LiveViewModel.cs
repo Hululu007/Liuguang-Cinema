@@ -70,7 +70,7 @@ public sealed class LiveChannelItem
     public string MetaText => $"{CountText} · {QualityText}";
 }
 
-public sealed partial class LiveViewModel : ObservableObject
+public sealed partial class LiveViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _services;
     private readonly Action<PlaybackRequest> _play;
@@ -90,6 +90,13 @@ public sealed partial class LiveViewModel : ObservableObject
         {
             if (AvailableSources.Count > 0 || HasChannels) _ = ReloadAsync();
         });
+    }
+
+    public void Dispose()
+    {
+        var pending = Interlocked.Exchange(ref _load, null);
+        if (pending is null) return;
+        try { pending.Cancel(); pending.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public ObservableCollection<string> Groups { get; } = [];
