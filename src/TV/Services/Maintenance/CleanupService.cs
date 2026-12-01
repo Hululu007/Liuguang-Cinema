@@ -265,6 +265,7 @@ public sealed class CleanupService(DatabaseService database)
         if (ids.Contains(Logs))
         {
             progress?.Report("正在清理诊断与运行日志…");
+            Diagnostics.ResetWriter();
             foreach (var logPath in EnumerateLogFiles())
             {
                 token.ThrowIfCancellationRequested();

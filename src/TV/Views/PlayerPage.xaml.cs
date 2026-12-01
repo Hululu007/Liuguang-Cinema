@@ -323,6 +323,15 @@ public sealed partial class PlayerPage : Page, IDisposable
         });
     }
 
+    private void OnMediaPlayerRebound(object? sender, EventArgs e)
+    {
+        if (VideoView is { } view && ViewModel.Service.IsVideoOutputReady)
+        {
+            view.MediaPlayer = ViewModel.Service.MediaPlayer;
+            ViewModel.Service.SetVolume(ViewModel.Volume);
+        }
+    }
+
     private void OnMusicPresentationRequested(object? sender, PlaybackRequest? request)
     {
         SyncMusicStage();
@@ -370,6 +379,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.SourceRecoveryOffered += OnSourceRecoveryOffered;
         ViewModel.VideoOutputRequested -= OnVideoOutputRequested;
         ViewModel.VideoOutputRequested += OnVideoOutputRequested;
+        ViewModel.MediaPlayerRebound -= OnMediaPlayerRebound;
+        ViewModel.MediaPlayerRebound += OnMediaPlayerRebound;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         ViewModel.MusicPresentationRequested += OnMusicPresentationRequested;
         ViewModel.CustomVideoOutputRequested = EnableCustomVideoOutput;
@@ -485,6 +496,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.PlaybackStateChanged -= OnPlaybackStateChanged;
         ViewModel.SourceRecoveryOffered -= OnSourceRecoveryOffered;
         ViewModel.VideoOutputRequested -= OnVideoOutputRequested;
+        ViewModel.MediaPlayerRebound -= OnMediaPlayerRebound;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         _musicSurface?.ClearTrack();
         if (_pointerHandlersWired)

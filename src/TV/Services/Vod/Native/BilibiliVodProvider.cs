@@ -310,11 +310,16 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 .Concat(extraAudio.OrderByDescending(track => Int(track, "bandwidth")))
                 .Select(track => (Track: track, Address: ReadAudioTrackAddress(track)))
                 .Where(track => track.Address is not null).DistinctBy(track => track.Address)
-                .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, "audio/mp4", ".m4a"), track.Track)))
+                .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, "audio/mp4", ".m4a")
+                {
+                    // Bounded range block caching prevents upstream CDN idle-TCP disconnects on low-bitrate
+                    // audio slaves (64-192 kbps) and automatically retries / fails over to backup_url.
+                    UseBoundedRanges = true
+                }, track.Track)))
                 .ToArray();
             var local = RegisterBiliStream(new CloudPlayResult(address.AbsoluteUri, headers, "video/mp4", ".mp4")
             {
-                UseBoundedRanges = video.Id >= 112
+                UseBoundedRanges = true
             }, video.Metadata);
             return new SpiderPlayResult(local, new Dictionary<string, string>(), 0, 0, Danmaku: danmaku,
                 ContentType: "video/mp4", AudioTracks: audio, ReplaceHeaders: true)
@@ -352,7 +357,10 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (ProgressiveAddress(data) is not { } media)
             throw new NotSupportedException(Array(data, "durl").Length > 1
                 ? "该视频没有可用的单文件媒体。" : "哔哩哔哩没有返回此视频的可用播放地址。");
-        var local = RegisterBiliStream(new CloudPlayResult(media.AbsoluteUri, headers, "video/mp4", ".mp4"), Array(data, "durl")[0]);
+        var local = RegisterBiliStream(new CloudPlayResult(media.AbsoluteUri, headers, "video/mp4", ".mp4")
+        {
+            UseBoundedRanges = true
+        }, Array(data, "durl")[0]);
         return new SpiderPlayResult(local, new Dictionary<string, string>(), 0, 0, Danmaku: danmaku, ContentType: "video/mp4", ReplaceHeaders: true)
         {
             ProviderVideoHeights = AvailableHeights(options),

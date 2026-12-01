@@ -69,6 +69,18 @@ public static partial class Diagnostics
         _size = 0;
     }
 
+    /// <summary>Closes the active log writer so a subsequent log write creates a fresh file after cleanup.</summary>
+    public static void ResetWriter()
+    {
+        lock (Sync)
+        {
+            try { _writer?.Dispose(); }
+            catch { }
+            _writer = null;
+            _size = 0;
+        }
+    }
+
     public static void Shutdown()
     {
         lock (Sync)

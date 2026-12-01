@@ -524,13 +524,13 @@ public sealed class PlaybackResolver(AppServices services)
     private void ProxyTracks(PlaybackRequest request, Uri mediaUri)
     {
         if (request.Headers.Count == 0) return;
-        Uri ResolveTrack(Uri uri)
+        Uri ResolveTrack(Uri uri, bool boundedRanges)
         {
             if (uri.Scheme is not ("http" or "https")) return uri;
             var headers = MediaRequestHeaders.ForTarget(request.Headers, mediaUri, uri);
-            return headers.Count > 0 ? new Uri(services.Cloud.ProxyMedia(new CloudPlayResult(uri.AbsoluteUri, headers))) : uri;
+            return headers.Count > 0 ? new Uri(services.Cloud.ProxyMedia(new CloudPlayResult(uri.AbsoluteUri, headers) { UseBoundedRanges = boundedRanges })) : uri;
         }
-        request.Subtitles = request.Subtitles.Select(ResolveTrack).ToList();
-        request.AudioTracks = request.AudioTracks.Select(ResolveTrack).ToList();
+        request.Subtitles = request.Subtitles.Select(u => ResolveTrack(u, false)).ToList();
+        request.AudioTracks = request.AudioTracks.Select(u => ResolveTrack(u, true)).ToList();
     }
 }

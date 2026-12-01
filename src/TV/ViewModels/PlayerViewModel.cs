@@ -36,6 +36,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _services.Player.AudioOutputFallbackRequired -= OnAudioOutputFallbackRequired;
         try { _timer.Stop(); } catch { }
         try { _loadCts.Cancel(); _loadCts.Dispose(); } catch (ObjectDisposedException) { }
         try { _cloudSubtitleCts?.Cancel(); _cloudSubtitleCts?.Dispose(); } catch (ObjectDisposedException) { }
@@ -61,6 +62,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private bool _customRenderingActive;
     private bool _nativeAdvancedColorFailed;
     private bool _decoderRecoveryRequested;
+    private int _audioOutputFallbackQueued;
     private readonly HashSet<string> _colorPromptHistory = [];
     private bool _introSkipped;
     private bool _outroSkipped;
@@ -88,7 +90,42 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         PlayerService.CompatibilityRecoveryRequired += OnCompatibilityRecoveryRequired;
+        _services.Player.AudioOutputFallbackRequired += OnAudioOutputFallbackRequired;
         _services.Player.VideoSizeDetected += OnVideoSizeDetected;
+    }
+
+    private void OnAudioOutputFallbackRequired(object? sender, EventArgs e)
+    {
+        if (Interlocked.CompareExchange(ref _audioOutputFallbackQueued, 1, 0) != 0) return;
+        _dispatcher.TryEnqueue(() => _ = ApplyAudioOutputFallbackAsync());
+    }
+
+    private async Task ApplyAudioOutputFallbackAsync()
+    {
+        var generation = _loadGeneration;
+        var token = _loadCts.Token;
+        try
+        {
+            if (_request is null || _resolvedMedia is not { Magnet: null } media || _services.Player.IsDirectSoundFallbackActive)
+                return;
+            var resume = Math.Max(0, CurrentTransportSnapshot().TimeMs);
+            var tracks = await _services.Player.CaptureTrackSelectionAsync(token);
+            StopTimerAndSave();
+            await _services.Player.EnableDirectSoundFallbackAsync(token);
+            if (!IsCurrentLoad(generation, token) || _request is null) return;
+            MediaPlayerRebound?.Invoke(this, EventArgs.Empty);
+            var retry = media.Copy();
+            retry.StartPositionMs = resume;
+            await ConfigureVideoProcessingAsync(retry, token);
+            await _services.Player.PlayAsync(retry, tracks, token);
+            if (!IsCurrentLoad(generation, token)) return;
+            _resolvedMedia = retry;
+            QualityMessage = "音频设备波动，已自动切换至 DirectSound 稳定输出";
+            _timer.Start();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Diagnostics.Log($"音频输出回退失败: {ex.GetType().Name} {ex.Message}"); }
+        finally { Interlocked.Exchange(ref _audioOutputFallbackQueued, 0); }
     }
 
     private void OnVideoSizeDetected(object? sender, (int Width, int Height) size) =>
@@ -244,6 +281,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     /// <summary>播放器页面把 VideoView 挂好后调用，避免“先播后挂”导致黑屏无声。</summary>
     public void NotifyVideoReady() => _viewReady.TrySetResult();
     internal event EventHandler? VideoOutputRequested;
+    internal event EventHandler? MediaPlayerRebound;
     internal Func<PlaybackRequest, bool>? CustomVideoOutputRequested { get; set; }
     internal Action? NativeVideoOutputRequested { get; set; }
     internal Action? CustomVideoOutputDetached { get; set; }

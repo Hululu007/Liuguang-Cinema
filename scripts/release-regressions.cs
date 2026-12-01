@@ -795,7 +795,7 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     Check(PlayerService.ShouldRecoverAudioTrack(false, true, -1, 4, 0) &&
           !PlayerService.ShouldRecoverAudioTrack(false, true, -1, 3, 0) &&
           !PlayerService.ShouldRecoverAudioTrack(true, true, -1, 5, 0) &&
-          !PlayerService.ShouldRecoverAudioTrack(false, true, -1, 5, 3) &&
+          !PlayerService.ShouldRecoverAudioTrack(false, true, -1, 5, 6) &&
           PlayerService.SelectFallbackAudioTrack(audioTracks, new PlaybackTrack(99, "中文杜比"))?.Id == 5 &&
           PlayerService.SelectFallbackAudioTrack(audioTracks, null)?.Id == 2 &&
           PlayerService.IsHardwareDecodeFailureLog("d3d11va", "Failed to create video decoder"),
@@ -2274,6 +2274,107 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
       !mainWindowCs.Contains("LogFrameGeometry", StringComparison.Ordinal) &&
       updateDialogCs.Contains("[FORCE-FULL-UPDATE]", StringComparison.Ordinal),
     "Production UI/optics code removes leftover probes and UpdateDialog strips internal force-full markers");
+
+// --- Mid-playback audio loss fixes: pass-through Range 206 resume, clock-jitter removal, aout fault recovery, Diagnostics.ResetWriter ---
+{
+    var audioPayload = new byte[180_000];
+    Random.Shared.NextBytes(audioPayload);
+    var upstreamCalls = 0;
+    using var dropListener = new TcpListener(IPAddress.Loopback, 0);
+    dropListener.Start();
+    var dropPort = ((IPEndPoint)dropListener.LocalEndpoint).Port;
+    using var dropCts = new CancellationTokenSource();
+    var dropServer = Task.Run(async () =>
+    {
+        while (!dropCts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try { client = await dropListener.AcceptTcpClientAsync(dropCts.Token); }
+            catch { break; }
+            _ = Task.Run(async () =>
+            {
+                using (client)
+                {
+                    var st = client.GetStream();
+                    var reqBuf = new byte[2048];
+                    var n = await st.ReadAsync(reqBuf);
+                    var reqText = Encoding.ASCII.GetString(reqBuf, 0, n);
+                    var call = Interlocked.Increment(ref upstreamCalls);
+                    long from = 0, to = audioPayload.Length - 1;
+                    var isRange = false;
+                    foreach (var line in reqText.Split("\r\n"))
+                    {
+                        if (line.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = line[13..].Split('-');
+                            from = long.Parse(parts[0], CultureInfo.InvariantCulture);
+                            if (parts.Length > 1 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedTo))
+                                to = Math.Min(parsedTo, audioPayload.Length - 1);
+                            isRange = true;
+                        }
+                    }
+                    var totalSlice = (int)(to - from + 1);
+                    var head = isRange
+                        ? $"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {from}-{to}/{audioPayload.Length}\r\nContent-Length: {totalSlice}\r\nConnection: close\r\n\r\n"
+                        : $"HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {audioPayload.Length}\r\nConnection: close\r\n\r\n";
+                    await st.WriteAsync(Encoding.ASCII.GetBytes(head));
+                    if (call == 1)
+                    {
+                        // Simulate CDN mid-stream drop after 60 KB!
+                        await st.WriteAsync(audioPayload.AsMemory(0, 60_000));
+                        await st.FlushAsync();
+                        return;
+                    }
+                    await st.WriteAsync(audioPayload.AsMemory((int)from, totalSlice));
+                    await st.FlushAsync();
+                }
+            });
+        }
+    });
+    try
+    {
+        using var resumeProxy = new CloudMediaProxy();
+        var proxiedUrl = resumeProxy.Register(
+            new CloudPlayResult($"http://127.0.0.1:{dropPort}/track.m4a", new Dictionary<string, string>(), "audio/mp4", ".m4a") { UseBoundedRanges = false },
+            null, 1, 1);
+        using var verifyHttp = new HttpClient();
+        var downloaded = await verifyHttp.GetByteArrayAsync(proxiedUrl);
+        Check(downloaded.SequenceEqual(audioPayload) && Volatile.Read(ref upstreamCalls) == 2,
+            "CloudMediaProxy pass-through audio stream transparently recovers mid-stream CDN drop via HTTP Range 206 resume");
+    }
+    finally
+    {
+        dropCts.Cancel();
+        dropListener.Stop();
+        try { await dropServer.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+    }
+
+    var playerSvcCs = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Playback", "PlayerService.cs"));
+    var biliCs = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Vod", "Native", "BilibiliVodProvider.cs"));
+    Check(!playerSvcCs.Contains(":clock-jitter=0", StringComparison.Ordinal) &&
+          biliCs.Contains("\"audio/mp4\", \".m4a\")", StringComparison.Ordinal) &&
+          biliCs.Contains("UseBoundedRanges = true", StringComparison.Ordinal),
+        "PlayerService removes :clock-jitter=0 and BilibiliVodProvider enables bounded range caching on audio streams");
+
+    Check(PlayerService.IsAudioOutputFailureLog("wasapi", "cannot start stream (error 0x88890004)") &&
+          PlayerService.IsAudioOutputFailureLog("mmdevice", "device invalidated") &&
+          PlayerService.IsAudioOutputFailureLog("main", "cannot open audio") &&
+          !PlayerService.IsAudioOutputFailureLog("direct3d11", "using colorspace RGB Rec.709") &&
+          PlayerService.IsAudioStarvationLog("main", "audio output is starving") &&
+          PlayerService.IsAudioStarvationLog("main", "playback way too late (120000)") &&
+          PlayerService.ShouldRecoverAudioTrack(false, true, -1, 4, 5) &&
+          !PlayerService.ShouldRecoverAudioTrack(true, true, -1, 4, 0),
+        "PlayerService classifies WASAPI/MMDevice audio faults, starvation bursts, and multi-discontinuity track recovery");
+
+    var diagLogPath = Path.Combine(AppPaths.Root, "diagnostic.log");
+    Diagnostics.Log("reset-writer-before");
+    Diagnostics.ResetWriter();
+    if (File.Exists(diagLogPath)) File.Delete(diagLogPath);
+    Diagnostics.Log("reset-writer-after");
+    Diagnostics.ResetWriter();
+    Check(File.Exists(diagLogPath) && File.ReadAllText(diagLogPath).Contains("reset-writer-after", StringComparison.Ordinal),
+        "Diagnostics.ResetWriter cleanly reopens diagnostic.log on disk after log cleanup");
+}
 
 Console.WriteLine($"{checks} checks passed");
 

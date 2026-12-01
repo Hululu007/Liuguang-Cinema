@@ -83,7 +83,7 @@ public sealed partial class CloudMediaProxy : IDisposable
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly ConcurrentDictionary<CloudProviderKind, SemaphoreSlim> _gates = new();
-    private readonly SemaphoreSlim _mediaRangeGate = new(6);
+    private readonly SemaphoreSlim _mediaRangeGate = new(10);
     private readonly SemaphoreSlim _hlsPrefetchGate = new(4);
     private readonly SemaphoreSlim _connections = new(64);
     private readonly ConcurrentDictionary<string, SegmentDownload> _segmentPrefetches = new(StringComparer.Ordinal);
@@ -386,6 +386,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 await _connections.WaitAsync(_cts.Token).ConfigureAwait(false);
                 slotTaken = true;
                 client.NoDelay = true;
+                try { client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
                 owned = true;
                 _ = HandleAsync(client);
                 client = null;
@@ -508,8 +509,12 @@ public sealed partial class CloudMediaProxy : IDisposable
                 // 2. Fast-path: Serve directly from already-warmed shared CloudBlockCache (zero upstream RTT on seeks & reconnects!)
                 if (!head && session.BlockCache is { } existingCache && TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange))
                 {
-                    Volatile.Write(ref _activeBlockCache, existingCache);
-                    Volatile.Write(ref _activeHlsOwner, null);
+                    if (!existingCache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
+                        Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true })
+                    {
+                        Volatile.Write(ref _activeBlockCache, existingCache);
+                        Volatile.Write(ref _activeHlsOwner, null);
+                    }
                     var cacheHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     if (clientHasRange) cacheHeaders["Content-Range"] = $"bytes {rStart}-{rEnd}/{existingCache.TotalLength}";
                     if (existingCache.EntityTag is { } etag) cacheHeaders["ETag"] = etag.ToString();
@@ -517,7 +522,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                     await WriteResponseHeadAsync(stream, clientHasRange ? 206 : 200, clientHasRange ? "Partial Content" : "OK",
                         existingCache.ContentType, replyLen, cacheHeaders).ConfigureAwait(false);
                     await using var cachedStream = existingCache.OpenRangeStream(rStart, rEnd);
-                    await CopyToClientAsync(cachedStream, stream).ConfigureAwait(false);
+                    await CopyToClientAsync(cachedStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
                     return;
                 }
 
@@ -646,18 +651,24 @@ public sealed partial class CloudMediaProxy : IDisposable
 
                         await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders).ConfigureAwait(false);
                         await using var rangeStream = cache.OpenRangeStream(planned.Start, end);
-                        await CopyToClientAsync(rangeStream, stream).ConfigureAwait(false);
+                        await CopyToClientAsync(rangeStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
                         return;
                     }
 
-                    await using var source = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
                     if (isPngWrappedSegment && statusCode == 200 && contentType == "image/png")
                     {
-                        await SendPngWrappedSegmentAsync(stream, source, length, sessionHeaders).ConfigureAwait(false);
+                        await using var pngSource = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+                        await SendPngWrappedSegmentAsync(stream, pngSource, length, sessionHeaders).ConfigureAwait(false);
                         return;
                     }
                     await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders).ConfigureAwait(false);
-                    await CopyToClientAsync(source, stream, measureThroughput: true).ConfigureAwait(false);
+                    var supportsResume = response.StatusCode == HttpStatusCode.PartialContent ||
+                        response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
+                    var resumeBaseOffset = response.Content.Headers.ContentRange?.From ?? 0L;
+                    await CopyPassThroughWithResumeAsync(
+                        response, stream, session, origin, upstream.FinalUri, upstream.Headers, agent,
+                        supportsResume, resumeBaseOffset, length).ConfigureAwait(false);
+                    disposeResponseHere = false;
                 }
                 finally
                 {
@@ -697,8 +708,12 @@ public sealed partial class CloudMediaProxy : IDisposable
                 Volatile.Read(ref _targetBufferSeconds),
                 Volatile.Read(ref _recommendedConcurrency),
                 Volatile.Read(ref _streamBitrateHintBytesPerSec));
-            Volatile.Write(ref _activeBlockCache, session.BlockCache);
-            Volatile.Write(ref _activeHlsOwner, null);
+            if (!contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
+                Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true })
+            {
+                Volatile.Write(ref _activeBlockCache, session.BlockCache);
+                Volatile.Write(ref _activeHlsOwner, null);
+            }
             return session.BlockCache;
         }
     }
@@ -893,7 +908,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         {
             await WriteResponseHeadAsync(stream, 200, "OK", entry.Buffer.ContentType, entry.Buffer.ContentLength).ConfigureAwait(false);
             await using var reader = entry.Buffer.OpenStream();
-            await CopyToClientAsync(reader, stream).ConfigureAwait(false);
+            await CopyToClientAsync(reader, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
             return true;
         }
         finally
@@ -1029,7 +1044,11 @@ public sealed partial class CloudMediaProxy : IDisposable
         if (session.Result.FileExtension is { } ext && CloudSubtitleFiles.IsSubtitle("a" + ext))
             return null;
 
-        var blockSize = Math.Clamp(session.ChunkSize, 1024 * 1024, 4 * 1024 * 1024);
+        var isAudio = session.Result.ContentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true ||
+            session.Result.FileExtension is ".m4a" or ".aac" or ".mp3" or ".flac" or ".opus" or ".ogg" or ".wav";
+        var blockSize = isAudio
+            ? Math.Clamp(Math.Min(session.ChunkSize, 512 * 1024), 512 * 1024, 1024 * 1024)
+            : Math.Clamp(session.ChunkSize, 1024 * 1024, 4 * 1024 * 1024);
         var start = 0L;
         long? cap = null;
         if (range is not null)
@@ -1229,20 +1248,124 @@ public sealed partial class CloudMediaProxy : IDisposable
         return result;
     }
 
-    private async Task CopyToClientAsync(Stream source, Stream destination, bool measureThroughput = false)
+    private sealed class ClientDisconnectedException : IOException { }
+
+    private async Task CopyPassThroughWithResumeAsync(
+        HttpResponseMessage initialResponse,
+        Stream destination,
+        Session session,
+        Uri origin,
+        Uri currentUri,
+        IReadOnlyDictionary<string, string> currentHeaders,
+        string? agent,
+        bool supportsResume,
+        long startOffset,
+        long expectedLength)
+    {
+        var current = initialResponse;
+        long totalSent = 0;
+        const int maxResumes = 3;
+        var resumes = 0;
+        try
+        {
+            while (true)
+            {
+                var remaining = expectedLength > 0 ? expectedLength - totalSent : -1L;
+                if (expectedLength > 0 && remaining <= 0) break;
+
+                var upstreamFailed = false;
+                try
+                {
+                    await using var source = await current.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+                    await CopyToClientAsync(source, destination, measureThroughput: true, applyReadIdleTimeout: true,
+                        maxBytes: remaining, onBytesWritten: written => totalSent += written).ConfigureAwait(false);
+                    if (expectedLength <= 0 || totalSent >= expectedLength) break;
+                    upstreamFailed = true; // Premature EOF before Content-Length
+                }
+                catch (ClientDisconnectedException)
+                {
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException &&
+                    !_cts.IsCancellationRequested &&
+                    destination is not NetworkStream { Socket.Connected: false })
+                {
+                    upstreamFailed = true;
+                }
+
+                if (!upstreamFailed || !supportsResume || expectedLength <= 0 || resumes >= maxResumes)
+                    break;
+                if (destination is NetworkStream net && !net.Socket.Connected)
+                    break;
+
+                resumes++;
+                current.Dispose();
+                current = null!;
+                await Task.Delay(PrefetchRetryDelay(resumes - 1, null), _cts.Token).ConfigureAwait(false);
+
+                var resumeFrom = startOffset + totalSent;
+                var resumeTo = startOffset + expectedLength - 1;
+                var rangeHeader = $"bytes={resumeFrom}-{resumeTo}";
+                var next = await SendUpstreamAsync(HttpMethod.Get, origin, session.ResolvedUri ?? currentUri,
+                    session.ResolvedHeaders ?? currentHeaders, rangeHeader, agent, _cts.Token).ConfigureAwait(false);
+                if (session.Refresh is not null && (int)next.Response.StatusCode is 401 or 403 or 412)
+                {
+                    next.Response.Dispose();
+                    var refreshed = await session.Refresh(_cts.Token).ConfigureAwait(false);
+                    lock (session.Sync)
+                    {
+                        session.Result = refreshed;
+                        session.ResolvedUri = null;
+                        session.ResolvedHeaders = null;
+                    }
+                    origin = new Uri(refreshed.Url);
+                    next = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, rangeHeader, agent, _cts.Token).ConfigureAwait(false);
+                }
+                current = next.Response;
+                currentUri = next.FinalUri;
+                currentHeaders = next.Headers;
+                var cr = current.Content.Headers.ContentRange;
+                if (current.StatusCode != HttpStatusCode.PartialContent || cr?.From != resumeFrom)
+                    break;
+                session.ResolvedUri = currentUri;
+                session.ResolvedHeaders = currentHeaders;
+                Diagnostics.Log($"代理透传流自动断点续传成功: resume={resumes}, offset={resumeFrom}/{startOffset + expectedLength}");
+            }
+        }
+        finally
+        {
+            current?.Dispose();
+        }
+    }
+
+    private async Task<long> CopyToClientAsync(Stream source, Stream destination, bool measureThroughput = false,
+        bool applyReadIdleTimeout = true, long maxBytes = -1, Action<int>? onBytesWritten = null)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
         long windowBytes = 0;
         long windowReadTicks = 0;
+        long copiedTotal = 0;
         try
         {
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            using var readIdle = applyReadIdleTimeout ? CancellationTokenSource.CreateLinkedTokenSource(_cts.Token) : null;
             while (true)
             {
+                if (maxBytes >= 0 && copiedTotal >= maxBytes) break;
                 if (destination is NetworkStream net && !net.Socket.Connected) break;
-                idle.CancelAfter(TimeSpan.FromSeconds(30));
+                var toRead = maxBytes >= 0 ? (int)Math.Min(buffer.Length, maxBytes - copiedTotal) : buffer.Length;
+                var readToken = _cts.Token;
+                if (readIdle is not null)
+                {
+                    readIdle.CancelAfter(TimeSpan.FromSeconds(30));
+                    readToken = readIdle.Token;
+                }
                 var started = measureThroughput ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                var read = await source.ReadAsync(buffer.AsMemory(), idle.Token).ConfigureAwait(false);
+                var read = await source.ReadAsync(buffer.AsMemory(0, toRead), readToken).ConfigureAwait(false);
+                // Critical: disarm read-idle timer before writing to the local loopback socket!
+                // Low-bitrate audio tracks (64-192kbps) or paused playback can legitimately apply
+                // downstream TCP backpressure for 30s-30m+; canceling WriteAsync truncates the stream
+                // and silently kills audio mid-playback.
+                readIdle?.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (measureThroughput)
                 {
                     windowReadTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
@@ -1256,11 +1379,20 @@ public sealed partial class CloudMediaProxy : IDisposable
                     }
                 }
                 if (read == 0) break;
-                idle.CancelAfter(TimeSpan.FromSeconds(30));
-                await destination.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
+                try
+                {
+                    await destination.WriteAsync(buffer.AsMemory(0, read), _cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException && !_cts.IsCancellationRequested)
+                {
+                    throw new ClientDisconnectedException();
+                }
+                copiedTotal += read;
+                onBytesWritten?.Invoke(read);
             }
             if (measureThroughput && windowBytes > 0 && windowReadTicks > 0)
                 _throughput.Record(windowBytes, TimeSpan.FromSeconds((double)windowReadTicks / System.Diagnostics.Stopwatch.Frequency));
+            return copiedTotal;
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
