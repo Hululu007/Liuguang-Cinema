@@ -12,7 +12,35 @@ permissions:
   attestations: write
 
 jobs:
+  verify-release-draft:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      force_full: ${{ steps.policy.outputs.force_full }}
+    steps:
+      - name: Verify draft release and read update policy
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag="$GITHUB_REF_NAME"
+          release_json="$(gh release view "$tag" -R "$repo" --json isDraft,assets,body)"
+          jq -e '.isDraft and (.assets | length == 0)' <<< "$release_json" > /dev/null
+          body="$(jq -r '.body // ""' <<< "$release_json")"
+          if grep -Eiq '\[FORCE-FULL-UPDATE\]' <<< "$body"; then
+            echo "force_full=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "force_full=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-windows:
+    needs: verify-release-draft
+    if: always() && (needs.verify-release-draft.result == 'success' || needs.verify-release-draft.result == 'skipped')
     runs-on: windows-latest
     outputs:
       base_version: ${{ steps.baseline.outputs.version }}
@@ -58,6 +86,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          DRAFT_FORCE_FULL: ${{ needs.verify-release-draft.outputs.force_full }}
         run: |
           $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
@@ -75,13 +104,10 @@ jobs:
           "version=$baseVersion" >> $env:GITHUB_OUTPUT
           "zip=$(Join-Path $directory "TV-$baseVersion-win-x64-portable.zip")" >> $env:GITHUB_OUTPUT
           "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
-          $forceFull = $false
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $releaseJson = gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json body
-            if ($LASTEXITCODE -ne 0) { throw "Could not read release notes for $env:GITHUB_REF_NAME." }
-            $forceFull = (($releaseJson | ConvertFrom-Json).body -match '(?i)\[FORCE-FULL-UPDATE\]')
-          }
-          "force_full=$forceFull" >> $env:GITHUB_OUTPUT
+          $notesFile = "docs/releases/release-$version.md"
+          $notesForceFull = (Test-Path -LiteralPath $notesFile) -and ((Get-Content -LiteralPath $notesFile -Raw) -match '(?i)\[FORCE-FULL-UPDATE\]')
+          $forceFull = ($env:DRAFT_FORCE_FULL -eq 'true') -or $notesForceFull
+          "force_full=$($forceFull.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Build release packages
         shell: pwsh
@@ -197,7 +223,16 @@ jobs:
             Remove-Item -LiteralPath "${{ steps.cert.outputs.pfx_path }}" -Force
           }
 
+      - name: Generate GitHub Build Provenance Attestation (full-only release)
+        if: steps.baseline.outputs.force_full == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            artifacts/installers/TV-Setup-*-x64.exe
+            artifacts/installers/TV-*-win-x64-portable.zip
+
       - name: Generate GitHub Build Provenance Attestation
+        if: steps.baseline.outputs.force_full != 'true'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
