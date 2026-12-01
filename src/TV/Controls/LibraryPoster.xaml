@@ -14,6 +14,17 @@
                 <ProgressBar Value="{Binding Progress, ElementName=PosterRoot}" Maximum="100" Height="3"
                              VerticalAlignment="Bottom" Margin="8,0,8,7" Foreground="{ThemeResource VermilionBrush}"
                              Visibility="{Binding HasProgress, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}" />
+                <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="8,0,0,16" Padding="8,3"
+                        CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
+                        Visibility="{Binding IsCompleted, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}">
+                    <TextBlock Text="已看完" Style="{StaticResource MetaText}" Foreground="#FFF4F3EE" AutomationProperties.Name="已看完" />
+                </Border>
+                <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,8,16" Padding="8,3"
+                        CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
+                        Visibility="{Binding EpisodeLabel, ElementName=PosterRoot, Converter={StaticResource StringToVisibility}}">
+                    <TextBlock Text="{Binding EpisodeLabel, ElementName=PosterRoot}" Style="{StaticResource MetaText}"
+                               Foreground="#FFF4F3EE" AutomationProperties.Name="{Binding EpisodeLabel, ElementName=PosterRoot}" />
+                </Border>
             </Grid>
         </Border>
         <StackPanel Grid.Row="1" Spacing="3" Padding="2,0,3,0">

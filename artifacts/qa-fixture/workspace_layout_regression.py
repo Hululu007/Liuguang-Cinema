@@ -73,7 +73,12 @@ def exercise(exe, folder, server):
         bounds(hwnd, "重新加载")
         print("PASS pinned filters and back to top", initial_filter_y, sticky_y, flush=True)
         ui(hwnd, "投屏", "select")
-        center = bounds(hwnd, "开始接收")
+        center = bounds(hwnd, "接收手机媒体")
+        stage = bounds(hwnd, "投屏内容")
+        q.wait_for(lambda: abs(bounds(hwnd, "接收手机媒体")["x"] + bounds(hwnd, "接收手机媒体")["w"] / 2 -
+                               bounds(hwnd, "投屏内容")["x"] - bounds(hwnd, "投屏内容")["w"] / 2) < 30,
+                   "cast content centered after navigation", 4)
+        center = bounds(hwnd, "接收手机媒体")
         stage = bounds(hwnd, "投屏内容")
         assert abs(center["x"]+center["w"]/2 - stage["x"]-stage["w"]/2) < 30, (center, stage)
         ui(hwnd, "设置", "invoke")
@@ -81,7 +86,7 @@ def exercise(exe, folder, server):
         import_btn = bounds(hwnd, "导入仓库")
         assert settings["x"] < import_btn["x"] and import_btn["x"] + import_btn["w"] <= settings["x"] + settings["w"], (settings, import_btn)
         print("PASS wide cast and settings", center, import_btn, flush=True)
-        ui(hwnd, "网盘", "expand")
+        ui(hwnd, "网盘", "select")
         from popup_regression import verify
         verify(hwnd, "UC 网盘扫码", "关闭扫码")
         ui(hwnd, "等待扫码")

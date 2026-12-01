@@ -173,7 +173,8 @@
                         <DataTemplate>
                             <Grid>
                                 <controls:LibraryPoster Title="{Binding Title}" Subtitle="{Binding Subtitle}" Picture="{Binding Picture}"
-                                                        LocalPath="{Binding LocalMediaPath}" HasProgress="{Binding HasProgress}" Progress="{Binding Progress}" />
+                                                        LocalPath="{Binding LocalMediaPath}" HasProgress="{Binding HasProgress}" Progress="{Binding Progress}"
+                                                        IsCompleted="{Binding IsCompleted}" EpisodeLabel="{Binding WatchedEpisodeLabel}" />
                                 <Button x:Name="HistoryCardMenu" Style="{StaticResource LibraryCoverMenuStyle}" Tag="{Binding}" Click="OnHistoryMenuClick"
                                         AutomationProperties.Name="观看记录操作" ToolTipService.ToolTip="观看记录操作" />
                                 <Border x:Name="HistoryCardSelected" Width="32" Height="32" CornerRadius="8" Margin="8"

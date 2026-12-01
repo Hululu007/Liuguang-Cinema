@@ -34,7 +34,7 @@ $app, $WindowBaseline | Where-Object { $_ } | ForEach-Object {
 $summary = Join-Path $report.FullName 'results.csv'
 'script,status,exit_code,elapsed_seconds' | Set-Content -LiteralPath $summary -Encoding UTF8
 $failed = $false
-foreach ($name in 'workspace_layout','search','cast','window','close_dialog','recommendation','library','poster','update','popup','hdr_desktop') {
+foreach ($name in 'workspace_layout','search','cast','window','close_dialog','recommendation','storage_data','library','poster','update','popup','player_popup','hdr_desktop') {
     if ($name -eq 'window' -and -not $WindowBaseline) {
         $row = "$name,SKIP,,0"
         Add-Content -LiteralPath $summary -Value $row -Encoding UTF8

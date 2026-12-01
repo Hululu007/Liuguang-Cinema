@@ -192,6 +192,23 @@ public static class MotionService
     /// </summary>
     public static void Reveal(FrameworkElement element) => EnterSection(element, offsetY: 12);
 
+    public static void AnimateFullscreenTransition(FrameworkElement element, bool entering)
+    {
+        var visual = PrepareVisual(element, centerPivot: true);
+        visual.StopAnimation(nameof(Visual.Opacity));
+        visual.StopAnimation(nameof(Visual.Scale));
+        if (!CanAnimate)
+        {
+            visual.Opacity = 1f;
+            visual.Scale = Vector3.One;
+            return;
+        }
+        var compositor = visual.Compositor;
+        visual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(compositor, 1f, 180, EaseOutQuint(compositor), entering ? 0.78f : 0.84f));
+        var scale = entering ? 0.992f : 1.008f;
+        visual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(compositor, Vector3.One, 220, EaseOutQuint(compositor), new Vector3(scale, scale, 1f)));
+    }
+
     /// <summary>
     /// Choreography for page navigation transitions.
     /// Completely interruptible if the user rapidly clicks across navigation tabs.

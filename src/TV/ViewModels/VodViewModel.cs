@@ -270,9 +270,9 @@ public sealed partial class VodViewModel : ObservableObject
                 DisplayHome(site, result);
                 return;
             }
+            var siteTask = ReadHomeResultAsync(site, allowFallback, token);
             var preferDouban = _preferDouban ?? await _services.Database.GetSettingAsync("vod.recommendations", token) == "1";
             var trendingTask = preferDouban ? ReadTrendingSafeAsync(token) : null;
-            var siteTask = ReadHomeResultAsync(site, allowFallback, token);
             var searchOnly = Services.Vod.Native.NativeVodProviderRouter.IsSearchOnly(site);
             var cached = !searchOnly ? await ReadHomeCacheAsync(site, allowFallback, token) : null;
             token.ThrowIfCancellationRequested();
@@ -403,7 +403,9 @@ public sealed partial class VodViewModel : ObservableObject
 
     private async Task<IReadOnlyList<VodItem>> ReadTrendingSafeAsync(CancellationToken token)
     {
-        try { return await _services.Douban.GetTrendingAsync(token); }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        try { return await _services.Douban.GetTrendingAsync(deadline.Token); }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
@@ -496,18 +498,16 @@ public sealed partial class VodViewModel : ObservableObject
 
     private async Task<(SourceSite Site, CmsResponse Response, bool IsFresh)?> ReadHomeCacheAsync(SourceSite site, bool includeAlternates, CancellationToken token)
     {
-        // 首选当前站点的新鲜缓存；过期缓存也保留作为“站点失败时的兜底”。
-        // includeAlternates=true（启动回退路径）时才允许读取备选站点的缓存。
         (SourceSite Site, CmsResponse Response, bool IsFresh)? stale = null;
-        var candidates = includeAlternates
+        var candidates = (includeAlternates
             ? new[] { site }.Concat(AlternateHomeSites().Where(other => other.Key != site.Key))
-            : new[] { site };
+            : new[] { site }).ToArray();
+        var entries = await _services.Database.GetMetadataAsync(candidates.Select(HomeCatalogKey).ToArray(), token);
         foreach (var candidate in candidates)
         {
             try
             {
-                var entry = await _services.Database.GetMetadataAsync(HomeCatalogKey(candidate), token);
-                if (entry is null ||
+                if (!entries.TryGetValue(HomeCatalogKey(candidate), out var entry) ||
                     JsonSerializer.Deserialize<CmsResponse>(entry.Json, JsonUtil.Options) is not { List.Count: > 0 } cached) continue;
                 var fresh = entry.ExpiresAt > DateTimeOffset.UtcNow;
                 if (fresh) return (candidate, cached, true);

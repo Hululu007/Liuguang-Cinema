@@ -30,6 +30,7 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<OnlineMediaService> _onlineMedia;
     private readonly Lazy<BailianSubtitleService> _bailianSubtitle;
     private readonly Lazy<RealtimeSubtitleService> _realtimeSubtitle;
+    private readonly Lazy<SeekThumbnailService> _thumbnails = new(() => new SeekThumbnailService());
 
     public AppServices(bool playerOnly = false)
     {
@@ -123,6 +124,7 @@ public sealed class AppServices : IDisposable
     internal LocalMediaArtwork LocalArtwork { get; } = null!;
     public CleanupService Cleanup { get; } = null!;
     public PlayerService Player => _player.Value;
+    internal SeekThumbnailService Thumbnails => _thumbnails.Value;
     public PlaybackKeepAwakeService KeepAwake { get; }
     public Task StopPlayerAsync() => _player.IsValueCreated ? _player.Value.StopAsync() : Task.CompletedTask;
 
@@ -132,6 +134,7 @@ public sealed class AppServices : IDisposable
         if (_realtimeSubtitle.IsValueCreated) _realtimeSubtitle.Value.Dispose();
         if (_bailianSubtitle.IsValueCreated) _bailianSubtitle.Value.Dispose();
         if (_player.IsValueCreated) _player.Value.Dispose();
+        if (_thumbnails.IsValueCreated) _thumbnails.Value.Dispose();
         if (!PlayerOnly)
         {
             Images.Dispose();

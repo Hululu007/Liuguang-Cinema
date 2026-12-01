@@ -11,7 +11,7 @@ import window_regression as q
 
 def ui(hwnd, text, action="find", value=None):
     command = Path(__file__).with_name("window_control.ps1")
-    arguments = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(command), str(hwnd), text, action]
+    arguments = ["C:/Program Files/PowerShell/7/pwsh.exe", "-NoProfile", "-File", str(command), str(hwnd), text, action]
     if value is not None: arguments.append(value)
     result = subprocess.run(arguments, timeout=12, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:

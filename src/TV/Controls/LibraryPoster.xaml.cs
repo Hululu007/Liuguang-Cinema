@@ -14,6 +14,8 @@ public sealed partial class LibraryPoster : UserControl
     public static readonly DependencyProperty LocalPathProperty = DependencyProperty.Register(nameof(LocalPath), typeof(string), typeof(LibraryPoster), new PropertyMetadata(null, OnArtworkChanged));
     public static readonly DependencyProperty ProgressProperty = DependencyProperty.Register(nameof(Progress), typeof(double), typeof(LibraryPoster), new PropertyMetadata(0d));
     public static readonly DependencyProperty HasProgressProperty = DependencyProperty.Register(nameof(HasProgress), typeof(bool), typeof(LibraryPoster), new PropertyMetadata(false));
+    public static readonly DependencyProperty IsCompletedProperty = DependencyProperty.Register(nameof(IsCompleted), typeof(bool), typeof(LibraryPoster), new PropertyMetadata(false));
+    public static readonly DependencyProperty EpisodeLabelProperty = DependencyProperty.Register(nameof(EpisodeLabel), typeof(string), typeof(LibraryPoster), new PropertyMetadata(""));
 
     public string Title { get => (string)GetValue(TitleProperty); set => SetValue(TitleProperty, value); }
     public string Subtitle { get => (string)GetValue(SubtitleProperty); set => SetValue(SubtitleProperty, value); }
@@ -21,6 +23,8 @@ public sealed partial class LibraryPoster : UserControl
     public string? LocalPath { get => (string?)GetValue(LocalPathProperty); set => SetValue(LocalPathProperty, value); }
     public double Progress { get => (double)GetValue(ProgressProperty); set => SetValue(ProgressProperty, value); }
     public bool HasProgress { get => (bool)GetValue(HasProgressProperty); set => SetValue(HasProgressProperty, value); }
+    public bool IsCompleted { get => (bool)GetValue(IsCompletedProperty); set => SetValue(IsCompletedProperty, value); }
+    public string EpisodeLabel { get => (string)GetValue(EpisodeLabelProperty); set => SetValue(EpisodeLabelProperty, value); }
 
     public LibraryPoster() => InitializeComponent();
 

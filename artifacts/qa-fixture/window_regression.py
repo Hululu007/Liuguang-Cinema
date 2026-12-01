@@ -76,9 +76,9 @@ def wake_player_controls(hwnd):
     user.ClientToScreen(hwnd, c.byref(point))
     user.SetForegroundWindow(hwnd)
     user.SetCursorPos(point.x + 4, point.y)
-    time.sleep(.1)
+    time.sleep(.5)
     user.SetCursorPos(point.x, point.y)
-    time.sleep(.15)
+    time.sleep(.25)
 
 
 def log(profile):
@@ -99,6 +99,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         Fixture.requests.append(path)
         if path == "/blocked" or Fixture.offline:
             self.send_error(403)
+            return
+        if path == "/extra.m3u":
+            raw = f'#EXTM3U\n#EXTINF:-1 group-title="独立直播",导入频道\nhttp://127.0.0.1:{self.server.server_port}/master.m3u8\n'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/api/search":
             data = {"code": 0, "data": {"total": 3, "merged_by_type": {

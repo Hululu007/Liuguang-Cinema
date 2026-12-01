@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -11,6 +12,8 @@ using TV.Services.Http;
 using TV.Services.Playback;
 
 namespace TV.Services.Cloud;
+
+internal readonly record struct ProxyPlaybackTelemetry(double BytesPerSecond, double Stability, double BufferedSeconds);
 
 public sealed partial class CloudMediaProxy : IDisposable
 {
@@ -39,19 +42,33 @@ public sealed partial class CloudMediaProxy : IDisposable
         public Uri? ResolvedUri { get; set; }
         public IReadOnlyDictionary<string, string>? ResolvedHeaders { get; set; }
         public CloudBlockCache? BlockCache { get; set; }
-        public string[]? NextSegmentIds { get; set; }
+        public HlsSegmentLink[]? NextSegments { get; set; }
         public string? PlaylistOwnerId { get; set; }
         public bool PreserveTimeline { get; init; }
+        public bool IsLive { get; set; }
         public int SegmentIndex { get; set; } = -1;
         public int LastRequestedSegmentIndex { get; set; } = -1;
         public CancellationTokenSource? HlsPrefetchCts { get; set; }
         public readonly object Sync = new();
     }
 
-    private sealed record PrefetchedSegment(byte[] Data, string ContentType, DateTimeOffset CachedAt);
+    private sealed record HlsSegmentLink(string Id, double DurationSeconds);
 
-    private const long MaxHlsSegmentCacheBytes = 24 * 1024 * 1024;
-    private const int MaxSinglePrefetchedSegmentBytes = 8 * 1024 * 1024;
+    private sealed class SegmentDownload(string ownerId, int segmentIndex, double durationSeconds, bool isLive)
+    {
+        internal string OwnerId { get; } = ownerId;
+        internal int SegmentIndex { get; } = segmentIndex;
+        internal double DurationSeconds { get; } = durationSeconds;
+        internal bool IsLive { get; } = isLive;
+        internal ProgressiveSegmentBuffer Buffer { get; } = new();
+        internal long ReservedBytes;
+        internal long CreatedAtTick { get; } = Environment.TickCount64;
+    }
+
+    private const long MaxHlsSegmentCacheBytes = 192L * 1024 * 1024;
+    private const long MaxOwnerHlsSegmentCacheBytes = 96L * 1024 * 1024;
+    private const long MaxLiveHlsSegmentCacheBytes = 64L * 1024 * 1024;
+    private const int MaxLiveLookaheadSegments = 2;
     private const int MaxProxySessions = 4096;
     private const int MaxRequestHeaderBytes = 32 * 1024;
 
@@ -60,17 +77,24 @@ public sealed partial class CloudMediaProxy : IDisposable
     private readonly ConcurrentDictionary<CloudProviderKind, SemaphoreSlim> _gates = new();
     private readonly SemaphoreSlim _mediaRangeGate = new(6);
     private readonly SemaphoreSlim _connections = new(64);
-    private readonly ConcurrentDictionary<string, Task<PrefetchedSegment?>> _segmentPrefetches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SegmentDownload> _segmentPrefetches = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _segmentOwnerBytes = new(StringComparer.Ordinal);
+    private readonly object _segmentBudgetSync = new();
+    private readonly NetworkThroughputMeter _throughput = new();
     private long _segmentCacheBytes;
+    private double _targetBufferSeconds = 12;
+    private string? _activeHlsOwner;
     private readonly CancellationTokenSource _cts = new();
     private readonly HttpClient _http;
     private readonly Func<bool> _cleanHls;
+    private readonly Func<bool> _smartPrefetch;
     private long _nextSweepAt;
     private readonly string _authority;
 
-    public CloudMediaProxy(DnsResolverService? dns = null, Func<bool>? cleanHls = null)
+    public CloudMediaProxy(DnsResolverService? dns = null, Func<bool>? cleanHls = null, Func<bool>? smartPrefetch = null)
     {
         _cleanHls = cleanHls ?? (() => true);
+        _smartPrefetch = smartPrefetch ?? (() => true);
         var handler = new SocketsHttpHandler
         {
             ConnectTimeout = TimeSpan.FromSeconds(10),
@@ -93,8 +117,20 @@ public sealed partial class CloudMediaProxy : IDisposable
     public string BaseUrl { get; }
     public event EventHandler<CloudProviderKind>? AuthenticationRequired;
 
+    internal ProxyPlaybackTelemetry GetPlaybackTelemetry()
+    {
+        var throughput = _throughput.Snapshot();
+        var owner = Volatile.Read(ref _activeHlsOwner);
+        var buffered = _segmentPrefetches.Values.Where(entry => entry.OwnerId == owner && entry.Buffer.IsCompleted && entry.Buffer.Error is null)
+            .Sum(entry => entry.DurationSeconds);
+        return new(throughput.BytesPerSecond, throughput.Stability, buffered);
+    }
+
+    internal void SetTargetBufferSeconds(double seconds) =>
+        Volatile.Write(ref _targetBufferSeconds, double.IsFinite(seconds) ? Math.Clamp(seconds, 6, 30) : 12);
+
     public string Register(CloudPlayResult result, CloudProviderKind? provider, int threads, int chunkSize, string? manifest = null,
-        Func<CancellationToken, Task<CloudPlayResult>>? refresh = null, bool preserveTimeline = false)
+        Func<CancellationToken, Task<CloudPlayResult>>? refresh = null, bool preserveTimeline = false, bool isLive = false)
     {
         if (!Uri.TryCreate(result.Url, UriKind.Absolute, out var origin) || !MediaRequestHeaders.IsHttpAddress(origin))
             throw new InvalidDataException("媒体地址必须使用 HTTP 或 HTTPS。");
@@ -114,7 +150,8 @@ public sealed partial class CloudMediaProxy : IDisposable
         var id = Guid.NewGuid().ToString("N");
         _sessions[id] = new Session(result, provider, Math.Clamp(threads, 1, 6), Math.Clamp(chunkSize, 1, 8) * 1024 * 1024, now.AddHours(4), manifest, refresh)
         {
-            PreserveTimeline = preserveTimeline
+            PreserveTimeline = preserveTimeline,
+            IsLive = isLive
         };
         var extension = DashManifest.IsPlaylist(result.Url, result.ContentType) ? ".mpd" :
             manifest is not null || HlsManifest.IsPlaylist(result.Url, result.ContentType)
@@ -141,8 +178,7 @@ public sealed partial class CloudMediaProxy : IDisposable
             try { hlsCts.Cancel(); } catch { }
             hlsCts.Dispose();
         }
-        if (_segmentPrefetches.TryRemove(id, out var cachedTask) && cachedTask.IsCompletedSuccessfully && cachedTask.Result is { } seg)
-            Interlocked.Add(ref _segmentCacheBytes, -seg.Data.LongLength);
+        ReleaseSegmentEntry(id);
         foreach (var resource in session.Resources.Values)
             if (resource.IsValueCreated) ReleaseAddress(resource.Value);
     }
@@ -227,10 +263,10 @@ public sealed partial class CloudMediaProxy : IDisposable
                     ? null : incoming.GetValueOrDefault("Range");
                 var agent = incoming.GetValueOrDefault("User-Agent");
 
-                // 1. Seek-aware HLS segment lookahead: cancel stale prefetches on segment jumps!
                 if (!head && range is null && session.PlaylistOwnerId is { } ownerId &&
                     _sessions.TryGetValue(ownerId, out var playlistSession) && session.SegmentIndex >= 0)
                 {
+                    Volatile.Write(ref _activeHlsOwner, ownerId);
                     CancellationToken prefetchToken = _cts.Token;
                     lock (playlistSession.Sync)
                     {
@@ -249,24 +285,10 @@ public sealed partial class CloudMediaProxy : IDisposable
                         }
                         prefetchToken = playlistSession.HlsPrefetchCts.Token;
                     }
-                    if (session.NextSegmentIds is { Length: > 0 } nextSegments)
-                        ScheduleSegmentPrefetches(nextSegments, agent, prefetchToken);
+                    if (_smartPrefetch() && session.NextSegments is { Length: > 0 } nextSegments)
+                        ScheduleSegmentPrefetches(nextSegments, ownerId, agent, prefetchToken, session.IsLive || playlistSession.IsLive);
                 }
-                else if (!head && range is null && session.NextSegmentIds is { Length: > 0 } nextSegments)
-                {
-                    ScheduleSegmentPrefetches(nextSegments, agent, _cts.Token);
-                }
-                if (!head && range is null && _segmentPrefetches.TryRemove(id, out var prefetchedTask))
-                {
-                    var prefetchedSeg = await prefetchedTask.ConfigureAwait(false);
-                    if (prefetchedSeg is not null)
-                    {
-                        Interlocked.Add(ref _segmentCacheBytes, -prefetchedSeg.Data.LongLength);
-                        await WriteResponseHeadAsync(stream, 200, "OK", prefetchedSeg.ContentType, prefetchedSeg.Data.Length).ConfigureAwait(false);
-                        await stream.WriteAsync(prefetchedSeg.Data, _cts.Token).ConfigureAwait(false);
-                        return;
-                    }
-                }
+                if (!head && range is null && await TryServePrefetchedSegmentAsync(id, stream).ConfigureAwait(false)) return;
 
                 // 2. Fast-path: Serve directly from already-warmed shared CloudBlockCache (zero upstream RTT on seeks & reconnects!)
                 if (!head && session.BlockCache is { } existingCache && TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange))
@@ -418,7 +440,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                         return;
                     }
                     await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders).ConfigureAwait(false);
-                    await CopyToClientAsync(source, stream).ConfigureAwait(false);
+                    await CopyToClientAsync(source, stream, measureThroughput: true).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -453,77 +475,167 @@ public sealed partial class CloudMediaProxy : IDisposable
                         session.ResolvedUri = nextUri;
                         session.ResolvedHeaders = nextHeaders;
                     }
-                }, _cts.Token);
+                }, _cts.Token, _throughput);
             return session.BlockCache;
         }
     }
 
-    private void ScheduleSegmentPrefetches(string[] segmentIds, string? agent, CancellationToken prefetchToken)
+    private void ScheduleSegmentPrefetches(HlsSegmentLink[] segments, string ownerId, string? agent, CancellationToken prefetchToken, bool isLive)
     {
-        foreach (var segId in segmentIds)
+        TrimSegmentCache(ownerId);
+        var targetSeconds = isLive ? Math.Min(8, Volatile.Read(ref _targetBufferSeconds)) : Volatile.Read(ref _targetBufferSeconds);
+        var scheduledSeconds = 0d;
+        var scheduledSegments = 0;
+        foreach (var link in segments)
         {
-            if (prefetchToken.IsCancellationRequested || Interlocked.Read(ref _segmentCacheBytes) >= MaxHlsSegmentCacheBytes) break;
-            if (!_sessions.TryGetValue(segId, out var segSession) || _segmentPrefetches.ContainsKey(segId)) continue;
-            _segmentPrefetches.TryAdd(segId, PrefetchSegmentAsync(segId, segSession, agent, prefetchToken));
+            if (scheduledSeconds >= targetSeconds || isLive && scheduledSegments >= MaxLiveLookaheadSegments ||
+                prefetchToken.IsCancellationRequested || Volatile.Read(ref _segmentCacheBytes) >= MaxHlsSegmentCacheBytes) break;
+            var duration = double.IsFinite(link.DurationSeconds) ? Math.Clamp(link.DurationSeconds, 0.1, 120) : 4;
+            scheduledSeconds += duration;
+            scheduledSegments++;
+            if (_segmentPrefetches.ContainsKey(link.Id)) continue;
+            if (!_sessions.TryGetValue(link.Id, out var segSession) || segSession.Result.UnwrapPngHlsSegments) continue;
+            var entry = new SegmentDownload(ownerId, segSession.SegmentIndex, duration, isLive);
+            if (!_segmentPrefetches.TryAdd(link.Id, entry)) continue;
+            _ = PrefetchSegmentAsync(link.Id, entry, segSession, agent, prefetchToken);
         }
     }
 
-    private async Task<PrefetchedSegment?> PrefetchSegmentAsync(string segId, Session session, string? agent, CancellationToken prefetchToken)
+    private async Task PrefetchSegmentAsync(string segId, SegmentDownload entry, Session session, string? agent, CancellationToken prefetchToken)
     {
         var gate = session.Provider is { } provider ? _gates.GetOrAdd(provider, _ => new SemaphoreSlim(6)) : _mediaRangeGate;
         var acquired = false;
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            if (gate.CurrentCount <= 1) return null; // Keep 1 fast-lane slot open for active seek demand
+            if (gate.CurrentCount <= 1) throw new IOException("为当前播放保留连接槽。");
             await gate.WaitAsync(prefetchToken).ConfigureAwait(false);
             acquired = true;
             var origin = new Uri(session.Result.Url);
             var upstream = await SendUpstreamAsync(HttpMethod.Get, origin, session.ResolvedUri ?? origin,
                 session.ResolvedHeaders ?? session.Result.Headers, null, agent, prefetchToken).ConfigureAwait(false);
             using var response = upstream.Response;
-            if (!response.IsSuccessStatusCode) return null;
-            if (response.Content.Headers.ContentLength is > MaxSinglePrefetchedSegmentBytes) return null;
-            var contentType = response.Content.Headers.ContentType?.MediaType ?? "video/mp2t";
+            if (!response.IsSuccessStatusCode) throw new IOException($"媒体分片返回 {(int)response.StatusCode}。");
+            var contentLength = response.Content.Headers.ContentLength ?? -1;
+            if (contentLength > (entry.IsLive ? MaxLiveHlsSegmentCacheBytes : MaxOwnerHlsSegmentCacheBytes))
+                throw new IOException("媒体分片超过单节目预取预算。");
+            entry.Buffer.Start(contentLength, response.Content.Headers.ContentType?.MediaType ?? "video/mp2t");
             await using var source = await response.Content.ReadAsStreamAsync(prefetchToken).ConfigureAwait(false);
-            using var memory = new MemoryStream(response.Content.Headers.ContentLength is > 0 and <= MaxSinglePrefetchedSegmentBytes
-                ? (int)response.Content.Headers.ContentLength.Value : 256 * 1024);
-            var buf = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
             try
             {
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(prefetchToken);
                 while (true)
                 {
                     idle.CancelAfter(TimeSpan.FromSeconds(15));
-                    var read = await source.ReadAsync(buf.AsMemory(), idle.Token).ConfigureAwait(false);
+                    var read = await source.ReadAsync(buffer.AsMemory(), idle.Token).ConfigureAwait(false);
                     if (read == 0) break;
-                    if (memory.Length + read > MaxSinglePrefetchedSegmentBytes) return null;
-                    memory.Write(buf, 0, read);
+                    if (!TryReserveSegmentBytes(entry, read)) throw new IOException("媒体预取已达到有界缓存预算。");
+                    entry.Buffer.Append(buffer.AsSpan(0, read));
                 }
             }
-            finally { ArrayPool<byte>.Shared.Return(buf); }
-
-            var data = memory.ToArray();
-            if (session.Result.UnwrapPngHlsSegments && session.Result.FileExtension == ".ts" && contentType == "image/png")
-            {
-                var offset = FindPngWrappedTs(data.AsSpan(0, Math.Min(4096, data.Length)), data.Length);
-                if (offset > 0)
-                {
-                    data = data[offset..];
-                    contentType = "video/mp2t";
-                }
-            }
-            if (!_sessions.ContainsKey(segId) || prefetchToken.IsCancellationRequested) return null;
-            Interlocked.Add(ref _segmentCacheBytes, data.LongLength);
-            return new PrefetchedSegment(data, contentType, DateTimeOffset.UtcNow);
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+            entry.Buffer.Complete();
+            if (entry.Buffer.Error is not null) throw entry.Buffer.Error;
+            if (!_sessions.ContainsKey(segId) || prefetchToken.IsCancellationRequested) throw new OperationCanceledException(prefetchToken);
+            _throughput.Record(entry.Buffer.Length, stopwatch.Elapsed);
         }
-        catch
+        catch (Exception ex)
         {
-            _segmentPrefetches.TryRemove(segId, out _);
-            return null;
+            entry.Buffer.Fail(ex);
+            var remainedCached = _segmentPrefetches.TryRemove(new KeyValuePair<string, SegmentDownload>(segId, entry));
+            ReleaseSegmentBudget(entry);
+            if (remainedCached) entry.Buffer.Dispose();
         }
         finally
         {
             if (acquired) gate.Release();
+        }
+    }
+
+    private async Task<bool> TryServePrefetchedSegmentAsync(string id, Stream stream)
+    {
+        if (!_segmentPrefetches.TryRemove(id, out var entry)) return false;
+        Volatile.Write(ref _activeHlsOwner, entry.OwnerId);
+        try
+        {
+            await entry.Buffer.Ready.WaitAsync(_cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException or ObjectDisposedException)
+        {
+            ReleaseSegmentBudget(entry);
+            entry.Buffer.Dispose();
+            return false;
+        }
+        if (entry.Buffer.Error is not null)
+        {
+            ReleaseSegmentBudget(entry);
+            entry.Buffer.Dispose();
+            return false;
+        }
+        try
+        {
+            await WriteResponseHeadAsync(stream, 200, "OK", entry.Buffer.ContentType, entry.Buffer.ContentLength).ConfigureAwait(false);
+            await using var reader = entry.Buffer.OpenStream();
+            await CopyToClientAsync(reader, stream).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            ReleaseSegmentBudget(entry);
+            entry.Buffer.Dispose();
+        }
+    }
+
+    private bool TryReserveSegmentBytes(SegmentDownload entry, int count)
+    {
+        lock (_segmentBudgetSync)
+        {
+            var ownerBytes = _segmentOwnerBytes.GetValueOrDefault(entry.OwnerId);
+            var ownerLimit = entry.IsLive ? MaxLiveHlsSegmentCacheBytes : MaxOwnerHlsSegmentCacheBytes;
+            if (_segmentCacheBytes + count > MaxHlsSegmentCacheBytes || ownerBytes + count > ownerLimit) return false;
+            _segmentCacheBytes += count;
+            _segmentOwnerBytes[entry.OwnerId] = ownerBytes + count;
+            entry.ReservedBytes += count;
+            return true;
+        }
+    }
+
+    private void ReleaseSegmentBudget(SegmentDownload entry)
+    {
+        var bytes = Interlocked.Exchange(ref entry.ReservedBytes, 0);
+        if (bytes <= 0) return;
+        lock (_segmentBudgetSync)
+        {
+            _segmentCacheBytes = Math.Max(0, _segmentCacheBytes - bytes);
+            var ownerBytes = Math.Max(0, _segmentOwnerBytes.GetValueOrDefault(entry.OwnerId) - bytes);
+            if (ownerBytes == 0) _segmentOwnerBytes.Remove(entry.OwnerId);
+            else _segmentOwnerBytes[entry.OwnerId] = ownerBytes;
+        }
+    }
+
+    private void ReleaseSegmentEntry(string id)
+    {
+        if (!_segmentPrefetches.TryRemove(id, out var entry)) return;
+        if (!entry.Buffer.IsCompleted) entry.Buffer.Fail(new OperationCanceledException("媒体分片会话已释放。"));
+        ReleaseSegmentBudget(entry);
+        entry.Buffer.Dispose();
+    }
+
+    private void TrimSegmentCache(string ownerId)
+    {
+        var current = _sessions.TryGetValue(ownerId, out var owner) ? owner.LastRequestedSegmentIndex : -1;
+        var stale = _segmentPrefetches.Where(pair => pair.Value.OwnerId == ownerId && pair.Value.Buffer.IsCompleted &&
+            pair.Value.Buffer.Error is null && current >= 0 && pair.Value.SegmentIndex < current - (pair.Value.IsLive ? 0 : 2))
+            .Select(pair => pair.Key).ToArray();
+        foreach (var id in stale) ReleaseSegmentEntry(id);
+        if (Volatile.Read(ref _segmentCacheBytes) < MaxHlsSegmentCacheBytes * 0.85) return;
+        var oldest = _segmentPrefetches.Where(pair => pair.Value.Buffer.IsCompleted && pair.Value.Buffer.Error is null)
+            .OrderBy(pair => pair.Value.CreatedAtTick).Select(pair => pair.Key).ToArray();
+        foreach (var id in oldest)
+        {
+            ReleaseSegmentEntry(id);
+            if (Volatile.Read(ref _segmentCacheBytes) < MaxHlsSegmentCacheBytes * 0.75) break;
         }
     }
 
@@ -670,6 +782,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         var preserveTimeline = session.PreserveTimeline || HlsPlaylistCleaner.HasSeparateRenditions(text);
         if (!preserveTimeline && _cleanHls()) text = HlsPlaylistCleaner.Clean(text);
         var segmentIds = new List<string>();
+        var segmentDurations = new List<double>();
         var original = new Uri(session.Result.Url);
         string Resolve(string value, bool isPngWrappedSegment = false, bool trackSegment = false)
         {
@@ -685,7 +798,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 Register(new CloudPlayResult(uri.AbsoluteUri, scoped, FileExtension: isPngWrappedSegment ? ".ts" : null)
                 {
                     UnwrapPngHlsSegments = session.Result.UnwrapPngHlsSegments
-                }, session.Provider, session.Threads, Math.Max(1, session.ChunkSize / (1024 * 1024)), preserveTimeline: preserveTimeline))).Value;
+                }, session.Provider, session.Threads, Math.Max(1, session.ChunkSize / (1024 * 1024)), preserveTimeline: preserveTimeline, isLive: session.IsLive))).Value;
             if (trackSegment && Uri.TryCreate(proxied, UriKind.Absolute, out var proxiedUri))
             {
                 var segId = proxiedUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Split('.', 2)[0];
@@ -696,19 +809,32 @@ public sealed partial class CloudMediaProxy : IDisposable
 
         var lines = text.Replace("\r\n", "\n").Split('\n');
         var isMediaPlaylist = Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase));
+        var isLive = session.IsLive || isMediaPlaylist && !Array.Exists(lines, static line => line.Trim().Equals("#EXT-X-ENDLIST", StringComparison.OrdinalIgnoreCase));
+        if (isLive) session.IsLive = true;
         var hasWrappedSegments = session.Result.UnwrapPngHlsSegments && isMediaPlaylist &&
             !Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase));
-        var enableLookahead = isMediaPlaylist && session.Provider is not null;
+        var enableLookahead = isMediaPlaylist && _smartPrefetch();
+        var pendingDuration = 0d;
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i].Trim();
             if (line.Length == 0) continue;
-            if (!line.StartsWith('#')) lines[i] = Resolve(line, hasWrappedSegments, trackSegment: enableLookahead);
+            if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = line[8..].Split(',', 2)[0];
+                _ = double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out pendingDuration);
+            }
+            else if (!line.StartsWith('#'))
+            {
+                var before = segmentIds.Count;
+                lines[i] = Resolve(line, hasWrappedSegments, trackSegment: enableLookahead);
+                if (segmentIds.Count > before) segmentDurations.Add(pendingDuration);
+                pendingDuration = 0;
+            }
             else if (line.Contains("URI=", StringComparison.OrdinalIgnoreCase))
                 lines[i] = HlsUriAttrPattern().Replace(lines[i], match => "URI=\"" + Resolve(match.Groups[1].Value) + "\"");
         }
 
-        // Link each cloud HLS segment to its owner playlist + next 2 segments for seek-aware lookahead prefetching
         if (enableLookahead && segmentIds.Count > 1)
         {
             var ownerId = _sessions.FirstOrDefault(pair => ReferenceEquals(pair.Value, session)).Key;
@@ -720,10 +846,14 @@ public sealed partial class CloudMediaProxy : IDisposable
                     segSession.SegmentIndex = i;
                     if (i < segmentIds.Count - 1)
                     {
-                        var count = Math.Min(2, segmentIds.Count - 1 - i);
-                        var next = new string[count];
-                        for (var j = 0; j < count; j++) next[j] = segmentIds[i + 1 + j];
-                        segSession.NextSegmentIds = next;
+                        var count = Math.Min(isLive ? MaxLiveLookaheadSegments : 8, segmentIds.Count - 1 - i);
+                        var next = new HlsSegmentLink[count];
+                        for (var j = 0; j < count; j++)
+                        {
+                            var index = i + 1 + j;
+                            next[j] = new(segmentIds[index], index < segmentDurations.Count ? segmentDurations[index] : 4);
+                        }
+                        segSession.NextSegments = next;
                     }
                 }
             }
@@ -762,9 +892,11 @@ public sealed partial class CloudMediaProxy : IDisposable
         return result;
     }
 
-    private async Task CopyToClientAsync(Stream source, Stream destination)
+    private async Task CopyToClientAsync(Stream source, Stream destination, bool measureThroughput = false)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
+        long total = 0;
+        long readTicks = 0;
         try
         {
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
@@ -772,11 +904,16 @@ public sealed partial class CloudMediaProxy : IDisposable
             {
                 if (destination is NetworkStream net && !net.Socket.Connected) break;
                 idle.CancelAfter(TimeSpan.FromSeconds(30));
+                var started = measureThroughput ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 var read = await source.ReadAsync(buffer.AsMemory(), idle.Token).ConfigureAwait(false);
+                if (measureThroughput) readTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
                 if (read == 0) break;
+                total += read;
                 idle.CancelAfter(TimeSpan.FromSeconds(30));
                 await destination.WriteAsync(buffer.AsMemory(0, read), idle.Token).ConfigureAwait(false);
             }
+            if (measureThroughput)
+                _throughput.Record(total, TimeSpan.FromSeconds((double)readTicks / System.Diagnostics.Stopwatch.Frequency));
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
@@ -801,6 +938,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         _listener.Stop();
         foreach (var session in _sessions.Values) session.BlockCache?.Dispose();
         _sessions.Clear();
+        foreach (var id in _segmentPrefetches.Keys.ToArray()) ReleaseSegmentEntry(id);
         _segmentPrefetches.Clear();
         _http.Dispose();
         _mediaRangeGate.Dispose();

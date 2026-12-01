@@ -138,6 +138,10 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private int _networkCache = 2000;
     [ObservableProperty] private int _liveCache = 1500;
     [ObservableProperty] private bool _adaptiveQuality = true;
+    [ObservableProperty] private bool _nativeAdvancedColor = true;
+    [ObservableProperty] private bool _colorRestoration;
+    [ObservableProperty] private bool _clarityEnhancement;
+    [ObservableProperty] private bool _smartPrefetch = true;
     [ObservableProperty] private bool _cleanHls = true;
     [ObservableProperty] private int _defaultVolume = 85;
     [ObservableProperty] private int _defaultQualityIndex;
@@ -230,47 +234,65 @@ public sealed partial class SettingsViewModel : ObservableObject
         await RefreshCloudAccountsAsync();
         await UpdateSourceSummaryAsync();
         await RefreshStorageAsync();
-        DoubanEnabled = await Bool("douban.enabled", true);
-        RecommendationSourceIndex = await Int("vod.recommendations", 0) == 1 ? 1 : 0;
-        HardwareDecoding = await Bool("playback.hardware", true);
-        PreventSleep = await Bool(PlaybackKeepAwakeService.SettingKey, true);
-        _services.KeepAwake.Enabled = PreventSleep;
-        AutoNext = await Bool("playback.autoNext", true);
-        ResumePlayback = await Bool("playback.resume", true);
-        AnimationsEnabled = await Bool("ui.animations", true);
-        MinimizeToTray = await Bool("ui.minimizeToTray", true);
-        var behavior = await Int("ui.closeBehavior", 0);
-        CloseBehaviorIndex = Enum.IsDefined((WindowCloseBehavior)behavior) ? behavior : 0;
-        AutoRefreshSources = await Bool("source.autoRefresh", true);
-        AllowExternalExecutables = await Bool(ExternalSpiderPolicy.SettingKey, false);
-        var order = await _services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey);
-        _settingDanmakuOrder = true;
-        DanmakuOrderIndex = DanmakuSourceOrder.IndexOfPreset(order) is var presetIndex && presetIndex >= 0 ? presetIndex : 0;
-        _settingDanmakuOrder = false;
-        NetworkCache = await Int("playback.networkCache", 2000);
-        LiveCache = await Int("playback.liveCache", 1500);
-        AdaptiveQuality = await Bool("playback.adaptiveQuality", true);
-        CleanHls = await Bool(HlsPlaylistCleaner.SettingKey, true);
-        DefaultVolume = await Int("playback.volume", 85);
-        DefaultQualityIndex = Math.Clamp(await Int("playback.defaultQuality", 0), 0, 4);
-        AutoSwitchLine = await Bool("playback.autoSwitchLine", true);
-        SearchConcurrency = await Int("search.concurrency", 3);
-        CloudAcceleration = await Bool("playback.cloudAcceleration", true);
-        CloudThreads = await Int("playback.cloudThreads", 3);
-        CloudChunkMb = await Int("playback.cloudChunkMb", 2);
-        ThemeIndex = await Int("ui.theme", 0);
-        AutoCheckUpdates = await Bool("updates.autoCheck", true);
-        DnsIndex = await Int("network.dns", 0);
-        DownloadFolder = await _services.Database.GetSettingAsync("downloads.defaultFolder") ?? AppPaths.DefaultDownloads;
+        await LoadPreferencesAsync();
         AliToken = string.Empty;
         QuarkCookie = string.Empty;
         UcCookie = string.Empty;
         BaiduCookie = string.Empty;
-        await LoadAiAndDanmakuSettingsAsync();
         _ = RefreshRepoPacksSafeAsync(forceRefresh: false);
         SyncSourceNotice();
         _loaded = true;
         _hasLoaded = true;
+    }
+
+    private async Task LoadPreferencesAsync()
+    {
+        _loaded = false;
+        try
+        {
+            DoubanEnabled = await Bool("douban.enabled", true);
+            RecommendationSourceIndex = await Int("vod.recommendations", 0) == 1 ? 1 : 0;
+            HardwareDecoding = await Bool("playback.hardware", true);
+            PreventSleep = await Bool(PlaybackKeepAwakeService.SettingKey, true);
+            _services.KeepAwake.Enabled = PreventSleep;
+            AutoNext = await Bool("playback.autoNext", true);
+            ResumePlayback = await Bool("playback.resume", true);
+            AnimationsEnabled = await Bool("ui.animations", true);
+            MinimizeToTray = await Bool("ui.minimizeToTray", true);
+            var behavior = await Int("ui.closeBehavior", 0);
+            CloseBehaviorIndex = Enum.IsDefined((WindowCloseBehavior)behavior) ? behavior : 0;
+            AutoRefreshSources = await Bool("source.autoRefresh", true);
+            AllowExternalExecutables = await Bool(ExternalSpiderPolicy.SettingKey, false);
+            var order = await _services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey);
+            _settingDanmakuOrder = true;
+            DanmakuOrderIndex = DanmakuSourceOrder.IndexOfPreset(order) is var presetIndex && presetIndex >= 0 ? presetIndex : 0;
+            _settingDanmakuOrder = false;
+            NetworkCache = await Int("playback.networkCache", 2000);
+            LiveCache = await Int("playback.liveCache", 1500);
+            AdaptiveQuality = await Bool(PlaybackFeatures.AdaptiveQualityKey, true);
+            NativeAdvancedColor = await Bool(PlaybackFeatures.NativeAdvancedColorKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.NativeAdvancedColorKey));
+            ColorRestoration = await Bool(PlaybackFeatures.ColorRestorationKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ColorRestorationKey));
+            ClarityEnhancement = await Bool(PlaybackFeatures.ClarityEnhancementKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ClarityEnhancementKey));
+            SmartPrefetch = await Bool(PlaybackFeatures.SmartPrefetchKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.SmartPrefetchKey));
+            CleanHls = await Bool(HlsPlaylistCleaner.SettingKey, true);
+            DefaultVolume = await Int("playback.volume", 85);
+            DefaultQualityIndex = Math.Clamp(await Int("playback.defaultQuality", 0), 0, 4);
+            AutoSwitchLine = await Bool("playback.autoSwitchLine", true);
+            SearchConcurrency = await Int("search.concurrency", 3);
+            CloudAcceleration = await Bool("playback.cloudAcceleration", true);
+            CloudThreads = await Int("playback.cloudThreads", 3);
+            CloudChunkMb = await Int("playback.cloudChunkMb", 2);
+            ThemeIndex = await Int("ui.theme", 0);
+            AutoCheckUpdates = await Bool("updates.autoCheck", true);
+            DnsIndex = await Int("network.dns", 0);
+            DownloadFolder = await _services.Database.GetSettingAsync("downloads.defaultFolder") ?? AppPaths.DefaultDownloads;
+            await LoadAiAndDanmakuSettingsAsync();
+        }
+        finally
+        {
+            _settingDanmakuOrder = false;
+            _loaded = true;
+        }
     }
 
     private async Task LoadAiAndDanmakuSettingsAsync()
@@ -909,6 +931,42 @@ public sealed partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private async Task ResetCustomSettingsAsync()
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        _saveTimer.Stop();
+        try
+        {
+            await FlushPendingWritesAsync();
+            await _settingsWriteGate.WaitAsync();
+            try
+            {
+                _pendingWrites.Clear();
+                _loaded = false;
+                await _services.Database.ResetCustomSettingsAsync();
+            }
+            finally { _settingsWriteGate.Release(); }
+            await LoadPreferencesAsync();
+            MotionService.Enabled = AnimationsEnabled;
+            App.Window.SetTheme(ThemeIndex switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
+            App.Window.SetMinimizeToTray(MinimizeToTray);
+            App.Window.SetCloseBehavior((WindowCloseBehavior)CloseBehaviorIndex);
+            App.Window.ViewModel.Vod.UseRecommendationSource(RecommendationSourceIndex == 1);
+            await RefreshStorageAsync();
+            StatusMessage = "播放、界面和网络偏好已恢复默认；片源、历史、收藏、下载及登录凭据均已保留";
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"重置自定义设置失败: {ex.GetType().Name}");
+            StatusMessage = "恢复默认设置失败：" + ex.Message;
+            try { await LoadPreferencesAsync(); }
+            catch (Exception reload) { Diagnostics.Log($"重新读取设置失败: {reload.GetType().Name}"); }
+        }
+        finally { IsCleaning = false; }
+    }
+
+    [RelayCommand]
     private async Task ScanCleanupAsync()
     {
         if (IsCleaning) return;
@@ -1006,7 +1064,11 @@ public sealed partial class SettingsViewModel : ObservableObject
     partial void OnAutoCheckUpdatesChanged(bool value) => Save("updates.autoCheck", value);
     partial void OnNetworkCacheChanged(int value) => Save("playback.networkCache", Math.Clamp(value, 1200, 12000));
     partial void OnLiveCacheChanged(int value) => Save("playback.liveCache", Math.Clamp(value, 500, 8000));
-    partial void OnAdaptiveQualityChanged(bool value) => Save("playback.adaptiveQuality", value);
+    partial void OnAdaptiveQualityChanged(bool value) => Save(PlaybackFeatures.AdaptiveQualityKey, value);
+    partial void OnNativeAdvancedColorChanged(bool value) => Save(PlaybackFeatures.NativeAdvancedColorKey, value);
+    partial void OnColorRestorationChanged(bool value) => Save(PlaybackFeatures.ColorRestorationKey, value);
+    partial void OnClarityEnhancementChanged(bool value) => Save(PlaybackFeatures.ClarityEnhancementKey, value);
+    partial void OnSmartPrefetchChanged(bool value) => Save(PlaybackFeatures.SmartPrefetchKey, value);
     partial void OnCleanHlsChanged(bool value) => Save(HlsPlaylistCleaner.SettingKey, value);
     partial void OnDefaultVolumeChanged(int value) => Save("playback.volume", Math.Clamp(value, 0, 100));
     partial void OnDefaultQualityIndexChanged(int value) => Save("playback.defaultQuality", Math.Clamp(value, 0, 4));

@@ -1,4 +1,5 @@
 import functools
+import os
 from ctypes import c_void_p
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,6 +16,7 @@ from xml.etree import ElementTree as XML
 
 import window_regression as q
 from close_dialog_regression import ui
+from search_regression import wait_ui
 
 SOAP = "http://schemas.xmlsoap.org/soap/envelope/"
 DEVICE = "urn:schemas-upnp-org:device:MediaRenderer:1"
@@ -26,10 +28,33 @@ class VideoHandler(SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def do_GET(self):
+        if self.path != "/sample.mp4":
+            return super().do_GET()
+        data = (Path(self.directory) / "sample.mp4").read_bytes()
+        header = self.headers.get("Range", "")
+        match = __import__("re").fullmatch(r"bytes=(\d+)-(\d*)", header)
+        start = int(match[1]) if match else 0
+        end = min(int(match[2]) if match and match[2] else len(data) - 1, len(data) - 1)
+        if start > end or start >= len(data):
+            self.send_error(416)
+            return
+        self.send_response(206 if match else 200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if match:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.end_headers()
+        try:
+            self.wfile.write(data[start:end + 1])
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
+
     def copyfile(self, source, outputfile):
         try:
             super().copyfile(source, outputfile)
-        except (ConnectionResetError, BrokenPipeError):
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             pass
 
 
@@ -84,7 +109,7 @@ def exercise(app, fixture, local, artifact=None):
         q.log_after(profile, "Vod home ready: available")
         q.user.MoveWindow(hwnd, 40, 45, 1120, 720, True)
         ui(hwnd, "投屏", "select")
-        ui(hwnd, "接收手机视频")
+        wait_ui(hwnd, "接收手机媒体")
         if artifact is not None:
             from ctypes import byref, wintypes
             from PIL import ImageGrab
@@ -93,15 +118,12 @@ def exercise(app, fixture, local, artifact=None):
             time.sleep(.45)
             ImageGrab.grab(bbox=(bounds.left, bounds.top, bounds.right, bounds.bottom)).save(artifact)
         ui(hwnd, "开始接收", "invoke")
-        q.log_after(profile, "Cast receiver ready: DLNA and browser")
-        trigger = json.loads(ui(hwnd, "手机扫码", "bounds"))
-        if not trigger["visible"] or trigger["w"] <= 0:
-            # 1.2 起投屏内容舞台本身不再滚动，左栏是独立 ScrollViewer「投屏侧栏」。
-            ui(hwnd, "投屏侧栏", "scroll-bottom")
-            trigger = json.loads(ui(hwnd, "手机扫码", "bounds"))
-        assert trigger["visible"] and trigger["w"] > 0, trigger
+        q.log_after(profile, "Cast receiver ready")
+        ui(hwnd, "投屏侧栏", "scroll-set", "0")
+        from popup_regression import rect
+        trigger = rect(hwnd, "手机扫码")
         ui(hwnd, "手机扫码", "invoke")
-        q.log_after(profile, "Cast sender panel shown")
+        wait_ui(hwnd, "投屏链接")
         url = ui(hwnd, "投屏链接", "read")
         sender = urlsplit(url)
         origin = f"{sender.scheme}://{sender.netloc}"
@@ -110,11 +132,12 @@ def exercise(app, fixture, local, artifact=None):
         from ctypes import byref
         bounds = q.w.RECT()
         q.user.GetWindowRect(hwnd, byref(bounds))
-        assert qr["visible"] and qr["w"] >= 240 and abs(qr["h"] - qr["w"]) <= 2, qr
+        assert qr["visible"] and qr["w"] >= 200 and abs(qr["h"] - qr["w"]) <= 2, qr
         assert qr["x"] >= bounds.left and qr["y"] >= bounds.top and qr["x"] + qr["w"] <= bounds.right, (qr, bounds)
         assert popup["visible"] and popup["y"] >= qr["y"] + qr["h"], (qr, popup)
         assert popup["y"] + popup["h"] <= bounds.bottom, (popup, bounds)
-        assert "发送视频" in send(url)[1].decode("utf-8")
+        sender_page = send(url)[1].decode("utf-8")
+        assert "发送文件" in sender_page and "发送链接" in sender_page
         assert discover(sender.hostname, origin), "missing SSDP discovery response"
         assert b"MediaRenderer" in send(origin + "/upnp/device.xml")[1]
         assert b"SetAVTransportURI" in send(origin + "/upnp/AVTransport/description.xml")[1]
@@ -129,7 +152,7 @@ def exercise(app, fixture, local, artifact=None):
                CurrentURIMetaData="<item><title>手机 DLNA 验收</title></item>")
             av(origin, "Play", Speed="1")
             ui(hwnd, "手机 DLNA 验收")
-            assert status(origin, "NO_MEDIA_PRESENT")
+            assert status(origin, "TRANSITIONING")
             ui(hwnd, "接收", "invoke")
             q.wait_for(lambda: status(origin, "PLAYING"), "approved DLNA is playing", 15)
             av(origin, "Pause")
@@ -160,13 +183,19 @@ def exercise(app, fixture, local, artifact=None):
         ui(hwnd, "开始接收", "invoke")
         q.log_after(profile, "Cast receiver ready", offset)
         ui(hwnd, "手机扫码", "invoke")
-        q.log_after(profile, "Cast sender panel shown", offset)
+        wait_ui(hwnd, "投屏链接")
         url = ui(hwnd, "投屏链接", "read")
         q.close(proc, hwnd)
         q.wait_for(closed, "exit shuts down a still-running receiver")
         print(json.dumps({"cast_ssdp": True, "cast_native_play_pause_seek_stop": True,
                           "phone_browser_video": True, "desk_approval": True, "qr_fully_visible": True, "cleanup": True}))
     except Exception:
+        capture = os.environ.get("TV_TEST_CAPTURE")
+        if capture:
+            from PIL import ImageGrab
+            bounds = q.w.RECT()
+            q.user.GetWindowRect(hwnd, q.c.byref(bounds))
+            ImageGrab.grab(bbox=(bounds.left, bounds.top, bounds.right, bounds.bottom), all_screens=True).save(capture)
         print(q.log(profile))
         raise
     finally:

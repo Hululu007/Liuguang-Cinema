@@ -17,6 +17,21 @@ public sealed class HistoryEntry
     public bool HasProgress => DurationMs > 0;
     public bool IsCompleted => PositionMs > 0 && DurationMs > 0 &&
         PositionMs >= Math.Max(DurationMs - 3000, DurationMs * 0.95);
+    public string WatchedEpisodeLabel
+    {
+        get
+        {
+            try
+            {
+                if (ReadRequest() is not { Kind: PlaybackKind.Vod } request || request.EpisodeIndex < 0) return string.Empty;
+                var line = request.Lines.ElementAtOrDefault(request.LineIndex);
+                if (line is null || request.EpisodeIndex >= line.Episodes.Count) return string.Empty;
+                var name = line.Episodes[request.EpisodeIndex].Name.Trim();
+                return name.Length > 0 ? $"看到 {name}" : $"看到第 {request.EpisodeIndex + 1} 集";
+            }
+            catch (System.Text.Json.JsonException) { return string.Empty; }
+        }
+    }
 
     internal PlaybackRequest? ReadRequest() => System.Text.Json.JsonSerializer.Deserialize<PlaybackRequest>(RequestJson, JsonUtil.Options);
 

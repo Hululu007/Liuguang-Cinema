@@ -12,13 +12,15 @@ using Windows.UI.Popups;
 
 namespace TV.Services.Casting;
 
-internal sealed class OutgoingCast(DispatcherQueue dispatcher) : IAsyncDisposable
+internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequest, PlaybackRequest>? prepareMedia = null,
+    Action<string?>? releaseMedia = null) : IAsyncDisposable
 {
     private CastingDevicePicker? _picker;
     private CastingConnection? _connection;
     private MediaPlayer? _player;
     private MediaSource? _source;
     private string? _stagedFile;
+    private string? _ownedProxyAddress;
     private long _pendingPosition;
     private long _seekGeneration;
     private bool _ended;
@@ -103,14 +105,17 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher) : IAsyncDisposabl
     private async Task ReplaceMediaAsync(PlaybackRequest media, long position, IProgress<double> progress, CancellationToken token)
     {
         if (_player is not { } player) throw new InvalidOperationException("投送已经结束。");
-        var address = new Uri(media.Url);
-        if (media.Headers.Keys.Any(key => key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
-            throw new NotSupportedException("当前媒体需要登录凭据，无法分享给其他设备。");
+        string? ownedProxy = null;
         string? staged = null;
         MediaSource? source = null;
         try
         {
-            if (media.Magnet is { } magnet)
+            var prepared = prepareMedia?.Invoke(media) ?? media;
+            if (prepared.Url != media.Url) ownedProxy = prepared.Url;
+            var address = new Uri(prepared.Url);
+            if (prepared.Headers.Keys.Any(key => key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+                throw new NotSupportedException("当前媒体需要登录凭据，无法分享给其他设备。");
+            if (prepared.Magnet is { } magnet)
             {
                 var directory = Path.Combine(AppPaths.Root, "cache", "outgoing-cast");
                 Directory.CreateDirectory(directory);
@@ -129,20 +134,25 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher) : IAsyncDisposabl
             if (player != _player) throw new OperationCanceledException(token);
             var previous = _source;
             var previousFile = _stagedFile;
+            var previousProxy = _ownedProxyAddress;
             _pendingPosition = position;
             _ended = false;
             player.Source = source;
             _source = source;
             _stagedFile = staged;
+            _ownedProxyAddress = ownedProxy;
             source = null;
             staged = null;
+            ownedProxy = null;
             previous?.Dispose();
             DeleteStage(previousFile);
+            releaseMedia?.Invoke(previousProxy);
         }
         finally
         {
             source?.Dispose();
             DeleteStage(staged);
+            releaseMedia?.Invoke(ownedProxy);
         }
     }
 
@@ -236,6 +246,8 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher) : IAsyncDisposabl
         }
         _source?.Dispose();
         _source = null;
+        releaseMedia?.Invoke(_ownedProxyAddress);
+        _ownedProxyAddress = null;
         DeleteStage(_stagedFile);
         _stagedFile = null;
     }

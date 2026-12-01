@@ -54,7 +54,7 @@ $env:TV_DATA_ROOT = Join-Path $PWD 'artifacts/tmp/dev-profile'
 | `src/TV/Services/Persistence/`、`Maintenance/` | SQLite（8 MB 页缓存）、Windows DPAPI `SecretStore` 与分类安全清理 |
 | `src/TV/Services/Updates/` | GitHub Release 检查、复用 `GitHubMirrorService` 多镜分片下载与双向差异增量升级 |
 | `engine/catvod/` | Java 17/21 CatVod JSON IPC 引擎、`ExternalJarLoader`（DEX 转译 + 5 条国内镜像）与 Android 兼容层 |
-| `installer/`、`scripts/` | Inno Setup 完整/增量安装脚本、打包签名、启动测速、84 项协议回归与后台站点探测 |
+| `installer/`、`scripts/` | Inno Setup 完整/增量安装脚本、打包签名、启动测速、离线协议回归与后台站点探测 |
 
 ## 4. 安全与仓库资源包约定
 
@@ -74,9 +74,10 @@ $env:TV_DATA_ROOT = Join-Path $PWD 'artifacts/tmp/dev-profile'
 # 仅修改 Java 引擎后重新编译（需 JDK 17+，指定 JAVA_HOME）
 mvn -o -q -DskipTests -f engine/catvod/pom.xml package
 
-# 构建完整安装器与便携包（输出至 artifacts/installers/；-ForceFullUpdate 跳过增量补丁）
+# 构建完整安装器、便携包与基于上一版的增量包（输出至 artifacts/installers/）
 $env:TMP = $env:TEMP = (Resolve-Path 'artifacts/tmp').Path
-& .\scripts\build-installer.ps1 -MavenOffline -NoRestore -ForceFullUpdate
+& .\scripts\build-installer.ps1 -MavenOffline -NoRestore -IncrementalBaseZip .\artifacts\installers\TV-<上一版本>-win-x64-portable.zip
+# 仅紧急停用增量发布时才使用 -ForceFullUpdate
 ```
 
 打包核心机制（版本取自 `Directory.Build.props`）：
@@ -90,14 +91,16 @@ pwsh -NoProfile -File .\scripts\Test-InstallerLaunchSpeed.ps1 -InstallerPath .\a
 
 ## 6. 回归与验收
 
-正式发版先准备与版本标签同名的 GitHub 草稿，再推送标签。发布工作流下载上一公开版本的便携包作为增量基线，验证静默升级后的文件与新便携包逐项一致，并将全量安装包、便携包、增量包和校验文件上传到草稿。公开发布前将草稿中的原始资产同步存入本机的 `artifacts/installers`，并校验 SHA-256。旧版本可用同一命令补档。
+正式发版先准备与版本标签同名的 GitHub 草稿，再推送标签。发布工作流下载上一公开版本的便携包作为增量基线，验证静默升级后的文件与新便携包逐项一致，并将全量安装包、便携包、增量包和校验文件上传到草稿。
+
+**每次发版都必须完成本地归档，包括重新发版或只更新部分资产时。** 公开发布前，将该版本的完整安装包、便携包、全部增量包及对应 SHA-256 文件同步到本机 `artifacts/installers`，并逐项校验 SHA-256；缺少增量包或校验文件都视为归档未完成。`artifacts/` 已被 `.gitignore` 排除，归档文件只保留在本机，**不得提交或上传到 GitHub 仓库**；GitHub Release 仅用于发布下载。归档脚本不会自动公开草稿。旧版本可用同一命令补档。
 
 ```powershell
 pwsh -NoProfile -File ./scripts/archive-release.ps1 -Tag v2.1.0
 ```
 
 ```powershell
-# 84 项 C# 离线协议、三层路由、JS/AES、镜像与资源包回归
+# 离线 C# 协议、三层路由、JS/AES、缓存预取、镜像与资源包回归
 pwsh -NoProfile -File ./scripts/run-release-regressions.ps1
 
 # 后台多站探测（支持 -ImportUrl 与 -DecodeSample，不抢焦点）

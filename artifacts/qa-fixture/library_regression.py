@@ -7,6 +7,7 @@ import threading
 import time
 import window_regression as q
 from close_dialog_regression import ui
+from search_regression import wait_ui
 
 
 def exercise(app, base, root):
@@ -30,8 +31,8 @@ def exercise(app, base, root):
         hwnd = q.wait_for(lambda: q.find_window(proc.pid), "Main window")
         q.log_after(profile, "Vod home ready")
         ui(hwnd, "媒体库", "select")
-        ui(hwnd, "历史验收剧集")
-        ui(hwnd, "已看完")
+        wait_ui(hwnd, "历史验收剧集")
+        wait_ui(hwnd, "已看完")
         ui(hwnd, "搜索媒体库", "set", "没有此片")
         ui(hwnd, "没有匹配项")
         ui(hwnd, "搜索媒体库", "set", "剧集 第02集")

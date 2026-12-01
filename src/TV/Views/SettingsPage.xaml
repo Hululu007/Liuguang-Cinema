@@ -392,8 +392,8 @@
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                        <TextBlock Text="弱网自动画质" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
-                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding AdaptiveQuality, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        <TextBlock Text="连续自适应画质" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding AdaptiveQuality, Mode=TwoWay}" AutomationProperties.Name="连续自适应画质" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
@@ -425,6 +425,48 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <TextBlock Text="失败自动切线" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding AutoSwitchLine, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="智能画面与弱网优化" Style="{StaticResource LabelText}" Margin="0,0,0,4" />
+                                    <TextBlock Text="原生 HDR / 帧彩支持优先；清晰度增强默认关闭，预取与自适应可独立调整。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="原生帧彩 / HDR" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="设备与片源均支持时保留原生光影、分辨率与帧率" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding NativeAdvancedColor, Mode=TwoWay}" AutomationProperties.Name="原生帧彩 HDR" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}" Visibility="Collapsed">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="智能色彩还原（实验功能，后续版本提供）" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="在不支持的显示器上还原 HDR 层次与广色域色彩" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding ColorRestoration, Mode=TwoWay}" AutomationProperties.Name="智能色彩还原" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="清晰度增强" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="高质量缩放与轻度自适应锐化；性能不足时自动降低成本" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding ClarityEnhancement, Mode=TwoWay}" AutomationProperties.Name="清晰度增强" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="智能缓冲预取" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="按真实吞吐和分片时长预读；有界内存，seek 时取消过期任务" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding SmartPrefetch, Mode=TwoWay}" AutomationProperties.Name="智能缓冲预取" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -951,7 +993,7 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="图片缓存" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="1" Text="海报与剧照缩略图缓存" Style="{StaticResource MetaText}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="2" Content="清除" Command="{Binding ClearImagesCommand}"
+                                        <Button Grid.Column="2" Content="清除" Command="{Binding ClearImagesCommand}" AutomationProperties.Name="清除图片缓存"
                                                 Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
@@ -963,7 +1005,7 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="元数据缓存" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="1" Text="站点详情与搜索元数据" Style="{StaticResource MetaText}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="2" Content="清除" Command="{Binding ClearMetadataCommand}"
+                                        <Button Grid.Column="2" Content="清除" Command="{Binding ClearMetadataCommand}" AutomationProperties.Name="清除元数据缓存"
                                                 Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
@@ -975,7 +1017,7 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="播放记录" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="1" Text="继续观看与历史记录" Style="{StaticResource MetaText}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="2" Content="清除" Click="OnClearHistoryClick"
+                                        <Button Grid.Column="2" Content="清除" Click="OnClearHistoryClick" AutomationProperties.Name="清除播放记录"
                                                 Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
@@ -987,13 +1029,37 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="收藏" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="1" Text="跨站点收藏列表" Style="{StaticResource MetaText}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="2" Content="清除" Click="OnClearFavoritesClick"
+                                        <Button Grid.Column="2" Content="清除" Click="OnClearFavoritesClick" AutomationProperties.Name="清除收藏"
                                                 Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
 
-                            <!-- 卡片 3：高级扫描清理 -->
+                            <!-- 卡片 3：用户数据管理 -->
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnSpacing="{StaticResource SpaceSmall}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="用户数据管理" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="数据保存在当前用户的本地目录中，可打开目录查看或备份。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <DropDownButton Grid.Column="1" Content="管理数据" AutomationProperties.Name="用户数据管理"
+                                                        MinHeight="{StaticResource SecondaryButtonHeight}" VerticalAlignment="Center">
+                                            <DropDownButton.Flyout>
+                                                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                                    <MenuFlyoutItem Text="打开用户数据目录" Command="{Binding OpenDataFolderCommand}" />
+                                                    <MenuFlyoutItem Text="恢复默认设置" Click="OnResetCustomSettingsClick" />
+                                                </MenuFlyout>
+                                            </DropDownButton.Flyout>
+                                        </DropDownButton>
+                                    </Grid>
+                                    <TextBlock Text="恢复默认仅重置偏好与分集跳过时间；不会删除片源、历史、收藏、下载记录、已下载文件或登录凭据。"
+                                               Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 卡片 4：高级扫描清理 -->
                             <Border Style="{StaticResource SettingsCardStyle}">
                                 <StackPanel Spacing="12">
                                     <StackPanel Spacing="2">

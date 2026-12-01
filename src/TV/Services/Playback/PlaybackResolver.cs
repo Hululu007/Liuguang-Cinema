@@ -4,6 +4,7 @@ using TV.Services.Http;
 using TV.Services.Cloud;
 using TV.Services.Spider;
 using TV.Services.Vod;
+using TV.Services.Vod.Native;
 
 namespace TV.Services.Playback;
 
@@ -18,6 +19,7 @@ public sealed class PlaybackResolver(AppServices services)
     internal async Task<PlaybackRequest> ResolveAsync(PlaybackRequest source, QualityOption quality,
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool forDownload = false)
     {
+        if (quality.ProviderId == 126) quality = new QualityOption("自动", 0);
         var request = source.Copy();
         request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudio(
             request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex)?.Name ?? "");
@@ -90,7 +92,16 @@ public sealed class PlaybackResolver(AppServices services)
 
         if (site?.Type is 3 or 4)
         {
-            var result = await services.Vod.ResolvePlayAsync(site, flag, request.Url, quality, request.Item?.CloudProvider, forDownload, token);
+            var isBilibili = BilibiliVodProvider.Supports(site);
+            var nativeAdvanced = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
+            var colorRestoration = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.ColorRestorationKey, token);
+            bool? nativeHdr = getHdrOutput is not null && nativeAdvanced && !forDownload && !request.IsMusic && isBilibili
+                ? await getHdrOutput(token) : null;
+            var result = await services.Vod.ResolvePlayAsync(site, flag, request.Url, quality, request.Item?.CloudProvider, forDownload, nativeHdr, colorRestoration, token);
+            request.Notice ??= result.PlaybackNotice;
+            request.ColorKind = result.ColorKind;
+            request.UseCustomColorRendering = nativeHdr == false && colorRestoration && result.CustomColorSupported;
+            request.PromptForColorRestoration = nativeHdr == false && !colorRestoration && result.HasEnhancedColorSource;
             if (result.Subtitles is not null) request.Subtitles = request.Subtitles.Concat(result.Subtitles).Distinct().ToList();
             if (result.AudioTracks is not null) request.AudioTracks = request.AudioTracks.Concat(result.AudioTracks).Distinct().ToList();
             request.Danmaku = result.Danmaku ?? request.Danmaku;
@@ -109,6 +120,7 @@ public sealed class PlaybackResolver(AppServices services)
                 contentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true || AudioMedia.IsAudio(request.Url);
             useHttpProxy = result.UseHttpProxy;
             unwrapPngHlsSegments = result.UnwrapPngHlsSegments;
+            request.UnwrapPngHlsSegments = unwrapPngHlsSegments;
             request.SeekOnAudioTrackChange = result.SeekOnAudioTrackChange;
             if (result.ProviderQualities is { } options)
             {
@@ -195,17 +207,31 @@ public sealed class PlaybackResolver(AppServices services)
                     var master = Encoding.UTF8.GetString(payload.Content);
                     if (!HlsManifest.IsManifest(master) && (quality.IsSpecific || quality.RequestsOriginal))
                         throw new InvalidDataException("片源未返回有效的 HLS 播放列表。");
+                    var nativeAdvanced = await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
+                    var colorRestoration = await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.ColorRestorationKey, token);
                     bool? hdrOutput = !request.IsMusic && getHdrOutput is not null &&
-                        master.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal) ? await getHdrOutput(token) : null;
+                        master.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal) ? nativeAdvanced && await getHdrOutput(token) : null;
                     var variantQuality = request.ResolvedQuality?.ProviderId is int audioId && audioId >= AudioVariant.FirstOptionId
                         ? new QualityOption("自动", 0) : quality;
-                    if (HlsManifest.SelectQualities(master, variantQuality, hdrOutput) is { } selection)
+                    if (HlsManifest.SelectQualities(master, variantQuality, hdrOutput, colorRestoration) is { } selection)
                     {
                         if (selection.RequiresDolbyVision)
-                            throw new NotSupportedException("此线路仅提供杜比视界 Profile 5，请切换线路。");
+                            throw new NotSupportedException(VideoColorCompatibility.DolbyOnlyMessage);
+                        request.Notice ??= selection.ColorNotice;
+                        request.ColorKind = selection.Range switch
+                        {
+                            HlsVideoRange.Sdr => VideoColorKind.Sdr,
+                            HlsVideoRange.Pq => VideoColorKind.Hdr10,
+                            HlsVideoRange.Hlg => VideoColorKind.Hlg,
+                            HlsVideoRange.DolbyVision => VideoColorKind.DolbyVision,
+                            _ => VideoColorKind.Unknown
+                        };
+                        request.UseCustomColorRendering = hdrOutput == false && colorRestoration &&
+                            request.ColorKind is VideoColorKind.Hdr10 or VideoColorKind.Hlg;
                         if (selection.Heights.Count > 0) request.AvailableVideoHeights = selection.Heights;
                         if (!request.IsMusic && selection.QualityOptions.Count > 0) request.AvailableQualities = selection.QualityOptions;
                         request.ResolvedQuality ??= selection.SelectedQuality;
+                        request.UsesNativeAdaptiveBitrate = variantQuality.Height == 0 && !variantQuality.RequestsOriginal && selection.VariantCount > 1;
                         if (variantQuality.IsSpecific && selection.VariantCount == 0)
                             throw new NotSupportedException($"该线路未提供 {quality.Name}。");
                         if (hdrOutput.HasValue)
@@ -218,7 +244,7 @@ public sealed class PlaybackResolver(AppServices services)
                             request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(payload.FinalUri.AbsoluteUri, headers, contentType)
                             {
                                 UnwrapPngHlsSegments = unwrapPngHlsSegments
-                            }, selected);
+                            }, selected, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null);
                             request.Headers.Clear();
                             return request;
                         }
@@ -280,7 +306,7 @@ public sealed class PlaybackResolver(AppServices services)
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
                     UnwrapPngHlsSegments = unwrapPngHlsSegments
-                }, closedHls);
+                }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null);
                 request.Headers.Clear();
             }
         }

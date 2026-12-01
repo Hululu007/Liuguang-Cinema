@@ -123,6 +123,42 @@ public sealed class DatabaseService
         finally { _writeLock.Release(); }
     }
 
+    private static readonly string[] RetainedSettingPrefixes = ["cloud.", "site.session.", "source."];
+    private static readonly string[] RetainedSettings =
+    [
+        "ai.bailian.apiKey", "danmaku.dandanplay.appId", "danmaku.dandanplay.appSecret",
+        "danmaku.dandanplay.relayUrl", "vod.bilibili.session", "local.folders", "search.history"
+    ];
+
+    internal static bool IsUserDataSetting(string key) =>
+        RetainedSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
+        RetainedSettingPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+
+    public async Task ResetCustomSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var keys = _settings.Keys.Where(key => !IsUserDataSetting(key)).ToArray();
+            if (keys.Length == 0) return;
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = connection.BeginTransaction();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM settings WHERE key=$key";
+            var parameter = command.Parameters.Add("$key", SqliteType.Text);
+            foreach (var key in keys)
+            {
+                parameter.Value = key;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var key in keys) _settings.TryRemove(key, out _);
+        }
+        finally { _writeLock.Release(); }
+    }
+
     public async Task<List<HistoryEntry>> GetHistoryAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -393,6 +429,25 @@ public sealed class DatabaseService
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
         return new MetadataCacheEntry { CacheKey = key, Json = reader.GetString(0), ExpiresAt = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1)) };
+    }
+
+    public async Task<Dictionary<string, MetadataCacheEntry>> GetMetadataAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken = default)
+    {
+        var distinct = keys.Where(key => !string.IsNullOrWhiteSpace(key)).Distinct(StringComparer.Ordinal).Take(128).ToArray();
+        var result = new Dictionary<string, MetadataCacheEntry>(StringComparer.Ordinal);
+        if (distinct.Length == 0) return result;
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        var parameters = distinct.Select((key, index) => command.Parameters.AddWithValue($"$key{index}", key).ParameterName).ToArray();
+        command.CommandText = "SELECT key,json,expires FROM metadata WHERE key IN (" + string.Join(',', parameters) + ")";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            result[reader.GetString(0)] = new MetadataCacheEntry
+            {
+                CacheKey = reader.GetString(0), Json = reader.GetString(1), ExpiresAt = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2))
+            };
+        return result;
     }
 
     public async Task SaveMetadataAsync(string key, string json, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)

@@ -555,7 +555,10 @@ public sealed partial class MainWindow : Window
     internal void SetCastFullScreen(bool enabled)
     {
         if (_currentTag == "cast")
+        {
             SetPlayerPresenter(enabled ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+            MotionService.AnimateFullscreenTransition(ContentFrame, enabled);
+        }
     }
 
     internal void NotifyCastOffer()
@@ -601,6 +604,7 @@ public sealed partial class MainWindow : Window
         AppTitleBar.Visibility = hideTitleBar ? Visibility.Collapsed : Visibility.Visible;
         TitleBarRow.Height = hideTitleBar ? new GridLength(0) : new GridLength(48);
 
+        ContentFrame.Background = isPlayer ? PlayerBlackBrush : null;
         if (isPlayer)
             ShellRoot.Background = PlayerBlackBrush;
         else if (ThemeResources.ResolveThemeBrush(ShellRoot, "AppBackgroundBrush") is { } appBackground)
@@ -707,8 +711,12 @@ public sealed partial class MainWindow : Window
 
     private void OnNavigationRequested(object? sender, string tag) => Navigate(tag);
 
-    private void OnFullScreenRequested(object? sender, EventArgs e) =>
-        SetPlayerPresenter(_fullScreen ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.FullScreen);
+    private void OnFullScreenRequested(object? sender, EventArgs e)
+    {
+        var entering = !_fullScreen;
+        SetPlayerPresenter(entering ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
+        MotionService.AnimateFullscreenTransition(ContentFrame, entering);
+    }
 
     private void OnCompactOverlayRequested(object? sender, EventArgs e) =>
         SetPlayerPresenter(_compact ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.CompactOverlay);
@@ -885,7 +893,11 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { Diagnostics.Log($"结束当前任务失败: {ex.Message}"); }
         try
         {
-            if (ContentFrame.Content is PlayerPage player) player.DetachVideoOutput();
+            if (ContentFrame.Content is PlayerPage player)
+            {
+                ViewModel.Player.Service.ReleaseVideoOutput();
+                player.DetachVideoOutput();
+            }
             ContentFrame.Content = null;
             if (!App.PlayerOnly) App.Services.Sniffer.Detach();
         }
@@ -893,6 +905,9 @@ public sealed partial class MainWindow : Window
         try
         {
             await Task.Run(App.Services.Dispose);
+            Diagnostics.Log("Application services disposed");
+            ViewModel.Player.DisposeRetainedVideoOutputs();
+            Diagnostics.Log("Retained video outputs disposed");
         }
         catch (Exception ex) { Diagnostics.Log($"释放应用资源失败: {ex.Message}"); }
         finally

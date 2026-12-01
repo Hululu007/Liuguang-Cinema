@@ -15,7 +15,7 @@ public sealed partial class PlayerPage
 
     private void OnLiveLineOpening(object? sender, object args)
     {
-        _hideTimer.Stop();
+        OnMenuFlyoutOpening(sender, args);
         LiveLineFlyout.Items.Clear();
         var lines = ViewModel.LiveLines;
         for (var index = 0; index < lines.Count; index++)

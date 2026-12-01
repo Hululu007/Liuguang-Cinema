@@ -234,7 +234,7 @@ def exercise(app, profile_root, server):
         wait_ui(hwnd, "滚动条目30")
         assert float(ui(hwnd, "搜索结果", "scroll-percent")) > 90
         ui(hwnd, "设置", "invoke")
-        ui(hwnd, "外观与内容", "expand")
+        ui(hwnd, "外观与内容", "select")
         ui(hwnd, "设置内容", "scroll-bottom")
         ui(hwnd, "主题", "expand")
         physical_click(hwnd, "深色", "menu-bounds")

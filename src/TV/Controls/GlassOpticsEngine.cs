@@ -2,9 +2,11 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -119,6 +121,9 @@ public static class GlassOpticsEngine
             session.SyncGeometry();
     }
 
+    internal static bool IsClickEffectHost(Type type) =>
+        typeof(ButtonBase).IsAssignableFrom(type) || type == typeof(AnchoredChoice) || type == typeof(ToggleSwitch);
+
     internal static void SetIncidentLight(FrameworkElement host, Vector2 direction, float illuminance, float warmth = 0.65f)
     {
         if (Sessions.TryGetValue(host, out var session))
@@ -203,12 +208,19 @@ public static class GlassOpticsEngine
         private readonly PointerEventHandler _enteredHandler;
         private readonly PointerEventHandler _exitedHandler;
         private readonly PointerEventHandler _pressedHandler;
+        private readonly PointerEventHandler _releasedHandler;
 
         private bool _wired;
         private bool _watchingMotion;
         private bool _visualsReady;
         private bool _visualsUnavailable;
         private bool _isHovering;
+        private bool _pressed;
+        private bool _dragging;
+        private bool _hasLightOrigin;
+        private int _moveMetricCount;
+        private double _moveMetricTotal;
+        private double _moveMetricMax;
         private long _lastMoveTick;
         private float _lastX = -1000f;
         private float _lastY = -1000f;
@@ -232,6 +244,7 @@ public static class GlassOpticsEngine
             _enteredHandler = OnPointerEntered;
             _exitedHandler = OnPointerExited;
             _pressedHandler = OnPointerPressed;
+            _releasedHandler = OnPointerReleased;
 
             Wire();
         }
@@ -285,6 +298,7 @@ public static class GlassOpticsEngine
         {
             if (_wired) return;
             _wired = true;
+            _pointerHost.Loaded += OnPointerHostLoaded;
             _pointerHost.Unloaded += OnUnloaded;
             _pointerHost.ActualThemeChanged += OnThemeChanged;
             _visualHost.Loaded += OnVisualLoaded;
@@ -296,6 +310,7 @@ public static class GlassOpticsEngine
             _pointerHost.AddHandler(UIElement.PointerCanceledEvent, _exitedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerCaptureLostEvent, _exitedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerPressedEvent, _pressedHandler, handledEventsToo: true);
+            _pointerHost.AddHandler(UIElement.PointerReleasedEvent, _releasedHandler, handledEventsToo: true);
 
             if (ShouldEagerlyAttachSolarLayer && _visualHost.IsLoaded)
                 TryEnsureVisuals();
@@ -305,6 +320,7 @@ public static class GlassOpticsEngine
         {
             if (!_wired) return;
             _wired = false;
+            _pointerHost.Loaded -= OnPointerHostLoaded;
             _pointerHost.Unloaded -= OnUnloaded;
             _pointerHost.ActualThemeChanged -= OnThemeChanged;
             _visualHost.Loaded -= OnVisualLoaded;
@@ -316,8 +332,15 @@ public static class GlassOpticsEngine
             _pointerHost.RemoveHandler(UIElement.PointerCanceledEvent, _exitedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerCaptureLostEvent, _exitedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerPressedEvent, _pressedHandler);
+            _pointerHost.RemoveHandler(UIElement.PointerReleasedEvent, _releasedHandler);
             StopWatchingMotion();
             ClearChildVisual();
+        }
+
+        private void OnPointerHostLoaded(object sender, RoutedEventArgs e)
+        {
+            _visualsUnavailable = false;
+            if (ShouldEagerlyAttachSolarLayer) TryEnsureVisuals();
         }
 
         private void OnVisualLoaded(object sender, RoutedEventArgs e)
@@ -482,6 +505,15 @@ public static class GlassOpticsEngine
 
         private bool CanRenderAny => !Accessibility.HighContrast && _mode != GlassOpticsMode.Off;
 
+        private (float Hover, float Bend, float Ripple, int EnterMs, int ExitMs) Behavior => _profile switch
+        {
+            GlassOpticsProfile.Cinema => (0.74f, 0.62f, 0.74f, 220, 260),
+            GlassOpticsProfile.Control => (0.84f, 0.82f, 0.64f, 150, 180),
+            GlassOpticsProfile.Card => (0.80f, 0.82f, 0.76f, 180, 210),
+            GlassOpticsProfile.Rail => (0.58f, 0.55f, 0.50f, 260, 280),
+            _ => (0.88f, 1.0f, 0.86f, 180, 220)
+        };
+
         private bool CanAnimatePointer =>
             _mode == GlassOpticsMode.Interactive &&
             !Accessibility.HighContrast &&
@@ -618,6 +650,7 @@ public static class GlassOpticsEngine
 
             ElementCompositionPreview.SetElementChildVisual(_visualHost, _rootVisual);
             _visualsReady = true;
+            Diagnostics.Log($"玻璃光效初始化: profile={_profile}, mode={_mode}");
             SyncRestingLight();
             WatchMotion();
             ApplyPalette();
@@ -633,6 +666,7 @@ public static class GlassOpticsEngine
             }
             _visualsReady = false;
             _isHovering = false;
+            _pressed = _dragging = _hasLightOrigin = false;
             _lastX = _lastY = -1000f;
             _width = _height = 0f;
             _compositor = null;
@@ -731,11 +765,11 @@ public static class GlassOpticsEngine
             // Dark (moonlight + clear glass) focuses crisper and tighter;
             // Cinema stays fixed and theme-independent.
             var isFrostedLight = _pointerHost.ActualTheme == ElementTheme.Light && _profile != GlassOpticsProfile.Cinema;
-            var transFactor = isFrostedLight ? 0.56f : 0.42f;
-            var transRadius = Math.Clamp(MathF.Max(w, h) * transFactor, 96f, isFrostedLight ? 360f : 290f);
+            var transFactor = isFrostedLight ? 0.60f : 0.48f;
+            var transRadius = Math.Clamp(MathF.Max(w, h) * transFactor, 96f, isFrostedLight ? 380f : 320f);
             _transmissionBrush!.EllipseRadius = new Vector2(transRadius, transRadius * (isFrostedLight ? 0.94f : 0.84f));
 
-            var lensFactor = isFrostedLight ? 0.72f : 0.46f;
+            var lensFactor = isFrostedLight ? 0.76f : 0.52f;
             var lensRadius = Math.Clamp(MathF.Min(w, h) * lensFactor, 28f, isFrostedLight ? 140f : 96f);
             _lensCoreBrush!.EllipseRadius = new Vector2(lensRadius * 1.12f, lensRadius * 0.86f);
 
@@ -777,7 +811,7 @@ public static class GlassOpticsEngine
 
             var scale = _profile switch
             {
-                GlassOpticsProfile.Cinema => 1.16f,
+                GlassOpticsProfile.Cinema => 1.04f,
                 GlassOpticsProfile.Control => 1.06f,
                 GlassOpticsProfile.Card => 0.96f,
                 GlassOpticsProfile.Rail => 0.86f,
@@ -959,7 +993,9 @@ public static class GlassOpticsEngine
         private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
         {
             if (!CanAnimatePointer) return;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var point = e.GetCurrentPoint(_visualHost);
+            if (point.PointerDeviceType == PointerDeviceType.Touch) return;
             var x = (float)point.Position.X;
             var y = (float)point.Position.Y;
             if (x < 0 || y < 0 || x >= _visualHost.ActualWidth || y >= _visualHost.ActualHeight)
@@ -967,6 +1003,7 @@ public static class GlassOpticsEngine
                 EndHover();
                 return;
             }
+            _dragging = _pressed && (point.Properties.IsLeftButtonPressed || point.IsInContact);
             var now = Environment.TickCount64;
             if (_isHovering && now - _lastMoveTick < 8) return;
             if (!TryEnsureVisuals()) return;
@@ -978,23 +1015,36 @@ public static class GlassOpticsEngine
             if (!_isHovering)
             {
                 _isHovering = true;
-                AnimateHoverOpacity(1.0f, 160, _easeOutQuint!);
+                AnimateHoverOpacity(_dragging ? Behavior.Hover * 0.85f : Behavior.Hover, Behavior.EnterMs, _easeOutQuint!);
             }
             UpdateLightOrigin(x, y);
+            RecordMoveMetric(started);
         }
 
-        private void OnPointerExited(object sender, PointerRoutedEventArgs e) => EndHover();
+        private void OnPointerExited(object sender, PointerRoutedEventArgs e)
+        {
+            _pressed = _dragging = false;
+            EndHover();
+        }
+
+        private void OnPointerReleased(object sender, PointerRoutedEventArgs e)
+        {
+            _pressed = _dragging = false;
+            if (_isHovering) AnimateHoverOpacity(Behavior.Hover, Behavior.EnterMs, _easeOutQuint!);
+        }
 
         private void EndHover()
         {
             if (!_visualsReady || !_isHovering) return;
             _isHovering = false;
-            AnimateHoverOpacity(0f, 200, _easeOutExpo!);
+            AnimateHoverOpacity(0f, Behavior.ExitMs, _easeOutExpo!);
         }
 
         private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
         {
-            if (!CanAnimatePointer || !e.GetCurrentPoint(_visualHost).Properties.IsLeftButtonPressed) return;
+            if (!IsClickEffectHost(_pointerHost.GetType()) || !CanAnimatePointer) return;
+            var point = e.GetCurrentPoint(_visualHost);
+            if (!point.Properties.IsLeftButtonPressed && !(point.PointerDeviceType != PointerDeviceType.Mouse && point.IsInContact)) return;
             for (var element = e.OriginalSource as DependencyObject; element is not null && element != _pointerHost;
                 element = VisualTreeHelper.GetParent(element))
             {
@@ -1003,20 +1053,36 @@ public static class GlassOpticsEngine
             }
             if (!TryEnsureVisuals()) return;
             if (_width <= 1f || _height <= 1f) SyncGeometry();
-            var pt = e.GetCurrentPoint(_visualHost).Position;
+            _pressed = true;
+            _dragging = false;
+            if (_isHovering) AnimateHoverOpacity(Math.Min(Behavior.Hover, 0.72f), 120, _easeOutQuint!);
+            var pt = point.Position;
             var x = (float)pt.X;
             var y = (float)pt.Y;
             UpdateLightOrigin(x, y);
             TriggerCausticRipple(x, y);
         }
 
+        private void RecordMoveMetric(long started)
+        {
+            var microseconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds * 1000;
+            _moveMetricTotal += microseconds;
+            _moveMetricMax = Math.Max(_moveMetricMax, microseconds);
+            if (++_moveMetricCount < 128) return;
+            Diagnostics.Log($"光效交互耗时: avg={_moveMetricTotal / _moveMetricCount:0.0}us, max={_moveMetricMax:0.0}us, profile={_profile}");
+            _moveMetricCount = 0;
+            _moveMetricTotal = _moveMetricMax = 0;
+        }
+
         private void UpdateLightOrigin(float x, float y)
         {
+            var previous = _hasLightOrigin ? new Vector2(_lastX, _lastY) : new Vector2(x, y);
+            _hasLightOrigin = true;
             _lastX = x;
             _lastY = y;
             if (!_visualsReady) return;
 
-            var pos = new Vector2(x, y);
+            var pos = Vector2.Lerp(previous, new Vector2(x, y), _dragging ? 0.22f : 0.45f);
             _transmissionBrush!.EllipseCenter = pos;
             _rimBrush!.EllipseCenter = pos;
 
@@ -1027,7 +1093,7 @@ public static class GlassOpticsEngine
                 var cosThetaI = 0.65f / MathF.Sqrt(0.4225f + lateral.LengthSquared());
                 var sinSqThetaI = Math.Max(0f, 1f - cosThetaI * cosThetaI);
                 var cosThetaT = MathF.Sqrt(Math.Max(0.01f, 1f - sinSqThetaI / 2.3104f));
-                var bend = (1f - cosThetaI / cosThetaT) * 34f;
+                var bend = (1f - cosThetaI / cosThetaT) * 34f * Behavior.Bend * (_dragging ? 0.68f : 1f);
 
                 _transmissionBrush.GradientOriginOffset = -lateral * bend;
                 _lensCoreBrush!.EllipseCenter = pos - lateral * (bend * 0.35f);
@@ -1057,9 +1123,8 @@ public static class GlassOpticsEngine
         private void TriggerCausticRipple(float x, float y)
         {
             if (_compositor is null || _rippleBrush is null || _rippleVisual is null) return;
-            var maxDistX = MathF.Max(x, _width - x);
-            var maxDistY = MathF.Max(y, _height - y);
-            var endRadius = Math.Clamp(MathF.Sqrt(maxDistX * maxDistX + maxDistY * maxDistY) * 1.15f, 64f, 460f);
+            Diagnostics.Log($"按钮光效反馈: profile={_profile}");
+            var endRadius = Math.Clamp(MathF.Min(_width, _height) * 0.72f * Behavior.Ripple, 48f, 220f);
 
             _rippleBrush.EllipseCenter = new Vector2(x, y);
             _rippleBrush.GradientOriginOffset = Vector2.Zero;
@@ -1067,13 +1132,13 @@ public static class GlassOpticsEngine
             var radiusAnim = _compositor.CreateVector2KeyFrameAnimation();
             radiusAnim.InsertKeyFrame(0.0f, new Vector2(10f, 10f));
             radiusAnim.InsertKeyFrame(1.0f, new Vector2(endRadius, endRadius), _easeOutExpo!);
-            radiusAnim.Duration = TimeSpan.FromMilliseconds(460);
+            radiusAnim.Duration = TimeSpan.FromMilliseconds(400);
 
             var opacityAnim = _compositor.CreateScalarKeyFrameAnimation();
             opacityAnim.InsertKeyFrame(0.0f, 0.0f);
-            opacityAnim.InsertKeyFrame(0.14f, 1.0f, _easeOutQuint!);
+            opacityAnim.InsertKeyFrame(0.14f, 0.68f, _easeOutQuint!);
             opacityAnim.InsertKeyFrame(1.0f, 0.0f, _easeOutExpo!);
-            opacityAnim.Duration = TimeSpan.FromMilliseconds(480);
+            opacityAnim.Duration = TimeSpan.FromMilliseconds(420);
 
             _rippleBrush.StartAnimation(nameof(CompositionRadialGradientBrush.EllipseRadius), radiusAnim);
             _rippleVisual.StartAnimation(nameof(Visual.Opacity), opacityAnim);

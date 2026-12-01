@@ -60,8 +60,7 @@ internal sealed partial class DanmakuFilter
             }
         }
 
-        var words = (preferences.BlockedWords ?? string.Empty)
-            .Split([' ', '，', ',', '\n', '、'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+        var words = DanmakuBlockList.ParseWords(preferences.BlockedWords)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         filter = new DanmakuFilter(preferences.BasicFilter, words, rules.ToArray());

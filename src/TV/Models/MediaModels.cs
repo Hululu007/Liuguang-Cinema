@@ -115,10 +115,15 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal IReadOnlyList<QualityOption>? AvailableQualities { get; set; }
     [JsonIgnore] internal QualityOption? ResolvedQuality { get; set; }
     [JsonIgnore] internal string? Notice { get; set; }
+    [JsonIgnore] internal TV.Services.Playback.VideoColorKind ColorKind { get; set; }
+    [JsonIgnore] internal bool UseCustomColorRendering { get; set; }
+    [JsonIgnore] internal bool PromptForColorRestoration { get; set; }
     [JsonIgnore] internal bool UsesProviderVideoHeights { get; set; }
+    [JsonIgnore] internal bool UsesNativeAdaptiveBitrate { get; set; }
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
+    [JsonIgnore] internal bool UnwrapPngHlsSegments { get; set; }
     [JsonIgnore] internal bool MagnetApproved { get; set; }
     [JsonIgnore] internal TV.Services.Playback.MagnetPlayback? Magnet { get; set; }
     public Uri? Danmaku { get; set; }
@@ -135,9 +140,11 @@ public sealed class PlaybackRequest
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
         RecoverMissingSource = RecoverMissingSource,
         AvailableVideoHeights = AvailableVideoHeights, AvailableQualities = AvailableQualities, ResolvedQuality = ResolvedQuality,
-        Notice = Notice,
-        UsesProviderVideoHeights = UsesProviderVideoHeights, HasFixedVideoTrack = HasFixedVideoTrack,
-        SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, MagnetApproved = MagnetApproved
+        Notice = Notice, ColorKind = ColorKind, UseCustomColorRendering = UseCustomColorRendering,
+        PromptForColorRestoration = PromptForColorRestoration,
+        UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
+        SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer,
+        UnwrapPngHlsSegments = UnwrapPngHlsSegments, MagnetApproved = MagnetApproved
     };
 }
 

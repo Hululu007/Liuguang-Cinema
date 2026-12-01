@@ -24,7 +24,7 @@
 | 浮层与 OSD | Spring | `Damping 0.78–0.86`, `Period 28–34ms` | `SetFloatingVisible`、`SetOverlayVisible`、`ShowOsdToast` |
 | 页面转场 / 级联入场 | Spring | `EnterPage` / `EnterSection` (`0.89 / 40ms`) / `StaggerEntrance` (`0.90 / 42ms`) | `EnterPage`、`EnterSection`、`Reveal`、`StaggerEntrance` |
 | 播放器控制栏 | Spring + CubicBezier | 展开 `0.86–0.88 / 38–40ms` · 收起 `200–210ms EaseInCubic` | `SetPlayerChromeVisible` |
-| **玻璃光学交互** | Compositor Scalar / Vector2 | 悬停淡入 `160ms` / 淡出 `220ms` · 指针追踪 `≥8ms` (120Hz) 节流 · 点击焦散波纹 `380ms` | `GlassOpticsEngine`（透射/折射/Fresnel/波纹） |
+| **玻璃光学交互** | Compositor Scalar / Vector2 | 悬停 `150–260ms` / 淡出 `180–280ms`（按档位） · 指针追踪 `≥8ms` (120Hz) 节流 · 点击焦散波纹 `400–420ms` | `GlassOpticsEngine`（透射/折射/Fresnel/波纹） |
 | 缓动曲线 | CubicBezier | `EaseOutExpo (0.16,1,0.30,1)` · `EaseOutQuint (0.22,1,0.36,1)` · `EaseInCubic (0.32,0,0.67,0)` | 透明度、呼吸灯与退场 |
 
 ---
@@ -33,6 +33,7 @@
 
 ### 3.1 页面转场与级联入场
 - `TopLevel`：下方 `+14px`、微缩 `0.992` 平滑上浮；`DrillIn / DrillOut`：`+30px / -24px` 水平进出；`Immersive`：播放器自中心 `0.968 → 1.000` 展开。
+- **全屏进退**：纯黑背景下 `180ms` 淡入与 `220ms` 轻微缩放衔接，进入从 `0.992`、退出从 `1.008` 回到 `1.0`。不得引入白边、位置跳变或循环动画；系统关闭动效时立即静态落位。
 - `StaggerEntrance` 覆盖全部 8 个业务页面（默认 `35ms` 错峰，总上限 `≤105ms`）；云盘目录进出与搜索站点切换使用方向性 `EnterSection`。
 
 ### 3.2 滚动联动（`BindCollapsibleHeader` / `BindCoverParallax`）
@@ -47,7 +48,8 @@
 - **光学玻璃实时反馈（`GlassOpticsEngine`）**：
   - 指针移入时 Compositor 线程淡入体积透射光斑、Fresnel 倒角色散高光与顶部全内反射游走丝；
   - 指针移动按 `≥8ms` 节流更新常驻径向画刷中心与 Snell 反向折射偏移（不重建画刷、不触发布局）；
-  - 按下时在落点释放 `380ms` 扩散衰减的焦散折射波纹；指针离开且波纹结束后归零静默。
+  - 按下时在落点释放 `400–420ms` 扩散衰减的焦散折射波纹；仅按钮类控件触发，输入区和普通容器不触发。指针离开且波纹结束后动态层归零静默，静态材质保留一次合成。
+  - `Rail` 使用弱折射与 `260/280ms` 淡入淡出，`Card` 为 `180/210ms`，`Control` 为 `150/180ms`，`Cinema` 为 `220/260ms`；按压降低光强，拖动降低折射位移，不为每个场景套同一套高亮。
 
 ### 3.5 浮层、OSD 与播放器控制层
 - **搜索预选浮层**：顶锚 `-8px`、`scale (0.975, 0.96)` 展开，退场中途继续输入直接打断回弹。

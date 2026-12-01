@@ -239,4 +239,10 @@ public sealed partial class SettingsPage : Page
             await ViewModel.RefreshStorageCommand.ExecuteAsync(null);
         }
     }
+
+    private async void OnResetCustomSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (await ConfirmAsync("恢复默认设置", "将清除播放、界面、网络等自定义偏好和分集跳过时间。\n\n片源、观看历史、收藏、下载记录、已下载文件和登录凭据都会保留。此操作无法撤销。", "恢复默认"))
+            await ViewModel.ResetCustomSettingsCommand.ExecuteAsync(null);
+    }
 }

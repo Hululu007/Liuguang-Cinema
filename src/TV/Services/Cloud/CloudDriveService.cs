@@ -31,7 +31,8 @@ public sealed class CloudDriveService : IDisposable
         _mediaProxy = new Lazy<CloudMediaProxy>(() =>
         {
             var proxy = new CloudMediaProxy(dns, () => !string.Equals(database.TryGetCachedSetting(HlsPlaylistCleaner.SettingKey),
-                "false", StringComparison.OrdinalIgnoreCase));
+                "false", StringComparison.OrdinalIgnoreCase),
+                () => PlaybackFeatures.IsEnabled(database, PlaybackFeatures.SmartPrefetchKey));
             proxy.AuthenticationRequired += (_, provider) => AuthenticationRequired?.Invoke(this, provider);
             return proxy;
         });
@@ -160,11 +161,17 @@ public sealed class CloudDriveService : IDisposable
         return new CachedFile(file, CloudSubtitleFiles.Match(file, share.SubtitleFiles), DateTimeOffset.UtcNow.Add(ShareLifetime));
     }
 
-    public string ProxyMedia(CloudPlayResult media, string? manifest = null) =>
-        ProxyMedia(media, manifest, null);
+    public string ProxyMedia(CloudPlayResult media, string? manifest = null, bool isLive = false) =>
+        ProxyMedia(media, manifest, null, isLive);
 
-    internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh) =>
-        _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4, manifest, refresh);
+    internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh, bool isLive = false) =>
+        _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4, manifest, refresh, isLive: isLive);
+
+    internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
+    internal void SetTargetBufferSeconds(double seconds)
+    {
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetTargetBufferSeconds(seconds);
+    }
 
     public void ReleaseMedia(string? address)
     {

@@ -187,6 +187,7 @@ public sealed partial class CastPage : Page
             ReceiverName.Text = receiver.DeviceName;
             ReceiverActions.Visibility = Visibility.Visible;
             StartButton.Visibility = Visibility.Collapsed;
+            SenderButton.Focus(FocusState.Programmatic);
             _statusClock.Start();
             UpdateBeacon();
             Refresh();

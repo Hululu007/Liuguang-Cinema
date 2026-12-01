@@ -27,14 +27,17 @@
         <Grid Grid.Column="1" VerticalAlignment="Center">
             <Slider x:Name="Track" Minimum="0" Maximum="1" IsEnabled="False" Style="{StaticResource GlassSliderStyle}"
                     VerticalAlignment="Center" ValueChanged="OnValueChanged"
-                    PointerMoved="OnPointerMoved" PointerExited="OnPointerExited"
+                    PointerExited="OnPointerExited"
                     StepFrequency="100" SmallChange="5000" LargeChange="30000" AutomationProperties.Name="播放进度" />
             <Popup x:Name="PreviewPopup" VerticalOffset="-30" IsLightDismissEnabled="False" IsHitTestVisible="False">
                 <Border x:Name="Preview" Width="52" Height="24" CornerRadius="8" Background="#F2141418"
                         BorderBrush="#70FFFFFF" BorderThickness="1" IsHitTestVisible="False"
                         AutomationProperties.AccessibilityView="Raw">
-                    <TextBlock x:Name="PreviewTime" Text="00:00" Style="{StaticResource MonoMetaText}" Foreground="#FFF8F7F2"
-                               FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    <StackPanel>
+                        <Image x:Name="PreviewImage" Width="192" Height="108" Stretch="UniformToFill" Visibility="Collapsed" AutomationProperties.Name="进度缩略图" />
+                        <TextBlock x:Name="PreviewTime" Text="00:00" Style="{StaticResource MonoMetaText}" Foreground="#FFF8F7F2" Height="24"
+                                   FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </StackPanel>
                 </Border>
             </Popup>
         </Grid>

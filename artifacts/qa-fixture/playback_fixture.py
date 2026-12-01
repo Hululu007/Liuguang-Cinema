@@ -98,7 +98,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 response = {"url": base + "/player", "parse": 1, "subtitle": [{"src": base + "/text.vtt"}]}
             else:
                 response = {"class": [{"type_id": "1", "type_name": "自测"}], "list": [
-                    {"vod_id": "media", "vod_name": "播放验收样片", "vod_play_from": "本地验收", "vod_play_url": "正片$media"}]}
+                    {"vod_id": "media", "vod_name": "播放验收样片", "vod_play_from": "本地验收", "vod_play_url": "正片$media#第二集$media"}]}
             self.send_payload(200, "application/json", json.dumps(response, ensure_ascii=False).encode(), include_body)
         elif path == "/player":
             html = b"""<!doctype html><script>

@@ -276,6 +276,15 @@ Check(EpisodeTiming.FormatMinutesSeconds(3_661_900) == "61:01" &&
       EpisodeTiming.TryParseMinutesSeconds("360:00", out var maxSeconds) && maxSeconds == 21600 &&
       !EpisodeTiming.TryParseMinutesSeconds("01:60", out _) && !EpisodeTiming.TryParseMinutesSeconds("360:01", out _) &&
       !EpisodeTiming.TryParseMinutesSeconds("90", out _), "Skip timing uses total minutes and validates seconds and range");
+var bonusTiming = EpisodeTiming.Normalize(new EpisodeTiming(90_000, 300_000)
+{
+    IntroPreserveMs = 10_000, OutroBonusMs = 20_000, PreserveIntroBonus = true, PreserveOutroBonus = true
+});
+Check(bonusTiming.IntroPreserveMs == 10_000 && bonusTiming.OutroBonusMs == 20_000 &&
+      EpisodeTiming.PositionPercent(30_000, 120_000) == 25 &&
+      EpisodeTiming.OutroFromPercent(25, 120_000) == 30_000 &&
+      EpisodeTiming.OutroFromPercent(200, 120_000) == 120_000,
+    "Per-show timing persists bonus intervals and maps the current position to a bounded outro percentage");
 var danmakuDefaults = DanmakuService.ParseContent("""
     <i>
       <d p="1,1,25,16777215">加群：12345678</d>
@@ -302,6 +311,21 @@ Check(DanmakuFilter.TryCreate(customDanmaku, out var customFilter, out _) &&
     "Regex and literal matching preserve commas, spaces, line endings, and case behavior");
 Check(!DanmakuFilter.TryCreate(customDanmaku with { BlockedPatterns = "正常\r\n\r\n[" }, out _, out var regexError) &&
     regexError.Contains("第 3 行", StringComparison.Ordinal), "Invalid regex validation reports the original line number");
+var managedRules = DanmakuBlockList.FromPreferences(customDanmaku);
+managedRules.Add(new DanmakuBlockRule("屏蔽短语 保留空格", false));
+Check(DanmakuBlockList.TryNormalize(managedRules, out var normalizedRules, out _) &&
+      DanmakuBlockList.Deserialize(DanmakuBlockList.Serialize(normalizedRules)).Count == managedRules.Count &&
+      DanmakuBlockList.Words(normalizedRules).Contains("屏蔽短语 保留空格", StringComparison.Ordinal) &&
+      DanmakuBlockList.Patterns(normalizedRules).Contains("(?i)^mUTE$", StringComparison.Ordinal),
+    "Block-list editing, validation and JSON roundtrip preserve keywords, phrases and regex rules");
+var phrasePreferences = customDanmaku with { BlockedWords = "屏蔽短语 保留空格\n", BlockedPatterns = "" };
+var phraseComments = new[] { "屏蔽短语 保留空格", "屏蔽短语", "普通讨论" }.Select((line, index) => new DanmakuEntry(index, line, 0xFFFFFF)).ToArray();
+Check(DanmakuFilter.TryCreate(phrasePreferences, out var phraseFilter, out _) &&
+      phraseFilter.Apply(phraseComments, default).Comments.Length == 2,
+    "List-managed keywords preserve spaces instead of over-filtering each word");
+Check(!DanmakuBlockList.TryNormalize([new DanmakuBlockRule("[", true)], out _, out _) &&
+      !DanmakuBlockList.TryNormalize([new DanmakuBlockRule(new string('a', 257), false)], out _, out _),
+    "Block-list rejects invalid regex and oversized entries before saving");
 Check(ReferenceEquals(danmakuInputs, DanmakuFilter.Default.WithBasicFilter(false).Apply(danmakuInputs, default).Comments),
     "Turning off all rules returns the original array");
 using (var cancelledFiltering = new CancellationTokenSource())
@@ -584,6 +608,94 @@ using (var cache = new CloudBlockCache(
             "CloudBlockCache cancels stale speculative lookahead blocks on distant seeks and serves target immediately");
     }
 }
+
+var segmentBytes = new byte[132_096];
+for (var i = 0; i < segmentBytes.Length; i++) segmentBytes[i] = (byte)(i % 251);
+using (var segment = new ProgressiveSegmentBuffer())
+{
+    segment.Start(segmentBytes.Length, "video/mp2t");
+    await segment.Ready;
+    segment.Append(segmentBytes.AsSpan(0, 65_536));
+    await using var reader = segment.OpenStream();
+    var firstPart = new byte[65_536];
+    Check(await reader.ReadAtLeastAsync(firstPart, firstPart.Length) == firstPart.Length && firstPart.SequenceEqual(segmentBytes[..65_536]),
+        "A progressive HLS segment serves downloaded bytes before the whole segment finishes");
+    var pendingRead = reader.ReadAtLeastAsync(new byte[1024], 1024).AsTask();
+    await Task.Delay(30);
+    Check(!pendingRead.IsCompleted, "A progressive segment reader waits efficiently for the next byte range");
+    segment.Append(segmentBytes.AsSpan(65_536, 65_536));
+    await pendingRead;
+    segment.Append(segmentBytes.AsSpan(131_072));
+    segment.Complete();
+    using var remainder = new MemoryStream();
+    await reader.CopyToAsync(remainder);
+    Check(segment.IsCompleted && segment.Error is null && remainder.Length == segmentBytes.Length - 65_536 - 1024,
+        "The progressive segment completes with the exact advertised content length");
+}
+var throughput = new NetworkThroughputMeter();
+throughput.Record(1024 * 1024, TimeSpan.FromSeconds(1));
+throughput.Record(2 * 1024 * 1024, TimeSpan.FromSeconds(1));
+Check(throughput.Snapshot() is { BytesPerSecond: > 0, Stability: > 0 },
+    "Network throughput uses real byte counts and elapsed upstream time");
+var adaptive = new AdaptivePlaybackController();
+AdaptivePlaybackSample AdaptiveSample(long now, bool buffering = false, bool automatic = true, bool higher = false) => new(
+    5_000_000, 0.9, buffering ? 0 : 24, buffering, true, true, automatic, true, higher, 0, 0, now);
+Check(!adaptive.Evaluate(AdaptiveSample(1000, buffering: true)).SuggestLowerQuality,
+    "Continuous adaptation does not react to a single short buffering event");
+Check(adaptive.Evaluate(AdaptiveSample(9001, buffering: true)).SuggestLowerQuality,
+    "Continuous adaptation lowers a replaceable direct source only after sustained buffering");
+Check(!adaptive.Evaluate(AdaptiveSample(10_000, buffering: true, automatic: false)).SuggestLowerQuality,
+    "Manual quality remains pinned while the adaptive controller evaluates telemetry");
+for (var now = 20_000L; now < 30_000L; now += 1000)
+    _ = adaptive.Evaluate(AdaptiveSample(now) with { FrameCostMs = 20, FrameBudgetMs = 10 });
+Check(adaptive.Evaluate(AdaptiveSample(30_000)).EnhancementScale < 0.8,
+    "The local enhancement budget scales continuously when frame cost exceeds its deadline");
+Check(!adaptive.Evaluate(AdaptiveSample(100_000, higher: true)).SuggestRaiseQuality &&
+      adaptive.Evaluate(AdaptiveSample(160_001, higher: true)).SuggestRaiseQuality,
+    "Quality recovery requires a stable window and observes the post-downgrade cooldown");
+Check(!PlaybackFeatures.IsEnabled(database, PlaybackFeatures.ColorRestorationKey) &&
+      !PlaybackFeatures.IsEnabled(database, PlaybackFeatures.ClarityEnhancementKey) &&
+      PlaybackFeatures.IsEnabled(database, PlaybackFeatures.SmartPrefetchKey),
+    "Color restoration and clarity are opt-in while safe network optimizations default on");
+await database.SetSettingAsync(PlaybackFeatures.ClarityEnhancementKey, "false");
+Check(!PlaybackFeatures.IsEnabled(database, PlaybackFeatures.ClarityEnhancementKey) &&
+      PlaybackFeatures.IsEnabled(database, PlaybackFeatures.SmartPrefetchKey),
+    "Playback enhancement defaults are enabled and preserve an explicitly saved opt-out");
+await database.SetSettingAsync(PlaybackFeatures.ColorRestorationKey, "true");
+Check(!PlaybackFeatures.ColorRestorationAvailable &&
+      !await PlaybackFeatures.IsEnabledAsync(database, PlaybackFeatures.ColorRestorationKey, default),
+    "The hidden experimental color restoration cannot be activated by a legacy setting");
+await database.SetSettingAsync(PlaybackFeatures.ClarityEnhancementKey, "true");
+Check(VideoColorMath.PqInverse(0) == 0 && Math.Abs(VideoColorMath.PqInverse(1) - 10_000) < 0.001 &&
+      VideoColorMath.PqInverse(0.5) is > 80 and < 100 &&
+      VideoColorMath.HlgInverse(0) == 0 && VideoColorMath.HlgInverse(1) > 999 &&
+      VideoColorMath.ToneMap(100, 1000) < VideoColorMath.ToneMap(1000, 1000) &&
+      Math.Abs(VideoColorMath.ToSrgb(1) - 1) < 0.000001,
+    "Self-developed color math preserves PQ/HLG reference endpoints and monotonic tone mapping");
+Check(NativeShaderCompiler.VertexShader.Length > 0 && NativeShaderCompiler.PixelShader.Length > 0,
+    "The embedded HLSL vertex and pixel shaders compile through the Windows D3D compiler");
+const string colorMaster = """
+    #EXTM3U
+    #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,FRAME-RATE=60,VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L120"
+    pq-low.m3u8
+    #EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1280x720,FRAME-RATE=60,VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L120"
+    pq-high.m3u8
+    #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1280x720,VIDEO-RANGE=SDR,CODECS="avc1.640028"
+    sdr-720.m3u8
+    #EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=1920x1080,VIDEO-RANGE=SDR,CODECS="avc1.640028"
+    sdr-1080.m3u8
+    """;
+var restoredHls = HlsManifest.SelectQualities(colorMaster, new QualityOption("自动", 0), false, colorRestoration: true);
+var compatibleHls = HlsManifest.SelectQualities(colorMaster, new QualityOption("自动", 0), false, colorRestoration: false);
+var nativeHls = HlsManifest.SelectQualities(colorMaster, new QualityOption("自动", 0), true, colorRestoration: true);
+Check(restoredHls is { Range: HlsVideoRange.Pq, VariantCount: 2, ColorNotice: VideoColorCompatibility.ToneMapNotice } &&
+      restoredHls.Playlist?.Contains("pq-low.m3u8", StringComparison.Ordinal) == true &&
+      restoredHls.Playlist.Contains("pq-high.m3u8", StringComparison.Ordinal) && !restoredHls.Playlist.Contains("sdr-", StringComparison.Ordinal),
+    "Color restoration retains multiple same-range PQ bitrates without forcing an SDR rewrite");
+Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatibleHls.Playlist?.Contains("pq-", StringComparison.Ordinal) == false &&
+      nativeHls?.Playlist?.Contains("pq-high.m3u8", StringComparison.Ordinal) == true &&
+      nativeHls.Playlist.Contains("sdr-1080.m3u8", StringComparison.Ordinal),
+    "Native HDR and compatibility selection preserve valid rendition choices for their output paths");
 
 // --- 1.9.8 Regressions: Custom repo naming/renaming, Native+Universal expansion, js:/CryptoJS AES, GitHubMirror, RepoPack ---
 var customDb = new DatabaseService();
@@ -1090,6 +1202,40 @@ Check(PlayUrlResolver.TryBuildParserRequest("https://parser.example.invalid/rout
     "https://video.example.invalid/watch?v=1&b=2", out var parserRequest) &&
     parserRequest.Query == "?type=hls&url=https%3A%2F%2Fvideo.example.invalid%2Fwatch%3Fv%3D1%26b%3D2" &&
     parserRequest.Fragment.Length == 0, "Link resolution fills a configured URL parameter once and retains parser options");
+var parserLatencyFixture = new ParserLatencyFixture();
+using (var parserHttp = new SourceHttpClient(parserLatencyFixture))
+{
+    var resolver = new PlayUrlResolver(parserHttp);
+    var started = Environment.TickCount64;
+    var resolved = await resolver.ResolveAsync("https://original.example.invalid/watch", [
+        new ParseSource { Type = 0, Url = "https://slow.example.invalid/parse" },
+        new ParseSource { Type = 0, Url = "https://fast.example.invalid/parse" }
+    ], new Dictionary<string, string> { ["Cookie"] = "fixture=secret", ["Authorization"] = "fixture-token" }, default);
+    Check(resolved == "https://fast.example.invalid/video.mp4" && parserLatencyFixture.FastCalls == 1 &&
+          parserLatencyFixture.SlowCalls == 1 && parserLatencyFixture.SlowCancelled &&
+          !parserLatencyFixture.SawCrossOriginCredential && Environment.TickCount64 - started < 1800,
+        "Hedged parser requests take the first valid result, cancel the slow source and isolate credentials");
+}
+
+var coalescingFixture = new CoalescingCmsFixture();
+using (var coalescingHttp = new SourceHttpClient(coalescingFixture))
+using (var coalescingRuntime = new SpiderRuntime(database))
+{
+    var coalescingRouter = new VodClientRouter(new CmsClient(coalescingHttp), new SpiderVodClient(coalescingRuntime), new NativeVodProviderRouter([]));
+    var coalescingSite = new SourceSite { Key = "coalescing", Name = "合并请求", Type = 4, Api = "https://catalog.example.invalid/api" };
+    using var firstCaller = new CancellationTokenSource();
+    var first = coalescingRouter.SearchAsync(coalescingSite, "同一片名", 1, firstCaller.Token);
+    await coalescingFixture.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    var second = coalescingRouter.SearchAsync(coalescingSite, "同一片名", 1);
+    await firstCaller.CancelAsync();
+    await CheckThrows<OperationCanceledException>(async () => await first,
+        "Cancelling one search waiter does not abandon another waiter's result");
+    var shared = await second.WaitAsync(TimeSpan.FromSeconds(3));
+    var cached = await coalescingRouter.SearchAsync(coalescingSite, "同一片名", 1);
+    Check(shared.List.Single().Name == "合并结果" && ReferenceEquals(shared, cached) &&
+          coalescingFixture.Reads == 1 && !coalescingFixture.Cancelled,
+        "Concurrent searches share one bounded read and reuse its fresh result");
+}
 
 var panFixture = new PanProtocolFixture(sampleMagnet);
 using (var panHttp = new SourceHttpClient(panFixture))
@@ -1147,6 +1293,37 @@ Check(await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(historyA)
       await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(historyB)) is null &&
       (await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(historyC)))?.ReadRequest()?.VodId == "charlie",
     "Bulk history deletion preserves every unselected record and its playback identity");
+var historyWrites = new List<PlaybackHistorySave>();
+var firstHistoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var releaseFirstHistory = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var historyWriter = new PlaybackHistoryWriter(async (save, _) =>
+{
+    historyWrites.Add(save);
+    if (historyWrites.Count == 1)
+    {
+        firstHistoryStarted.SetResult();
+        await releaseFirstHistory.Task;
+    }
+});
+var historyEpisode = new PlaybackRequest
+{
+    Kind = PlaybackKind.Vod, SiteKey = "library", VodId = "ordered", Title = "连续剧集",
+    Lines = [new PlaybackLine { Name = "一线", Episodes = [new Episode { Name = "第一集" }, new Episode { Name = "第二集" }] }]
+};
+historyWriter.Queue(historyEpisode, 1000, 60_000, 1);
+await firstHistoryStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+var nextHistoryEpisode = historyEpisode.Copy();
+nextHistoryEpisode.EpisodeIndex = 1;
+historyWriter.Queue(nextHistoryEpisode, 8000, 60_000, 2);
+historyWriter.Queue(historyEpisode, 2000, 60_000, 1);
+releaseFirstHistory.SetResult();
+await historyWriter.FlushAsync(default);
+Check(historyWrites.Count == 2 && historyWrites[^1].Request.EpisodeIndex == 1 && historyWrites[^1].PositionMs == 8000,
+    "History writes drain in order and a stale generation cannot replace the latest episode");
+var historyBadge = new HistoryEntry { RequestJson = JsonSerializer.Serialize(nextHistoryEpisode, JsonUtil.Options) };
+Check(historyBadge.WatchedEpisodeLabel == "看到 第二集" &&
+      new HistoryEntry { RequestJson = "not-json" }.WatchedEpisodeLabel.Length == 0,
+    "History posters derive the watched episode and tolerate malformed legacy JSON");
 
 const string markedHls = """
     #EXTM3U
@@ -1187,6 +1364,42 @@ using (var hlsHttp = new HttpClient())
     Check(cleanedResponse.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 2 &&
         originalResponse.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 3,
         "The live proxy honours the cleanup setting across the same registered M3U8 URL");
+}
+
+using (var segmentServer = new SegmentFixture())
+using (var liveProxy = new CloudMediaProxy())
+using (var liveHttp = new HttpClient())
+{
+    var liveManifest = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n" + string.Concat(Enumerable.Range(0, 5)
+        .Select(index => $"#EXTINF:2,\n{segmentServer.BaseUrl}segment/{index}.ts\n"));
+    var liveAddress = liveProxy.Register(new CloudPlayResult(segmentServer.BaseUrl + "live.m3u8", new Dictionary<string, string>()),
+        null, 1, 1, liveManifest, isLive: true);
+    var rewritten = await liveHttp.GetStringAsync(liveAddress);
+    var segments = rewritten.Split('\n').Where(line => line.StartsWith("http", StringComparison.Ordinal)).ToArray();
+    Check(segments.Length == 5 && (await liveHttp.GetByteArrayAsync(segments[0])).Length > 0,
+        "Live HLS exposes the current sliding playlist and starts the requested edge segment");
+    using (var prefetchDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        while ((segmentServer.Count(1) == 0 || segmentServer.Count(2) == 0) && !prefetchDeadline.IsCancellationRequested)
+            await Task.Delay(25);
+    await Task.Delay(250);
+    Check(segmentServer.Count(1) == 1 && segmentServer.Count(2) == 1 && segmentServer.Count(3) == 0 && segmentServer.Count(4) == 0,
+        "Live prefetch stays within two forward segments instead of accumulating a VOD-length buffer");
+    var beforeCachedRead = segmentServer.Count(1);
+    Check((await liveHttp.GetByteArrayAsync(segments[1])).Length > 0 && segmentServer.Count(1) == beforeCachedRead,
+        "A prefetched live segment is served without a duplicate upstream request");
+    liveProxy.ReleaseAddress(liveAddress);
+    await Task.Delay(250);
+    Check(segmentServer.Count(4) == 0, "Releasing live playback cancels lookahead before stale segments accumulate");
+
+    var vodAddress = liveProxy.Register(new CloudPlayResult(segmentServer.BaseUrl + "vod.m3u8", new Dictionary<string, string>()),
+        null, 1, 1, liveManifest + "#EXT-X-ENDLIST\n");
+    var vodSegments = (await liveHttp.GetStringAsync(vodAddress)).Split('\n')
+        .Where(line => line.StartsWith("http", StringComparison.Ordinal)).ToArray();
+    _ = await liveHttp.GetByteArrayAsync(vodSegments[0]);
+    using (var prefetchDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        while (segmentServer.Count(4) == 0 && !prefetchDeadline.IsCancellationRequested) await Task.Delay(25);
+    Check(segmentServer.Count(4) == 1, "VOD and outgoing-cast proxy playback retain the longer forward prefetch window");
+    liveProxy.ReleaseAddress(vodAddress);
 }
 
 if (verifyBundled)
@@ -1286,6 +1499,32 @@ if (verifyBundled)
     Check(!Directory.Exists(cache), "Stopping playback releases the peer session and removes its temporary data");
 }
 
+await database.SaveHistoryAsync(new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = "reset-fixture", VodId = "program", Title = "重置保护样片" }, 32000, 90000);
+await database.SetFavoriteAsync("reset-fixture", "重置保护样片", "", "Vod", "第 1 集", "{}", true);
+await database.SaveDownloadAsync(new DownloadEntry(Path.Combine(args[0], "fixture-download.mp4"), "重置保护样片", "第 1 集"));
+await database.SetSettingsAsync([
+    ("playback.volume", "17"), ("ui.theme", "1"), ("playback.timing.fixture", "{}"),
+    ("ai.bailian.apiKey", "fixture-protected"), ("danmaku.dandanplay.appSecret", "fixture-protected"),
+    ("vod.bilibili.session", "fixture-protected"), ("site.session.https%3A%2F%2Fexample.invalid", "fixture-protected"),
+    ("cloud.quarkCookie", "fixture-protected"), ("cloud.saved.quark.fixture", "fixture-account"),
+    ("source.imports", "fixture-imports"), ("local.folders", "[]"), ("search.history", "[\"历史\"]")
+], default);
+await database.ResetCustomSettingsAsync();
+Check(await database.GetSettingAsync("playback.volume") is null &&
+      await database.GetSettingAsync("ui.theme") is null && await database.GetSettingAsync("playback.timing.fixture") is null &&
+      await database.GetSettingAsync("ai.bailian.apiKey") == "fixture-protected" &&
+      await database.GetSettingAsync("danmaku.dandanplay.appSecret") == "fixture-protected" &&
+      await database.GetSettingAsync("vod.bilibili.session") == "fixture-protected" &&
+      await database.GetSettingAsync("site.session.https%3A%2F%2Fexample.invalid") == "fixture-protected" &&
+      await database.GetSettingAsync("cloud.quarkCookie") == "fixture-protected" &&
+      await database.GetSettingAsync("cloud.saved.quark.fixture") == "fixture-account" &&
+      await database.GetSettingAsync("source.imports") == "fixture-imports" &&
+      await database.GetSettingAsync("search.history") == "[\"历史\"]",
+    "Reset custom settings preserves encrypted credentials, sources, library folders and search history");
+Check(await database.GetHistoryEntryAsync("vod:reset-fixture:program") is { PositionMs: 32000 } &&
+      await database.IsFavoriteAsync("reset-fixture") && await database.CountRowsAsync("downloads") == 1,
+    "Reset custom settings preserves playback history, favorites and download records");
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
@@ -1304,6 +1543,73 @@ static string EncryptTvBoxAesHex(string plainText, string key, string iv)
     var cipherHex = Convert.ToHexString(cipher).ToLowerInvariant();
     var ivHex = Convert.ToHexString(Encoding.UTF8.GetBytes(iv)).ToLowerInvariant();
     return prefixHex + cipherHex + ivHex;
+}
+
+sealed class SegmentFixture : IDisposable
+{
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Dictionary<int, int> _requests = [];
+    private readonly Task _acceptLoop;
+
+    internal SegmentFixture()
+    {
+        _listener.Start();
+        BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/";
+        _acceptLoop = AcceptAsync();
+    }
+
+    internal string BaseUrl { get; }
+
+    internal int Count(int index)
+    {
+        lock (_requests) return _requests.GetValueOrDefault(index);
+    }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                _ = RespondAsync(client);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
+    }
+
+    private async Task RespondAsync(TcpClient client)
+    {
+        try
+        {
+            using (client)
+            {
+                var stream = client.GetStream();
+                using var reader = new StreamReader(stream, Encoding.Latin1, false, 1024, leaveOpen: true);
+                var request = await reader.ReadLineAsync(_cts.Token);
+                if (request is null) return;
+                while (!string.IsNullOrEmpty(await reader.ReadLineAsync(_cts.Token))) { }
+                var parts = request.Split(' ');
+                if (parts.Length < 2 || !int.TryParse(parts[1].Trim('/').Split('/').Last().Split('.')[0], out var index)) return;
+                lock (_requests) _requests[index] = _requests.GetValueOrDefault(index) + 1;
+                var payload = new byte[32 * 1024];
+                Array.Fill(payload, (byte)index);
+                var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(header, _cts.Token);
+                if (parts[0] != "HEAD") await stream.WriteAsync(payload, _cts.Token);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _listener.Stop();
+        try { _acceptLoop.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        _cts.Dispose();
+    }
 }
 
 sealed class GuideFixture(DateTimeOffset now) : HttpMessageHandler
@@ -1817,4 +2123,56 @@ sealed class RepoPackFixtureHandler(string manifestJson, byte[] zipBytes) : Http
         }
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
     }
+}
+
+
+sealed class CoalescingCmsFixture : HttpMessageHandler
+{
+    internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal int Reads;
+    internal bool Cancelled;
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref Reads);
+        Started.TrySetResult();
+        try { await Task.Delay(300, cancellationToken); }
+        catch (OperationCanceledException) { Cancelled = true; throw; }
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"list\":[{\"vod_id\":\"1\",\"vod_name\":\"合并结果\"}]}", Encoding.UTF8, "application/json")
+        };
+    }
+}
+
+sealed class ParserLatencyFixture : HttpMessageHandler
+{
+    internal int FastCalls { get; private set; }
+    internal int SlowCalls { get; private set; }
+    internal bool SlowCancelled { get; private set; }
+    internal bool SawCrossOriginCredential { get; private set; }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        SawCrossOriginCredential |= request.Headers.Contains("Cookie") || request.Headers.Contains("Authorization");
+        if (request.RequestUri!.Host.StartsWith("slow", StringComparison.Ordinal))
+        {
+            SlowCalls++;
+            try { await Task.Delay(TimeSpan.FromSeconds(3), token); }
+            catch (OperationCanceledException)
+            {
+                SlowCancelled = true;
+                throw;
+            }
+            return Reply("https://slow.example.invalid/video.mp4");
+        }
+        FastCalls++;
+        await Task.Delay(TimeSpan.FromMilliseconds(60), token);
+        return Reply("https://fast.example.invalid/video.mp4");
+    }
+
+    private static HttpResponseMessage Reply(string url) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new { url }), Encoding.UTF8, "application/json")
+    };
 }

@@ -14,28 +14,51 @@ public sealed class PlayUrlResolver
     public async Task<string> ResolveAsync(string url, IReadOnlyList<ParseSource> parses, IReadOnlyDictionary<string, string>? headers = null, CancellationToken cancellationToken = default)
     {
         if (IsDirectMedia(url) || parses.Count == 0) return url;
-        foreach (var parse in parses.Where(item => item.Type is 0 or 1 && !string.IsNullOrWhiteSpace(item.Url)))
+        using var remaining = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var attempts = parses.Where(item => item.Type is 0 or 1 && !string.IsNullOrWhiteSpace(item.Url))
+            .Take(4).Select((parse, index) => ResolveAttemptAsync(parse.Url, url, headers, index, remaining.Token)).ToList();
+        try
         {
-            try
+            while (attempts.Count > 0)
             {
-                if (!TryBuildParserRequest(parse.Url, url, out var parser)) continue;
-                var scoped = headers is not null && Uri.TryCreate(url, UriKind.Absolute, out var original)
-                    ? MediaRequestHeaders.ForTarget(headers, original, parser) : null;
-                var response = await _http.GetBytesAsync(parser.AbsoluteUri, scoped, 512 * 1024,
-                    cancellationToken, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(6)).ConfigureAwait(false);
-                using var document = JsonDocument.Parse(response.Content);
-                if (!TryFindUrl(document.RootElement, out var resolved)) continue;
-                if (MagnetPlayback.TryParse(resolved, out _)) return resolved;
-                if (Uri.TryCreate(resolved, UriKind.Absolute, out var address) && MediaRequestHeaders.IsHttpAddress(address))
-                    return address.AbsoluteUri;
+                var completed = await Task.WhenAny(attempts).ConfigureAwait(false);
+                attempts.Remove(completed);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await completed.ConfigureAwait(false) is { } resolved) return resolved;
             }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
-                ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
-            {
-                System.Diagnostics.Debug.WriteLine($"解析线路失败: {ex.GetType().Name}");
-            }
+            return url;
         }
-        return url;
+        finally
+        {
+            await remaining.CancelAsync();
+            await ((Task)Task.WhenAll(attempts)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task<string?> ResolveAttemptAsync(string parserAddress, string url, IReadOnlyDictionary<string, string>? headers,
+        int index, CancellationToken token)
+    {
+        try
+        {
+            if (index > 0) await Task.Delay(TimeSpan.FromMilliseconds(index * 350), token).ConfigureAwait(false);
+            if (!TryBuildParserRequest(parserAddress, url, out var parser)) return null;
+            var scoped = headers is not null && Uri.TryCreate(url, UriKind.Absolute, out var original)
+                ? MediaRequestHeaders.ForTarget(headers, original, parser) : null;
+            var response = await _http.GetBytesAsync(parser.AbsoluteUri, scoped, 512 * 1024,
+                token, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(6)).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(response.Content);
+            if (!TryFindUrl(document.RootElement, out var resolved)) return null;
+            if (MagnetPlayback.TryParse(resolved, out _)) return resolved;
+            return Uri.TryCreate(resolved, UriKind.Absolute, out var address) && MediaRequestHeaders.IsHttpAddress(address)
+                ? address.AbsoluteUri : null;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
+        {
+            System.Diagnostics.Debug.WriteLine($"解析线路失败: {ex.GetType().Name}");
+            return null;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
     }
 
     internal static bool TryBuildParserRequest(string parser, string mediaAddress, out Uri uri)

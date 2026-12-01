@@ -23,6 +23,8 @@ public sealed class PlayerService : IDisposable
     private readonly object _stopSync = new();
     private readonly object _commandSync = new();
     private readonly object _coreSync = new();
+    private readonly HashSet<LibVLC> _customCallbackRuntimes = [];
+    private readonly List<LibVLC> _processOwnedRuntimes = [];
     private Task _commandTail = Task.CompletedTask;
     private LibVLC? _libVLC;
     private MediaPlayer? _mediaPlayer;
@@ -103,9 +105,10 @@ public sealed class PlayerService : IDisposable
             "--no-metadata-network-access",
             "--no-lua"
         };
+        if (swapChainOptions is not null && !HasHdrSurface) options.Add("--d3d11-hdr-mode=never");
         if (swapChainOptions is not null) options.AddRange(swapChainOptions);
         var libVLC = new LibVLC(options.ToArray());
-        if (HasHdrSurface) libVLC.Log += OnNativeVideoLog;
+        libVLC.Log += OnNativeVideoLog;
         var player = new MediaPlayer(libVLC) { EnableHardwareDecoding = HardwareDecoding, Volume = _volume };
         return (libVLC, player);
     }
@@ -126,6 +129,7 @@ public sealed class PlayerService : IDisposable
     {
         if (_disposed || _swapChainOptions is not null && _swapChainOptions.SequenceEqual(swapChainOptions)) return;
         _videoOutputReady = false;
+        Diagnostics.Log("Video core reinitialization: query display");
         var hdrDisplay = VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
         var swapChain = VideoDisplay.RetainNativeReference(swapChainOptions, "winrt-swapchain");
         nint deviceContext = 0;
@@ -133,15 +137,20 @@ public sealed class PlayerService : IDisposable
         {
             deviceContext = VideoDisplay.RetainNativeReference(swapChainOptions, "winrt-d3dcontext");
             Interlocked.Exchange(ref _stopping, 1);
+            Diagnostics.Log("Video core reinitialization: wait native queue");
             await RunNativeAsync(() =>
             {
+                Diagnostics.Log("Video core reinitialization: stop old core");
                 StopCore();
+                Diagnostics.Log("Video core reinitialization: dispose media player");
                 _mediaPlayer?.Dispose();
-                _libVLC?.Dispose();
+                Diagnostics.Log("Video core reinitialization: dispose libvlc");
+                DisposeLibVlcCore();
                 _mediaPlayer = null;
                 _libVLC = null;
                 ReleaseVideoOutput();
-                HasHdrSurface = hdrDisplay && VideoDisplay.TryEnableHdrOutput(swapChain);
+                Diagnostics.Log("Video core reinitialization: configure output");
+                HasHdrSurface = _allowHdrSurface && hdrDisplay && VideoDisplay.TryEnableHdrOutput(swapChain);
                 (_libVLC, _mediaPlayer) = CreateCore(swapChainOptions);
                 _swapChainOptions = swapChainOptions;
                 _swapChain = swapChain;
@@ -165,10 +174,35 @@ public sealed class PlayerService : IDisposable
     {
         if (e.Module == "direct3d11" && e.Message.StartsWith("using colorspace ", StringComparison.Ordinal))
             Diagnostics.Log("LibVLC output " + e.Message);
+        else if (e.Level >= LogLevel.Warning) Diagnostics.Log($"LibVLC {e.Level} {e.Module}: {e.Message}");
+        if (e.Module == "d3d11va" && e.Message.Contains("Unsupported bitdepth 10", StringComparison.OrdinalIgnoreCase))
+            CompatibilityRecoveryRequired?.Invoke(null, EventArgs.Empty);
     }
 
-    private void ReleaseVideoOutput()
+    private void DisposeLibVlcCore()
     {
+        if (_libVLC is null) return;
+        _libVLC.Log -= OnNativeVideoLog;
+        if (_customCallbackRuntimes.Contains(_libVLC))
+        {
+            // LibVLC 3 can crash while disposing an instance that used managed frame callbacks.
+            // Keep that instance referenced until process exit, when Windows reclaims the runtime.
+            _processOwnedRuntimes.Add(_libVLC);
+            GC.SuppressFinalize(_libVLC);
+            Diagnostics.Log("LibVLC custom-callback runtime retained until process exit");
+            return;
+        }
+        _libVLC.Dispose();
+    }
+
+    internal void ReleaseVideoOutput()
+    {
+        if (_customCallbackRuntimes.Count > 0)
+        {
+            _swapChain = _deviceContext = 0;
+            _swapChainOptions = null;
+            return;
+        }
         if (_swapChain != 0) Marshal.Release(_swapChain);
         if (_deviceContext != 0) Marshal.Release(_deviceContext);
         _swapChain = _deviceContext = 0;
@@ -190,8 +224,26 @@ public sealed class PlayerService : IDisposable
     public int NetworkCachingMs { get; set; } = 2000;
     public int LiveCachingMs { get; set; } = 1500;
     public bool HardwareDecoding { get; set; } = true;
+    private bool _allowHdrSurface = true;
     internal bool HasHdrSurface { get; private set; }
     internal bool IsVideoOutputReady => _videoOutputReady;
+    internal void AllowHdrOutput() => _allowHdrSurface = true;
+    internal static event EventHandler? CompatibilityRecoveryRequired;
+
+    internal async Task DisableHdrOutputAsync(CancellationToken token)
+    {
+        if (!HasHdrSurface) return;
+        var options = _swapChainOptions;
+        _allowHdrSurface = false;
+        HasHdrSurface = false;
+        _swapChainOptions = null;
+        if (options is not null) await EnsureInitializedAsync(options).ConfigureAwait(false);
+    }
+    internal void MarkCustomCallbackRuntime()
+    {
+        lock (_coreSync)
+            if (_libVLC is not null) _customCallbackRuntimes.Add(_libVLC);
+    }
     public bool IsStopping => _stopping != 0;
     public PlayerSnapshot LastSnapshot => _snapshot;
     public event EventHandler<float>? BufferingChanged;
@@ -200,9 +252,9 @@ public sealed class PlayerService : IDisposable
     public Task PlayAsync(PlaybackRequest request, CancellationToken cancellationToken = default) => PlayAsync(request, null, cancellationToken);
 
     internal Task PlayAsync(PlaybackRequest request, PlaybackTrackSelection? tracks, CancellationToken cancellationToken) =>
-        RunNativeAsync(() => PlayCore(request, tracks), cancellationToken);
+        RunNativeCoreAsync(async () => { await PlayCore(request, tracks, cancellationToken); return true; }, cancellationToken);
 
-    private void PlayCore(PlaybackRequest request, PlaybackTrackSelection? tracks)
+    private async Task PlayCore(PlaybackRequest request, PlaybackTrackSelection? tracks, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var player = EnsurePlayerCore();
@@ -245,16 +297,16 @@ public sealed class PlayerService : IDisposable
                 // keeping LibVLC network-caching lean (650ms) cuts post-seek rebuffer latency by 3-4 seconds!
                 media.AddOption(request.Kind == PlaybackKind.Live ? $":live-caching={Math.Min(LiveCachingMs, 1000)}" : ":network-caching=650");
                 media.AddOption(":file-caching=300");
-                media.AddOption(":clock-jitter=0");
                 media.AddOption(":http-reconnect=true");
+                media.AddOption(":clock-jitter=0");
                 media.AddOption(":adaptive-use-access=true");
             }
             else
             {
                 media.AddOption(request.Kind == PlaybackKind.Live ? $":live-caching={LiveCachingMs}" : $":network-caching={NetworkCachingMs}");
                 media.AddOption(":file-caching=400");
-                media.AddOption(":clock-jitter=0");
                 media.AddOption(":http-reconnect=true");
+                media.AddOption(":clock-jitter=0");
                 media.AddOption(":http-forward-cookies=true");
                 media.AddOption(":adaptive-use-access=true");
             }
@@ -265,6 +317,20 @@ public sealed class PlayerService : IDisposable
             {
                 if (key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) media.AddOption($":http-user-agent={value}");
                 else if (key.Equals("Referer", StringComparison.OrdinalIgnoreCase) || key.Equals("Referrer", StringComparison.OrdinalIgnoreCase)) media.AddOption($":http-referrer={value}");
+            }
+            if (request.Kind == PlaybackKind.Vod && !request.IsMusic && request.Magnet is null && !request.IsIncomingCast)
+            {
+                try
+                {
+                    if (await media.Parse(MediaParseOptions.ParseNetwork, 1200, cancellationToken).ConfigureAwait(false) == MediaParsedStatus.Done &&
+                        media.Tracks.Any(track => track.TrackType == TrackType.Video) &&
+                        media.Tracks.All(track => track.TrackType != TrackType.Audio))
+                    {
+                        media.AddOption(":demux=avformat");
+                        Diagnostics.Log("无音轨视频使用兼容解复用路径以保持真实进度");
+                    }
+                }
+                catch (VLCException ex) { Diagnostics.Log($"媒体轨道预读失败，继续原生播放: {ex.GetType().Name}"); }
             }
             player.Buffering += OnBuffering;
             player.EndReached += OnPlaybackChanged;
@@ -748,14 +814,18 @@ public sealed class PlayerService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Diagnostics.Log("PlayerService dispose: stop core");
         _currentMagnet?.CancelReads();
         try { _nativeGate.Wait(); StopCore(); }
         catch (Exception ex) { Diagnostics.Log($"LibVLC dispose failed: {ex.GetType().Name}"); }
         finally { _nativeGate.Release(); }
+        Diagnostics.Log("PlayerService dispose: media player");
         _mediaPlayer?.Dispose();
-        _libVLC?.Dispose();
+        Diagnostics.Log("PlayerService dispose: libvlc");
+        DisposeLibVlcCore();
         _mediaPlayer = null;
         _libVLC = null;
         ReleaseVideoOutput();
+        Diagnostics.Log("PlayerService dispose: completed");
     }
 }

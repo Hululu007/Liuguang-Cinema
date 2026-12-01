@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using TV.Models;
 using TV.Services;
 using TV.Services.Casting;
+using TV.Services.Cloud;
 using TV.Services.Playback;
 using Windows.Foundation;
 using Windows.Media.Casting;
@@ -33,7 +34,7 @@ public sealed partial class PlayerViewModel
             return;
         }
         await StopCastingAsync(resume: false);
-        var cast = new OutgoingCast(_dispatcher);
+        var cast = new OutgoingCast(_dispatcher, PrepareOutgoingCastMedia, _services.Cloud.ReleaseMedia);
         _outgoingCast = cast;
         cast.Selected += device => _ = ConnectCastAsync(cast, device);
         cast.Dismissed += () => { if (_outgoingCast == cast && _castingOperation is null) _ = StopCastingAsync(resume: false); };
@@ -53,6 +54,20 @@ public sealed partial class PlayerViewModel
             QualityMessage = "Windows 投送设备列表暂不可用。";
             await StopCastingAsync(resume: false);
         }
+    }
+
+    private PlaybackRequest PrepareOutgoingCastMedia(PlaybackRequest media)
+    {
+        if (media.Magnet is not null || !Uri.TryCreate(media.Url, UriKind.Absolute, out var address) ||
+            address.Scheme is not ("http" or "https") || address.IsLoopback) return media;
+        var prepared = media.Copy();
+        prepared.Url = _services.Cloud.ProxyMedia(new CloudPlayResult(media.Url, new Dictionary<string, string>(media.Headers),
+            HlsManifest.RecognizeResponse(media.Url, null))
+        {
+            UnwrapPngHlsSegments = media.UnwrapPngHlsSegments
+        }, isLive: media.Kind == PlaybackKind.Live && media.LiveReplayFrom is null);
+        prepared.Headers.Clear();
+        return prepared;
     }
 
     private async Task ConnectCastAsync(OutgoingCast cast, CastingDevice device)

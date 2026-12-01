@@ -347,8 +347,22 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDirectory: String;
 begin
-  if CurUninstallStep = usPostUninstall then SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDirectory := ExpandConstant('{localappdata}\TV');
+    if (not UninstallSilent) and DirExists(DataDirectory) and
+      (MsgBox('是否同时删除流光影院的数据和设置？' + #13#10 + #13#10 +
+        '将删除播放历史、收藏、登录凭据、缓存和自定义设置。' + #13#10 +
+        '已下载的视频不会删除。此操作无法撤销。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+    begin
+      if not DelTree(DataDirectory, True, True, True) then
+        MsgBox('部分应用数据仍在使用中，未能删除。请稍后手动清理：' + DataDirectory, mbError, MB_OK);
+    end;
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
+  end;
 end;
 
 function CheckInstallDirectory: String;

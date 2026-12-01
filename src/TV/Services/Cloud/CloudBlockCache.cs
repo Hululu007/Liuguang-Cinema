@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using TV.Models;
 using TV.Services.Http;
+using TV.Services.Playback;
 
 namespace TV.Services.Cloud;
 
@@ -14,7 +15,7 @@ namespace TV.Services.Cloud;
 /// </summary>
 internal sealed class CloudBlockCache : IDisposable
 {
-    private const int DefaultMaxCacheBytes = 48 * 1024 * 1024;
+    private const int DefaultMaxCacheBytes = 96 * 1024 * 1024;
     private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(15);
 
@@ -150,6 +151,7 @@ internal sealed class CloudBlockCache : IDisposable
     private readonly int _blockSize;
     private readonly int _maxBlocks;
     private readonly int _maxThreads;
+    private readonly NetworkThroughputMeter? _throughput;
     private int _activeThreads;
     private int _fastBlocks;
     private int _disposed;
@@ -167,7 +169,8 @@ internal sealed class CloudBlockCache : IDisposable
         SemaphoreSlim providerGate,
         Func<CancellationToken, Task<CloudPlayResult>>? refresh,
         Action<Uri, IReadOnlyDictionary<string, string>, CloudPlayResult?>? onUpstreamUpdated,
-        CancellationToken parentToken)
+        CancellationToken parentToken,
+        NetworkThroughputMeter? throughput = null)
     {
         _http = http;
         _originUri = originUri;
@@ -177,8 +180,9 @@ internal sealed class CloudBlockCache : IDisposable
         _contentType = contentType;
         _entityTag = entityTag;
         _blockSize = Math.Clamp(blockSize, 512 * 1024, 4 * 1024 * 1024);
-        _maxBlocks = Math.Clamp(DefaultMaxCacheBytes / _blockSize, 8, 48);
+        _maxBlocks = Math.Clamp(DefaultMaxCacheBytes / _blockSize, 8, 96);
         _maxThreads = Math.Clamp(maxThreads, 1, 6);
+        _throughput = throughput;
         _activeThreads = _maxThreads;
         _providerGate = providerGate;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
@@ -376,11 +380,7 @@ internal sealed class CloudBlockCache : IDisposable
                     if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
                     {
                         ThrottleDown();
-                        var retryAfter = response.Headers.RetryAfter?.Delta;
-                        var delay = retryAfter is { } v
-                            ? TimeSpan.FromMilliseconds(Math.Clamp(v.TotalMilliseconds, 300, 4000))
-                            : TimeSpan.FromMilliseconds(350 * (1 << attempt));
-                        await Task.Delay(delay, token).ConfigureAwait(false);
+                        await Task.Delay(RetryDelay(attempt, response.Headers.RetryAfter?.Delta), token).ConfigureAwait(false);
                         continue;
                     }
 
@@ -395,13 +395,14 @@ internal sealed class CloudBlockCache : IDisposable
                     await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                     await PumpStreamIntoBlockAsync(stream, block, token).ConfigureAwait(false);
                     AdjustSpeed(sw.Elapsed);
+                    _throughput?.Record(block.ExpectedLength, sw.Elapsed);
                     block.Complete();
                     return;
                 }
                 catch (Exception ex) when (attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
                     ex is IOException or HttpRequestException or OperationCanceledException)
                 {
-                    await Task.Delay(350 * (1 << attempt), token).ConfigureAwait(false);
+                    await Task.Delay(RetryDelay(attempt, null), token).ConfigureAwait(false);
                 }
             }
             throw new IOException("网盘媒体分块读取重试耗尽。");
@@ -461,6 +462,14 @@ internal sealed class CloudBlockCache : IDisposable
         {
             _refreshLock.Release();
         }
+    }
+
+    private static TimeSpan RetryDelay(int attempt, TimeSpan? retryAfter)
+    {
+        var milliseconds = retryAfter is { } value
+            ? Math.Clamp(value.TotalMilliseconds, 300, 4000)
+            : Math.Min(4000, 350 * (1 << attempt));
+        return TimeSpan.FromMilliseconds(Math.Clamp(milliseconds * (0.85 + Random.Shared.NextDouble() * 0.3), 250, 4000));
     }
 
     private void ThrottleDown()

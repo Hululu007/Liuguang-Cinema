@@ -13,7 +13,7 @@
     PointerWheelChanged="OnPointerWheelChanged"
     Tapped="OnTapped"
     DoubleTapped="OnDoubleTapped"
-    KeyDown="OnKeyDown">
+    PreviewKeyDown="OnPlayerPreviewKeyDown" IsTabStop="True">
     <Page.Resources>
         <local:BoolToVisibilityConverter x:Key="BoolToVisibility" />
         <local:StringToVisibilityConverter x:Key="StringToVisibility" />
@@ -67,9 +67,9 @@
         </Style>
     </Page.Resources>
 
-    <Grid x:Name="RootGrid">
+    <Grid x:Name="RootGrid" Background="Black">
         <!-- 底层影片与弹幕画布（避免在高频刷新 SwapChainPanel 上叠加 DWM ThemeShadow） -->
-        <Grid x:Name="VideoStageHost">
+        <Grid x:Name="VideoStageHost" Background="Black">
             <controls:DanmakuOverlay x:Name="DanmakuLayer" />
             <Grid Background="Black" Visibility="{Binding IsCasting, Converter={StaticResource BoolToVisibility}}">
                 <StackPanel Spacing="12" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">

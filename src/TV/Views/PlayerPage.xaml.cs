@@ -1,10 +1,12 @@
 using System.Diagnostics;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -29,6 +31,7 @@ public sealed partial class PlayerPage : Page
     private static readonly double[] DanmakuAreas = [0.25, 0.50, 0.75, 1.0];
 
     private readonly DispatcherQueueTimer _hideTimer;
+    private readonly DispatcherQueueTimer _singleTapTimer;
     private readonly DispatcherQueueTimer _osdTimer;
     private readonly DispatcherQueueTimer _danmakuSaveTimer;
     private bool _controlsVisible = true;
@@ -45,6 +48,7 @@ public sealed partial class PlayerPage : Page
     private ContentDialog? _cloudLoginDialog;
     private BilibiliLoginDialog? _bilibiliLoginDialog;
     private ContentDialog? _sourceDialog;
+    private ContentDialog? _colorPromptDialog;
     private ContentDialog? _onlineSubtitleDialog;
     private ContentDialog? _danmakuSearchDialog;
     private Flyout? _timingFlyout;
@@ -57,6 +61,7 @@ public sealed partial class PlayerPage : Page
     private const long MoveSampleThrottleMs = 200;
 
     private readonly HashSet<object> _hoveredControls = [];
+    private readonly HashSet<FlyoutBase> _openMenus = [];
     private bool _pointerOverControls;
     private bool _pointerInsidePage;
     private bool _cursorHidden;
@@ -133,6 +138,12 @@ public sealed partial class PlayerPage : Page
     /// </summary>
     private bool SyncAndCheckPointerOverControls()
     {
+        if (GetForegroundWindow() != GetCachedWindowHwnd())
+        {
+            _hoveredControls.Clear();
+            _pointerOverControls = false;
+            return false;
+        }
         if (!TryGetClientDipCursor(out var dip))
             return IsPointerOverControls;
 
@@ -164,7 +175,7 @@ public sealed partial class PlayerPage : Page
 
     private UIElement? ResolveVideoSwapChainPanel()
     {
-        _videoSwapChainPanel ??= VisualTreeHelpers.FindDescendant<SwapChainPanel>(VideoView);
+        _videoSwapChainPanel ??= _enhancedVideo?.VideoPanel ?? (UIElement?)VisualTreeHelpers.FindDescendant<SwapChainPanel>(VideoView);
         return _videoSwapChainPanel;
     }
 
@@ -174,6 +185,7 @@ public sealed partial class PlayerPage : Page
         InputCursorHelper.SetElementCursor(RootGrid, cursor);
         InputCursorHelper.SetElementCursor(VideoStageHost, cursor);
         InputCursorHelper.SetElementCursor(VideoView, cursor);
+        InputCursorHelper.SetElementCursor(_enhancedVideo, cursor);
         InputCursorHelper.SetElementCursor(ResolveVideoSwapChainPanel(), cursor);
     }
 
@@ -242,6 +254,18 @@ public sealed partial class PlayerPage : Page
         _hideTimer = DispatcherQueue.CreateTimer();
         _hideTimer.Interval = TimeSpan.FromSeconds(3);
         _hideTimer.IsRepeating = false;
+        _singleTapTimer = DispatcherQueue.CreateTimer();
+        _singleTapTimer.Interval = TimeSpan.FromMilliseconds(260);
+        _singleTapTimer.IsRepeating = false;
+        _singleTapTimer.Tick += (_, _) =>
+        {
+            _singleTapTimer.Stop();
+            if (!IsLoaded || ViewModel.IsMusicMode) return;
+            Diagnostics.Log("画面单击切换播放状态");
+            ViewModel.TogglePauseCommand.Execute(null);
+            ShowControls();
+        };
+        AddHandler(PointerPressedEvent, new PointerEventHandler(OnVideoPointerPressed), true);
         _hideTimer.Tick += OnHideTimer;
 
         _osdTimer = DispatcherQueue.CreateTimer();
@@ -256,15 +280,27 @@ public sealed partial class PlayerPage : Page
     }
 
     private LibVLCSharp.Platforms.Windows.VideoView? VideoView { get; set; }
+    private EnhancedVideoRenderer? _enhancedVideo;
     private MusicPlayerSurface? _musicSurface;
 
     private void OnVideoOutputRequested(object? sender, EventArgs e)
     {
-        if (VideoView is not null) return;
-        var view = new LibVLCSharp.Platforms.Windows.VideoView();
+        if (VideoView is not null || _enhancedVideo is not null) return;
+        var view = ViewModel.RetainedNativeVideo ?? new LibVLCSharp.Platforms.Windows.VideoView();
+        ViewModel.RetainedNativeVideo = view;
         VideoView = view;
+        view.Initialized -= OnVideoViewInitialized;
         view.Initialized += OnVideoViewInitialized;
         VideoStageHost.Children.Insert(0, view);
+        if (!ViewModel.Service.IsVideoOutputReady) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!IsLoaded || !ReferenceEquals(VideoView, view) || !view.IsLoaded) return;
+            view.MediaPlayer = ViewModel.Service.MediaPlayer;
+            ViewModel.Service.SetVolume(ViewModel.Volume);
+            ViewModel.NotifyVideoReady();
+            Diagnostics.Log("VideoView output reattached without recreating LibVLC");
+        });
     }
 
     private void OnMusicPresentationRequested(object? sender, PlaybackRequest? request)
@@ -316,6 +352,15 @@ public sealed partial class PlayerPage : Page
         ViewModel.VideoOutputRequested += OnVideoOutputRequested;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         ViewModel.MusicPresentationRequested += OnMusicPresentationRequested;
+        ViewModel.CustomVideoOutputRequested = EnableCustomVideoOutput;
+        ViewModel.NativeVideoOutputRequested = DisableCustomVideoOutput;
+        ViewModel.CustomVideoOutputDetached = () => _enhancedVideo?.DetachCallbacks();
+        ViewModel.CustomVideoMetrics = ReadCustomVideoMetrics;
+        ViewModel.CustomEnhancementScaleChanged = scale => _enhancedVideo?.SetEnhancementScale(scale);
+        ViewModel.ColorRestorationPromptRequested = ShowColorRestorationPromptAsync;
+        ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
+        ViewModel.QualityChangeCompleted += OnQualityChangeCompleted;
+        ProgressRow.ThumbnailProvider = ViewModel.GetSeekThumbnailAsync;
 
         if (!_pointerHandlersWired)
         {
@@ -337,7 +382,7 @@ public sealed partial class PlayerPage : Page
         _ = InputCursorHelper.GetBlankCursor();
         SyncAnimatedOverlays();
 
-        Diagnostics.Log($"Player page loaded, output ready={ViewModel.Service.IsVideoOutputReady}");
+        Diagnostics.Log($"Player page loaded, output ready={ViewModel.Service.IsVideoOutputReady}, appMotion={MotionService.Enabled}, motion={MotionService.CanAnimate}");
         if (RateFlyout.Items.Count == 0) BuildFlyouts();
         SyncMusicStage();
         if (ViewModel.NeedsVideoOutput) OnVideoOutputRequested(this, EventArgs.Empty);
@@ -353,6 +398,13 @@ public sealed partial class PlayerPage : Page
         try
         {
             if (sender is not LibVLCSharp.Platforms.Windows.VideoView view) return;
+            if (ViewModel.Service.IsVideoOutputReady && ReferenceEquals(ViewModel.RetainedNativeVideo, view))
+            {
+                view.MediaPlayer = ViewModel.Service.MediaPlayer;
+                ViewModel.NotifyVideoReady();
+                Diagnostics.Log("VideoView retained surface attached during initialization");
+                return;
+            }
             view.MediaPlayer = null;
             await ViewModel.Service.EnsureInitializedAsync(e.SwapChainOptions);
             if (!IsLoaded || !ReferenceEquals(view, VideoView)) return;
@@ -383,7 +435,9 @@ public sealed partial class PlayerPage : Page
         _danmakuFlyout?.Hide();
         _subtitleFlyout?.Hide();
         _timingFlyout?.Hide();
+        _openMenus.Clear();
         _hideTimer.Stop();
+        _singleTapTimer.Stop();
         _osdTimer.Stop();
         if (_danmakuSaveTimer.IsRunning)
         {
@@ -424,6 +478,16 @@ public sealed partial class PlayerPage : Page
         _pointerInsidePage = false;
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
+        ViewModel.CustomVideoOutputRequested = null;
+        ViewModel.NativeVideoOutputRequested = null;
+        ViewModel.CustomVideoOutputDetached = null;
+        ViewModel.CustomVideoMetrics = null;
+        ViewModel.CustomEnhancementScaleChanged = null;
+        ViewModel.ColorRestorationPromptRequested = null;
+        ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
+        ProgressRow.ThumbnailProvider = null;
+        _colorPromptDialog?.Hide();
+        _colorPromptDialog = null;
         RestoreCursor();
         DetachVideoOutput();
     }
@@ -431,12 +495,103 @@ public sealed partial class PlayerPage : Page
     internal void DetachVideoOutput()
     {
         _videoSwapChainPanel = null;
+        RemoveCustomVideoOutput();
         if (VideoView is { } view)
         {
             view.Initialized -= OnVideoViewInitialized;
             view.MediaPlayer = null;
             VideoStageHost.Children.Remove(view);
             VideoView = null;
+        }
+    }
+
+    private bool EnableCustomVideoOutput(PlaybackRequest request)
+    {
+        try
+        {
+            var clarity = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.ClarityEnhancementKey);
+            if (_enhancedVideo is null)
+            {
+                var renderer = ViewModel.RetainedEnhancedVideo ?? new EnhancedVideoRenderer();
+                ViewModel.RetainedEnhancedVideo = renderer;
+                _enhancedVideo = renderer;
+                renderer.Failed -= OnCustomVideoFailed;
+                renderer.Failed += OnCustomVideoFailed;
+                VideoStageHost.Children.Insert(0, renderer);
+            }
+            _enhancedVideo.SetClarity(clarity);
+            ViewModel.Service.MarkCustomCallbackRuntime();
+            _enhancedVideo.Attach(ViewModel.Service.MediaPlayer, request.ColorKind, clarity);
+            if (VideoView is { } view)
+            {
+                view.Initialized -= OnVideoViewInitialized;
+                view.MediaPlayer = null;
+                VideoStageHost.Children.Remove(view);
+                VideoView = null;
+            }
+            _videoSwapChainPanel = _enhancedVideo.VideoPanel;
+            ApplyCursorToVideoTree(ProtectedCursor);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"启用增强视频输出失败: {ex.GetType().Name} {ex.Message} 0x{ex.HResult:X8}");
+            RemoveCustomVideoOutput();
+            return false;
+        }
+    }
+
+    private void DisableCustomVideoOutput()
+    {
+        RemoveCustomVideoOutput();
+        OnVideoOutputRequested(this, EventArgs.Empty);
+    }
+
+    private void RemoveCustomVideoOutput()
+    {
+        if (_enhancedVideo is not { } renderer) return;
+        _enhancedVideo = null;
+        renderer.Failed -= OnCustomVideoFailed;
+        VideoStageHost.Children.Remove(renderer);
+        renderer.DetachCallbacks();
+        _videoSwapChainPanel = null;
+    }
+
+    private void OnCustomVideoFailed(object? sender, EventArgs e)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsLoaded) ViewModel.HandleCustomVideoFailure();
+        });
+    }
+
+    private (double FrameCostMs, double FrameBudgetMs) ReadCustomVideoMetrics()
+    {
+        if (_enhancedVideo is not { } renderer) return default;
+        var frameRate = ViewModel.Service.LastSnapshot.VideoFormat?.FrameRate ?? 30;
+        return (renderer.FrameCostMs, 1000d / Math.Clamp(frameRate, 1, 240) * 0.9);
+    }
+
+    private void OnQualityChangeCompleted(object? sender, string message) => ShowOsd(message);
+
+    private async Task<bool> ShowColorRestorationPromptAsync()
+    {
+        if (XamlRoot is null || _colorPromptDialog is not null) return false;
+        _hideTimer.Stop();
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
+            Title = "启用智能色彩还原？",
+            Content = "当前片源包含 HDR、帧彩或杜比增强色彩，但本次未能原生输出。开启后会尝试保留原始清晰度并还原色彩；若片源没有兼容基础层，则继续使用普通画质。",
+            PrimaryButtonText = "开启并继续", CloseButtonText = "暂不开启", DefaultButton = ContentDialogButton.Primary
+        };
+        AutomationProperties.SetName(dialog, "启用智能色彩还原");
+        _colorPromptDialog = dialog;
+        try { return await dialog.ShowAsync() == ContentDialogResult.Primary; }
+        finally
+        {
+            _colorPromptDialog = null;
+            if (IsLoaded) ShowControls();
         }
     }
 
@@ -449,10 +604,11 @@ public sealed partial class PlayerPage : Page
             _pointerInsidePage = false;
             RestoreCursor();
         }
-        else if (IsLoaded && _controlsVisible)
+        else if (IsLoaded)
         {
-            SyncAndCheckPointerOverControls();
-            RestartHideTimerIfEligible();
+            if (_controlsVisible) RestartHideTimerIfEligible();
+            else if (IsCursorInsidePlayerPage()) HideCursor();
+            RestorePlayerKeyboardFocus();
         }
     }
 
@@ -544,7 +700,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnQualityMenuOpening(object? sender, object args)
     {
-        _hideTimer.Stop();
+        OnMenuFlyoutOpening(sender, args);
         QualityFlyout.Items.Clear();
         foreach (var quality in ViewModel.QualityOptions)
         {
@@ -651,15 +807,12 @@ public sealed partial class PlayerPage : Page
 
     private void OnPlaylistOpening(object? sender, object args)
     {
-        _hideTimer.Stop();
+        OnMenuFlyoutOpening(sender, args);
         PlaylistEpisodes.MaxHeight = Math.Clamp(ActualHeight - 175, 100, 400);
         if (ViewModel.SelectedEpisode is { } episode) PlaylistEpisodes.ScrollIntoView(episode);
     }
 
-    private void OnPlaylistClosed(object? sender, object args)
-    {
-        if (IsLoaded) ShowControls();
-    }
+    private void OnPlaylistClosed(object? sender, object args) => OnMenuFlyoutClosed(sender, args);
 
     private async void OnOpenMagnetClick(object sender, RoutedEventArgs e)
     {
@@ -669,7 +822,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnPlaybackOptionsOpening(object? sender, object e)
     {
-        _hideTimer.Stop();
+        OnMenuFlyoutOpening(sender, e);
         var player = ViewModel.Service.LastSnapshot;
         BuildTracks(AudioTracks, ViewModel.AudioTracks, player.AudioTrack, id => _ = ViewModel.SelectTrackAsync(false, id));
         var selectedCloud = ViewModel.SelectedCloudSubtitle;
@@ -1318,6 +1471,8 @@ public sealed partial class PlayerPage : Page
             _ = FillDanmakuOrderHintAsync(sourceHint);
             var autoMatch = new ToggleSwitch { Header = "换集后自动匹配对应集数", IsOn = _danmaku.AutoMatch };
             var filter = new ToggleSwitch { Header = "基础广告屏蔽规则", IsOn = _danmaku.BasicFilter };
+            var manage = new Button { Content = "列表管理与导入导出", HorizontalAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetName(manage, "管理屏蔽词");
             var words = new TextBox { Header = "自定义屏蔽词", Text = _danmaku.BlockedWords, PlaceholderText = "空格或逗号分隔", MaxLength = 400 };
             var patterns = new TextBox
             {
@@ -1429,7 +1584,7 @@ public sealed partial class PlayerPage : Page
                 Width = 336,
                 Padding = new Thickness(0, 0, 12, 0),
                 Spacing = 10,
-                Children = { enabled, filter, words, patterns, filterError, save, advanced, matchSmart, matchDanDan, searchDanDan, matchBili, loadLocal, resetDefaults }
+                Children = { enabled, filter, manage, words, patterns, filterError, save, advanced, matchSmart, matchDanDan, searchDanDan, matchBili, loadLocal, resetDefaults }
             };
             var flyout = new Flyout
             {
@@ -1441,6 +1596,12 @@ public sealed partial class PlayerPage : Page
             };
             flyout.Opened += (_, _) => AttachFlyoutNumberBoxGuard(options);
             flyout.Closed += (_, _) => { _danmakuFlyout = null; if (IsLoaded) ShowControls(); };
+
+            manage.Click += async (_, _) =>
+            {
+                flyout.Hide();
+                await OpenBlockRulesDialogAsync();
+            };
 
             loadLocal.Click += async (_, _) =>
             {
@@ -1556,6 +1717,103 @@ public sealed partial class PlayerPage : Page
             if (IsLoaded) flyout.ShowAt(target);
         }
         catch (Exception ex) { ViewModel.QualityMessage = ex.Message; }
+    }
+
+    private async Task OpenBlockRulesDialogAsync()
+    {
+        if (XamlRoot is not { } root) return;
+        if (!_danmakuPrefsLoaded) await ReadDanmakuPreferencesAsync();
+        var rules = new ObservableCollection<DanmakuBlockRule>(DanmakuBlockList.FromPreferences(_danmaku));
+        var input = new TextBox { Header = "新增屏蔽词", PlaceholderText = "输入文字或表达式", MaxLength = 256 };
+        var regex = new ToggleSwitch { Header = "作为正则表达式（高级）", IsOn = false };
+        AutomationProperties.SetName(regex, "正则屏蔽词");
+        var error = new TextBlock { Style = (Style)Application.Current.Resources["MetaText"], TextWrapping = TextWrapping.Wrap };
+        var list = new ListView { ItemsSource = rules, Height = 280, SelectionMode = ListViewSelectionMode.Single };
+        AutomationProperties.SetName(list, "屏蔽词列表");
+        list.SelectedIndex = rules.Count > 0 ? 0 : -1;
+        var remove = new Button { Content = "删除选中" };
+        AutomationProperties.SetName(remove, "删除屏蔽词");
+        remove.Click += (_, _) =>
+        {
+            if (list.SelectedItem is not DanmakuBlockRule selected)
+            {
+                error.Text = "请先选择一条屏蔽规则。";
+                return;
+            }
+            var index = list.SelectedIndex;
+            rules.Remove(selected);
+            list.SelectedIndex = rules.Count == 0 ? -1 : Math.Min(index, rules.Count - 1);
+        };
+
+        void Add()
+        {
+            if (string.IsNullOrWhiteSpace(input.Text)) { error.Text = "请输入要屏蔽的内容。"; return; }
+            if (!DanmakuBlockList.TryNormalize(rules.Append(new DanmakuBlockRule(input.Text.Trim(), regex.IsOn)), out _, out var message))
+            {
+                error.Text = message;
+                return;
+            }
+            rules.Add(new DanmakuBlockRule(input.Text.Trim(), regex.IsOn));
+            input.Text = string.Empty;
+            error.Text = string.Empty;
+        }
+        var add = new Button { Content = "添加", Style = (Style)Application.Current.Resources["SecondaryButtonStyle"] };
+        AutomationProperties.SetName(add, "添加屏蔽词");
+        add.Click += (_, _) => Add();
+        var import = new Button { Content = "导入 JSON" };
+        AutomationProperties.SetName(import, "导入屏蔽词");
+        var export = new Button { Content = "导出 JSON" };
+        AutomationProperties.SetName(export, "导出屏蔽词");
+        import.Click += async (_, _) =>
+        {
+            try
+            {
+                var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+                picker.FileTypeFilter.Add(".json");
+                var file = await picker.PickSingleFileAsync();
+                if (file is null) return;
+                if (new FileInfo(file.Path).Length > DanmakuBlockList.MaxImportBytes) throw new InvalidDataException("导入文件不能超过 256 KB。");
+                var imported = DanmakuBlockList.Deserialize(await File.ReadAllTextAsync(file.Path));
+                if (!DanmakuBlockList.TryNormalize(imported, out var normalized, out var message)) throw new InvalidDataException(message);
+                rules.Clear();
+                foreach (var rule in normalized) rules.Add(rule);
+                error.Text = string.Empty;
+            }
+            catch (Exception ex) { error.Text = "导入失败：" + ex.Message; }
+        };
+        export.Click += async (_, _) =>
+        {
+            try
+            {
+                if (rules.Count == 0) { error.Text = "当前没有可导出的规则。"; return; }
+                var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(App.Window.AppWindow.Id);
+                picker.FileTypeChoices.Add("JSON", [".json"]);
+                picker.SuggestedFileName = "danmaku-block-rules.json";
+                var file = await picker.PickSaveFileAsync();
+                if (file is null) return;
+                await File.WriteAllTextAsync(file.Path, DanmakuBlockList.Serialize(rules), new System.Text.UTF8Encoding(false));
+                error.Text = string.Empty;
+            }
+            catch (Exception ex) { error.Text = "导出失败：" + ex.Message; }
+        };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root, Title = "屏蔽词管理", PrimaryButtonText = "保存", CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            Content = new StackPanel
+            {
+                Spacing = 10, MinWidth = 420,
+                Children = { list, input, regex, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { add, remove } }, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { import, export } }, error }
+            }
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var revised = _danmaku with { BlockedWords = DanmakuBlockList.Words(rules), BlockedPatterns = DanmakuBlockList.Patterns(rules) };
+        if (!DanmakuFilter.TryCreate(revised, out var configured, out _)) return;
+        _danmaku = revised;
+        _danmakuFilter = configured;
+        await PersistDanmakuPreferencesAsync();
+        _ = ApplyFilteredCommentsAsync();
+        ShowOsd("屏蔽规则已保存");
     }
 
     private void QueueSaveDanmakuPreferences()
@@ -1917,7 +2175,6 @@ public sealed partial class PlayerPage : Page
         _hoveredControls.Add(sender);
         _pointerOverControls = true;
         _lastPointerActivityTick = Environment.TickCount64;
-        _hideTimer.Stop();
         RestoreCursor(fromPointerMove: true);
         if (!_controlsVisible)
         {
@@ -1925,6 +2182,7 @@ public sealed partial class PlayerPage : Page
             SetChromeVisible(true, fromPointerMove: true);
             UpdateCenterPlayVisibility();
         }
+        EnsureHideTimerArmed();
     }
 
     private void OnControlPointerExited(object sender, PointerRoutedEventArgs e)
@@ -2028,6 +2286,7 @@ public sealed partial class PlayerPage : Page
 
     private void OnPointerExited(object sender, PointerRoutedEventArgs e)
     {
+        if (TryGetClientDipCursor(out var dip) && IsPointInsideElement(this, dip)) return;
         _pointerInsidePage = false;
         _hoveredControls.Clear();
         _pointerOverControls = false;
@@ -2058,18 +2317,30 @@ public sealed partial class PlayerPage : Page
         Grid.SetColumnSpan(MediaControls, stacked ? 2 : 1);
     }
 
-    private void OnTapped(object sender, TappedRoutedEventArgs e)
+    private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (e.Handled || ViewModel.IsMusicMode) return;
         if (e.OriginalSource is FrameworkElement element && IsInsideControls(element)) return;
-        if (_controlsVisible) HideControlsNow(); else ShowControls();
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        _singleTapTimer.Stop();
+        _singleTapTimer.Start();
+    }
+
+    private void OnTapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (e.Handled || ViewModel.IsMusicMode || _singleTapTimer.IsRunning) return;
+        if (e.OriginalSource is FrameworkElement element && IsInsideControls(element)) return;
+        _singleTapTimer.Stop();
+        _singleTapTimer.Start();
+        e.Handled = true;
     }
 
     private void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (e.Handled || ViewModel.IsMusicMode) return;
+        if (ViewModel.IsMusicMode) return;
+        _singleTapTimer.Stop();
+        if (e.Handled) return;
         if (e.OriginalSource is FrameworkElement element && IsInsideControls(element)) return;
-        // 双击画面只切换控制层显隐；全屏必须显式点「全屏」按钮或按 F，避免误触全屏。
         if (_controlsVisible) HideControlsNow(); else ShowControls();
         e.Handled = true;
     }
@@ -2105,12 +2376,13 @@ public sealed partial class PlayerPage : Page
         }
         RestartHideTimerIfEligible();
         UpdateCenterPlayVisibility();
+        if (IsLoaded) DispatcherQueue.TryEnqueue(RestorePlayerKeyboardFocus);
     }
 
     private void EnsureHideTimerArmed()
     {
         if (_hideTimer.IsRunning) return;
-        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !ProgressRow.IsScrubbing)
+        if (_controlsVisible && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
         {
             _hideTimer.Interval = TimeSpan.FromMilliseconds(HideIdleMs);
             _hideTimer.Start();
@@ -2120,12 +2392,7 @@ public sealed partial class PlayerPage : Page
     private void RestartHideTimerIfEligible()
     {
         _hideTimer.Stop();
-        if (ViewModel.IsMusicMode) return;
-        if (_controlsVisible && ViewModel.IsPlaying && !IsPointerOverControls && !AnyFlyoutOpen() && !ProgressRow.IsScrubbing)
-        {
-            _hideTimer.Interval = TimeSpan.FromMilliseconds(HideIdleMs);
-            _hideTimer.Start();
-        }
+        EnsureHideTimerArmed();
     }
 
     private void HideControlsNow()
@@ -2135,8 +2402,25 @@ public sealed partial class PlayerPage : Page
         _pointerOverControls = false;
         _hasHiddenCursorPos = GetCursorPos(out _hiddenCursorScreenPos);
         _controlsVisible = false;
+        if (XamlRoot is { } root && FocusManager.GetFocusedElement(root) is FrameworkElement focused && IsInsideControls(focused))
+            Focus(FocusState.Programmatic);
         SetChromeVisible(false, fromPointerMove: false);
         UpdateCenterPlayVisibility();
+        if (IsLoaded && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
+        {
+            _hideTimer.Interval = TimeSpan.FromMilliseconds(400);
+            _hideTimer.Start();
+        }
+    }
+
+    private bool HasPhysicalWakeMovement()
+    {
+        if (!IsCursorInsidePlayerPage() || !GetCursorPos(out var current)) return false;
+        var moved = !_hasHiddenCursorPos || Math.Abs(current.X - _hiddenCursorScreenPos.X) >= 3 ||
+            Math.Abs(current.Y - _hiddenCursorScreenPos.Y) >= 3;
+        _lastScreenCursorPos = current;
+        _hasLastScreenCursorPos = true;
+        return moved;
     }
 
     private void SetChromeVisible(bool visible, bool fromPointerMove = false)
@@ -2170,15 +2454,35 @@ public sealed partial class PlayerPage : Page
         MotionService.SetFloatingVisible(CenterPlayHost, show, offsetY: 0, hiddenScale: 0.86f);
     }
 
-    private bool AnyFlyoutOpen() => PlaylistFlyout.IsOpen || PlaybackOptionsFlyout.IsOpen || RateFlyout.IsOpen ||
-        QualityFlyout.IsOpen || VolumeFlyout.IsOpen ||
+    private bool AnyFlyoutOpen() => _openMenus.Any(menu => menu.IsOpen) ||
         _danmakuFlyout is { IsOpen: true } || _subtitleFlyout is { IsOpen: true } || _timingFlyout is { IsOpen: true } ||
         _sourceDialog is not null || _onlineSubtitleDialog is not null || _danmakuSearchDialog is not null ||
-        _bilibiliLoginDialog is not null || _cloudLoginDialog is not null;
+        _bilibiliLoginDialog is not null || _cloudLoginDialog is not null || _colorPromptDialog is not null || _liveGuide is not null;
 
     private void OnHideTimer(DispatcherQueueTimer sender, object args)
     {
-        if (!ViewModel.IsPlaying || AnyFlyoutOpen() || ProgressRow.IsScrubbing) return;
+        if (!_controlsVisible)
+        {
+            if (IsLoaded && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
+            {
+                if (HasPhysicalWakeMovement()) ShowControls(fromPointerMove: true);
+                else
+                {
+                    _hideTimer.Interval = TimeSpan.FromMilliseconds(400);
+                    _hideTimer.Start();
+                }
+            }
+            return;
+        }
+        if (!ViewModel.IsPlaying || ViewModel.IsMusicMode) return;
+        if (AnyFlyoutOpen() || ProgressRow.IsScrubbing || SyncAndCheckPointerOverControls())
+        {
+            // Capture, flyout dismissal and layout changes can suppress a routed PointerExited.
+            _lastPointerActivityTick = Environment.TickCount64;
+            _hideTimer.Interval = TimeSpan.FromMilliseconds(350);
+            _hideTimer.Start();
+            return;
+        }
         var elapsed = Environment.TickCount64 - _lastPointerActivityTick;
         if (elapsed < HideIdleMs - 80)
         {
@@ -2187,7 +2491,6 @@ public sealed partial class PlayerPage : Page
             _hideTimer.Start();
             return;
         }
-        if (SyncAndCheckPointerOverControls()) return;
         HideControlsNow();
         Diagnostics.Log($"Player chrome & cursor auto-hidden after 3s idle (blankCursor={ProtectedCursor is not null}, swapChain={_videoSwapChainPanel is not null})");
     }
@@ -2216,11 +2519,25 @@ public sealed partial class PlayerPage : Page
         }
     }
 
-    private void OnMenuFlyoutOpening(object? sender, object e) => _hideTimer.Stop();
+    private void OnMenuFlyoutOpening(object? sender, object e)
+    {
+        if (sender is FlyoutBase menu) _openMenus.Add(menu);
+        EnsureHideTimerArmed();
+    }
 
     private void OnMenuFlyoutClosed(object? sender, object e)
     {
-        if (IsLoaded) ShowControls();
+        if (sender is FlyoutBase menu) _openMenus.Remove(menu);
+        if (!IsLoaded) return;
+        ShowControls();
+        DispatcherQueue.TryEnqueue(RestorePlayerKeyboardFocus);
+    }
+
+    private void RestorePlayerKeyboardFocus()
+    {
+        if (!IsLoaded || AnyFlyoutOpen() || XamlRoot is not { } root) return;
+        var focusedPage = VisualTreeHelpers.FindAncestor<PlayerPage>(FocusManager.GetFocusedElement(root) as DependencyObject);
+        if (!ReferenceEquals(focusedPage, this)) Focus(FocusState.Programmatic);
     }
 
     private void OnBackClick(object sender, RoutedEventArgs e) => App.Window.GoBack();
@@ -2321,6 +2638,27 @@ public sealed partial class PlayerPage : Page
             MaxLength = 6, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
         var enabled = new ToggleSwitch { Header = "自动跳过片头片尾", IsOn = ViewModel.SkipEnabled };
+        var preserveIntro = new ToggleSwitch { Header = "保留片头前彩蛋（默认关闭）", IsOn = ViewModel.Timing.PreserveIntroBonus };
+        var introBonus = new TextBox
+        {
+            Header = "片头前保留长度（分钟:秒）",
+            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroPreserveMs), MaxLength = 6,
+            IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+        };
+        var preserveOutro = new ToggleSwitch { Header = "保留片尾彩蛋（默认关闭）", IsOn = ViewModel.Timing.PreserveOutroBonus };
+        var outroBonus = new TextBox
+        {
+            Header = "片尾彩蛋长度（分钟:秒）",
+            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroBonusMs), MaxLength = 6,
+            IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+        };
+        var percent = new NumberBox
+        {
+            Header = "片尾开始百分比（当前位置）", Minimum = 0, Maximum = 100, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            Value = EpisodeTiming.PositionPercent(ViewModel.Service.LastSnapshot.TimeMs, ViewModel.Service.LastSnapshot.LengthMs)
+        };
+        AutomationProperties.SetName(percent, "片尾开始百分比");
+        var applyPercent = new Button { Content = "按百分比设置片尾", HorizontalAlignment = HorizontalAlignment.Stretch };
         var message = new TextBlock { Text = "对当前节目生效：同一节目跨集数与站点共用一套片头片尾设置。", TextWrapping = TextWrapping.Wrap };
         var markIntro = new Button { Content = "当前位置设为片头结束", HorizontalAlignment = HorizontalAlignment.Stretch };
         var markOutro = new Button { Content = "当前位置设为片尾开始", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -2334,21 +2672,42 @@ public sealed partial class PlayerPage : Page
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
                 outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
                 enabled.IsOn = ViewModel.SkipEnabled;
+                percent.Value = EpisodeTiming.PositionPercent(ViewModel.Service.LastSnapshot.TimeMs, ViewModel.Service.LastSnapshot.LengthMs);
                 message.Text = ViewModel.TimingMessage;
             }
             catch (Exception ex) { message.Text = ex.Message; }
         }
+        applyPercent.Click += async (_, _) =>
+        {
+            try
+            {
+                if (!double.IsFinite(percent.Value)) throw new InvalidDataException("请输入 0–100 的有效百分比。");
+                await ViewModel.SetOutroFromPercentAsync(percent.Value);
+                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
+                message.Text = ViewModel.TimingMessage;
+            }
+            catch (Exception ex) { message.Text = ex.Message; }
+        };
         markIntro.Click += async (_, _) => await MarkAsync(true);
         markOutro.Click += async (_, _) => await MarkAsync(false);
         clear.Click += async (_, _) =>
         {
-            try { await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn); intro.Text = outro.Text = "00:00"; message.Text = "已清除当前节目的片头片尾设置。"; }
+            try
+            {
+                await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn, new EpisodeTiming());
+                intro.Text = outro.Text = introBonus.Text = outroBonus.Text = "00:00";
+                preserveIntro.IsOn = preserveOutro.IsOn = false;
+                percent.Value = 0;
+                message.Text = "已清除当前节目的片头片尾与彩蛋设置。";
+            }
             catch (Exception ex) { message.Text = ex.Message; }
         };
         save.Click += async (_, _) =>
         {
             if (!EpisodeTiming.TryParseMinutesSeconds(intro.Text, out var introSeconds) ||
-                !EpisodeTiming.TryParseMinutesSeconds(outro.Text, out var outroSeconds))
+                !EpisodeTiming.TryParseMinutesSeconds(outro.Text, out var outroSeconds) ||
+                !EpisodeTiming.TryParseMinutesSeconds(introBonus.Text, out var introBonusSeconds) ||
+                !EpisodeTiming.TryParseMinutesSeconds(outroBonus.Text, out var outroBonusSeconds))
             {
                 message.Text = "请输入分钟:秒，例如 01:30。秒数须为 00–59，最长为 360:00。";
                 return;
@@ -2358,8 +2717,13 @@ public sealed partial class PlayerPage : Page
                 var timing = ViewModel.Timing;
                 static double PreservePrecision(int seconds, long existingMs) =>
                     seconds > 0 && seconds == existingMs / 1000 ? existingMs / 1000d : seconds;
+                var bonuses = new EpisodeTiming
+                {
+                    IntroPreserveMs = introBonusSeconds * 1000L, OutroBonusMs = outroBonusSeconds * 1000L,
+                    PreserveIntroBonus = preserveIntro.IsOn, PreserveOutroBonus = preserveOutro.IsOn
+                };
                 await ViewModel.SaveTimingAsync(PreservePrecision(introSeconds, timing.IntroEndMs),
-                    PreservePrecision(outroSeconds, timing.OutroStartMs), enabled.IsOn);
+                    PreservePrecision(outroSeconds, timing.OutroStartMs), enabled.IsOn, bonuses);
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
                 outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
                 message.Text = ViewModel.TimingMessage;
@@ -2373,7 +2737,8 @@ public sealed partial class PlayerPage : Page
         Grid.SetColumn(save, 1);
         actionRow.Children.Add(clear);
         actionRow.Children.Add(save);
-        var content = new StackPanel { Width = 332, Padding = new Thickness(0, 0, 12, 0), Spacing = 12, Children = { intro, markIntro, outro, markOutro, enabled, message, actionRow } };
+        var content = new StackPanel { Width = 332, Padding = new Thickness(0, 0, 12, 0), Spacing = 12,
+            Children = { intro, markIntro, preserveIntro, introBonus, outro, markOutro, preserveOutro, outroBonus, percent, applyPercent, enabled, message, actionRow } };
         var flyout = new Flyout
         {
             FlyoutPresenterStyle = CreatePlayerScrollableFlyoutStyle(Math.Max(240, ActualHeight - 120)),
@@ -2464,18 +2829,24 @@ public sealed partial class PlayerPage : Page
         ShowOsd($"倍速 {ViewModel.Rate:0.##}x");
     }
 
-    private void OnKeyDown(object sender, KeyRoutedEventArgs e)
+    private void OnPlayerPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (FocusManager.GetFocusedElement(XamlRoot) is TextBox or NumberBox) return;
+        if (AnyFlyoutOpen() || XamlRoot is not { } root) return;
+        var focused = FocusManager.GetFocusedElement(root);
+        if (focused is TextBox or NumberBox or PasswordBox or RichEditBox) return;
+        if ((focused is Slider or Selector) && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down) return;
+        if ((InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0 ||
+            (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu) & CoreVirtualKeyStates.Down) != 0) return;
         var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
         switch (e.Key)
         {
             case VirtualKey.Space:
+                e.Handled = true;
+                if (e.KeyStatus.WasKeyDown || !ViewModel.HasMedia || ViewModel.ShowStatusPanel) break;
                 MotionService.PulseElement(PlayPauseButton, 0.88f);
                 ViewModel.TogglePauseCommand.Execute(null);
                 ShowOsd(ViewModel.IsPlaying ? "继续播放" : "已暂停");
                 ShowControls();
-                e.Handled = true;
                 break;
             case VirtualKey.F:
                 ViewModel.FullScreenCommand.Execute(null);
@@ -2557,7 +2928,6 @@ public sealed partial class PlayerPage : Page
                     ViewModel.FullScreenCommand.Execute(null);
                     ShowControls();
                 }
-                else if (PlaylistFlyout.IsOpen) PlaylistFlyout.Hide();
                 else OnBackClick(this, e);
                 e.Handled = true;
                 break;

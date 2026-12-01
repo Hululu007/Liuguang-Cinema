@@ -79,7 +79,7 @@ def main():
                 assert dialog["x"] <= download["x"] and dialog["y"] <= download["y"], (dialog, download)
                 ui(hwnd, "稍后", "invoke")
                 ui(hwnd, "设置", "invoke")
-                ui(hwnd, "关于", "expand")
+                ui(hwnd, "关于", "select")
                 ui(hwnd, "下载安装更新")
                 assert auto_update_enabled(profile) is None
                 ui(hwnd, "自动检查更新", "toggle")

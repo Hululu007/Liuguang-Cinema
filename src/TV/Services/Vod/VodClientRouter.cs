@@ -28,6 +28,9 @@ public sealed class VodClientRouter
     private readonly RepoPackVodProvider? _repoPack;
     private readonly ConditionalWeakTable<SourceSite, RepoPackVodProvider> _packFallbacks = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _catalogs = new();
+    private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _searches = new();
+    private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _catalogReads = new();
+    private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _searchReads = new();
 
     public VodClientRouter(
         CmsClient cms,
@@ -107,12 +110,12 @@ public sealed class VodClientRouter
     }
 
     public Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default) =>
-        ReadCatalogAsync(site, "home", () => TryResolveProvider(site, out var native)
-            ? DispatchAsync(site, native, p => p.GetHomeAsync(site, cancellationToken), cancellationToken)
-            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetHomeAsync(site, cancellationToken)
-            : _py is not null && PySpiderClient.Supports(site) ? _py.GetHomeAsync(site, cancellationToken)
-            : site.Type == 3 ? _spider.GetHomeAsync(site, cancellationToken)
-            : _cms.GetHomeAsync(site, cancellationToken), cancellationToken);
+        ReadCatalogAsync(site, "home", token => TryResolveProvider(site, out var native)
+            ? DispatchAsync(site, native, p => p.GetHomeAsync(site, token), token)
+            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetHomeAsync(site, token)
+            : _py is not null && PySpiderClient.Supports(site) ? _py.GetHomeAsync(site, token)
+            : site.Type == 3 ? _spider.GetHomeAsync(site, token)
+            : _cms.GetHomeAsync(site, token), cancellationToken);
 
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) =>
         GetCategoryAsync(site, categoryId, page, null, cancellationToken);
@@ -120,27 +123,31 @@ public sealed class VodClientRouter
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page,
         IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
-        Task<CmsResponse> ReadAsync() => TryResolveProvider(site, out var native)
+        Task<CmsResponse> ReadAsync(CancellationToken token) => TryResolveProvider(site, out var native)
             ? DispatchAsync(site, native, p => p is ICategoryFilterVodProvider filtered
-                ? filtered.GetCategoryAsync(site, categoryId, page, filters, cancellationToken)
-                : p.GetCategoryAsync(site, categoryId, page, cancellationToken), cancellationToken)
-            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetCategoryAsync(site, categoryId, page, filters, cancellationToken)
-            : _py is not null && PySpiderClient.Supports(site) ? _py.GetCategoryAsync(site, categoryId, page, filters, cancellationToken)
-            : site.Type == 3 ? _spider.GetCategoryAsync(site, categoryId, page, filters, cancellationToken)
-            : _cms.GetCategoryAsync(site, categoryId, page, cancellationToken);
-        if (page != 1) return ReadAsync();
+                ? filtered.GetCategoryAsync(site, categoryId, page, filters, token)
+                : p.GetCategoryAsync(site, categoryId, page, token), token)
+            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetCategoryAsync(site, categoryId, page, filters, token)
+            : _py is not null && PySpiderClient.Supports(site) ? _py.GetCategoryAsync(site, categoryId, page, filters, token)
+            : site.Type == 3 ? _spider.GetCategoryAsync(site, categoryId, page, filters, token)
+            : _cms.GetCategoryAsync(site, categoryId, page, token);
+        if (page != 1) return ReadAsync(cancellationToken);
         var key = JsonSerializer.Serialize(new { categoryId, Filters = filters?.OrderBy(pair => pair.Key, StringComparer.Ordinal) });
         return ReadCatalogAsync(site, key, ReadAsync, cancellationToken);
     }
 
-    private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<Task<CmsResponse>> read, CancellationToken token)
+    private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (site.Tool != SourceTool.None || _repoPack?.CanHandle(site) == true) return await read().ConfigureAwait(false);
+        if (site.Tool != SourceTool.None || _repoPack?.CanHandle(site) == true) return await read(token).ConfigureAwait(false);
         var entries = _catalogs.GetOrCreateValue(site);
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return cached.Result;
-        var result = await read().ConfigureAwait(false);
+        var pendingReads = _catalogReads.GetOrCreateValue(site);
+        var pending = pendingReads.GetOrAdd(key, _ => new Lazy<Task<CmsResponse>>(() => ReadSharedAsync(read), LazyThreadSafetyMode.ExecutionAndPublication));
+        CmsResponse result;
+        try { result = await pending.Value.WaitAsync(token).ConfigureAwait(false); }
+        finally { pendingReads.TryRemove(new KeyValuePair<string, Lazy<Task<CmsResponse>>>(key, pending)); }
         token.ThrowIfCancellationRequested();
         if (result.List.Count is > 0 and <= 240)
         {
@@ -155,11 +162,39 @@ public sealed class VodClientRouter
         ? native is ICategoryFilterVodProvider : site.Type == 3;
 
     public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page = 1, CancellationToken cancellationToken = default) =>
-        TryResolveProvider(site, out var native) ? DispatchAsync(site, native, p => p.SearchAsync(site, keyword, page, cancellationToken), cancellationToken)
-            : _js is not null && JsSpiderClient.Supports(site) ? _js.SearchAsync(site, keyword, page, cancellationToken)
-            : _py is not null && PySpiderClient.Supports(site) ? _py.SearchAsync(site, keyword, page, cancellationToken)
-            : site.Type == 3 ? _spider.SearchAsync(site, keyword, page, cancellationToken)
-            : _cms.SearchAsync(site, keyword, page, cancellationToken);
+        ReadSearchAsync(site, keyword, page, token => TryResolveProvider(site, out var native)
+            ? DispatchAsync(site, native, p => p.SearchAsync(site, keyword, page, token), token)
+            : _js is not null && JsSpiderClient.Supports(site) ? _js.SearchAsync(site, keyword, page, token)
+            : _py is not null && PySpiderClient.Supports(site) ? _py.SearchAsync(site, keyword, page, token)
+            : site.Type == 3 ? _spider.SearchAsync(site, keyword, page, token)
+            : _cms.SearchAsync(site, keyword, page, token), cancellationToken);
+
+    private static async Task<CmsResponse> ReadSharedAsync(Func<CancellationToken, Task<CmsResponse>> read)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        return await read(timeout.Token).ConfigureAwait(false);
+    }
+
+    private async Task<CmsResponse> ReadSearchAsync(SourceSite site, string keyword, int page, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var key = $"{page}|{keyword}";
+        var entries = _searches.GetOrCreateValue(site);
+        if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Result;
+        var pendingReads = _searchReads.GetOrCreateValue(site);
+        var pending = pendingReads.GetOrAdd(key, _ => new Lazy<Task<CmsResponse>>(() => ReadSharedAsync(read), LazyThreadSafetyMode.ExecutionAndPublication));
+        CmsResponse result;
+        try { result = await pending.Value.WaitAsync(token).ConfigureAwait(false); }
+        finally { pendingReads.TryRemove(new KeyValuePair<string, Lazy<Task<CmsResponse>>>(key, pending)); }
+        token.ThrowIfCancellationRequested();
+        if (result.List.Count > 0)
+        {
+            if (entries.Count >= 32)
+                foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(8)) entries.TryRemove(item.Key, out _);
+            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(45), result);
+        }
+        return result;
+    }
 
     public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default) =>
         TryResolveProvider(site, out var native) ? DispatchAsync(site, native, p => p.GetDetailAsync(site, id, cancellationToken), cancellationToken)
@@ -176,8 +211,11 @@ public sealed class VodClientRouter
             : _spider.ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);
 
     internal Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, QualityOption quality,
-        string? cloudProvider, bool forDownload, CancellationToken cancellationToken) =>
-        TryResolveProvider(site, out var native) && native is IQualityVodProvider selectable
-            ? selectable.ResolvePlayAsync(site, flag, id, quality, forDownload, cancellationToken)
-            : ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);
+        string? cloudProvider, bool forDownload, bool? hdrOutput, bool colorRestoration, CancellationToken cancellationToken) =>
+        TryResolveProvider(site, out var native) ? native switch
+        {
+            BilibiliVodProvider bilibili => bilibili.ResolvePlayAsync(site, flag, id, quality, forDownload, hdrOutput, colorRestoration, cancellationToken),
+            IQualityVodProvider selectable => selectable.ResolvePlayAsync(site, flag, id, quality, forDownload, cancellationToken),
+            _ => ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken)
+        } : ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);
 }

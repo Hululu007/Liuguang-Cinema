@@ -1,10 +1,17 @@
-param([long]$Hwnd, [string]$Name, [ValidateSet('find','invoke','toggle','expand','select','set','bounds','menu-bounds','menu-enabled','flyout-bounds','menu-flyout-bounds','read','focus','scroll-bottom','scroll-percent','scroll-set')] [string]$Action = 'find', [string]$Value = '')
+param([long]$Hwnd, [string]$Name, [ValidateSet('find','invoke','toggle','expand','select','set','bounds','menu-bounds','menu-enabled','flyout-bounds','menu-flyout-bounds','read','focus','scroll-bottom','scroll-percent','scroll-set','dump-text')] [string]$Action = 'find', [string]$Value = '')
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $window = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+if ($Action -eq 'dump-text') {
+    $text = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and $_.Current.Name -and -not $_.Current.IsOffscreen } |
+        ForEach-Object { $_.Current.Name }
+    $text | ConvertTo-Json -Compress
+    exit 0
+}
 $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $Name)
 $pattern = switch ($Action) {
     'invoke' { [System.Windows.Automation.InvokePattern]::Pattern }
