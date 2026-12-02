@@ -627,7 +627,11 @@ public sealed partial class CloudMediaProxy : IDisposable
                 if (!isPreviewRequest && !head && range is null && await TryServePrefetchedSegmentAsync(id, stream).ConfigureAwait(false)) return;
 
                 // 2. Fast-path: Serve directly from already-warmed shared CloudBlockCache (zero upstream RTT on seeks & reconnects!)
-                if (!head && session.BlockCache is { } existingCache && TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange))
+                //    For preview thumbnail requests, use RAM cache ONLY when the target block is already cached (e.g. moov/header),
+                //    so uncached future seeks never pull full 6-8 MB blocks into main playback RAM.
+                if (!head && session.BlockCache is { } existingCache &&
+                    TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange) &&
+                    (!isPreviewRequest || existingCache.HasCachedBlockAt(rStart)))
                 {
                     if (!isPreviewRequest && (!existingCache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
                         Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true }))

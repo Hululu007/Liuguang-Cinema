@@ -222,7 +222,7 @@ public sealed partial class PlayerSeekBar : UserControl
             return;
         }
 
-        ClearDisplayedThumbnail();
+        // Keep any currently displayed preview frame up until the newly decoded bucket arrives.
         var request = new CancellationTokenSource();
         _thumbnailRequest = request;
         _ = LoadThumbnailAsync(provider, milliseconds, durationMs, generation, request);

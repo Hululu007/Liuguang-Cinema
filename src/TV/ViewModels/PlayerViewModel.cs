@@ -485,6 +485,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _suppressSelection = false;
             UpdateNavigationState();
             if (!request.IsIncomingCast) await LoadTimingAsync(token);
+            _introSkipped = Timing.IntroEndMs > 0 && request.StartPositionMs >= Math.Max(0, Timing.IntroEndMs - 750);
             _outroSkipped = Timing.OutroStartMs > 0 && request.StartPositionMs >= Timing.OutroStartMs;
 
             PlaybackRequest media;
@@ -515,6 +516,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 if (!media.IsMusic && !_customRenderingActive && !_services.Player.IsVideoOutputReady)
                     await EnsureVideoOutputAsync(token);
                 await _services.Player.PlayAsync(media, token);
+                if (request.StartPositionMs > 0)
+                    _seek.Reset(PlaybackSeekCoordinator.NowMs(), request.StartPositionMs, paused: false, lockWindowMs: _isLocalFile ? 2600 : 9500);
             }
             if (!IsCurrentLoad(generation, token)) return;
             if (media.Subtitles.FirstOrDefault(u => u.IsFile && File.Exists(u.LocalPath)) is { } sidecarSub)
@@ -749,7 +752,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var nowMs = PlaybackSeekCoordinator.NowMs();
         var target = _seek.ComputeRelativeSeekTarget(seconds, snapshot.TimeMs, duration, nowMs);
         var gen = SeekTransport(target);
-        _seek.CommitSeek(target, duration, gen, nowMs);
+        _seek.CommitSeek(target, duration, gen, nowMs, lockWindowMs: _isLocalFile ? 2600 : 7500);
         PositionMs = target;
         UpdatePositionText(target);
         SeekPerformed?.Invoke(this, target);
@@ -1947,7 +1950,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     PositionMs = decision.DisplayPositionMs;
                     UpdatePositionText(decision.DisplayPositionMs);
                 }
-                if (!positionPending && !IsMusicMode && !IsCasting && !request.IsIncomingCast) ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
+                if (!positionPending && _seek.ActiveSeekTargetMs < 0 && snapshot.State == VLCState.Playing &&
+                    !IsMusicMode && !IsCasting && !request.IsIncomingCast)
+                    ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
                 if (!_externalSubtitleSpeedBaked && Math.Abs(SubtitleSpeed - 1.0) > 0.0005)
                     ApplyEffectiveSubtitleDelay(decision.DisplayPositionMs);
                 if (!positionPending && !IsMusicMode && !IsCasting && !request.IsIncomingCast)
@@ -2387,7 +2392,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var duration = transport.LengthMs > 0 ? transport.LengthMs : (long)DurationMs;
         var target = duration > 0 ? Math.Clamp((long)value, 0, duration) : Math.Max(0, (long)value);
         var gen = SeekTransport(target);
-        _seek.CommitSeek(target, duration, gen, PlaybackSeekCoordinator.NowMs());
+        _seek.CommitSeek(target, duration, gen, PlaybackSeekCoordinator.NowMs(), lockWindowMs: _isLocalFile ? 2600 : 7500);
         PositionMs = target;
         UpdatePositionText(target);
         SeekPerformed?.Invoke(this, target);

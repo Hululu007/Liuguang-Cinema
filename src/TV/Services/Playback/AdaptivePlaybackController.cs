@@ -448,11 +448,12 @@ internal sealed class AdaptivePlaybackController
             _downgradeCooldownUntilMs = sample.NowMs;
         }
 
-        IsWeakNetworkActive = concurrency == 1 ||
-            action == AdaptiveAction.ProtectBuffer ||
+        var hasHealthyBuffer = !sample.IsBuffering && buffered >= 6.0;
+        IsWeakNetworkActive = !hasHealthyBuffer && (
             sample.IsBuffering ||
-            (throughputRatio > 0 && throughputRatio < 0.90) ||
-            rttMs > 450;
+            action == AdaptiveAction.ProtectBuffer ||
+            (throughputRatio > 0 && throughputRatio < 0.85 && buffered < 4.5) ||
+            (rttMs > 600 && buffered < 4.5));
 
         return new(targetBytes, targetBuffer, _enhancementScale, lower, raise, action, concurrency, preferSameResLowerBitrate);
     }

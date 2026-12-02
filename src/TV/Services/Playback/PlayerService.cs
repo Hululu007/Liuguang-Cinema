@@ -72,6 +72,12 @@ public sealed class PlayerService : IDisposable
     private int _pendingSoftAudioRestoreTrack = -1;
     private long _pendingSoftAudioRestoreDueMs;
     private int _softAudioRestoreRetries;
+    private readonly object _audioDriftSync = new();
+    private long _audioDriftWindowStartMs;
+    private int _audioDriftBurstCount;
+    private int _audioDriftResyncPending;
+    private int _audioClockResyncs;
+    private long _nextAudioClockResyncMs;
     private long _playStartedTickMs;
     private long _firstReadyTickMs;
     private bool _useDirectSoundFallback;
@@ -140,7 +146,7 @@ public sealed class PlayerService : IDisposable
             "--audio-replay-gain-mode=none",
             "--audio-filter=",
             "--audio-resampler=speex,any",
-            "--speex-resampler-quality=8",
+            "--speex-resampler-quality=4",
             "--no-stats",
             "--no-snapshot-preview",
             "--no-metadata-network-access",
@@ -214,11 +220,12 @@ public sealed class PlayerService : IDisposable
 
     private void OnNativeLog(object? sender, LogEventArgs e)
     {
+        var drift = IsAudioResampleDriftLog(e.Module, e.Message);
         if (e.Module == "direct3d11" && e.Message.StartsWith("using colorspace ", StringComparison.Ordinal))
             Diagnostics.Log("LibVLC output " + e.Message);
         else if (e.Level >= LogLevel.Warning)
         {
-            var starvation = IsAudioStarvationLog(e.Module, e.Message);
+            var starvation = drift || IsAudioStarvationLog(e.Module, e.Message);
             var now = Environment.TickCount64;
             if (!starvation || now - Interlocked.Read(ref _lastAudioStarvationLogMs) >= 5000)
             {
@@ -228,6 +235,25 @@ public sealed class PlayerService : IDisposable
         }
 
         if (_disposed || _stopping != 0 || _currentMedia is null) return;
+
+        if (drift && !_audioDisabledByUser)
+        {
+            var now = Environment.TickCount64;
+            lock (_audioDriftSync)
+            {
+                if (_audioDriftWindowStartMs == 0 || now - _audioDriftWindowStartMs > 3000)
+                {
+                    _audioDriftWindowStartMs = now;
+                    _audioDriftBurstCount = 1;
+                }
+                else if (++_audioDriftBurstCount >= 10)
+                {
+                    Interlocked.Exchange(ref _audioDriftResyncPending, 1);
+                    _audioDriftWindowStartMs = 0;
+                    _audioDriftBurstCount = 0;
+                }
+            }
+        }
 
         if (IsHardwareDecodeFailureLog(e.Module, e.Message))
             Interlocked.Exchange(ref _decoderFailureReported, 1);
@@ -295,6 +321,24 @@ public sealed class PlayerService : IDisposable
                message.Contains("playback way too early", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("too many audio buffers", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("buffer too late", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsAudioResampleDriftLog(string? module, string? message)
+    {
+        if (string.IsNullOrEmpty(message) || module != "main") return false;
+        return message.Contains("playback too late", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("playback too early", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("timing screwed", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ResetAudioDriftTracking()
+    {
+        lock (_audioDriftSync)
+        {
+            _audioDriftWindowStartMs = 0;
+            _audioDriftBurstCount = 0;
+        }
+        Interlocked.Exchange(ref _audioDriftResyncPending, 0);
     }
 
     internal static bool IsHardwareDecodeFailureLog(string? module, string? message)
@@ -462,6 +506,9 @@ public sealed class PlayerService : IDisposable
         _pendingSoftAudioRestoreTrack = -1;
         _pendingSoftAudioRestoreDueMs = 0;
         _softAudioRestoreRetries = 0;
+        _audioClockResyncs = 0;
+        _nextAudioClockResyncMs = 0;
+        ResetAudioDriftTracking();
         _playStartedTickMs = Environment.TickCount64;
         _firstReadyTickMs = 0;
         _playbackGeneration++;
@@ -674,6 +721,7 @@ public sealed class PlayerService : IDisposable
             {
                 _audioRecoveryAttempts = 0;
                 _softAudioResets = 0;
+                _audioClockResyncs = 0;
                 _lastHealthyAudioMs = nowTick;
             }
             var deadAoutTriggered = ShouldTriggerDeadAudioRecovery(_audioDisabledByUser, hasAudio, effectiveAudioTrack, volume, _deadAudioOutputReads);
@@ -698,6 +746,23 @@ public sealed class PlayerService : IDisposable
                 else if (!_useDirectSoundFallback)
                 {
                     RequestAudioOutputFallbackCore("selected-track");
+                }
+            }
+            else if (canRecoverAudio && _pendingTracks is null && _pendingSoftAudioRestoreTrack < 0 &&
+                effectiveAudioTrack >= 0 && volume >= 0 && (CurrentRequest?.AudioTracks.Count ?? 0) == 0 &&
+                Interlocked.Exchange(ref _audioDriftResyncPending, 0) != 0 &&
+                nowTick >= _nextAudioClockResyncMs && _audioClockResyncs < 3)
+            {
+                _audioClockResyncs++;
+                _nextAudioClockResyncMs = nowTick + 15_000;
+                _lastHealthyAudioMs = 0;
+                if (_mediaPlayer.SetAudioTrack(-1))
+                {
+                    _pendingSoftAudioRestoreTrack = effectiveAudioTrack;
+                    _pendingSoftAudioRestoreDueMs = nowTick + 120;
+                    _softAudioRestoreRetries = 0;
+                    audioTrack = _mediaPlayer.AudioTrack;
+                    Diagnostics.Log($"检测到跳转后音频时钟持续漂移，执行原地音频时钟重同步: generation={_playbackGeneration}, target={effectiveAudioTrack}, attempt={_audioClockResyncs}");
                 }
             }
         }
@@ -1032,6 +1097,9 @@ public sealed class PlayerService : IDisposable
             _pendingTracks = null;
             _pendingSoftAudioRestoreTrack = -1;
             _softAudioRestoreRetries = 0;
+            _audioClockResyncs = 0;
+            _nextAudioClockResyncMs = 0;
+            ResetAudioDriftTracking();
             _deadAudioOutputReads = 0;
             _videoFormat = null;
             _mediaInfo = string.Empty;
@@ -1092,15 +1160,22 @@ public sealed class PlayerService : IDisposable
     {
         if (_mediaPlayer is not { Length: > 0 and var length, IsSeekable: true } player) return false;
         var target = Math.Clamp(seek.TargetMs, 0, length);
-        var now = Environment.TickCount64;
-        _positionSync.Begin(target, player.Time, now);
+        var beforeMs = player.Time;
+        ResetAudioDriftTracking();
         _hlsClock.Reset();
         player.Time = target;
+        var afterSeekNow = Environment.TickCount64;
+        var isRemote = !(Uri.TryCreate(CurrentRequest?.Url, UriKind.Absolute, out var uri) && uri.IsFile);
+        var isInitialResume = seek.Generation == 0 && target > 5000 && beforeMs < 3000;
+        var settleTimeoutMs = isRemote
+            ? (isInitialResume ? PlaybackPositionSync.RemoteResumeSettleTimeoutMs : PlaybackPositionSync.RemoteSeekSettleTimeoutMs)
+            : PlaybackPositionSync.DefaultSettleTimeoutMs;
+        _positionSync.Begin(target, beforeMs, afterSeekNow, settleTimeoutMs);
         _positionApplied = true;
         if (seek.Generation > 0)
         {
             _appliedSeekGeneration = seek.Generation;
-            _nextImmediateSeekMs = now + NativeSeekIntervalMs;
+            _nextImmediateSeekMs = afterSeekNow + NativeSeekIntervalMs;
         }
         return true;
     }

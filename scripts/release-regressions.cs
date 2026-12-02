@@ -3183,6 +3183,115 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         "DatabaseService preserves existing episode duration when a transient save passes duration=0");
 }
 
+// 2.1.6 hotfix regressions: post-seek audio clock drift, remote resume settle, weak-network threshold & preview isolation
+{
+    // 1. Audio resample drift log detection
+    Check(PlayerService.IsAudioResampleDriftLog("main", "playback too late (200000): up-sampling") &&
+          PlayerService.IsAudioResampleDriftLog("main", "playback too early (-150000): down-sampling") &&
+          PlayerService.IsAudioResampleDriftLog("main", "timing screwed (drift: 149999 us): stopping resampling") &&
+          !PlayerService.IsAudioResampleDriftLog("main", "picture is too late to be displayed (missing 45 ms)") &&
+          !PlayerService.IsAudioResampleDriftLog("d3d11va", "playback too late"),
+        "PlayerService.IsAudioResampleDriftLog identifies stuck resampler drift warnings accurately");
+
+    // 2. Real LibVLC in-place audio track teardown + restore preserves playback and timeline without reload
+    using (var resyncPlayer = new PlayerService())
+    using (var resyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+    {
+        resyncPlayer.SetVolume(0);
+        await resyncPlayer.PlayAsync(new PlaybackRequest
+        {
+            Kind = PlaybackKind.Vod, Title = "音频时钟重同步验证", Url = new Uri(syncWave).AbsoluteUri,
+            IsMusic = true, UseAvformatDemuxer = true
+        }, resyncCts.Token);
+        PlayerSnapshot snap;
+        while (true)
+        {
+            snap = await resyncPlayer.ReadSnapshotAsync(resyncCts.Token);
+            if (snap.State == VLCState.Playing && snap.AudioTrack >= 0 && snap.TimeMs >= 300) break;
+            await Task.Delay(50, resyncCts.Token);
+        }
+        var originalTrack = snap.AudioTrack;
+        var originalGen = snap.MediaGeneration;
+        var timeBefore = snap.TimeMs;
+        var disabled = await resyncPlayer.SelectTrackAsync(subtitle: false, id: -1);
+        await Task.Delay(120, resyncCts.Token);
+        var restored = await resyncPlayer.SelectTrackAsync(subtitle: false, id: originalTrack);
+        await Task.Delay(250, resyncCts.Token);
+        var afterSnap = await resyncPlayer.ReadSnapshotAsync(resyncCts.Token);
+        Check(disabled && restored && afterSnap.State == VLCState.Playing &&
+              afterSnap.AudioTrack == originalTrack && afterSnap.MediaGeneration == originalGen &&
+              afterSnap.TimeMs > timeBefore,
+            "In-place audio track toggle resets LibVLC audio output while continuing avformat playback without reload");
+        await resyncPlayer.StopAsync();
+    }
+
+    // 3. PlaybackPositionSync remote resume settle window holds past 2.6s while slow 4K seek is still in flight
+    var remoteSync = new PlaybackPositionSync();
+    remoteSync.Begin(targetMs: 500_000, beforeMs: 200, nowMs: 1_000, settleTimeoutMs: PlaybackPositionSync.RemoteResumeSettleTimeoutMs);
+    Check(remoteSync.AwaitingPosition(reportedMs: 450, ready: true, rate: 1.0f, nowMs: 4_500),
+        "PlaybackPositionSync holds position pending past 3.5s on slow remote resume seeks");
+    Check(!remoteSync.AwaitingPosition(reportedMs: 499_200, ready: true, rate: 1.0f, nowMs: 4_800),
+        "PlaybackPositionSync settles immediately as soon as slow remote resume reaches target neighborhood");
+
+    // 4. AdaptivePlaybackController keeps IsWeakNetworkActive=false with healthy buffer despite bursty variance
+    var healthyCtrl = new AdaptivePlaybackController();
+    var healthyDecision = healthyCtrl.Evaluate(new AdaptivePlaybackSample(
+        BytesPerSecond: 1_500_000, Stability: 0.35, BufferedSeconds: 18.0,
+        IsBuffering: false, IsPlaying: true, HasPlayed: true, IsAutomatic: true,
+        HasLowerQuality: true, HasHigherQuality: false, FrameCostMs: 4, FrameBudgetMs: 16,
+        NowMs: 5_000, StreamBitrateBytesPerSec: 2_000_000, AverageRttMs: 220));
+    Check(!healthyCtrl.IsWeakNetworkActive && healthyDecision.Action == AdaptiveAction.Maintain,
+        "AdaptivePlaybackController does not disable remote seek thumbnails when >=6s of healthy buffer exists");
+
+    var emptyBufferCtrl = new AdaptivePlaybackController();
+    _ = emptyBufferCtrl.Evaluate(new AdaptivePlaybackSample(
+        BytesPerSecond: 400_000, Stability: 0.35, BufferedSeconds: 1.5,
+        IsBuffering: true, IsPlaying: true, HasPlayed: true, IsAutomatic: true,
+        HasLowerQuality: true, HasHigherQuality: false, FrameCostMs: 4, FrameBudgetMs: 16,
+        NowMs: 5_000, StreamBitrateBytesPerSec: 2_000_000, AverageRttMs: 220));
+    Check(emptyBufferCtrl.IsWeakNetworkActive,
+        "AdaptivePlaybackController activates weak-network protection when actively buffering with low buffer");
+
+    // 5. CloudMediaProxy preview requests use RAM block cache only for cached blocks and bypass allocation for uncached future ranges
+    using var previewServer = new WeakNetworkFixture();
+    using var previewProxy = new CloudMediaProxy();
+    using var previewHttp = new HttpClient();
+    var previewAddr = previewProxy.Register(new CloudPlayResult(previewServer.BaseUrl + "range-video.mp4", new Dictionary<string, string>())
+    {
+        UseBoundedRanges = true
+    }, null, 2, 1);
+    using (var mainReq = new HttpRequestMessage(HttpMethod.Get, previewAddr))
+    {
+        mainReq.Headers.Range = new RangeHeaderValue(0, 4095);
+        using var mainResp = await previewHttp.SendAsync(mainReq);
+        _ = await mainResp.Content.ReadAsByteArrayAsync();
+    }
+    CloudBlockCache? blockCache = null;
+    using (var waitCache = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+    {
+        while (!waitCache.IsCancellationRequested)
+        {
+            var field = typeof(CloudMediaProxy).GetField("_activeBlockCache", BindingFlags.Instance | BindingFlags.NonPublic);
+            blockCache = field?.GetValue(previewProxy) as CloudBlockCache;
+            if (blockCache is not null && blockCache.HasCachedBlockAt(0)) break;
+            await Task.Delay(25);
+        }
+    }
+    var uncachedOffset = WeakNetworkFixture.RangeVideoSize - 4096L;
+    var cachedHitBefore = blockCache is not null && blockCache.HasCachedBlockAt(0);
+    using (var previewReq = new HttpRequestMessage(HttpMethod.Get, previewAddr))
+    {
+        previewReq.Headers.Range = new RangeHeaderValue(uncachedOffset, uncachedOffset + 4095);
+        previewReq.Headers.TryAddWithoutValidation("User-Agent", SeekThumbnailService.PreviewUserAgent);
+        using var previewResp = await previewHttp.SendAsync(previewReq);
+        var bytes = await previewResp.Content.ReadAsByteArrayAsync();
+        Check(bytes.Length == 4096, "CloudMediaProxy serves preview Range request for uncached future bytes directly from upstream");
+    }
+    Check(cachedHitBefore && blockCache is not null && !blockCache.HasCachedBlockAt(uncachedOffset),
+        "CloudMediaProxy preview request does not allocate full CloudBlockCache blocks for uncached future seeks");
+    previewProxy.ReleaseAddress(previewAddr);
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)

@@ -44,8 +44,9 @@ internal sealed class PlaybackSeekCoordinator
     public long ActiveSeekTargetMs => _seekLockActive ? _seekTargetMs : -1;
     public bool IsInSeekGracePeriod(long nowMs) => _isDragging || nowMs < _postSeekGraceUntilMs;
 
-    public void Reset(long nowMs, long startPositionMs = 0, bool paused = false)
+    public void Reset(long nowMs, long startPositionMs = 0, bool paused = false, long lockWindowMs = SeekCommitWindowMs)
     {
+        var effectiveLock = Math.Max(SeekCommitWindowMs, lockWindowMs);
         _isDragging = false;
         _manualPaused = paused;
         _hasPlayedMedia = false;
@@ -55,8 +56,8 @@ internal sealed class PlaybackSeekCoordinator
         _seekLockActive = startPositionMs > 0;
         _seekTargetMs = Math.Max(0, startPositionMs);
         _seekGeneration = 0;
-        _seekLockUntilMs = startPositionMs > 0 ? nowMs + SeekCommitWindowMs : 0;
-        _postSeekGraceUntilMs = nowMs + PostSeekStallGraceMs;
+        _seekLockUntilMs = startPositionMs > 0 ? nowMs + effectiveLock : 0;
+        _postSeekGraceUntilMs = nowMs + Math.Max(PostSeekStallGraceMs, effectiveLock);
         _bufferingStartedMs = -1;
         _lastProgressMs = Math.Max(0, startPositionMs);
         _lastProgressAtMs = nowMs;
@@ -70,15 +71,16 @@ internal sealed class PlaybackSeekCoordinator
     public void BeginDrag() => _isDragging = true;
     public void CancelDrag() => _isDragging = false;
 
-    public long CommitSeek(long targetMs, long durationMs, long seekGeneration, long nowMs)
+    public long CommitSeek(long targetMs, long durationMs, long seekGeneration, long nowMs, long lockWindowMs = SeekCommitWindowMs)
     {
+        var effectiveLock = Math.Max(SeekCommitWindowMs, lockWindowMs);
         _isDragging = false;
         var clamped = durationMs > 0 ? Math.Clamp(targetMs, 0, durationMs) : Math.Max(0, targetMs);
         _seekLockActive = true;
         _seekTargetMs = clamped;
         _seekGeneration = seekGeneration;
-        _seekLockUntilMs = nowMs + SeekCommitWindowMs;
-        _postSeekGraceUntilMs = nowMs + PostSeekStallGraceMs;
+        _seekLockUntilMs = nowMs + effectiveLock;
+        _postSeekGraceUntilMs = nowMs + Math.Max(PostSeekStallGraceMs, effectiveLock);
         // Reset progress baseline immediately so backward seeks NEVER look like a stall!
         _lastProgressMs = clamped;
         _lastProgressAtMs = nowMs;

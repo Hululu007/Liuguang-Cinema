@@ -143,6 +143,7 @@ internal sealed class SeekThumbnailService : IDisposable
     private volatile bool _disposed;
     private int _disposalStarted;
     private long _releaseAfterMs;
+    private long _lastSuspendLogMs;
     private readonly MediaPlayer.LibVLCVideoLockCb _lock;
     private readonly MediaPlayer.LibVLCVideoDisplayCb _display;
 
@@ -177,7 +178,13 @@ internal sealed class SeekThumbnailService : IDisposable
         var key = BuildKey(request.Url, bucketMs);
         if (TryGetCached(key, out var cached)) return cached;
         if (SuspendRemoteCapture && !(Uri.TryCreate(request.Url, UriKind.Absolute, out var localCheck) && localCheck.IsFile))
+        {
+            var now = Environment.TickCount64;
+            var prev = Interlocked.Read(ref _lastSuspendLogMs);
+            if (now - prev >= 30_000 && Interlocked.CompareExchange(ref _lastSuspendLogMs, now, prev) == prev)
+                Diagnostics.Log("缩略图捕获已暂停: 弱网护航中");
             return null;
+        }
 
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetimeToken);
@@ -295,6 +302,9 @@ internal sealed class SeekThumbnailService : IDisposable
             player.State is VLCState.Playing or VLCState.Paused;
 
         if (!reuseWarm) StopActiveMediaLocked();
+        var isLocal = Uri.TryCreate(request.Url, UriKind.Absolute, out var uri) && uri.IsFile;
+        var warmTimeoutMs = isLocal ? 2600 : 4500;
+        var coldTimeoutMs = isLocal ? 3500 : 6500;
         var previousMs = reuseWarm ? player.Time : -1;
         var capture = new Capture(targetMs, toleranceMs, reuseWarm, previousMs);
         _capture = capture;
@@ -305,20 +315,21 @@ internal sealed class SeekThumbnailService : IDisposable
                 player.Time = targetMs;
                 capture.SeekIssued = true;
                 if (player.State == VLCState.Paused) player.SetPause(false);
-                return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(2600), token).ConfigureAwait(false);
+                return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(warmTimeoutMs), token).ConfigureAwait(false);
             }
 
             _media = new Media(_libVLC!, request.Url, FromType.FromLocation);
             _media.AddOption(":no-audio");
             _media.AddOption(":no-spu");
             _media.AddOption(":no-video-title-show");
+            _media.AddOption(":avcodec-threads=4");
             _media.AddOption(":avcodec-fast");
             _media.AddOption(":avcodec-skiploopfilter=all");
             _media.AddOption(":network-caching=450");
             _media.AddOption(":file-caching=250");
             if (targetMs > 0)
                 _media.AddOption(":start-time=" + (targetMs / 1000d).ToString("F3", CultureInfo.InvariantCulture));
-            var isLoopback = Uri.TryCreate(request.Url, UriKind.Absolute, out var uri) && uri.IsLoopback;
+            var isLoopback = uri is { IsLoopback: true };
             if (isLoopback)
                 _media.AddOption($":http-user-agent={PreviewUserAgent}");
             foreach (var (key, value) in request.Headers)
@@ -335,7 +346,7 @@ internal sealed class SeekThumbnailService : IDisposable
                 StopActiveMediaLocked();
                 return null;
             }
-            return await capture.Result.Task.WaitAsync(TimeSpan.FromSeconds(3.5), token).ConfigureAwait(false);
+            return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(coldTimeoutMs), token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -423,8 +434,11 @@ internal sealed class SeekThumbnailService : IDisposable
             var withinKeyframeWindow = decodedMs <= capture.TargetMs + 1500 && decodedMs >= capture.TargetMs - 10_000;
             if (!withinKeyframeWindow) return;
             var afterSeekFrames = Interlocked.Increment(ref capture.DecodedAfterSeek);
-            var waitedMs = Stopwatch.GetElapsedTime(capture.StartedTick).TotalMilliseconds;
-            if (afterSeekFrames < 2 && waitedMs < 450) return;
+            if (capture.Warm)
+            {
+                var waitedMs = Stopwatch.GetElapsedTime(capture.StartedTick).TotalMilliseconds;
+                if (afterSeekFrames < 2 && waitedMs < 450) return;
+            }
         }
 
         var bytes = new byte[FrameBytes];
