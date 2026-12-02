@@ -50,6 +50,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private long _loadGeneration;
     private int _tickRunning;
     private long _clockEpoch;
+    private bool _hlsCleanupShown;
     private int _recoveryRunning;
     private int _recoveryAttempts;
     private long _nextRecoveryMs;
@@ -275,7 +276,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     [ObservableProperty] private long _subtitleDelayMs;
     [ObservableProperty] private double _subtitleSpeed = 1.0;
     [ObservableProperty] private long _audioDelayMs;
-    [ObservableProperty] private string _mediaInfoText = string.Empty;
+    [ObservableProperty] private string _mediaInfoText = "尚未打开媒体";
     [ObservableProperty] private bool _showMediaInfo;
     [ObservableProperty] private bool _isAiSubtitleBusy;
     [ObservableProperty] private string _aiSubtitleStatus = string.Empty;
@@ -343,6 +344,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal LibVLCSharp.Platforms.Windows.VideoView? RetainedNativeVideo { get; set; }
     internal TV.Controls.EnhancedVideoRenderer? RetainedEnhancedVideo { get; set; }
     internal event EventHandler<string>? QualityChangeCompleted;
+    internal event EventHandler<string>? HlsCleanupNoticeRaised;
     internal event EventHandler<(AdaptiveNoticeKind Kind, string Message)>? AdaptiveNoticeRaised;
     internal event EventHandler? SeekPreviewResetRequested;
     internal string AdaptiveTelemetrySummary => _adaptiveTelemetrySummary;
@@ -428,6 +430,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         RequiredLoginProvider = null;
         OfficialTrackAddress = null;
         QualityMessage = string.Empty;
+        _hlsCleanupShown = false;
         StopTimerAndSave();
         DanmakuCleared?.Invoke(this, EventArgs.Empty);
         try
@@ -553,7 +556,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _isLocalFile = Uri.TryCreate(media.Url, UriKind.Absolute, out var mediaUri) && mediaUri.IsFile;
             SubtitleDelayMs = 0;
             AudioDelayMs = 0;
-            MediaInfoText = string.Empty;
+            MediaInfoText = "正在获取媒体参数…";
             StatusMessage = "正在打开媒体…";
             if (!await FollowCastAsync(media, token))
             {
@@ -1907,9 +1910,16 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _hasPlayedMedia = true;
                 if (firstPlayback) _ = SaveHistoryAsync();
                 ReadFixedVideoQuality(snapshot.VideoFormat);
-                if (!string.IsNullOrEmpty(snapshot.MediaInfo) && MediaInfoText != snapshot.MediaInfo)
-                    MediaInfoText = snapshot.MediaInfo;
+                if (!_hlsCleanupShown && _services.HasCloud && _resolvedMedia is { } active &&
+                    _services.Cloud.GetHlsCleanupReport(active.Url) is { } cleanup)
+                {
+                    _hlsCleanupShown = true;
+                    var duration = cleanup.RemovedSeconds >= 1 ? $" · 跳过 {cleanup.RemovedSeconds:0.#} 秒" : string.Empty;
+                    HlsCleanupNoticeRaised?.Invoke(this, $"M3U8 已净化 {cleanup.Breaks} 段插播{duration}");
+                }
             }
+            if (!string.IsNullOrEmpty(snapshot.MediaInfo) && MediaInfoText != snapshot.MediaInfo)
+                MediaInfoText = snapshot.MediaInfo;
             if (IsBuffering != decision.ShowBuffering) IsBuffering = decision.ShowBuffering;
             if (decision.ShowBuffering)
             {

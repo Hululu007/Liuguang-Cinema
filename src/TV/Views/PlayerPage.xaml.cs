@@ -85,7 +85,6 @@ public sealed partial class PlayerPage : Page, IDisposable
     private long _lastMoveSampleTick;
     private nint _windowHwnd;
     private UIElement? _videoSwapChainPanel;
-    private bool _mediaInfoVisible;
     private bool _aiBannerVisible;
     private bool _liveCaptionVisible;
 
@@ -399,6 +398,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.ColorRestorationPromptRequested = ShowColorRestorationPromptAsync;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
         ViewModel.QualityChangeCompleted += OnQualityChangeCompleted;
+        ViewModel.HlsCleanupNoticeRaised -= OnHlsCleanupNoticeRaised;
+        ViewModel.HlsCleanupNoticeRaised += OnHlsCleanupNoticeRaised;
         ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
         ViewModel.AdaptiveNoticeRaised += OnAdaptiveNoticeRaised;
         ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
@@ -536,6 +537,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.CustomTelemetryProvider = null;
         ViewModel.ColorRestorationPromptRequested = null;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
+        ViewModel.HlsCleanupNoticeRaised -= OnHlsCleanupNoticeRaised;
         ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
         ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
         ProgressRow.ThumbnailProvider = null;
@@ -645,19 +647,24 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnQualityChangeCompleted(object? sender, string message) => ShowOsd(message);
 
+    private void OnHlsCleanupNoticeRaised(object? sender, string message)
+    {
+        if (IsLoaded) ShowPlaybackToast(message, positive: true);
+    }
+
     private void OnSeekPreviewResetRequested(object? sender, EventArgs e) =>
         DispatcherQueue.TryEnqueue(() => ProgressRow.ResetPreview());
 
     private void OnAdaptiveNoticeRaised(object? sender, (AdaptiveNoticeKind Kind, string Message) notice)
     {
         if (!IsLoaded || ViewModel.IsMusicMode || string.IsNullOrWhiteSpace(notice.Message)) return;
-        ShowAdaptiveToast(notice.Kind, notice.Message);
+        ShowPlaybackToast(notice.Message, notice.Kind == AdaptiveNoticeKind.QualityRestored);
     }
 
-    private void ShowAdaptiveToast(AdaptiveNoticeKind kind, string message)
+    private void ShowPlaybackToast(string message, bool positive)
     {
         AdaptiveToastText.Text = message;
-        AdaptiveToastDot.Fill = new SolidColorBrush(kind == AdaptiveNoticeKind.QualityRestored
+        AdaptiveToastDot.Fill = new SolidColorBrush(positive
             ? Windows.UI.Color.FromArgb(255, 74, 222, 128)   // Restrained emerald on quality recovery
             : Windows.UI.Color.FromArgb(255, 245, 185, 66)); // Restrained amber on bitrate/quality step-down
         AdaptiveToast.Opacity = 1;
@@ -728,23 +735,27 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnSnapshotUpdated(object? sender, PlayerSnapshot snapshot)
     {
         if (ViewModel.IsMusicMode)
-        {
             _musicSurface?.UpdateClock(snapshot);
-            return;
-        }
-        DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
-        if (ViewModel.ShowMediaInfo)
+        else DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
+        if (ViewModel.ShowMediaInfo) UpdateMediaInfoDetails(snapshot);
+    }
+
+    private void UpdateMediaInfoDetails(PlayerSnapshot snapshot)
+    {
+        var rate = snapshot.Rate > 0 ? snapshot.Rate : ViewModel.Rate;
+        var detail = $"倍速 {rate:0.##}x";
+        if (!ViewModel.IsMusicMode)
         {
             var danmakuText = !_danmaku.Enabled ? "弹幕关闭"
                 : DanmakuLayer.LoadedCount > 0 ? $"弹幕 {DanmakuLayer.ActiveCount}/{DanmakuLayer.LoadedCount}"
                 : _danmakuLoad is not null ? "弹幕加载中" : "暂无弹幕";
-            var extraLines = new List<string> { $"倍速 {snapshot.Rate:0.##}x · 比例 {ViewModel.AspectModeName} · {danmakuText}" };
-            if (!string.IsNullOrEmpty(ViewModel.AdaptiveTelemetrySummary))
-                extraLines.Add(ViewModel.AdaptiveTelemetrySummary);
-            if (ViewModel.CustomTelemetryProvider?.Invoke() is { Length: > 0 } rendererTelemetry)
-                extraLines.Add(rendererTelemetry);
-            MediaInfoExtra.Text = string.Join('\n', extraLines);
+            detail += $" · 比例 {ViewModel.AspectModeName} · {danmakuText}";
+            if (ViewModel.AdaptiveTelemetrySummary is { Length: > 0 } adaptive)
+                detail += "\n" + adaptive;
+            if (ViewModel.CustomTelemetryProvider?.Invoke() is { Length: > 0 } renderer)
+                detail += "\n" + renderer;
         }
+        if (MediaInfoExtra.Text != detail) MediaInfoExtra.Text = detail;
     }
 
     private void OnSeekPerformed(object? sender, long targetMs)
@@ -845,6 +856,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(PlayerViewModel.ShowMediaInfo) && ViewModel.ShowMediaInfo)
+            UpdateMediaInfoDetails(ViewModel.Service.LastSnapshot);
         if (e.PropertyName == nameof(PlayerViewModel.IsMusicMode)) SyncMusicStage();
         if (e.PropertyName == nameof(PlayerViewModel.RequiredLoginProvider) && ViewModel.RequiredLoginProvider is not null && IsLoaded)
             _ = ShowCloudLoginAsync();
@@ -876,18 +889,12 @@ public sealed partial class PlayerPage : Page, IDisposable
             if (e.PropertyName == nameof(PlayerViewModel.ShowStatusPanel) && ViewModel.ShowStatusPanel && IsLoaded)
                 ShowControls();
         }
-        if (e.PropertyName is nameof(PlayerViewModel.ShowMediaInfo) or nameof(PlayerViewModel.IsAiSubtitleBusy) or nameof(PlayerViewModel.HasLiveCaption))
+        if (e.PropertyName is nameof(PlayerViewModel.IsAiSubtitleBusy) or nameof(PlayerViewModel.HasLiveCaption))
             SyncAnimatedOverlays();
     }
 
     private void SyncAnimatedOverlays()
     {
-        var showInfo = ViewModel.ShowMediaInfo;
-        if (showInfo != _mediaInfoVisible)
-        {
-            _mediaInfoVisible = showInfo;
-            MotionService.SetFloatingVisible(MediaInfoHud, showInfo, offsetY: 0, offsetX: -12, hiddenScale: 0.95f);
-        }
         var showAi = ViewModel.IsAiSubtitleBusy;
         if (showAi != _aiBannerVisible)
         {
@@ -3276,7 +3283,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 e.Handled = true;
                 break;
             case VirtualKey.I:
-                ViewModel.ShowMediaInfo = !ViewModel.ShowMediaInfo;
+                if (!e.KeyStatus.WasKeyDown) ViewModel.ShowMediaInfo = !ViewModel.ShowMediaInfo;
                 e.Handled = true;
                 break;
             case VirtualKey.N:

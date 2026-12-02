@@ -359,6 +359,9 @@ commentClock.Hold();
 commentClock.Step(ClockStamp(4));
 Check(commentClock.Time == heldClock, "Danmaku motion freezes while paused or settling after a seek");
 Check(!commentClock.Sync(8.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
+var motion = commentClock.Motion;
+Check(motion.At(ClockStamp(4.0083)) > motion.From && motion.At(ClockStamp(4.0166)) > motion.At(ClockStamp(4.0083)) &&
+      motion.At(ClockStamp(5)) == motion.To, "Composed danmaku has continuous sub-frame movement and a bounded end timestamp");
 commentClock.Step(ClockStamp(4.1));
 Check(commentClock.Time > heldClock && commentClock.Time < 8.85 &&
     commentClock.Sync(3, ClockStamp(4.2), 2, true, ClockStamp(4.2)) && commentClock.Time == 3,
@@ -2114,6 +2117,56 @@ Check(cleanPlaylist.Contains("content-a.ts", StringComparison.Ordinal) && cleanP
       !cleanPlaylist.Contains("insert.ts", StringComparison.Ordinal) &&
       cleanPlaylist.Split('\n').Count(line => line == "#EXT-X-DISCONTINUITY") == 1,
     "M3U8 cleaning removes only a balanced explicit interlude and keeps one discontinuity");
+const string fragmentedHls = """
+    #EXTM3U
+    #EXT-X-VERSION:7
+    #EXT-X-MEDIA-SEQUENCE:20
+    #EXT-X-TARGETDURATION:6
+    #EXT-X-CUE-OUT:6
+    #EXT-X-MAP:URI="ad-init.mp4"
+    #EXT-X-CUE-OUT-CONT:ElapsedTime=0,Duration=6
+    #EXT-X-GAP
+    #EXTINF:6,
+    ad.m4s
+    #EXT-X-CUE-IN
+    #EXT-X-MAP:URI="program-init.mp4"
+    #EXTINF:5,
+    program.m4s
+    #EXT-X-ENDLIST
+    """;
+var fragmented = HlsPlaylistCleaner.Analyze(fragmentedHls);
+Check(fragmented.Report is { Breaks: 1, RemovedSegments: 1, RemovedSeconds: 6 } &&
+      fragmented.Playlist.Contains("#EXT-X-MEDIA-SEQUENCE:21", StringComparison.Ordinal) &&
+      fragmented.Playlist.Contains("program-init.mp4", StringComparison.Ordinal) &&
+      !fragmented.Playlist.Contains("ad-init.mp4", StringComparison.Ordinal) &&
+      !fragmented.Playlist.Contains("CUE-OUT-CONT", StringComparison.Ordinal) &&
+      !fragmented.Playlist.Contains("#EXT-X-GAP", StringComparison.Ordinal),
+    "M3U8 removes a complete pre-roll and carries the correct fMP4 map and media sequence");
+const string timedHls = """
+    #EXTM3U
+    #EXT-X-TARGETDURATION:6
+    #EXT-X-PROGRAM-DATE-TIME:2026-12-02T00:00:00Z
+    #EXT-X-DATERANGE:ID="chapter",CLASS="chapter",START-DATE="2026-12-02T00:00:00Z"
+    #EXT-X-DATERANGE:ID="splice",START-DATE="2026-12-02T00:00:05Z",SCTE35-OUT=0xFC01
+    #EXT-X-DATERANGE:ID="schedule",CLASS="com.apple.hls.interstitial",START-DATE="2026-12-02T00:00:02Z",X-ASSET-URI="insert.m3u8"
+    #EXTINF:5,
+    before.ts
+    #EXTINF:6,
+    splice.ts
+    #EXT-X-DATERANGE:ID="splice",START-DATE="2026-12-02T00:00:05Z",END-DATE="2026-12-02T00:00:11Z",SCTE35-IN=0xFC02
+    #EXTINF:5,
+    after.ts
+    #EXT-X-ENDLIST
+    """;
+var timed = HlsPlaylistCleaner.Analyze(timedHls);
+Check(timed.Report is { Breaks: 2, RemovedSegments: 1, RemovedSeconds: 6 } &&
+      timed.Playlist.Contains("ID=\"chapter\"", StringComparison.Ordinal) &&
+      timed.Playlist.Contains("#EXT-X-PROGRAM-DATE-TIME:2026-12-02T00:00:11", StringComparison.Ordinal) &&
+      !timed.Playlist.Contains("splice.ts", StringComparison.Ordinal) && !timed.Playlist.Contains("insert.m3u8", StringComparison.Ordinal),
+    "M3U8 handles aligned SCTE ranges and external interstitials while retaining chapter metadata and wall time");
+var ambiguous = HlsPlaylistCleaner.Analyze(timedHls.Replace("00:00:05Z", "00:00:05.400Z"));
+Check(ambiguous.Report is { Breaks: 1, RemovedSegments: 0 } && ambiguous.Playlist.Contains("splice.ts", StringComparison.Ordinal),
+    "A SCTE range overlapping a partial segment leaves the original media segments intact");
 foreach (var protectedPlaylist in new[]
 {
     markedHls.Replace("#EXT-X-ENDLIST", ""), markedHls.Replace("#EXT-X-CUE-IN", ""),
@@ -2121,18 +2174,56 @@ foreach (var protectedPlaylist in new[]
     markedHls.Replace("#EXT-X-TARGETDURATION:6", "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"")
 }) Check(HlsPlaylistCleaner.Clean(protectedPlaylist) == protectedPlaylist,
     "M3U8 cleaning preserves live, unbalanced, byte-range and encrypted manifests");
+Check(HlsPlaylistCleaner.Clean(markedHls.Replace("#EXT-X-TARGETDURATION:6",
+    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"full\",URI=\"track.m3u8\""))?.Contains("insert.ts", StringComparison.Ordinal) == true &&
+    HlsPlaylistCleaner.Analyze(markedHls.Replace("insert.ts", "#EXT-X-PART:DURATION=0.5,URI=\"part.ts\"\ninsert.ts")).Report is null,
+    "Low latency and independently timed rendition playlists retain their media segments");
 var cleanProxy = true;
 using (var hlsProxy = new CloudMediaProxy(cleanHls: () => cleanProxy))
 using (var hlsHttp = new HttpClient())
 {
     var hlsUrl = hlsProxy.Register(new CloudPlayResult("https://media.example.invalid/index.m3u8", new Dictionary<string, string>()),
         null, 1, 1, markedHls);
+    using (var head = new HttpRequestMessage(HttpMethod.Head, hlsUrl))
+    using (var reply = await hlsHttp.SendAsync(head))
+        Check(reply.IsSuccessStatusCode && hlsProxy.GetCleanupReport(hlsUrl) is null,
+            "A HEAD request does not claim that cleaned media was played");
     var cleanedResponse = await hlsHttp.GetStringAsync(hlsUrl);
+    Check(hlsProxy.GetCleanupReport(hlsUrl) is { Breaks: 1, RemovedSegments: 1, RemovedSeconds: 6 },
+        "A served cleaned media playlist exposes actual filtering statistics to the player");
     cleanProxy = false;
     var originalResponse = await hlsHttp.GetStringAsync(hlsUrl);
     Check(cleanedResponse.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 2 &&
         originalResponse.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 3,
         "The live proxy honours the cleanup setting across the same registered M3U8 URL");
+    var unfilteredUrl = hlsProxy.Register(new CloudPlayResult("https://media.example.invalid/index.m3u8", new Dictionary<string, string>()),
+        null, 1, 1, markedHls);
+    _ = await hlsHttp.GetStringAsync(unfilteredUrl);
+    Check(hlsProxy.GetCleanupReport(unfilteredUrl) is null, "Disabled filtering leaves the playback notice empty");
+}
+using (var childSource = new SegmentFixture(markedHls))
+using (var masterProxy = new CloudMediaProxy())
+using (var hlsHttp = new HttpClient())
+{
+    const string masterOnly = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nchild.m3u8\n";
+    var masterAddress = masterProxy.Register(new CloudPlayResult(childSource.BaseUrl + "master.m3u8", new Dictionary<string, string>()),
+        null, 1, 1, masterOnly);
+    var masterBody = await hlsHttp.GetStringAsync(masterAddress);
+    Check(masterProxy.GetCleanupReport(masterAddress) is null, "Loading a master alone does not produce a filtering notice");
+    var childAddress = masterBody.Split('\n').Single(line => line.StartsWith("http", StringComparison.Ordinal));
+    var childBody = await hlsHttp.GetStringAsync(childAddress);
+    Check(masterProxy.GetCleanupReport(masterAddress) is { Breaks: 1 } &&
+        childBody.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 2,
+        "A cleaned media child reports filtering to the root playback session");
+
+    var splitAddress = masterProxy.Register(new CloudPlayResult(childSource.BaseUrl + "split.m3u8", new Dictionary<string, string>()),
+        null, 1, 1, masterOnly.Replace("#EXTM3U", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"main\",URI=\"audio.m3u8\""));
+    var split = await hlsHttp.GetStringAsync(splitAddress);
+    var splitChild = split.Split('\n').Single(line => line.StartsWith("http", StringComparison.Ordinal));
+    var originalChild = await hlsHttp.GetStringAsync(splitChild);
+    Check(masterProxy.GetCleanupReport(splitAddress) is null &&
+        originalChild.Split('\n').Count(line => line.StartsWith("#EXTINF:", StringComparison.Ordinal)) == 3,
+        "A master with independent renditions protects the timeline of its media children");
 }
 
 using (var segmentServer = new SegmentFixture())
@@ -2837,9 +2928,11 @@ sealed class SegmentFixture : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly Dictionary<int, int> _requests = [];
     private readonly Task _acceptLoop;
+    private readonly string? _playlist;
 
-    internal SegmentFixture()
+    internal SegmentFixture(string? playlist = null)
     {
+        _playlist = playlist;
         _listener.Start();
         BaseUrl = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/";
         _acceptLoop = AcceptAsync();
@@ -2877,6 +2970,14 @@ sealed class SegmentFixture : IDisposable
                 if (request is null) return;
                 while (!string.IsNullOrEmpty(await reader.ReadLineAsync(_cts.Token))) { }
                 var parts = request.Split(' ');
+                if (_playlist is not null && parts.Length >= 2 && parts[1] == "/child.m3u8")
+                {
+                    var manifest = Encoding.UTF8.GetBytes(_playlist);
+                    var head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {manifest.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head, _cts.Token);
+                    if (parts[0] != "HEAD") await stream.WriteAsync(manifest, _cts.Token);
+                    return;
+                }
                 if (parts.Length < 2 || !int.TryParse(parts[1].Trim('/').Split('/').Last().Split('.')[0], out var index)) return;
                 lock (_requests) _requests[index] = _requests.GetValueOrDefault(index) + 1;
                 var payload = new byte[32 * 1024];

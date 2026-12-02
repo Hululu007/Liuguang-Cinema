@@ -403,7 +403,7 @@
                                         </Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
                                             <TextBlock Text="M3U8 净化" Style="{StaticResource LabelText}" />
-                                            <TextBlock Text="跳过点播列表中明确标记的插播片段" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                            <TextBlock Text="跳过网络点播中明确标记的广告插播，净化后在播放器右上角提示" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding CleanHls, Mode=TwoWay}" AutomationProperties.Name="M3U8 净化"
                                                       OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />

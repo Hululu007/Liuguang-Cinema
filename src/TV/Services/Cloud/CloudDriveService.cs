@@ -111,7 +111,7 @@ public sealed class CloudDriveService : IDisposable
             _ => play(_providers[provider], entry.File, token)
         };
         return new CloudPlayResult(_mediaProxy.Value.Register(result, provider, threads, chunk,
-            refresh: RefreshAsync), new Dictionary<string, string>(),
+            refresh: RefreshAsync, preserveTimeline: entry.Subtitles.Count > 0), new Dictionary<string, string>(),
             result.ContentType, SubtitleTracks: entry.Subtitles)
         {
             AvailableVideoHeights = result.AvailableVideoHeights,
@@ -161,11 +161,16 @@ public sealed class CloudDriveService : IDisposable
         return new CachedFile(file, CloudSubtitleFiles.Match(file, share.SubtitleFiles), DateTimeOffset.UtcNow.Add(ShareLifetime));
     }
 
-    public string ProxyMedia(CloudPlayResult media, string? manifest = null, bool isLive = false) =>
-        ProxyMedia(media, manifest, null, isLive);
+    public string ProxyMedia(CloudPlayResult media, string? manifest = null, bool isLive = false, bool preserveTimeline = false) =>
+        ProxyMedia(media, manifest, null, isLive, preserveTimeline);
 
-    internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh, bool isLive = false) =>
-        _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4, manifest, refresh, isLive: isLive);
+    internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh,
+        bool isLive = false, bool preserveTimeline = false) =>
+        _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4,
+            manifest, refresh, preserveTimeline: preserveTimeline, isLive: isLive);
+
+    internal HlsCleanupReport? GetHlsCleanupReport(string address) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetCleanupReport(address) : null;
 
     internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
     internal void SetTargetBufferSeconds(double seconds)

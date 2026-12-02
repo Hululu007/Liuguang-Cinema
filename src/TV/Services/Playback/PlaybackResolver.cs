@@ -296,7 +296,8 @@ public sealed class PlaybackResolver(AppServices services)
                             request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(payload.FinalUri.AbsoluteUri, headers, contentType)
                             {
                                 UnwrapPngHlsSegments = unwrapPngHlsSegments
-                            }, selected, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null);
+                            }, selected, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
+                                preserveTimeline: PreserveHlsTimeline(request, forDownload));
                             request.Headers.Clear();
                             return request;
                         }
@@ -369,12 +370,17 @@ public sealed class PlaybackResolver(AppServices services)
                 {
                     UnwrapPngHlsSegments = unwrapPngHlsSegments,
                     UseBoundedRanges = AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
-                }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null);
+                }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
+                    preserveTimeline: PreserveHlsTimeline(request, forDownload));
                 request.Headers.Clear();
             }
         }
         return request;
     }
+
+    private static bool PreserveHlsTimeline(PlaybackRequest request, bool forDownload) =>
+        forDownload || request.Kind == PlaybackKind.Live || request.AudioTracks.Count > 0 ||
+        request.Subtitles.Count > 0 || request.CloudSubtitles.Count > 0;
 
     private async Task ApplyProbedColorAsync(PlaybackRequest request, MediaColorInfo info,
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)

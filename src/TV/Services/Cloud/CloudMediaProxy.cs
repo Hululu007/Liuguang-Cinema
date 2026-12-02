@@ -22,10 +22,17 @@ internal readonly record struct ProxyPlaybackTelemetry(
 
 public sealed partial class CloudMediaProxy : IDisposable
 {
+    private sealed class CleanupState
+    {
+        public HlsCleanupReport? Report;
+    }
+
+    private sealed record CachedCleanup(string Original, HlsCleanupResult Result);
+
     private sealed class Session
     {
         public Session(CloudPlayResult result, CloudProviderKind? provider, int threads, int chunkSize, DateTimeOffset expiresAt,
-            string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh)
+            string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh, CleanupState cleanup)
         {
             Result = result;
             Provider = provider;
@@ -34,6 +41,7 @@ public sealed partial class CloudMediaProxy : IDisposable
             ExpiresAt = expiresAt;
             Manifest = manifest;
             Refresh = refresh;
+            Cleanup = cleanup;
         }
 
         public CloudPlayResult Result { get; set; }
@@ -43,6 +51,8 @@ public sealed partial class CloudMediaProxy : IDisposable
         public DateTimeOffset ExpiresAt { get; set; }
         public string? Manifest { get; }
         public Func<CancellationToken, Task<CloudPlayResult>>? Refresh { get; }
+        public CleanupState Cleanup { get; }
+        public CachedCleanup? CleanedPlaylist;
         public ConcurrentDictionary<string, Lazy<string>> Resources { get; } = new(StringComparer.Ordinal);
         public Uri? ResolvedUri { get; set; }
         public IReadOnlyDictionary<string, string>? ResolvedHeaders { get; set; }
@@ -268,7 +278,7 @@ public sealed partial class CloudMediaProxy : IDisposable
             // Case 1: Pre-warm HLS VOD playlist & target timestamp segment into RAM before switching players.
             if (session.Manifest is { } master && !DashManifest.IsPlaylist(session.Result.Url, session.Result.ContentType))
             {
-                var rewritten = RewritePlaylist(master, new Uri(session.Result.Url), session, skipColdStart: true);
+                var rewritten = RewritePlaylist(master, new Uri(session.Result.Url), session, out _, skipColdStart: true);
                 if (session.AllSegments is { Length: > 0 } allSegs)
                 {
                     await PrewarmHlsSegmentAtAsync(id, session, allSegs, startPositionMs, token).ConfigureAwait(false);
@@ -293,7 +303,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                     var text = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
                     if (HlsManifest.IsManifest(text))
                     {
-                        _ = RewritePlaylist(text, upstream.FinalUri, session, skipColdStart: true);
+                        _ = RewritePlaylist(text, upstream.FinalUri, session, out _, skipColdStart: true);
                         if (session.AllSegments is { Length: > 0 } allSegs)
                             await PrewarmHlsSegmentAtAsync(id, session, allSegs, startPositionMs, token).ConfigureAwait(false);
                     }
@@ -389,7 +399,11 @@ public sealed partial class CloudMediaProxy : IDisposable
     }
 
     public string Register(CloudPlayResult result, CloudProviderKind? provider, int threads, int chunkSize, string? manifest = null,
-        Func<CancellationToken, Task<CloudPlayResult>>? refresh = null, bool preserveTimeline = false, bool isLive = false)
+        Func<CancellationToken, Task<CloudPlayResult>>? refresh = null, bool preserveTimeline = false, bool isLive = false) =>
+        RegisterCore(result, provider, threads, chunkSize, manifest, refresh, preserveTimeline, isLive, new CleanupState());
+
+    private string RegisterCore(CloudPlayResult result, CloudProviderKind? provider, int threads, int chunkSize, string? manifest,
+        Func<CancellationToken, Task<CloudPlayResult>>? refresh, bool preserveTimeline, bool isLive, CleanupState cleanup)
     {
         if (!Uri.TryCreate(result.Url, UriKind.Absolute, out var origin) || !MediaRequestHeaders.IsHttpAddress(origin))
             throw new InvalidDataException("媒体地址必须使用 HTTP 或 HTTPS。");
@@ -407,7 +421,8 @@ public sealed partial class CloudMediaProxy : IDisposable
                 ReleaseSession(pair.Key);
         }
         var id = Guid.NewGuid().ToString("N");
-        _sessions[id] = new Session(result, provider, Math.Clamp(threads, 1, 6), Math.Clamp(chunkSize, 1, 8) * 1024 * 1024, now.AddHours(4), manifest, refresh)
+        _sessions[id] = new Session(result, provider, Math.Clamp(threads, 1, 6), Math.Clamp(chunkSize, 1, 8) * 1024 * 1024,
+            now.AddHours(4), manifest, refresh, cleanup)
         {
             PreserveTimeline = preserveTimeline,
             IsLive = isLive
@@ -417,6 +432,14 @@ public sealed partial class CloudMediaProxy : IDisposable
                 ? ".m3u8" : result.FileExtension ?? Path.GetExtension(origin.AbsolutePath);
         if (extension.Length > 8 || extension.Any(ch => ch != '.' && !char.IsAsciiLetterOrDigit(ch))) extension = string.Empty;
         return BaseUrl + "media/" + id + extension;
+    }
+
+    internal HlsCleanupReport? GetCleanupReport(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Authority != _authority ||
+            !uri.AbsolutePath.StartsWith("/media/", StringComparison.Ordinal)) return null;
+        var id = uri.AbsolutePath[7..].Split('.', 2)[0];
+        return _sessions.TryGetValue(id, out var session) ? Volatile.Read(ref session.Cleanup.Report) : null;
     }
 
     public void ReleaseAddress(string? address)
@@ -515,9 +538,15 @@ public sealed partial class CloudMediaProxy : IDisposable
                 if (session.Manifest is { } master)
                 {
                     var dash = DashManifest.IsPlaylist(session.Result.Url, session.Result.ContentType);
-                    var bytes = Encoding.UTF8.GetBytes(dash ? master : RewritePlaylist(master, new Uri(session.Result.Url), session));
+                    HlsCleanupReport? cleanup = null;
+                    var bytes = Encoding.UTF8.GetBytes(dash ? master : RewritePlaylist(master, new Uri(session.Result.Url),
+                        session, out cleanup, skipColdStart: requestParts[0] == "HEAD"));
                     await WriteResponseHeadAsync(stream, 200, "OK", dash ? DashManifest.ContentType : "application/vnd.apple.mpegurl", bytes.Length).ConfigureAwait(false);
-                    if (requestParts[0] != "HEAD") await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                    if (requestParts[0] != "HEAD")
+                    {
+                        await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                        if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
+                    }
                     return;
                 }
 
@@ -679,9 +708,10 @@ public sealed partial class CloudMediaProxy : IDisposable
                             await WriteResponseHeadAsync(stream, 502, "Bad Gateway", "text/plain", 0).ConfigureAwait(false);
                             return;
                         }
-                        var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session));
+                        var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup));
                         await WriteResponseHeadAsync(stream, 200, "OK", "application/vnd.apple.mpegurl", bytes.Length).ConfigureAwait(false);
                         await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                        if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
                         return;
                     }
 
@@ -1203,10 +1233,19 @@ public sealed partial class CloudMediaProxy : IDisposable
         }
     }
 
-    private string RewritePlaylist(string text, Uri baseUri, Session session, bool skipColdStart = false)
+    private string RewritePlaylist(string text, Uri baseUri, Session session, out HlsCleanupReport? cleanup, bool skipColdStart = false)
     {
         var preserveTimeline = session.PreserveTimeline || HlsPlaylistCleaner.HasSeparateRenditions(text);
-        if (!preserveTimeline && _cleanHls()) text = HlsPlaylistCleaner.Clean(text);
+        cleanup = null;
+        if (!session.IsLive && !preserveTimeline && _cleanHls())
+        {
+            var cached = Volatile.Read(ref session.CleanedPlaylist);
+            var cleaned = cached is not null && cached.Original == text ? cached.Result : HlsPlaylistCleaner.Analyze(text);
+            if (cleaned.Report is not null && text.Length <= 256 * 1024 && cached?.Original != text)
+                Volatile.Write(ref session.CleanedPlaylist, new CachedCleanup(text, cleaned));
+            text = cleaned.Playlist;
+            cleanup = cleaned.Report;
+        }
         var segmentIds = new List<string>();
         var segmentDurations = new List<double>();
         var original = new Uri(session.Result.Url);
@@ -1221,10 +1260,11 @@ public sealed partial class CloudMediaProxy : IDisposable
             var scoped = MediaRequestHeaders.ForTarget(session.Result.Headers, original, uri);
             var cacheKey = (preserveTimeline ? "original:" : "") + (isPngWrappedSegment ? ".ts:" : "") + uri.AbsoluteUri;
             var proxied = session.Resources.GetOrAdd(cacheKey, _ => new Lazy<string>(() =>
-                Register(new CloudPlayResult(uri.AbsoluteUri, scoped, FileExtension: isPngWrappedSegment ? ".ts" : null)
+                RegisterCore(new CloudPlayResult(uri.AbsoluteUri, scoped, FileExtension: isPngWrappedSegment ? ".ts" : null)
                 {
                     UnwrapPngHlsSegments = session.Result.UnwrapPngHlsSegments
-                }, session.Provider, session.Threads, Math.Max(1, session.ChunkSize / (1024 * 1024)), preserveTimeline: preserveTimeline, isLive: session.IsLive))).Value;
+                }, session.Provider, session.Threads, Math.Max(1, session.ChunkSize / (1024 * 1024)),
+                    null, null, preserveTimeline, session.IsLive, session.Cleanup))).Value;
             if (trackSegment && Uri.TryCreate(proxied, UriKind.Absolute, out var proxiedUri))
             {
                 var segId = proxiedUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Split('.', 2)[0];

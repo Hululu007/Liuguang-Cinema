@@ -336,7 +336,7 @@ internal static partial class HlsManifest
         return groups.Contains((attributes.GetValueOrDefault("TYPE", ""), attributes.GetValueOrDefault("GROUP-ID", "")));
     }
 
-    private static Dictionary<string, string> ParseAttributes(string attributes)
+    internal static Dictionary<string, string> ParseAttributes(string attributes)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (Match match in AttributeRegex().Matches(attributes))
