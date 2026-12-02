@@ -38,6 +38,7 @@
 ## 3. WinUI 3 XAML 与视觉工程规范
 
 - **令牌优先**：颜色、字阶（正文 `≥ 13 DIP`）、间距（`4 DIP` 网格）、圆角与控件尺寸必须引用 `Styles/Tokens.xaml`，禁止在页面内随意硬编码色值或魔数。
+- **资源键零幻觉与三主题齐备**：严禁未核对 `Styles/Tokens.xaml`、`Styles/Icons.xaml`、`Styles/Controls.xaml` 或 `App.xaml` 即凭记忆引用 `{StaticResource}`、`{ThemeResource}` 或 `Application.Current.Resources["..."]`；`Styles/Tokens.xaml` 中的自定义色板/画刷必须在 `Default`、`Light`、`HighContrast` 三主题字典保持 1:1 键名齐备；经 `XamlReader.Load` 解析的内联模板必须为合法 XML 且仅引用已验证的全局资源键。
 - **控件居中与尺寸一致**：
   - 自定义 `ControlTemplate` 内的 `ContentPresenter` 必须绑定 `HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"` 与 `VerticalAlignment="{TemplateBinding VerticalContentAlignment}"`；
   - 禁止在带 `BorderThickness="1"` 的定尺寸按钮内放入同宽高子容器（会导致 2px 溢出偏心）；
@@ -60,5 +61,6 @@
 - **仓库清洁**：禁止提交临时测试产物、构建输出或临时脚本至根目录；开发运行始终使用 `TV_DATA_ROOT` 隔离数据。
 - **提交前必跑**：
   1. `Release x64` 零警告零错误编译；
-  2. `pwsh -NoProfile -File ./scripts/run-release-regressions.ps1` 全部通过；
-  3. 涉及 UI/光学改动时，使用隔离配置启动实机截图核验深色、浅色与播放器细节。
+  2. `pwsh -NoProfile -File ./scripts/run-release-regressions.ps1` 全部通过（含全仓 XAML/C# 资源键完整性与三主题字典 1:1 校验门禁）；
+  3. `pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory src/TV/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64` 全部通过（实机启动隔离实例逐页验证一级导航与设置页分区零 `页面导航失败` / `XamlParseException`）；
+  4. 涉及 UI/光学改动时，使用隔离配置启动实机截图核验深色、浅色与播放器细节。

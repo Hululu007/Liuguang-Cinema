@@ -12,6 +12,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -2523,6 +2524,130 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     blkCache.SetMaxBytes(8 * 1024 * 1024);
     var (freedBlocks, _) = blkCache.ClearCachedBlocks();
     Check(freedBlocks == 0 && blkCache.BlockSize == 1024 * 1024, "CloudBlockCache audio cap, dynamic max-byte update, and cleanup work safely");
+}
+
+// --- Static XAML/C# Resource Integrity & 3-Theme Parity Gate ---
+{
+    var tvSrcRoot = Path.Combine(Directory.GetCurrentDirectory(), "src", "TV");
+    Check(Directory.Exists(tvSrcRoot), "Source tree src/TV exists for static XAML resource verification");
+
+    var xamlFiles = Directory.EnumerateFiles(tvSrcRoot, "*.xaml", SearchOption.AllDirectories)
+        .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                    !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+        .ToArray();
+    var csFiles = Directory.EnumerateFiles(tvSrcRoot, "*.cs", SearchOption.AllDirectories)
+        .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                    !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+        .ToArray();
+
+    // 1. Tokens.xaml Default / Light / HighContrast 3-theme parity check
+    var tokensDoc = XDocument.Load(Path.Combine(tvSrcRoot, "Styles", "Tokens.xaml"));
+    XNamespace winuiNs = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+    XNamespace xNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+    var themeKeySets = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+    foreach (var td in tokensDoc.Descendants(winuiNs + "ResourceDictionary"))
+    {
+        var themeName = td.Attribute(xNs + "Key")?.Value;
+        if (themeName is not ("Default" or "Light" or "HighContrast")) continue;
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in td.Elements())
+        {
+            if (entry.Attribute(xNs + "Key")?.Value is { Length: > 0 } k) keys.Add(k);
+        }
+        themeKeySets[themeName] = keys;
+    }
+    var defaultThemeKeys = themeKeySets.GetValueOrDefault("Default") ?? new HashSet<string>(StringComparer.Ordinal);
+    var lightThemeKeys = themeKeySets.GetValueOrDefault("Light") ?? new HashSet<string>(StringComparer.Ordinal);
+    var hcThemeKeys = themeKeySets.GetValueOrDefault("HighContrast") ?? new HashSet<string>(StringComparer.Ordinal);
+    var parityIssues = new List<string>();
+    foreach (var k in defaultThemeKeys.Except(lightThemeKeys)) parityIssues.Add($"Light missing {k}");
+    foreach (var k in lightThemeKeys.Except(defaultThemeKeys)) parityIssues.Add($"Light extra {k}");
+    foreach (var k in defaultThemeKeys.Except(hcThemeKeys)) parityIssues.Add($"HighContrast missing {k}");
+    foreach (var k in hcThemeKeys.Except(defaultThemeKeys)) parityIssues.Add($"HighContrast extra {k}");
+    Check(defaultThemeKeys.Count > 0 && parityIssues.Count == 0,
+        parityIssues.Count == 0
+            ? "Tokens.xaml Default, Light, and HighContrast ThemeDictionaries have 1:1 key parity"
+            : "Tokens.xaml ThemeDictionary parity mismatch: " + string.Join("; ", parityIssues));
+
+    // 2. All XAML & C# resource key references must resolve in global dictionaries, file-local resources, or WinUI system allowlist
+    var globalResourceFiles = xamlFiles.Where(p =>
+        Path.GetFileName(p).Equals("App.xaml", StringComparison.OrdinalIgnoreCase) ||
+        p.Contains($"{Path.DirectorySeparatorChar}Styles{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    var globalKeys = new HashSet<string>(StringComparer.Ordinal);
+    var xmlCommentRegex = new Regex(@"<!--[\s\S]*?-->", RegexOptions.Compiled);
+    var xKeyRegex = new Regex(@"x:Key=""([^""]+)""", RegexOptions.Compiled);
+    var markupResRegex = new Regex(@"\{(StaticResource|ThemeResource)\s+([^}\s,]+)\}", RegexOptions.Compiled);
+    var appResRegex = new Regex(@"Application\.Current\.Resources\[""([^""]+)""\]", RegexOptions.Compiled);
+
+    foreach (var gf in globalResourceFiles)
+    {
+        var stripped = xmlCommentRegex.Replace(File.ReadAllText(gf), "");
+        foreach (Match m in xKeyRegex.Matches(stripped)) globalKeys.Add(m.Groups[1].Value);
+    }
+
+    var winUiSystemKeys = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "DefaultButtonStyle", "DefaultComboBoxStyle", "DefaultContentDialogStyle",
+        "DefaultPasswordBoxStyle", "DefaultTextBoxStyle", "DefaultToggleButtonStyle",
+        "TextControlCommandBarSelectionFlyout",
+        "SystemColorHighlightColor", "SystemColorHighlightTextColor", "SystemColorHotlightColor",
+        "SystemColorWindowColor", "SystemColorWindowTextColor",
+        "TextControlBorderThemeThickness", "TextControlSelectionHighlightColor",
+        "AccentButtonBackground", "AccentButtonBackgroundPointerOver", "AccentButtonBackgroundPressed",
+        "AccentButtonBorderBrush", "AccentButtonBorderBrushPointerOver", "AccentButtonBorderBrushPressed",
+        "AccentButtonForeground", "AccentButtonForegroundPointerOver", "AccentButtonForegroundPressed",
+        "ContentDialogMaxWidth"
+    };
+
+    var missingRefs = new List<string>();
+    foreach (var xf in xamlFiles)
+    {
+        var stripped = xmlCommentRegex.Replace(File.ReadAllText(xf), "");
+        var localKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match m in xKeyRegex.Matches(stripped)) localKeys.Add(m.Groups[1].Value);
+        var rel = Path.GetRelativePath(tvSrcRoot, xf);
+        foreach (Match m in markupResRegex.Matches(stripped))
+        {
+            var key = m.Groups[2].Value;
+            if (!globalKeys.Contains(key) && !localKeys.Contains(key) && !winUiSystemKeys.Contains(key))
+                missingRefs.Add($"{rel}: {m.Groups[1].Value} {key}");
+        }
+    }
+    foreach (var cf in csFiles)
+    {
+        var text = File.ReadAllText(cf);
+        var rel = Path.GetRelativePath(tvSrcRoot, cf);
+        foreach (Match m in markupResRegex.Matches(text))
+        {
+            var key = m.Groups[2].Value;
+            if (!globalKeys.Contains(key) && !winUiSystemKeys.Contains(key))
+                missingRefs.Add($"{rel}: {m.Groups[1].Value} {key}");
+        }
+        foreach (Match m in appResRegex.Matches(text))
+        {
+            var key = m.Groups[1].Value;
+            if (!globalKeys.Contains(key) && !winUiSystemKeys.Contains(key))
+                missingRefs.Add($"{rel}: AppRes {key}");
+        }
+    }
+    Check(missingRefs.Count == 0,
+        missingRefs.Count == 0
+            ? "All XAML and C# StaticResource/ThemeResource/Resources references resolve cleanly"
+            : "Unresolved XAML/C# resource keys: " + string.Join("; ", missingRefs.Distinct()));
+
+    // 3. Inline DataTemplate passed to XamlReader.Load parses as well-formed XML
+    var inlineTemplateRegex = new Regex(@"<DataTemplate\s+xmlns=""http://schemas\.microsoft\.com/winfx/2006/xaml/presentation""[\s\S]*?</DataTemplate>", RegexOptions.Compiled);
+    var parsedTemplates = 0;
+    foreach (var cf in csFiles)
+    {
+        foreach (Match m in inlineTemplateRegex.Matches(File.ReadAllText(cf)))
+        {
+            _ = XDocument.Parse(m.Value);
+            parsedTemplates++;
+        }
+    }
+    Check(parsedTemplates >= 1, "Inline XamlReader DataTemplates parse as valid XML");
 }
 
 Console.WriteLine($"{checks} checks passed");

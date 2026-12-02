@@ -945,7 +945,9 @@
                                     </StackPanel>
                                     <!-- 可视化存储分布条 -->
                                     <StackPanel Spacing="8" Visibility="{Binding HasStorageSegments, Converter={StaticResource BoolToVisibility}}">
-                                        <Grid x:Name="StorageDistributionBar" Height="8" CornerRadius="4" Background="{ThemeResource SurfaceTintBrush}" />
+                                        <Border CornerRadius="4" Background="{ThemeResource SurfaceAltBrush}">
+                                            <Grid x:Name="StorageDistributionBar" Height="8" />
+                                        </Border>
                                         <ItemsControl ItemsSource="{Binding StorageSegments}">
                                             <ItemsControl.ItemsPanel>
                                                 <ItemsPanelTemplate>
@@ -1273,8 +1275,8 @@
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
                                                 <Border CornerRadius="10" Padding="12,10" Margin="0,0,0,8"
-                                                        Background="{ThemeResource SurfaceTintBrush}"
-                                                        BorderBrush="{ThemeResource StrokeBrush}" BorderThickness="1">
+                                                        Background="{ThemeResource SurfaceAltBrush}"
+                                                        BorderBrush="{ThemeResource SubtleBorderBrush}" BorderThickness="1">
                                                     <StackPanel Spacing="8">
                                                         <Grid ColumnSpacing="10">
                                                             <Grid.ColumnDefinitions>
@@ -1291,7 +1293,7 @@
                                                                 </StackPanel>
                                                                 <TextBlock Text="{Binding Description}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                                                 <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProportionPercent}" Height="4"
-                                                                             Background="{ThemeResource ControlFillColorSecondaryBrush}" />
+                                                                             Background="{ThemeResource DividerBrush}" />
                                                             </StackPanel>
                                                             <StackPanel Grid.Column="2" Spacing="4" HorizontalAlignment="Right" VerticalAlignment="Center">
                                                                 <TextBlock Text="{Binding DetailMeta}" Style="{StaticResource MonoMetaText}" HorizontalAlignment="Right" />

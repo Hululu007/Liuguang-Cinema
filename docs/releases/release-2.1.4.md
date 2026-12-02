@@ -1,8 +1,15 @@
-# 流光影院 2.1.3
+# 流光影院 2.1.4
+
+## 设置页崩溃热修与全链路防回归工程规范确立
+
+- **修复设置页无法打开的问题**：修复 `SettingsPage.xaml` 中引入未定义主题画刷键导致打开设置时触发 `XamlParseException` 并回退上一页的问题，统一改用已在三主题字典完备定义的设计令牌（`SurfaceAltBrush`、`SubtleBorderBrush`、`DividerBrush`），并完善存储分布条事件在页面 `Unloaded` 时的解绑释放。
+- **建立静态 + 实机双重防回归门禁（本地提交前 & CI 必跑）**：
+  - 在 `run-release-regressions.ps1` 中新增全仓 `.xaml` / `.cs` 资源引用核验（覆盖 `{StaticResource}`、`{ThemeResource}`、`Application.Current.Resources["..."]` 与 `XamlReader.Load` 内联模板 XML 合法性）及 `Styles/Tokens.xaml` 三主题字典（`Default` / `Light` / `HighContrast`）1:1 键名齐备性校验；
+  - 新增 `Test-PageNavigationSmoke.ps1` 并接入 GitHub Actions 发布流水线，在隔离实机环境启动应用并经 UIA 逐页遍历全站一级导航及设置页「播放 / 存储（含扫描可清理项）/ 关于」分区，强制校验零 `页面导航失败`、零 `XamlParseException` 与零未处理异常。
 
 ## 播放崩溃彻底修复与会话级音频自愈
 
-- **历史记录二次切播零崩溃**：修复从历史记录进入播放、退出后再次打开另一条历史记录时，原生 `VideoView` 交换链状态未重置导致后台 `EnsureInitializedAsync` 与 `PlayAsync` 并发重建 `LibVLC` 的原生崩溃；修复离开播放器时 `PrepareLeaveAsync` 未等待解码线程停稳即解除自定义视频回调的竞态；将 `EnhancedVideoRenderer` 帧回调句柄从裸 `GCHandle` 改为锁内安全帧表 ID 并为全部 `vmem` 原生回调加上异常边界保护；为音频输出故障自动切换 DirectSound 加上全流程 `_loadGate` 串行锁与卸载前置保护。
+- **历史记录二次切播零崩溃**：修复从历史记录进入播放、退出后再次打开另一条历史记录时，原生 `VideoView` 交换链状态未重置导致后台 `EnsureInitializedAsync` 与 `PlayAsync` 并发重建 `LibVLC` 的原生崩溃；修复离开播放器时 `PrepareLeaveAsync` 未等待解码线程停稳即解除自定义视频回调的竞态；将 `EnhancedVideoRenderer` 帧回调句柄改为锁内安全帧表 ID 并为全部 `vmem` 原生回调加上异常边界保护；为音频输出故障自动切换 DirectSound 加上全流程 `_loadGate` 串行锁与卸载前置保护。
 - **会话级音频无声自动恢复**：监测 LibVLC 输出句柄失效（`Volume == -1`），将音频输出软重置改为“先脱轨 → 等待 250ms 音频设备释放 → 再重挂音轨与音量”的两阶段异步恢复，并扩展 `mmdevice` / `wasapi` / `main` 故障日志识别与即时致命故障回退；对 `.m3u8` / `.mpd` 及本地代理流跳过破坏首片缓存与误注解复用器的 `ParseNetwork` 探测；历史进度续播改为等待音轨就绪后安全跳转并重申未静音与目标音量，彻底根除“整套会话全部视频无声、重启才恢复”的问题。
 
 ## 存储管理升级：视频缓存与全项明细可视化
@@ -30,6 +37,6 @@
 
 ## 下载与增量更新
 
-- `TV-Setup-2.1.3-x64.exe`：Windows x64 完整安装包。
-- `TV-2.1.3-win-x64-portable.zip`：解压即用便携包。
-- `TV-Update-2.1.3-from-2.1.2-x64.exe`：面向 `2.1.2` 的文件级双向增量更新包，文件均附 SHA-256 校验文件。
+- `TV-Setup-2.1.4-x64.exe`：Windows x64 完整安装包。
+- `TV-2.1.4-win-x64-portable.zip`：解压即用便携包。
+- `TV-Update-2.1.4-from-2.1.2-x64.exe`：面向 `2.1.2` 的文件级双向增量更新包，文件均附 SHA-256 校验文件。

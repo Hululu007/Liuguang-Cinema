@@ -197,6 +197,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed application regression checks failed' }
           pwsh -NoProfile -File ./scripts/Test-LocalFileRelaunch.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang relaunch tests')
           if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
+          pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang page smoke')
+          if ($LASTEXITCODE -ne 0) { throw 'Page navigation smoke regression failed' }
           node --test server/dandanplay-relay/worker.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'DanDanPlay relay regression checks failed' }
 

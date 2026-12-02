@@ -36,7 +36,15 @@ public sealed partial class SettingsPage : Page
         _navRail = NavigationMotion.AttachVerticalList(SettingsSections, SettingsNavHost, SettingsNavIndicator);
         SettingsSections.SelectionChanged += OnSectionSelectionChanged;
         AddHandler(PointerPressedEvent, new PointerEventHandler(OnSettingsPointerPressed), true);
-        Unloaded += (_, _) => _loginFlyout?.Hide();
+        Unloaded += (_, _) =>
+        {
+            _loginFlyout?.Hide();
+            if (_storageSegmentsWired && DataContext is SettingsViewModel vm)
+            {
+                vm.StorageSegments.CollectionChanged -= OnStorageSegmentsChanged;
+                _storageSegmentsWired = false;
+            }
+        };
     }
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
@@ -89,7 +97,7 @@ public sealed partial class SettingsPage : Page
             if (!_storageSegmentsWired)
             {
                 _storageSegmentsWired = true;
-                ViewModel.StorageSegments.CollectionChanged += (_, _) => RenderStorageDistributionBar();
+                ViewModel.StorageSegments.CollectionChanged += OnStorageSegmentsChanged;
             }
             await ViewModel.LoadAsync();
             RenderStorageDistributionBar();
@@ -336,9 +344,12 @@ public sealed partial class SettingsPage : Page
             await ViewModel.ResetCustomSettingsCommand.ExecuteAsync(null);
     }
 
+    private void OnStorageSegmentsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) =>
+        RenderStorageDistributionBar();
+
     private void RenderStorageDistributionBar()
     {
-        if (StorageDistributionBar is null) return;
+        if (StorageDistributionBar is null || DataContext is not SettingsViewModel) return;
         StorageDistributionBar.Children.Clear();
         StorageDistributionBar.ColumnDefinitions.Clear();
         var segments = ViewModel.StorageSegments;

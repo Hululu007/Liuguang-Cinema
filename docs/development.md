@@ -104,8 +104,11 @@ pwsh -NoProfile -File ./scripts/archive-release.ps1 -Tag v2.1.0
 ```
 
 ```powershell
-# 离线 C# 协议、三层路由、JS/AES、缓存预取、镜像与资源包回归
+# 离线 C# 协议、三层路由、JS/AES、缓存预取、镜像、资源包与 XAML/C# 资源键及三主题齐备性回归
 pwsh -NoProfile -File ./scripts/run-release-regressions.ps1
+
+# 实机 WinUI 3 全一级页面与设置页分区导航冒烟门禁（本地发版前与 CI 必跑，拦截运行时 XamlParseException）
+pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory ./src/TV/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64
 
 # 完整安装包：全新/覆盖/托盘运行/clrjit.dll 占用/持久锁文件保护（自动快照并还原 HKCU 注册表且通过后清理临时目录，需保留时加 -KeepArtifacts）
 pwsh -NoProfile -File ./scripts/Test-FullInstallerUpgrade.ps1 `
