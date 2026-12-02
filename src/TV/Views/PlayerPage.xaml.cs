@@ -48,6 +48,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private PlayerViewModel? _vm;
     private CancellationTokenSource? _danmakuLoad;
     private CancellationTokenSource? _danmakuFiltering;
+    private long _danmakuEpisodeRevision;
     private DanmakuEntry[] _rawComments = [];
     private DanmakuPreferences _danmaku = new();
     private DanmakuFilter _danmakuFilter = DanmakuFilter.Default;
@@ -486,6 +487,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             _ = PersistDanmakuPreferencesAsync();
         }
         CancelDanmakuLoad();
+        _danmakuEpisodeRevision++;
         _danmakuAddress = null;
         _localDanmakuOverride = null;
         _manualDanDanPlayEpisodeId = null;
@@ -730,13 +732,12 @@ public sealed partial class PlayerPage : Page, IDisposable
             _musicSurface?.UpdateClock(snapshot);
             return;
         }
-        var ts = snapshot.CapturedAtTimestamp != 0 ? snapshot.CapturedAtTimestamp : Stopwatch.GetTimestamp();
-        DanmakuLayer.SyncPlayback(snapshot.TimeMs / 1000d, ts, snapshot.Rate, snapshot.IsPlaying, ViewModel.IsBuffering);
+        DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
         if (ViewModel.ShowMediaInfo)
         {
-            var danmakuText = _danmaku.Enabled && DanmakuLayer.LoadedCount > 0
-                ? $"弹幕 {DanmakuLayer.ActiveCount}/{DanmakuLayer.LoadedCount}"
-                : "弹幕关闭";
+            var danmakuText = !_danmaku.Enabled ? "弹幕关闭"
+                : DanmakuLayer.LoadedCount > 0 ? $"弹幕 {DanmakuLayer.ActiveCount}/{DanmakuLayer.LoadedCount}"
+                : _danmakuLoad is not null ? "弹幕加载中" : "暂无弹幕";
             var extraLines = new List<string> { $"倍速 {snapshot.Rate:0.##}x · 比例 {ViewModel.AspectModeName} · {danmakuText}" };
             if (!string.IsNullOrEmpty(ViewModel.AdaptiveTelemetrySummary))
                 extraLines.Add(ViewModel.AdaptiveTelemetrySummary);
@@ -748,7 +749,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnSeekPerformed(object? sender, long targetMs)
     {
-        DanmakuLayer.NotifySeek(targetMs / 1000d);
+        DanmakuLayer.NotifySeek();
     }
 
     private void OnPlaybackStateChanged(object? sender, bool isPlaying)
@@ -998,11 +999,15 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private async Task LoadLocalDanmakuFileAsync(string filePath)
     {
+        var revision = _danmakuEpisodeRevision;
+        if (!_danmakuPrefsLoaded) await ReadDanmakuPreferencesAsync();
+        if (!IsLoaded || revision != _danmakuEpisodeRevision) return;
         var chosen = new Uri(filePath);
         _localDanmakuOverride = chosen;
         _manualDanDanPlayEpisodeId = null;
-        _danmaku = _danmaku with { Enabled = true, Source = "origin" };
+        _danmaku = _danmaku with { Enabled = true };
         await PersistDanmakuPreferencesAsync();
+        if (!IsLoaded || revision != _danmakuEpisodeRevision) return;
         UpdateDanmakuToggle();
         await ReloadDanmakuAsync(false);
         if (IsLoaded && _localDanmakuOverride == chosen && _rawComments.Length > 0)
@@ -1155,18 +1160,26 @@ public sealed partial class PlayerPage : Page, IDisposable
         subLater.Click += (_, _) => { ViewModel.AdjustSubtitleDelay(500); ShowOsd($"字幕延迟 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s"); };
         var subReset = new MenuFlyoutItem { Text = "重置字幕延迟", IsEnabled = ViewModel.SubtitleDelayMs != 0 };
         subReset.Click += (_, _) => { ViewModel.ResetSubtitleDelay(); ShowOsd("字幕延迟已重置"); };
-        var audEarlier = new MenuFlyoutItem { Text = $"音频提前 0.1 秒（当前 {ViewModel.AudioDelayMs / 1000.0:+0.#;-0.#;0}s）" };
-        audEarlier.Click += (_, _) => { ViewModel.AdjustAudioDelay(-100); ShowOsd($"音频延迟 {ViewModel.AudioDelayMs / 1000.0:+0.#;-0.#;0}s"); };
+        var audEarlier = new MenuFlyoutItem { Text = $"音频提前 0.1 秒（当前 {ViewModel.AudioDelayMs:+0;-0;0} 毫秒）" };
+        audEarlier.Click += (_, _) => AdjustAudioSync(-100);
         var audLater = new MenuFlyoutItem { Text = "音频延后 0.1 秒" };
-        audLater.Click += (_, _) => { ViewModel.AdjustAudioDelay(100); ShowOsd($"音频延迟 {ViewModel.AudioDelayMs / 1000.0:+0.#;-0.#;0}s"); };
+        audLater.Click += (_, _) => AdjustAudioSync(100);
+        var audFineEarlier = new MenuFlyoutItem { Text = "音频提前 20 毫秒" };
+        var audFineLater = new MenuFlyoutItem { Text = "音频延后 20 毫秒" };
+        audFineEarlier.Click += (_, _) => AdjustAudioSync(-20);
+        audFineLater.Click += (_, _) => AdjustAudioSync(20);
         var audReset = new MenuFlyoutItem { Text = "重置音频延迟", IsEnabled = ViewModel.AudioDelayMs != 0 };
         audReset.Click += (_, _) => { ViewModel.ResetAudioDelay(); ShowOsd("音频延迟已重置"); };
+        foreach (var item in new[] { audEarlier, audLater, audFineEarlier, audFineLater, audReset })
+            item.IsEnabled &= !ViewModel.IsCasting;
         SyncDelayMenu.Items.Add(subEarlier);
         SyncDelayMenu.Items.Add(subLater);
         SyncDelayMenu.Items.Add(subReset);
         SyncDelayMenu.Items.Add(new MenuFlyoutSeparator());
         SyncDelayMenu.Items.Add(audEarlier);
         SyncDelayMenu.Items.Add(audLater);
+        SyncDelayMenu.Items.Add(audFineEarlier);
+        SyncDelayMenu.Items.Add(audFineLater);
         SyncDelayMenu.Items.Add(audReset);
 
         PreventSleepItem.IsChecked = ViewModel.PreventSleepWhilePlaying;
@@ -1177,6 +1190,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         PlayerOnlySeparator.Visibility = playerOnlyVis;
         PlayerOnlySettingsItem.Visibility = playerOnlyVis;
         OpenMainAppItem.Visibility = playerOnlyVis;
+    }
+
+    private void AdjustAudioSync(long deltaMs)
+    {
+        ViewModel.AdjustAudioDelay(deltaMs);
+        ShowOsd($"音频延迟 {ViewModel.AudioDelayMs:+0;-0;0} 毫秒");
     }
 
     private void UpdateSubtitleIndicator()
@@ -1920,7 +1939,11 @@ public sealed partial class PlayerPage : Page, IDisposable
             {
                 ApplyLiveVisual();
                 if (enabled.IsOn && autoMatch.IsOn) _ = ReloadDanmakuAsync(false);
-                if (!autoMatch.IsOn) CancelDanmakuLoad();
+                if (!autoMatch.IsOn && _manualDanDanPlayEpisodeId is null && _localDanmakuOverride is null && _danmakuLoad is not null)
+                {
+                    CancelDanmakuLoad();
+                    if (_danmakuAddress is not null && enabled.IsOn) _ = ReloadDanmakuAsync(false);
+                }
             };
             source.SelectionChanged += (_, _) =>
             {
@@ -1975,17 +1998,10 @@ public sealed partial class PlayerPage : Page, IDisposable
                     var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
                     picker.FileTypeFilter.Add(".xml");
                     picker.FileTypeFilter.Add(".json");
+                    var revision = _danmakuEpisodeRevision;
                     var file = await picker.PickSingleFileAsync();
-                    if (file is null) return;
-                    var chosen = new Uri(file.Path);
-                    _localDanmakuOverride = chosen;
-                    _manualDanDanPlayEpisodeId = null;
-                    _danmaku = _danmaku with { Enabled = true, Source = "origin" };
-                    await PersistDanmakuPreferencesAsync();
-                    UpdateDanmakuToggle();
-                    await ReloadDanmakuAsync(false);
-                    if (IsLoaded && _localDanmakuOverride == chosen && _rawComments.Length > 0)
-                        ShowOsd("已加载本地弹幕");
+                    if (file is null || revision != _danmakuEpisodeRevision) return;
+                    await LoadLocalDanmakuFileAsync(file.Path);
                 }
                 catch (Exception ex) { ViewModel.QualityMessage = "本地弹幕加载失败：" + ex.Message; }
             };
@@ -2228,6 +2244,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnDanmakuCleared(object? sender, EventArgs e)
     {
         CancelDanmakuLoad();
+        _danmakuEpisodeRevision++;
         _danmakuAddress = null;
         _localDanmakuOverride = null;
         _manualDanDanPlayEpisodeId = null;
@@ -2237,15 +2254,19 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnDanmakuChanged(object? sender, Uri? uri)
     {
+        var unchanged = _danmakuAddress == uri;
         _danmakuAddress = uri;
-        _localDanmakuOverride = null;
-        _manualDanDanPlayEpisodeId = null;
+        // Quality changes and stream refreshes keep the same episode and its explicit selection.
+        if (_localDanmakuOverride is not null || _manualDanDanPlayEpisodeId is not null ||
+            unchanged && (_rawComments.Length > 0 || _danmakuLoad is not null))
+            return;
         _ = ReloadDanmakuAsync(false);
     }
 
     private async Task OpenDanDanPlaySearchDialogAsync()
     {
         if (_danmakuSearchDialog is not null || XamlRoot is null) return;
+        var revision = _danmakuEpisodeRevision;
         _hideTimer.Stop();
         var queryBox = new TextBox
         {
@@ -2275,13 +2296,18 @@ public sealed partial class PlayerPage : Page, IDisposable
 
         async Task DoSearchAsync()
         {
+            if (dialogClosed || _danmakuSearchDialog is not { } activeDialog) return;
+            activeSearchCts?.Cancel();
+            resultList.ItemsSource = null;
+            activeDialog.IsPrimaryButtonEnabled = false;
             var q = DanDanPlayService.SanitizeSearchKeyword(queryBox.Text);
             if (q.Length < 2)
             {
+                activeSearchCts = null;
+                searchBtn.IsEnabled = true;
                 statusText.Text = "请输入至少 2 个字符进行搜索。";
                 return;
             }
-            activeSearchCts?.Cancel();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             activeSearchCts = cts;
             searchBtn.IsEnabled = false;
@@ -2293,6 +2319,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 var flat = groups.SelectMany(g => g.Episodes).Take(120).ToArray();
                 resultList.ItemsSource = flat;
                 if (flat.Length > 0) resultList.SelectedIndex = 0;
+                activeDialog.IsPrimaryButtonEnabled = flat.Length > 0;
                 statusText.Text = flat.Length > 0 ? $"找到 {flat.Length} 个分集，选中后点击确定加载弹幕。" : "未找到匹配分集，请尝试缩短关键词。";
             }
             catch (OperationCanceledException) when (dialogClosed || !ReferenceEquals(activeSearchCts, cts)) { }
@@ -2333,15 +2360,18 @@ public sealed partial class PlayerPage : Page, IDisposable
             DefaultButton = ContentDialogButton.Primary
         }, XamlRoot, ElementTheme.Dark, maxWidth: 500);
         _danmakuSearchDialog = dialog;
+        dialog.IsPrimaryButtonEnabled = false;
         _ = DoSearchAsync();
         try
         {
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && resultList.SelectedItem is DanDanPlayEpisode picked)
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded && revision == _danmakuEpisodeRevision &&
+                resultList.SelectedItem is DanDanPlayEpisode picked)
             {
                 _localDanmakuOverride = null;
                 _manualDanDanPlayEpisodeId = picked.EpisodeId;
-                _danmaku = _danmaku with { Enabled = true, Source = "dandanplay" };
+                _danmaku = _danmaku with { Enabled = true };
                 await PersistDanmakuPreferencesAsync();
+                if (!IsLoaded || revision != _danmakuEpisodeRevision) return;
                 UpdateDanmakuToggle();
                 ViewModel.QualityMessage = $"弹弹play 已切换：{picked.DisplayName}";
                 await ReloadDanmakuAsync(true);
@@ -2360,32 +2390,34 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         CancelDanmakuLoad();
         _rawComments = [];
-        DanmakuLayer.Clear();
+        DanmakuLayer.SetComments([]);
         using var cts = new CancellationTokenSource();
         _danmakuLoad = cts;
         var token = cts.Token;
         try
         {
             await ReadDanmakuPreferencesAsync();
-            if (token.IsCancellationRequested) return;
+            if (!IsLoaded || token.IsCancellationRequested) return;
             UpdateDanmakuToggle();
+            DanmakuLayer.SetPreferences(_danmaku);
             if (!_danmaku.Enabled) return;
 
-            var source = _danmaku.Source;
+            var source = _manualDanDanPlayEpisodeId is not null ? "dandanplay" : _danmaku.Source;
             var origin = _danmakuAddress;
             var isLive = ViewModel.IsLivePlayback && !forceMatch;
             var usesOnlineMatch = !_danmaku.AutoMatch && !forceMatch && !isLive &&
                 _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null && source != "origin";
             if (usesOnlineMatch)
             {
-                // A direct Bilibili comment address needs no matching. Live/source/local comments are also direct.
-                if (ViewModel.IsBilibiliPlayback && origin is not null && source is "auto" or "bilibili") source = "bilibili";
+                // Playback-supplied comments already identify the exact episode.
+                if (origin is not null) source = "origin";
                 else
                 {
                     ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
                     return;
                 }
             }
+            if (source == "auto" && origin is { IsFile: true }) source = "origin";
             var order = source == "auto" && !isLive && _localDanmakuOverride is null
                 ? DanmakuSourceOrder.Parse(await ReadDanmakuOrderAsync(token))
                 : null;
@@ -2401,10 +2433,6 @@ public sealed partial class PlayerPage : Page, IDisposable
                 return;
             }
             _rawComments = result.Comments ?? [];
-            var snap = ViewModel.Service.LastSnapshot;
-            DanmakuLayer.SyncPlayback(snap.TimeMs / 1000d,
-                snap.CapturedAtTimestamp != 0 ? snap.CapturedAtTimestamp : Stopwatch.GetTimestamp(),
-                snap.Rate, snap.IsPlaying, ViewModel.IsBuffering);
             if (_rawComments.Length == 0) ViewModel.QualityMessage = "当前来源没有可显示的弹幕。";
             await ApplyFilteredCommentsAsync();
         }
@@ -2498,8 +2526,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             if (IsLoaded && !work.IsCancellationRequested)
             {
-                DanmakuLayer.SetComments(comments);
-                ViewModel.QualityMessage = "弹幕筛选失败，已显示未筛选的弹幕。";
+                ViewModel.QualityMessage = "弹幕筛选失败，请重新应用屏蔽规则。";
                 Diagnostics.Log($"弹幕筛选失败: {ex.GetType().Name}");
             }
         }

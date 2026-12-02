@@ -43,10 +43,10 @@ internal sealed class PlaybackSeekCoordinator
     public bool HasPlayedMedia => _hasPlayedMedia;
     public long ActiveSeekTargetMs => _seekLockActive ? _seekTargetMs : -1;
 
-    public void Reset(long nowMs, long startPositionMs = 0)
+    public void Reset(long nowMs, long startPositionMs = 0, bool paused = false)
     {
         _isDragging = false;
-        _manualPaused = false;
+        _manualPaused = paused;
         _hasPlayedMedia = false;
         _pauseOverrideActive = false;
         _pauseDesiredPlaying = false;
@@ -148,7 +148,8 @@ internal sealed class PlaybackSeekCoordinator
             {
                 var generationCaughtUp = snapshot.SeekGeneration >= _seekGeneration;
                 var nearTarget = Math.Abs(snapshot.TimeMs - _seekTargetMs) <= SeekMatchToleranceMs;
-                if ((generationCaughtUp && nearTarget && snapshot.State is VLCState.Playing or VLCState.Paused) || nowMs >= _seekLockUntilMs)
+                if ((generationCaughtUp && nearTarget && !snapshot.PositionPending && snapshot.State is VLCState.Playing or VLCState.Paused) ||
+                    nowMs >= _seekLockUntilMs && !snapshot.PositionPending)
                 {
                     _seekLockActive = false;
                     displayPos = snapshot.TimeMs;
@@ -162,15 +163,15 @@ internal sealed class PlaybackSeekCoordinator
             }
             else
             {
-                displayPos = snapshot.TimeMs;
-                shouldUpdatePos = true;
+                displayPos = snapshot.PositionPending ? currentUiPositionMs : snapshot.TimeMs;
+                shouldUpdatePos = !snapshot.PositionPending;
             }
         }
 
         // 3. Detect BOTH explicit VLC Buffering AND silent HTTP mid-segment starvation
         //    (LibVLC 3.x often stays VLCState.Playing while TimeMs freezes completely during HTTP stalls!).
         var stalledWhilePlaying = false;
-        if (_hasPlayedMedia && !_manualPaused && !_isDragging && !isLocalFile &&
+        if (_hasPlayedMedia && !_manualPaused && !_isDragging && !isLocalFile && !snapshot.PositionPending &&
             snapshot.State == VLCState.Playing)
         {
             if (Math.Abs(snapshot.TimeMs - _lastProgressMs) > 40)

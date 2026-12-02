@@ -89,6 +89,8 @@
                                    FontFamily="{StaticResource DisplayFontFamily}" Foreground="#FFF8F7F2" />
                         <TextBlock x:Name="TrackArtist" TextAlignment="Center" Style="{StaticResource SecondaryText}"
                                    Foreground="#B8F8F7F2" Visibility="Collapsed" />
+                        <TextBlock x:Name="TrackFormat" TextAlignment="Center" Style="{StaticResource MetaText}"
+                                   Foreground="#B8F8F7F2" Visibility="Collapsed" />
                         <TextBlock x:Name="MetadataStatus" TextWrapping="Wrap" TextAlignment="Center"
                                    Style="{StaticResource MetaText}" Foreground="#9CF8F7F2" Visibility="Collapsed" />
                     </StackPanel>

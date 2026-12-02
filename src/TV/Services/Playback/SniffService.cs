@@ -2,6 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
 using System.Text.Json;
+using TV.Models;
 using TV.Services.Http;
 
 namespace TV.Services.Playback;
@@ -201,6 +202,8 @@ public sealed partial class SniffService : IDisposable
     {
         if (_webView?.CoreWebView2 is not { } core) return null;
         var found = new TaskCompletionSource<SniffedMedia?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        SniffedMedia? bestAudio = null;
+        long firstAudioAt = 0;
 
         void OnResponse(CoreWebView2 sender, CoreWebView2WebResourceResponseReceivedEventArgs args)
         {
@@ -214,16 +217,23 @@ public sealed partial class SniffService : IDisposable
                 var type = responseHeaders.Contains("Content-Type")
                     ? responseHeaders.GetHeader("Content-Type").Split(';', 2)[0].Trim().ToLowerInvariant() : null;
                 if (HlsManifest.RecognizeResponse(url, type) is not { } contentType) return;
-                if (!audioOnly && contentType.StartsWith("audio/", StringComparison.Ordinal)) return;
-                if (audioOnly && !contentType.StartsWith("audio/", StringComparison.Ordinal) &&
-                    !HlsManifest.IsPlaylist(url, contentType)) return;
+                if (!audioOnly && AudioMedia.IsAudioType(contentType)) return;
+                if (audioOnly && !AudioMedia.IsAudioType(contentType) && !HlsManifest.IsPlaylist(url, contentType)) return;
                 var requestHeaders = args.Request.Headers;
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var name in new[] { "Referer", "Origin", "User-Agent" })
                 {
                     if (requestHeaders.Contains(name)) headers[name] = requestHeaders.GetHeader(name);
                 }
-                found.TrySetResult(new SniffedMedia(url, contentType, headers));
+                var media = new SniffedMedia(url, contentType, headers);
+                if (!audioOnly)
+                {
+                    found.TrySetResult(media);
+                    return;
+                }
+                if (bestAudio is null || AudioCandidateRank(media) > AudioCandidateRank(bestAudio))
+                    bestAudio = media;
+                if (firstAudioAt == 0) firstAudioAt = Environment.TickCount64;
             }
             catch (System.Runtime.InteropServices.COMException) { }
         }
@@ -231,7 +241,7 @@ public sealed partial class SniffService : IDisposable
         void OnNavigation(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
         {
             if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var destination) || !MediaRequestHeaders.IsHttpAddress(destination) ||
-                audioOnly && !MediaRequestHeaders.SameOrigin(page, destination))
+                audioOnly && allowMedia is not null && !MediaRequestHeaders.SameOrigin(page, destination))
                 args.Cancel = true;
         }
 
@@ -250,11 +260,19 @@ public sealed partial class SniffService : IDisposable
             var polls = 0;
             while (!found.Task.IsCompleted)
             {
-                if (await Task.WhenAny(found.Task, Task.Delay(polls++ < 8 ? 250 : 700, cancellationToken)) == found.Task) break;
+                if (bestAudio is not null)
+                {
+                    var remaining = 400 - (Environment.TickCount64 - firstAudioAt);
+                    if (remaining > 0)
+                        await Task.WhenAny(found.Task, Task.Delay((int)remaining, cancellationToken));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return found.Task.IsCompleted ? await found.Task ?? bestAudio : bestAudio;
+                }
+                if (await Task.WhenAny(found.Task, Task.Delay(polls++ < 8 ? 200 : 500, cancellationToken)) == found.Task) break;
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    var script = audioOnly ? """
+                    var script = audioOnly && allowMedia is not null ? """
                         (() => {
                           const a = document.querySelector('audio');
                           if (!a) return;
@@ -269,6 +287,13 @@ public sealed partial class SniffService : IDisposable
                               toggle.click();
                             }
                           }
+                        })()
+                        """ : audioOnly ? """
+                        (() => {
+                          document.querySelectorAll('audio,video').forEach(media => {
+                            media.muted = true;
+                            if (media.paused) media.play().catch(() => {});
+                          });
                         })()
                         """ : """
                         (() => {
@@ -305,6 +330,9 @@ public sealed partial class SniffService : IDisposable
             catch (System.Runtime.InteropServices.COMException) { }
         }
     }
+
+    internal static int AudioCandidateRank(SniffedMedia media) =>
+        AudioMedia.IsLosslessType(media.ContentType) ? 2 : HlsManifest.IsPlaylist(media.Url, media.ContentType) ? 1 : 0;
 
     private Task<T> RunOnUi<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken)
     {

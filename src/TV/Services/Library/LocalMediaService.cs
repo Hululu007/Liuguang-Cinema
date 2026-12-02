@@ -369,7 +369,10 @@ public sealed class LocalMediaService : IDisposable
                 return;
             }
             request.Subtitles = files.Where(path => IsExtension(path, ".srt", ".ass", ".ssa", ".vtt")).Select(path => new Uri(path)).ToList();
-            var danmaku = files.FirstOrDefault(path => IsExtension(path, ".xml", ".json"));
+            var danmaku = files.Where(path => IsExtension(path, ".xml", ".json"))
+                .OrderBy(path => Path.GetFileNameWithoutExtension(path).Equals(basename + ".danmaku", StringComparison.OrdinalIgnoreCase) ? 0
+                    : Path.GetFileNameWithoutExtension(path).Equals(basename, StringComparison.OrdinalIgnoreCase) ? 1 : 2)
+                .FirstOrDefault();
             if (danmaku is not null) request.Danmaku = new Uri(danmaku);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

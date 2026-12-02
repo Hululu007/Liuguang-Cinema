@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -339,6 +340,34 @@ using (var cancelledFiltering = new CancellationTokenSource())
 var unicodeDanmaku = new string('字', 99) + "😊";
 Check(DanmakuService.ParseContent($"\t<i><d p='1,1,25,16777215'>{unicodeDanmaku}</d></i>").Single().Text.Length == 99,
     "Local XML accepts leading whitespace and preserves well-formed UTF-16 when clipping long comments");
+var importedDanmaku = Path.Combine(args[0], "utf16-comments.xml");
+await File.WriteAllTextAsync(importedDanmaku, "<i><d p='1,5,25,16777215'>本地弹幕</d></i>", Encoding.Unicode);
+using (var localDanmakuHttp = new SourceHttpClient())
+{
+    var localDanmaku = await new DanmakuService(localDanmakuHttp).LoadAsync(new Uri(importedDanmaku), default);
+    Check(localDanmaku.Single() is { Text: "本地弹幕", Mode: DanmakuMode.Top }, "Local UTF-16 comments keep their text and mode");
+}
+
+long ClockStamp(double seconds) => (long)(seconds * Stopwatch.Frequency);
+var commentClock = new DanmakuClock();
+Check(commentClock.Sync(8, ClockStamp(1), 1, true, ClockStamp(1)), "Danmaku initializes from the media clock");
+for (var frame = 1; frame <= 120; frame++) commentClock.Step(ClockStamp(1 + frame / 60d));
+var heldClock = commentClock.Time;
+Check(heldClock is > 8.4 and < 8.601, "Danmaku bounds extrapolation when the media silently stops");
+Check(!commentClock.Sync(8, ClockStamp(3), 1, true, ClockStamp(3)), "Repeated native PTS does not reset the lane cursor");
+commentClock.Hold();
+commentClock.Step(ClockStamp(4));
+Check(commentClock.Time == heldClock, "Danmaku motion freezes while paused or settling after a seek");
+Check(!commentClock.Sync(8.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
+commentClock.Step(ClockStamp(4.1));
+Check(commentClock.Time > heldClock && commentClock.Time < 8.85 &&
+    commentClock.Sync(3, ClockStamp(4.2), 2, true, ClockStamp(4.2)) && commentClock.Time == 3,
+    "Danmaku slews forward through rate changes and resets on a confirmed backward jump");
+var denseComments = Enumerable.Range(0, 30000).Select(index => new DanmakuEntry(index / 100d, "测试", 0xffffff)).ToArray();
+Check(DanmakuTimeline.LowerBound(denseComments, 40, 198.5) == 19850 &&
+    !DanmakuTimeline.CanEnterLane(1000, 700, 100, 180, 24) &&
+    DanmakuTimeline.CanEnterLane(1000, 400, 100, 180, 24),
+    "Danmaku jumps over stale bursts and rejects faster comments that would collide");
 
 Check(!typeof(DanDanPlayService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
     .Any(attribute => attribute.Key.StartsWith("DanDanPlayApp", StringComparison.Ordinal)),
@@ -560,6 +589,9 @@ seekCoord.CommitSeek(targetMs: 420_000, durationMs: 1_000_000, seekGeneration: 5
 var staleTick = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 100_000, 1_000_000, 4), 420_000, 1500, false);
 Check(!staleTick.ShouldUpdatePosition && staleTick.DisplayPositionMs == 420_000,
     "Seek coordinator blocks stale pre-seek ticks so the slider thumb never snaps back");
+var pendingTick = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 420_000, 1_000_000, 5) with { PositionPending = true },
+    420_000, 1520, false);
+Check(!pendingTick.ShouldUpdatePosition, "The seek display waits for native landing even when the command was dispatched");
 var settledTick = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 420_800, 1_000_000, 5), 420_000, 1550, false);
 Check(settledTick.ShouldUpdatePosition && settledTick.DisplayPositionMs == 420_800,
     "Seek coordinator releases lock immediately once LibVLC converges near target");
@@ -575,6 +607,15 @@ var rel1 = seekCoord.ComputeRelativeSeekTarget(5, snapshotTimeMs: 120_500, durat
 seekCoord.CommitSeek(rel1, 1_000_000, 7, 2600);
 var rel2 = seekCoord.ComputeRelativeSeekTarget(5, snapshotTimeMs: 120_500, durationMs: 1_000_000, nowMs: 2650);
 Check(rel2 - rel1 == 5000, "Rapid relative keyboard seeks accumulate from the active seek target");
+var positionSync = new PlaybackPositionSync();
+positionSync.Begin(8_000, 28_000, 1_000);
+Check(positionSync.AwaitingPosition(28_120, true, 2, 1_200) &&
+    positionSync.AwaitingPosition(8_110, false, 2, 1_250) &&
+    !positionSync.AwaitingPosition(8_250, true, 2, 1_300),
+    "Native seek settling rejects the previous timeline and waits for a playable clock at the target");
+positionSync.Begin(31_000, 8_300, 1400);
+Check(positionSync.AwaitingPosition(8_500, true, 1, 1800) &&
+    !positionSync.AwaitingPosition(8_900, false, 1, 4000), "A failed native seek eventually releases the waiting state");
 // Silent HTTP stall detection while LibVLC remains in VLCState.Playing with frozen TimeMs
 var stallCoord = new PlaybackSeekCoordinator();
 stallCoord.Reset(nowMs: 1_000);
@@ -1816,6 +1857,104 @@ using (var musicVariants = JsonDocument.Parse("""
           variants.AudioVariants[0].Url.AbsolutePath == "/hq.mp3" && variants.MusicTranslatedLyrics == "night" &&
           variants.MusicTitle == "夜",
         "Audio quality endpoints and bilingual song metadata are read from declared site variants");
+    Check(AudioVariant.Select(variants.AudioVariants, new QualityOption("自动", 0), variants.Url)?.Option.Name == "无损" &&
+          AudioVariant.Select([.. variants.AudioVariants.Reverse()], variants.AudioVariants[0].Option, variants.Url)?.Url.AbsolutePath == "/hq.mp3",
+        "Automatic music quality prefers lossless and a manual choice survives provider ordering changes");
+}
+using (var variantOnly = JsonDocument.Parse("""
+    {"audio_qualities":[{"name":"高码率","url":"https://cdn.example.invalid/stream","content_type":"application/x-flac","bitrate":900}]}
+    """))
+{
+    var play = SpiderVodClient.ReadPlayResult(variantOnly.RootElement);
+    Check(play.Url.EndsWith("/stream", StringComparison.Ordinal) &&
+          play.AudioVariants.Single() is { Lossless: true, Option.BandwidthBps: 900000 },
+        "Variant-only audio responses and compatible MIME aliases resolve without a base URL");
+}
+const string audioMaster = """
+    #EXTM3U
+    #EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2"
+    aac.m3u8
+    #EXT-X-STREAM-INF:BANDWIDTH=1110000,CODECS="fLaC"
+    lossless.m3u8
+    """;
+var audioSelection = HlsManifest.SelectQualities(audioMaster, new QualityOption("自动", 0), null);
+Check(audioSelection is { AudioOnly: true, SelectedQuality.BandwidthBps: 1110000, QualityOptions.Count: 2 } &&
+    audioSelection.Playlist?.Contains("lossless.m3u8", StringComparison.Ordinal) == true &&
+    HlsManifest.SelectQualities(audioMaster, audioSelection.QualityOptions[1], null)?.Playlist?.Contains("aac.m3u8", StringComparison.Ordinal) == true,
+    "Audio-only HLS retains the native lossless tier and switches to an explicitly selected AAC tier");
+var mp3Prefix = new byte[425];
+new byte[] { 0xff, 0xfb, 0x90, 0x64 }.CopyTo(mp3Prefix, 0);
+new byte[] { 0xff, 0xfb, 0x90, 0x64 }.CopyTo(mp3Prefix, 417);
+Check(AudioMedia.ProbeSignature(mp3Prefix) == "audio/mpeg" &&
+      AudioMedia.ProbeSignature(mp3Prefix.AsSpan(0, 64)) is null &&
+      AudioMedia.ProbeSignature("RIFF\x00\x00\x00\x00AVI LIST"u8) is null &&
+      !AudioMedia.IsAudioType("audio/x-mpegurl") && AudioMedia.IsAudio("D:/media/test.WV"),
+    "Audio signature detection requires consistent frames and distinguishes video containers and HLS MIME aliases");
+using (var typeProbe = new SourceHttpClient(new AudioTypeProbeFixture()))
+{
+    var type = await typeProbe.ProbeMediaTypeAsync(new Uri("https://player.example.invalid/stream"),
+        new Dictionary<string, string> { ["Cookie"] = "fixture=1" }, default);
+    Check(type == "audio/flac", "Extensionless FLAC uses a bounded GET after a rejected HEAD, including across a CDN redirect");
+}
+var syncWave = Path.Combine(args[0], "seek-clock-24bit.wav");
+using (var wave = new BinaryWriter(File.Create(syncWave)))
+{
+    const int frameSize = 6;
+    const int rate = 48000;
+    var payload = new byte[frameSize * rate * 12];
+    wave.Write("RIFF"u8);
+    wave.Write(payload.Length + 36);
+    wave.Write("WAVEfmt "u8);
+    wave.Write(16);
+    wave.Write((ushort)1);
+    wave.Write((ushort)2);
+    wave.Write(rate);
+    wave.Write(rate * frameSize);
+    wave.Write((ushort)frameSize);
+    wave.Write((ushort)24);
+    wave.Write("data"u8);
+    wave.Write(payload.Length);
+    wave.Write(payload);
+}
+using (var nativePlayer = new PlayerService())
+using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
+{
+    async Task<PlayerSnapshot> WaitForPlaybackAsync(Func<PlayerSnapshot, bool> ready)
+    {
+        while (true)
+        {
+            var sample = await nativePlayer.ReadSnapshotAsync(deadline.Token);
+            if (ready(sample)) return sample;
+            await Task.Delay(55, deadline.Token);
+        }
+    }
+
+    nativePlayer.SetVolume(0);
+    var media = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "同步验证", Url = new Uri(syncWave).AbsoluteUri, IsMusic = true };
+    await nativePlayer.PlayAsync(media, deadline.Token);
+    var before = await WaitForPlaybackAsync(sample => sample.State == VLCState.Playing &&
+        sample.CanSeek && sample.AudioTrack >= 0 && sample.AudioInfo.Length > 0);
+    Check(before.AudioInfo.Contains("48 kHz", StringComparison.Ordinal) && before.AudioInfo.Contains("2 声道", StringComparison.Ordinal),
+        "The bundled decoder opens native 24-bit stereo PCM and reports actual source metadata");
+    nativePlayer.SetAudioDelayMs(80);
+    _ = nativePlayer.Seek(9_000);
+    var lastSeek = nativePlayer.Seek(6_000);
+    var landed = await WaitForPlaybackAsync(sample => !sample.PositionPending && sample.SeekGeneration == lastSeek && sample.TimeMs >= 5_500);
+    Check(landed.TimeMs < 8_000 && nativePlayer.MediaPlayer.AudioDelay == 80_000,
+        "Native seeks settle on the final target and audio correction is applied in microseconds");
+    var backward = nativePlayer.Seek(2_000);
+    var replayed = await WaitForPlaybackAsync(sample => !sample.PositionPending && sample.SeekGeneration == backward &&
+        sample.TimeMs is >= 1_500 and <= 2_600);
+    Check(replayed.IsPlaying && replayed.AudioTrack == landed.AudioTrack, "A backward native seek preserves playback and the selected audio track");
+    nativePlayer.SetPause(true);
+    await WaitForPlaybackAsync(sample => sample.State == VLCState.Paused);
+    var selection = await nativePlayer.CaptureTrackSelectionAsync(deadline.Token);
+    media.StartPositionMs = 3_000;
+    await nativePlayer.PlayAsync(media, selection, deadline.Token);
+    var resumed = await WaitForPlaybackAsync(sample => sample.State == VLCState.Paused && !sample.PositionPending && sample.TimeMs >= 2_700);
+    Check(resumed.TimeMs <= 3_500 && nativePlayer.MediaPlayer.AudioDelay == 80_000,
+        "A paused media transfer keeps the requested position and the user's audio offset");
+    await nativePlayer.StopAsync();
 }
 using (var bailian = new BailianSubtitleService(database, new BailianMusicFixture()))
 {
@@ -2668,6 +2807,28 @@ static string EncryptTvBoxAesHex(string plainText, string key, string iv)
     var cipherHex = Convert.ToHexString(cipher).ToLowerInvariant();
     var ivHex = Convert.ToHexString(Encoding.UTF8.GetBytes(iv)).ToLowerInvariant();
     return prefixHex + cipherHex + ivHex;
+}
+
+sealed class AudioTypeProbeFixture : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (request.Method == HttpMethod.Head) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.MethodNotAllowed));
+        if (request.Headers.Range?.Ranges.SingleOrDefault() is not { From: 0, To: 4095 })
+            throw new InvalidOperationException("Media detection must use a bounded byte range.");
+        if (request.RequestUri?.Host == "player.example.invalid")
+        {
+            var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+            redirect.Headers.Location = new Uri("https://cdn.example.invalid/media");
+            return Task.FromResult(redirect);
+        }
+        if (request.Headers.Contains("Cookie"))
+            throw new InvalidOperationException("A page cookie must never be forwarded to a CDN.");
+        var payload = new ByteArrayContent("fLaCsample"u8.ToArray());
+        payload.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        payload.Headers.ContentRange = new ContentRangeHeaderValue(0, 9, 10);
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = payload });
+    }
 }
 
 sealed class SegmentFixture : IDisposable

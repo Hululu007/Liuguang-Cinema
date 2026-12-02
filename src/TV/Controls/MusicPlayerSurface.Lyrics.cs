@@ -143,7 +143,7 @@ public sealed partial class MusicPlayerSurface
     private void OnAudioQualityOpening(object sender, object args)
     {
         AudioQualityFlyout.Items.Clear();
-        foreach (var option in _player.QualityOptions.Where(option => option.Height <= 0 && option.IsAvailable))
+        foreach (var option in _player.AudioQualityOptions)
         {
             var item = new RadioMenuFlyoutItem
             {

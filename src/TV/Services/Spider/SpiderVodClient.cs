@@ -5,6 +5,7 @@ using TV.Models;
 using TV.Services.Cloud;
 using TV.Services.Http;
 using TV.Services.Playback;
+using TV.Services.Vod;
 
 namespace TV.Services.Spider;
 
@@ -34,9 +35,33 @@ public sealed record SpiderPlayResult(string Url, IReadOnlyDictionary<string, st
     internal IReadOnlyList<AudioVariant> AudioVariants { get; init; } = [];
 }
 
-internal sealed record AudioVariant(QualityOption Option, Uri Url, string? ContentType)
+internal sealed record AudioVariant(QualityOption Option, Uri Url, string? ContentType, bool Lossless)
 {
     internal const int FirstOptionId = 20_000;
+    internal const int FirstHlsOptionId = 21_000;
+
+    internal static bool IsProviderOption(QualityOption quality) =>
+        quality.ProviderId is >= FirstOptionId and < FirstHlsOptionId;
+
+    internal static AudioVariant? Select(IReadOnlyList<AudioVariant> variants, QualityOption quality, string primary)
+    {
+        if (variants.Count == 0) return null;
+        if (IsProviderOption(quality))
+            return variants.FirstOrDefault(choice => choice.Option.Name.Equals(quality.Name, StringComparison.OrdinalIgnoreCase));
+        if (quality.IsSpecific) return null;
+
+        var ranked = variants.OrderByDescending(choice => choice.Lossless)
+            .ThenByDescending(choice => choice.Option.BandwidthBps ?? 0).FirstOrDefault();
+        if (ranked is { Lossless: true } || !AudioMedia.IsLosslessType(AudioMedia.ContentTypeForPath(primary)) &&
+            ranked?.Option.BandwidthBps > 0)
+            return ranked;
+        if (Uri.TryCreate(primary, UriKind.Absolute, out var address))
+        {
+            var declared = variants.FirstOrDefault(choice => choice.Url == address);
+            if (declared is not null || PlayUrlResolver.IsDirectMediaUrl(primary)) return declared;
+        }
+        return ranked;
+    }
 }
 
 public sealed class SpiderVodClient
@@ -112,14 +137,16 @@ public sealed class SpiderVodClient
         var url = StringValue(data, "url");
         if ((string.IsNullOrWhiteSpace(url) || url.Equals("null", StringComparison.OrdinalIgnoreCase)) &&
             StringValue(data, "magnet").Trim() is { Length: > 0 } magnet && MagnetPlayback.TryParse(magnet, out _)) url = magnet;
+        if (url.StartsWith("//", StringComparison.Ordinal)) url = "https:" + url;
+        var variants = ReadAudioVariants(data, url);
         if (string.IsNullOrWhiteSpace(url) || url.Equals("null", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("爬虫没有返回可播放地址。");
+            url = AudioVariant.Select(variants, new QualityOption("自动", 0), "")?.Url.AbsoluteUri
+                ?? throw new InvalidDataException("爬虫没有返回可播放地址。");
         if (MagnetPlayback.IsMagnet(url))
         {
             if (!MagnetPlayback.TryParse(url, out _)) throw new InvalidDataException("站点返回了无效的磁力链接。");
             return new SpiderPlayResult(url, new Dictionary<string, string>(), 0, 0) { ReplaceHeaders = true };
         }
-        if (url.StartsWith("//", StringComparison.Ordinal)) url = "https:" + url;
         var parse = IntValue(data, "parse");
         var jx = IntValue(data, "jx");
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -141,7 +168,7 @@ public sealed class SpiderVodClient
             MusicTitle = ReadMusicField(data, "title"),
             MusicArtist = ReadMusicField(data, "artist"),
             MusicAlbum = ReadMusicField(data, "album"),
-            AudioVariants = ReadAudioVariants(data, url)
+            AudioVariants = variants
         };
     }
 
@@ -161,11 +188,21 @@ public sealed class SpiderVodClient
             var address = StringValue(item, "url");
             var valid = origin is not null ? Uri.TryCreate(origin, address, out var uri) : Uri.TryCreate(address, UriKind.Absolute, out uri);
             if (address.Length == 0 || !valid || !Http.MediaRequestHeaders.IsHttpAddress(uri!)) continue;
-            var type = StringValue(item, "contentType").Split(';', 2)[0].Trim().ToLowerInvariant();
-            if (type.Length > 0 && !type.StartsWith("audio/", StringComparison.Ordinal) &&
+            var type = AudioMedia.NormalizeType(FirstNonEmpty(StringValue(item, "contentType"), StringValue(item, "content_type"))
+                .Split(';', 2)[0].Trim()) ?? string.Empty;
+            if (type.Length > 0 && type is not ("application/octet-stream" or "binary/octet-stream") && !AudioMedia.IsAudioType(type) &&
                 !HlsManifest.IsPlaylist(uri!.AbsoluteUri, type)) continue;
-            variants.Add(new AudioVariant(new QualityOption(name, 0) { ProviderId = AudioVariant.FirstOptionId + variants.Count },
-                uri!, type.Length == 0 ? null : type));
+            var bandwidth = IntValue(item, "bandwidth");
+            var bitrate = IntValue(item, "bitrate");
+            var bandwidthBps = bandwidth > 0 ? bandwidth : bitrate is > 0 and < 10_000 ? bitrate * 1000 : bitrate;
+            type = HlsManifest.RecognizeResponse(uri!.AbsoluteUri, type) ?? string.Empty;
+            var lossless = AudioMedia.IsLosslessType(type) || name.Contains("无损", StringComparison.Ordinal) ||
+                name.Contains("lossless", StringComparison.OrdinalIgnoreCase);
+            variants.Add(new AudioVariant(new QualityOption(name, 0)
+            {
+                ProviderId = AudioVariant.FirstOptionId + variants.Count,
+                BandwidthBps = bandwidthBps > 0 ? bandwidthBps : null
+            }, uri, type.Length == 0 ? null : type, lossless));
         }
         return variants;
     }

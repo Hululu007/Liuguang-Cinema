@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Xml;
 using TV.Services.Http;
@@ -169,7 +170,10 @@ public sealed class DanmakuService(SourceHttpClient http)
                 throw new TimeoutException("弹幕文件下载超时，请稍后重试。", ex);
             }
         }
-        return ParseContent(System.Text.Encoding.UTF8.GetString(bytes), token);
+        using var payload = new MemoryStream(bytes, writable: false);
+        using var reader = new StreamReader(payload, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var content = await reader.ReadToEndAsync(token).ConfigureAwait(false);
+        return ParseContent(content, token);
     }
 
     public static DanmakuEntry[] ParseContent(string raw) => ParseContent(raw, CancellationToken.None);

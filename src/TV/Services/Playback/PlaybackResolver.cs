@@ -61,6 +61,7 @@ public sealed class PlaybackResolver(AppServices services)
         string? closedHls = null;
         var useHttpProxy = false;
         var unwrapPngHlsSegments = false;
+        var usesDeclaredAudioVariant = false;
         if (CloudShareLink.TryParse(request.Url, out _))
         {
             var share = await services.Cloud.GetShareAsync(request.Url, token);
@@ -89,7 +90,7 @@ public sealed class PlaybackResolver(AppServices services)
                 cloud = await services.Cloud.ResolveAsync(request.Url, cloudQuality, token);
             }
             request.Url = cloud.Url;
-            request.IsMusic |= AudioMedia.IsAudio(cloud.Url) || cloud.ContentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true;
+            request.IsMusic |= AudioMedia.IsAudio(cloud.Url) || AudioMedia.IsAudioType(cloud.ContentType);
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(cloud.Url) ||
                 string.Equals(cloud.ContentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
             request.CloudSubtitles = cloud.SubtitleTracks ?? [];
@@ -135,7 +136,7 @@ public sealed class PlaybackResolver(AppServices services)
             foreach (var header in result.Headers) request.Headers[header.Key] = header.Value;
             request.Url = result.Url;
             if (MagnetPlayback.IsMagnet(request.Url)) return ResolveMagnet(request);
-            contentType = result.ContentType;
+            contentType = HlsManifest.RecognizeResponse(request.Url, result.ContentType) ?? result.ContentType;
             request.MusicLyrics = result.MusicLyrics ?? request.MusicLyrics;
             request.MusicCover = result.MusicCover ?? request.MusicCover;
             request.MusicTranslatedLyrics = result.MusicTranslatedLyrics ?? request.MusicTranslatedLyrics;
@@ -143,7 +144,7 @@ public sealed class PlaybackResolver(AppServices services)
             request.MusicArtist = result.MusicArtist ?? request.MusicArtist;
             request.MusicAlbum = result.MusicAlbum ?? request.MusicAlbum;
             request.IsMusic |= result.BrowserAudioPlayback || result.AudioVariants.Count > 0 ||
-                contentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true || AudioMedia.IsAudio(request.Url);
+                AudioMedia.IsAudioType(contentType) || AudioMedia.IsAudio(request.Url);
             useHttpProxy = result.UseHttpProxy;
             unwrapPngHlsSegments = result.UnwrapPngHlsSegments;
             request.UnwrapPngHlsSegments = unwrapPngHlsSegments;
@@ -160,15 +161,15 @@ public sealed class PlaybackResolver(AppServices services)
                 request.AvailableVideoHeights = heights;
                 request.UsesProviderVideoHeights = true;
             }
-            var variant = result.AudioVariants.FirstOrDefault(choice =>
-                choice.Option.ProviderId == quality.ProviderId && choice.Option.Name == quality.Name);
-            if (quality.ProviderId is int optionId && optionId >= AudioVariant.FirstOptionId && variant is null)
+            var variant = AudioVariant.Select(result.AudioVariants, quality, result.Url);
+            if (AudioVariant.IsProviderOption(quality) && variant is null)
                 throw new NotSupportedException("该站点目前没有返回所选音质。");
             if (result.AudioVariants.Count > 0)
             {
                 request.AvailableQualities = result.AudioVariants.Select(choice => choice.Option).ToArray();
                 if (variant is not null)
                 {
+                    usesDeclaredAudioVariant = true;
                     if (Uri.TryCreate(result.Url, UriKind.Absolute, out var origin))
                         request.Headers = new(MediaRequestHeaders.ForTarget(request.Headers, origin, variant.Url), StringComparer.OrdinalIgnoreCase);
                     request.Url = variant.Url.AbsoluteUri;
@@ -176,11 +177,19 @@ public sealed class PlaybackResolver(AppServices services)
                     request.ResolvedQuality = variant.Option;
                 }
             }
-            if (variant is null && (result.Parse == 1 || result.Jx == 1) && !PlayUrlResolver.IsDirectMediaUrl(request.Url))
+            var directMedia = PlayUrlResolver.IsDirectMediaUrl(request.Url) || AudioMedia.IsAudioType(contentType);
+            if (!directMedia && variant is null && result.Parse == 1 && result.Jx != 1 && result.BrowserMediaFilter is null &&
+                Uri.TryCreate(request.Url, UriKind.Absolute, out var candidate) && MediaRequestHeaders.IsHttpAddress(candidate))
+            {
+                contentType = await services.Http.ProbeMediaTypeAsync(candidate, request.Headers, token);
+                directMedia = contentType is not null;
+                request.IsMusic |= AudioMedia.IsAudioType(contentType);
+            }
+            if (variant is null && (result.Parse == 1 || result.Jx == 1) && !directMedia)
             {
                 var userAgent = result.BrowserFailureMessage is null ? request.Headers.GetValueOrDefault("User-Agent") : null;
                 var sniffed = result.Jx == 1 ? null : await services.Sniffer.SniffAsync(request.Url, userAgent,
-                    result.BrowserMediaFilter, result.BrowserAudioPlayback, token);
+                    result.BrowserMediaFilter, result.BrowserAudioPlayback || request.IsMusic, token);
                 if (sniffed is not null)
                 {
                     if (Uri.TryCreate(result.Url, UriKind.Absolute, out var page))
@@ -223,9 +232,11 @@ public sealed class PlaybackResolver(AppServices services)
 
         if (!request.UsesProviderVideoHeights)
         {
-            if (request.Kind == PlaybackKind.Vod && string.IsNullOrEmpty(contentType) && !PlayUrlResolver.IsDirectMediaUrl(request.Url) &&
+            if (request.Kind == PlaybackKind.Vod && contentType is null or "" or "application/octet-stream" or "binary/octet-stream" &&
+                !PlayUrlResolver.IsDirectMediaUrl(request.Url) &&
                 Uri.TryCreate(request.Url, UriKind.Absolute, out var probe) && probe.Scheme is "http" or "https")
                 contentType = await services.Http.ProbeMediaTypeAsync(probe, request.Headers, token);
+            request.IsMusic |= AudioMedia.IsAudioType(contentType);
             if (HlsManifest.IsPlaylist(request.Url, contentType))
             {
                 var payload = await ReadPlaylistAsync(request, !quality.IsSpecific && !quality.RequestsOriginal, token);
@@ -238,10 +249,12 @@ public sealed class PlaybackResolver(AppServices services)
                     var colorRestoration = await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.ColorRestorationKey, token);
                     bool? hdrOutput = !request.IsMusic && getHdrOutput is not null &&
                         master.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal) ? nativeAdvanced && await getHdrOutput(token) : null;
-                    var variantQuality = request.ResolvedQuality?.ProviderId is int audioId && audioId >= AudioVariant.FirstOptionId
+                    var variantQuality = usesDeclaredAudioVariant
                         ? new QualityOption("自动", 0) : quality;
-                    if (HlsManifest.SelectQualities(master, variantQuality, hdrOutput, colorRestoration, request.TargetMaxBandwidthBps) is { } selection)
+                    if (HlsManifest.SelectQualities(master, variantQuality, hdrOutput, colorRestoration, request.TargetMaxBandwidthBps,
+                        expectAudio: request.IsMusic) is { } selection)
                     {
+                        if (selection.AudioOnly && request.Kind == PlaybackKind.Vod) request.IsMusic = true;
                         if (selection.RequiresDolbyVision)
                             throw new NotSupportedException(VideoColorCompatibility.DolbyOnlyMessage);
                         request.Notice ??= selection.ColorNotice;
@@ -259,11 +272,12 @@ public sealed class PlaybackResolver(AppServices services)
                         request.PromptForColorRestoration = hdrOutput == false && !colorRestoration &&
                             selection.EnhancedColorAvailable && request.ColorKind != VideoColorKind.DolbyVisionProfile5;
                         if (selection.Heights.Count > 0) request.AvailableVideoHeights = selection.Heights;
-                        if (!request.IsMusic && selection.QualityOptions.Count > 0) request.AvailableQualities = selection.QualityOptions;
+                        if (selection.QualityOptions.Count > 0 && (!request.IsMusic || selection.AudioOnly && !usesDeclaredAudioVariant))
+                            request.AvailableQualities = selection.QualityOptions;
                         request.ResolvedQuality ??= selection.SelectedQuality;
                         request.CurrentStreamBandwidthBps = selection.SelectedBandwidthBps;
                         request.SameResolutionBitratesBps = selection.SameResolutionBitratesBps;
-                        request.UsesNativeAdaptiveBitrate = variantQuality.Height == 0 && !variantQuality.RequestsOriginal &&
+                        request.UsesNativeAdaptiveBitrate = !selection.AudioOnly && variantQuality.Height == 0 && !variantQuality.RequestsOriginal &&
                             request.TargetMaxBandwidthBps is not > 0 && selection.VariantCount > 1;
                         if (variantQuality.IsSpecific && selection.VariantCount == 0)
                             throw new NotSupportedException($"该线路未提供 {quality.Name}。");
@@ -289,7 +303,7 @@ public sealed class PlaybackResolver(AppServices services)
                     }
                     else if (request.Kind == PlaybackKind.Vod && HlsManifest.IsMediaPlaylist(master))
                     {
-                        request.HasFixedVideoTrack = true;
+                        request.HasFixedVideoTrack = !request.IsMusic;
                         if (!forDownload && !request.IsMusic && request.ColorKind == VideoColorKind.Unknown && (colorRestoration || nativeAdvanced))
                         {
                             await TryProbeUnlabeledHlsColorAsync(request, master, payload.FinalUri, getHdrOutput, token);
@@ -335,7 +349,7 @@ public sealed class PlaybackResolver(AppServices services)
                 throw new NotSupportedException($"该线路未提供 {quality.Name}。");
         }
 
-        request.IsMusic |= AudioMedia.IsAudio(request.Url) || contentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true;
+        request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudioType(contentType);
         request.IsDiscImage |= IsoMediaReader.IsIsoPath(request.Url) ||
             string.Equals(contentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var mediaUri) && mediaUri.Scheme is "https" or "http")
@@ -347,12 +361,14 @@ public sealed class PlaybackResolver(AppServices services)
             var isHls = HlsManifest.IsPlaylist(request.Url, contentType);
             var cleanHls = isHls && !forDownload && !string.Equals(
                 await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
+            var needsAudioType = AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
             if (useHttpProxy || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
-                cleanHls || isHls && !HlsManifest.IsPlaylist(request.Url, null))
+                cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null))
             {
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
-                    UnwrapPngHlsSegments = unwrapPngHlsSegments
+                    UnwrapPngHlsSegments = unwrapPngHlsSegments,
+                    UseBoundedRanges = AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
                 }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null);
                 request.Headers.Clear();
             }

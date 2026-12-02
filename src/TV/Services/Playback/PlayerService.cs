@@ -7,13 +7,16 @@ using TV.Models;
 namespace TV.Services.Playback;
 
 public sealed record PlaybackTrack(int Id, string? Name);
-internal sealed record PlaybackTrackSelection(PlaybackTrack? Audio, PlaybackTrack? Subtitle, bool Paused = false, float Rate = 1);
+internal sealed record PlaybackTrackSelection(PlaybackTrack? Audio, PlaybackTrack? Subtitle, bool Paused = false, float Rate = 1,
+    long AudioDelayUs = 0);
 public sealed record PlayerSnapshot(VLCState State, bool IsPlaying, long TimeMs, long LengthMs, bool CanSeek,
     float BufferingPercent, IReadOnlyList<PlaybackTrack> AudioTracks, IReadOnlyList<PlaybackTrack> SubtitleTracks,
     int AudioTrack, int SubtitleTrack, VideoFormat? VideoFormat, float Rate,
     long CapturedAtTimestamp = 0, string MediaInfo = "", long SeekGeneration = 0)
 {
     internal bool AudioOnly { get; init; }
+    internal bool PositionPending { get; init; }
+    internal string AudioInfo { get; init; } = string.Empty;
     public int Volume { get; init; }
     public long MediaGeneration { get; init; }
 }
@@ -34,8 +37,9 @@ public sealed class PlayerService : IDisposable
     private MediaInput? _currentInput;
     private MagnetPlayback? _currentMagnet;
     private long _pendingStartPosition;
-    private long? _pendingSeekPosition;
+    private PlaybackSeek? _pendingSeek;
     private bool _positionApplied;
+    private readonly PlaybackPositionSync _positionSync = new();
     private bool _disposed;
     private string[]? _swapChainOptions;
     private nint _swapChain;
@@ -55,21 +59,20 @@ public sealed class PlayerService : IDisposable
     private int _audioRecoveryAttempts;
     private long _nextAudioRecoveryMs;
     private int _audioOutputFaultPending;
-    private int _hardAudioOutputFaults;
-    private int _audioStarvationCount;
-    private long _audioStarvationWindowStartMs;
+    private int _fatalAudioOutputFault;
+    private long _lastAudioStarvationLogMs;
     private long _lastHealthyAudioMs;
     private long _nextSoftAudioResetMs;
     private int _softAudioResets;
     private int _deadAudioOutputReads;
     private int _pendingSoftAudioRestoreTrack = -1;
-    private long _pendingSoftAudioRestorePositionMs;
     private long _pendingSoftAudioRestoreDueMs;
     private int _softAudioRestoreRetries;
     private long _playStartedTickMs;
     private bool _useDirectSoundFallback;
     private long _playbackGeneration;
     private string _mediaInfo = string.Empty;
+    private string _audioInfo = string.Empty;
     private bool _videoOutputReady;
     private int _snapshotReads;
     private int _volume = 85;
@@ -80,13 +83,15 @@ public sealed class PlayerService : IDisposable
     private readonly object _controlSync = new();
     private int _controlPumpScheduled;
     private int _pendingPauseState = -1; // -1 none, 0 play, 1 pause
-    private long _pendingImmediateSeekMs = -1;
+    private PlaybackSeek? _pendingImmediateSeek;
     private long _seekGeneration;
     private long _appliedSeekGeneration;
     private int _pendingVolume = -1;
     private float _pendingRate = -1f;
     private long _pendingSubtitleDelayMs = long.MinValue;
     private long _pendingAudioDelayMs = long.MinValue;
+    private long _audioDelayUs;
+    private bool _audioDelayDirty;
     private bool _pendingGeometryUpdate;
 
     private static readonly object VlcInitSync = new();
@@ -125,6 +130,10 @@ public sealed class PlayerService : IDisposable
             "--disc-caching=300",
             "--no-osd",
             "--no-video-title-show",
+            "--audio-replay-gain-mode=none",
+            "--audio-filter=",
+            "--audio-resampler=speex,any",
+            "--speex-resampler-quality=8",
             "--no-stats",
             "--no-snapshot-preview",
             "--no-metadata-network-access",
@@ -200,36 +209,26 @@ public sealed class PlayerService : IDisposable
     {
         if (e.Module == "direct3d11" && e.Message.StartsWith("using colorspace ", StringComparison.Ordinal))
             Diagnostics.Log("LibVLC output " + e.Message);
-        else if (e.Level >= LogLevel.Warning) Diagnostics.Log($"LibVLC {e.Level} {e.Module}: {e.Message}");
+        else if (e.Level >= LogLevel.Warning)
+        {
+            var starvation = IsAudioStarvationLog(e.Module, e.Message);
+            var now = Environment.TickCount64;
+            if (!starvation || now - Interlocked.Read(ref _lastAudioStarvationLogMs) >= 5000)
+            {
+                if (starvation) Interlocked.Exchange(ref _lastAudioStarvationLogMs, now);
+                Diagnostics.Log($"LibVLC {e.Level} {e.Module}: {e.Message}");
+            }
+        }
+
+        if (_disposed || _stopping != 0 || _currentMedia is null) return;
 
         if (IsHardwareDecodeFailureLog(e.Module, e.Message))
             CompatibilityRecoveryRequired?.Invoke(null, EventArgs.Empty);
-
-        if (_disposed || _stopping != 0 || _audioDisabledByUser || _currentMedia is null) return;
-
-        if (IsAudioOutputFailureLog(e.Module, e.Message))
+        if (!_audioDisabledByUser && IsAudioOutputFailureLog(e.Module, e.Message))
         {
             Interlocked.Exchange(ref _audioOutputFaultPending, 1);
-            var hard = Interlocked.Increment(ref _hardAudioOutputFaults);
-            var threshold = IsFatalAudioOutputFailureLog(e.Module, e.Message) ? 1 : 2;
-            if (hard >= threshold && !_useDirectSoundFallback)
-                AudioOutputFallbackRequired?.Invoke(this, EventArgs.Empty);
-        }
-        else if (IsAudioStarvationLog(e.Module, e.Message) && _snapshot.State == VLCState.Playing && _snapshot.TimeMs > 3000)
-        {
-            var now = Environment.TickCount64;
-            var windowStart = Volatile.Read(ref _audioStarvationWindowStartMs);
-            if (windowStart == 0 || now - windowStart > 5000)
-            {
-                Volatile.Write(ref _audioStarvationWindowStartMs, now);
-                Interlocked.Exchange(ref _audioStarvationCount, 1);
-            }
-            else if (Interlocked.Increment(ref _audioStarvationCount) >= 10)
-            {
-                Interlocked.Exchange(ref _audioStarvationCount, 0);
-                Volatile.Write(ref _audioStarvationWindowStartMs, now);
-                Interlocked.Exchange(ref _audioOutputFaultPending, 1);
-            }
+            if (IsFatalAudioOutputFailureLog(e.Module, e.Message))
+                Interlocked.Exchange(ref _fatalAudioOutputFault, 1);
         }
     }
 
@@ -369,7 +368,7 @@ public sealed class PlayerService : IDisposable
     {
         if (_disposed || _useDirectSoundFallback) return;
         _useDirectSoundFallback = true;
-        Interlocked.Exchange(ref _hardAudioOutputFaults, 0);
+        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
         Interlocked.Exchange(ref _audioOutputFaultPending, 0);
         var options = _swapChainOptions;
         _swapChainOptions = null;
@@ -427,8 +426,11 @@ public sealed class PlayerService : IDisposable
         finally { Interlocked.Exchange(ref _stopping, 0); }
         CurrentRequest = request;
         _pendingStartPosition = request.StartPositionMs;
-        _pendingSeekPosition = null;
+        _pendingSeek = null;
+        _positionSync.Reset();
         _positionApplied = request.StartPositionMs <= 0;
+        _audioDelayUs = tracks?.AudioDelayUs ?? 0;
+        _audioDelayDirty = _audioDelayUs != 0;
         _pendingTracks = tracks;
         _trackAttempts = 0;
         _snapshotReads = 0;
@@ -443,22 +445,22 @@ public sealed class PlayerService : IDisposable
         _audioRecoveryAttempts = 0;
         _nextAudioRecoveryMs = 0;
         Interlocked.Exchange(ref _audioOutputFaultPending, 0);
-        Interlocked.Exchange(ref _hardAudioOutputFaults, 0);
-        Interlocked.Exchange(ref _audioStarvationCount, 0);
-        Volatile.Write(ref _audioStarvationWindowStartMs, 0);
+        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
+        Interlocked.Exchange(ref _lastAudioStarvationLogMs, 0);
         _lastHealthyAudioMs = 0;
         _nextSoftAudioResetMs = 0;
         _softAudioResets = 0;
         _deadAudioOutputReads = 0;
         _pendingSoftAudioRestoreTrack = -1;
-        _pendingSoftAudioRestorePositionMs = 0;
         _pendingSoftAudioRestoreDueMs = 0;
         _softAudioRestoreRetries = 0;
         _playStartedTickMs = Environment.TickCount64;
         _playbackGeneration++;
         _mediaInfo = string.Empty;
+        _audioInfo = string.Empty;
         _snapshot = new(VLCState.Opening, false, request.StartPositionMs, 0, false, 0, [], [], -1, -1, null, tracks?.Rate ?? 1, Stopwatch.GetTimestamp(), string.Empty)
-        { Volume = _volume, MediaGeneration = _playbackGeneration };
+        { Volume = _volume, MediaGeneration = _playbackGeneration, PositionPending = !_positionApplied };
+        BufferingPercent = 0;
         var isLocalFile = Uri.TryCreate(request.Url, UriKind.Absolute, out var parsed) && parsed.IsFile;
         var isLoopbackProxy = parsed is { IsLoopback: true };
         var isIso = request.IsDiscImage || IsoMediaReader.IsIsoPath(request.Url);
@@ -496,6 +498,7 @@ public sealed class PlayerService : IDisposable
             var media = _currentMedia = _currentInput is null
                 ? new Media(libVLC, request.Url, FromType.FromLocation)
                 : new Media(libVLC, _currentInput);
+            if (tracks?.Paused == true) media.AddOption(":start-paused");
             if (request.IsMusic) media.AddOption(":no-video");
             player.EnableHardwareDecoding = HardwareDecoding;
             media.AddOption(HardwareDecoding ? ":avcodec-hw=any" : ":avcodec-hw=none");
@@ -588,30 +591,33 @@ public sealed class PlayerService : IDisposable
     public Task<PlayerSnapshot> ReadSnapshotAsync(CancellationToken token) => RunNativeCoreAsync(() =>
     {
         if (_mediaPlayer is null) return _snapshot;
-        ApplyPendingPositionCore();
+        bool queuedSeek;
+        lock (_controlSync) queuedSeek = _pendingImmediateSeek.HasValue;
         ApplyPendingTracksCore();
+        if (!queuedSeek) ApplyPendingPositionCore();
         var previous = _snapshot;
         var state = _mediaPlayer.State;
+        var timeMs = _mediaPlayer.Time;
+        var captured = Stopwatch.GetTimestamp();
+        var rate = _mediaPlayer.Rate;
+        var nowTick = Environment.TickCount64;
+        var settling = _positionSync.AwaitingPosition(timeMs, state is VLCState.Playing or VLCState.Paused, rate, nowTick);
+        var positionPending = settling || queuedSeek || !_positionApplied || _pendingSeek.HasValue;
         var video = ReadVideoFormatCore(state);
         var audioTrack = _mediaPlayer.AudioTrack;
         var audioFaultPending = Volatile.Read(ref _audioOutputFaultPending) != 0;
         var volume = _mediaPlayer.Volume;
-        var nowTick = Environment.TickCount64;
+        var canRecoverAudio = state == VLCState.Playing && !positionPending && BufferingPercent >= 99.5f &&
+            nowTick - _playStartedTickMs >= 1200;
 
         // Complete phase 2 of a two-phase soft audio reset after giving LibVLC's audio output time to tear down.
-        if (_pendingSoftAudioRestoreTrack >= 0 && state == VLCState.Playing && nowTick >= _pendingSoftAudioRestoreDueMs)
+        if (_pendingSoftAudioRestoreTrack >= 0 && state is VLCState.Playing or VLCState.Paused && nowTick >= _pendingSoftAudioRestoreDueMs)
         {
             var targetTrack = _pendingSoftAudioRestoreTrack;
             if (SelectAudioTrackCore(targetTrack))
             {
                 _pendingSoftAudioRestoreTrack = -1;
                 _softAudioRestoreRetries = 0;
-                if (_pendingSoftAudioRestorePositionMs > 0 &&
-                    (CurrentRequest?.SeekOnAudioTrackChange == true || CurrentRequest?.AudioTracks.Count > 0) &&
-                    _mediaPlayer.IsSeekable)
-                {
-                    _mediaPlayer.Time = _pendingSoftAudioRestorePositionMs;
-                }
                 if (_volume > 0 && _mediaPlayer.Mute) _mediaPlayer.Mute = false;
                 _mediaPlayer.Volume = _volume;
                 audioTrack = _mediaPlayer.AudioTrack;
@@ -630,16 +636,18 @@ public sealed class PlayerService : IDisposable
             }
         }
 
-        var readTracks = ++_snapshotReads <= 4 || _snapshotReads % 20 == 0 ||
+        var refreshTrackInfo = ++_snapshotReads <= 4 || _snapshotReads % 20 == 0 || audioTrack != previous.AudioTrack;
+        var readTracks = refreshTrackInfo ||
             state == VLCState.Playing && !_audioDisabledByUser && (audioTrack < 0 || audioFaultPending || volume < 0);
         var audio = readTracks ? DescribeTracks(_mediaPlayer.AudioTrackDescription) : _snapshot.AudioTracks;
         var subtitles = readTracks ? DescribeTracks(_mediaPlayer.SpuDescription) : _snapshot.SubtitleTracks;
-        var staleAudioTrackId = readTracks && audio.Count > 0 && audioTrack >= 0 && !audio.Any(track => track.Id == audioTrack);
+        var hasAudio = audio.Any(track => track.Id >= 0);
+        var staleAudioTrackId = hasAudio && audioTrack >= 0 && !audio.Any(track => track.Id == audioTrack);
         var effectiveAudioTrack = staleAudioTrackId ? -1 : audioTrack;
 
-        if (state == VLCState.Playing && !_audioDisabledByUser && effectiveAudioTrack >= 0 && volume < 0)
+        if (canRecoverAudio && !_audioDisabledByUser && effectiveAudioTrack >= 0 && volume < 0)
             _deadAudioOutputReads++;
-        else if (volume >= 0)
+        else
             _deadAudioOutputReads = 0;
 
         if (state is VLCState.Playing or VLCState.Paused && effectiveAudioTrack >= 0 && _pendingSoftAudioRestoreTrack < 0)
@@ -652,13 +660,13 @@ public sealed class PlayerService : IDisposable
             {
                 _audioRecoveryAttempts = 0;
                 _softAudioResets = 0;
-                Interlocked.Exchange(ref _hardAudioOutputFaults, 0);
+                Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
                 _lastHealthyAudioMs = nowTick;
             }
-            var deadAoutTriggered = ShouldTriggerDeadAudioRecovery(_audioDisabledByUser, audio.Count > 0, effectiveAudioTrack, volume, _deadAudioOutputReads);
-            var softTrigger = state == VLCState.Playing && _pendingTracks is null && !_audioDisabledByUser &&
+            var deadAoutTriggered = ShouldTriggerDeadAudioRecovery(_audioDisabledByUser, hasAudio, effectiveAudioTrack, volume, _deadAudioOutputReads);
+            var softTrigger = canRecoverAudio && _pendingTracks is null && !_audioDisabledByUser && nowTick >= _nextSoftAudioResetMs &&
                 (Interlocked.Exchange(ref _audioOutputFaultPending, 0) != 0 || deadAoutTriggered);
-            if (softTrigger && nowTick >= _nextSoftAudioResetMs)
+            if (softTrigger)
             {
                 if (_softAudioResets < 2 || (_useDirectSoundFallback && _softAudioResets < 4))
                 {
@@ -666,11 +674,12 @@ public sealed class PlayerService : IDisposable
                     _deadAudioOutputReads = 0;
                     _nextSoftAudioResetMs = nowTick + 6000;
                     _lastHealthyAudioMs = 0;
-                    _pendingSoftAudioRestoreTrack = effectiveAudioTrack;
-                    _pendingSoftAudioRestorePositionMs = _mediaPlayer.Time;
-                    _pendingSoftAudioRestoreDueMs = nowTick + 250;
-                    _softAudioRestoreRetries = 0;
-                    _ = _mediaPlayer.SetAudioTrack(-1);
+                    if (_mediaPlayer.SetAudioTrack(-1))
+                    {
+                        _pendingSoftAudioRestoreTrack = effectiveAudioTrack;
+                        _pendingSoftAudioRestoreDueMs = nowTick + 250;
+                        _softAudioRestoreRetries = 0;
+                    }
                     audioTrack = _mediaPlayer.AudioTrack;
                     Diagnostics.Log($"检测到音频输出异常(volume={volume}, deadAout={deadAoutTriggered})，启动两阶段软重置: generation={_playbackGeneration}, target={effectiveAudioTrack}, attempt={_softAudioResets}");
                 }
@@ -682,10 +691,10 @@ public sealed class PlayerService : IDisposable
                 }
             }
         }
-        else if (state == VLCState.Playing && _pendingTracks is null && _pendingSoftAudioRestoreTrack < 0 && audio.Count > 0 && !_audioDisabledByUser)
+        else if (canRecoverAudio && _pendingTracks is null && _pendingSoftAudioRestoreTrack < 0 && hasAudio && !_audioDisabledByUser)
         {
             _lastHealthyAudioMs = 0;
-            if (ShouldRecoverAudioTrack(_audioDisabledByUser, audio.Count > 0, effectiveAudioTrack, ++_missingAudioReads, _audioRecoveryAttempts) &&
+            if (ShouldRecoverAudioTrack(_audioDisabledByUser, hasAudio, effectiveAudioTrack, ++_missingAudioReads, _audioRecoveryAttempts) &&
                 nowTick >= _nextAudioRecoveryMs)
             {
                 _audioRecoveryAttempts++;
@@ -698,10 +707,15 @@ public sealed class PlayerService : IDisposable
                     if (_volume > 0 && _mediaPlayer.Mute) _mediaPlayer.Mute = false;
                     _mediaPlayer.Volume = _volume;
                     audioTrack = _mediaPlayer.AudioTrack;
+                    volume = _mediaPlayer.Volume;
                     Diagnostics.Log($"自动恢复播放中途丢失的音轨: generation={_playbackGeneration}, target={preferred.Id}, actual={audioTrack}, staleId={staleAudioTrackId}");
                 }
             }
         }
+        if (canRecoverAudio && !_useDirectSoundFallback && !_audioDisabledByUser && _pendingSoftAudioRestoreTrack < 0 &&
+            _pendingTracks is null && effectiveAudioTrack < 0 && volume < 0 &&
+            Interlocked.Exchange(ref _fatalAudioOutputFault, 0) != 0)
+            AudioOutputFallbackRequired?.Invoke(this, EventArgs.Empty);
         bool hasPendingVolume;
         lock (_controlSync) hasPendingVolume = _pendingVolume >= 0;
         if (state == VLCState.Playing && !hasPendingVolume && volume >= 0)
@@ -713,10 +727,16 @@ public sealed class PlayerService : IDisposable
                 volume = _mediaPlayer.Volume;
             }
         }
-        _snapshot = new PlayerSnapshot(state, _mediaPlayer.IsPlaying, Math.Max(0, _mediaPlayer.Time), Math.Max(0, _mediaPlayer.Length),
-            _mediaPlayer.IsSeekable, BufferingPercent, audio, subtitles, audioTrack, _mediaPlayer.Spu, video, _mediaPlayer.Rate,
-            Stopwatch.GetTimestamp(), _mediaInfo, Volatile.Read(ref _appliedSeekGeneration))
-        { AudioOnly = _audioOnly, Volume = volume, MediaGeneration = _playbackGeneration };
+        ApplyAudioDelayCore();
+        if (audioTrack < 0) _audioInfo = string.Empty;
+        else if ((refreshTrackInfo || audioTrack != previous.AudioTrack) && _currentMedia is not null)
+            _audioInfo = ReadAudioInfo(_currentMedia.Tracks, audioTrack);
+        var mediaInfo = _mediaInfo.Length == 0 ? _audioInfo
+            : _audioInfo.Length == 0 ? _mediaInfo : $"{_mediaInfo} · {_audioInfo}";
+        _snapshot = new PlayerSnapshot(state, _mediaPlayer.IsPlaying, Math.Max(0, timeMs), Math.Max(0, _mediaPlayer.Length),
+            _mediaPlayer.IsSeekable, BufferingPercent, audio, subtitles, audioTrack, _mediaPlayer.Spu, video, rate,
+            captured, mediaInfo, _appliedSeekGeneration)
+        { AudioOnly = _audioOnly, Volume = volume, MediaGeneration = _playbackGeneration, PositionPending = positionPending, AudioInfo = _audioInfo };
         if (previous.State != state || previous.AudioTrack != audioTrack || previous.Volume != volume ||
             previous.Rate != _snapshot.Rate || previous.MediaGeneration != _playbackGeneration)
         {
@@ -745,12 +765,12 @@ public sealed class PlayerService : IDisposable
             }
             else
             {
-                var hasDeclaredVideo = CurrentRequest?.HasFixedVideoTrack == true ||
-                    CurrentRequest?.Kind != PlaybackKind.Vod ||
+                var hasDeclaredVideo = CurrentRequest?.Kind != PlaybackKind.Vod ||
+                    CurrentRequest?.AudioTracks.Count > 0 ||
                     CurrentRequest?.AvailableVideoHeights is { Count: > 0 } ||
                     CurrentRequest?.AvailableQualities?.Any(q => q.Height > 0) == true ||
                     CurrentRequest?.ColorKind is not (null or VideoColorKind.Unknown) ||
-                    _mediaPlayer.VideoTrackCount > 0;
+                    _mediaPlayer.VideoTrack >= 0;
                 if (ShouldConfirmAudioOnly(hasDeclaredVideo,
                     allTracks.Any(track => track.TrackType == TrackType.Audio),
                     allTracks.Any(track => track.TrackType == TrackType.Video), _mediaPlayer.Time, ++_audioOnlyReads))
@@ -771,12 +791,9 @@ public sealed class PlayerService : IDisposable
         VideoSizeDetected?.Invoke(this, (_videoWidth, _videoHeight));
 
         var vCodec = FormatFourCc(track.Codec);
-        var audioTrack = allTracks.FirstOrDefault(t => t.TrackType == TrackType.Audio);
-        var aCodec = audioTrack.TrackType == TrackType.Audio ? FormatFourCc(audioTrack.Codec) : string.Empty;
         var parts = new List<string> { $"{video.Width}×{video.Height}" };
         if (fps is > 1 and < 240) parts.Add($"{fps:0.##} fps");
         if (vCodec.Length > 0) parts.Add(vCodec);
-        if (aCodec.Length > 0) parts.Add(aCodec);
         parts.Add(HardwareDecoding ? "D3D11 硬解" : "软解");
         if (HasHdrSurface) parts.Add("HDR");
         _mediaInfo = string.Join(" · ", parts);
@@ -796,10 +813,39 @@ public sealed class PlayerService : IDisposable
         return new string(chars).Trim();
     }
 
+    private static string ReadAudioInfo(MediaTrack[] tracks, int id)
+    {
+        foreach (var track in tracks)
+        {
+            if (track.TrackType != TrackType.Audio || track.Id != id) continue;
+            var audio = track.Data.Audio;
+            var codec = FormatFourCc(track.Codec) switch
+            {
+                "MP4A" or "AAC" => "AAC",
+                "MPGA" => "MPEG Audio",
+                "A52" => "AC-3",
+                "EAC3" => "E-AC-3",
+                "ARAW" or "S16L" or "S24L" or "S32L" or "F32L" => "PCM",
+                var name => name
+            };
+            var parts = new List<string>(4);
+            if (codec.Length > 0) parts.Add(codec);
+            if (audio.Rate is > 0 and <= 768_000) parts.Add($"{audio.Rate / 1000d:0.###} kHz");
+            if (audio.Channels is > 0 and <= 32) parts.Add($"{audio.Channels} 声道");
+            if (track.Bitrate >= 1000) parts.Add($"{track.Bitrate / 1000} kbps");
+            return string.Join(" · ", parts);
+        }
+        return string.Empty;
+    }
+
     public long Seek(long positionMs)
     {
-        var gen = Interlocked.Increment(ref _seekGeneration);
-        lock (_controlSync) _pendingImmediateSeekMs = Math.Max(0, positionMs);
+        long gen;
+        lock (_controlSync)
+        {
+            gen = ++_seekGeneration;
+            _pendingImmediateSeek = new(Math.Max(0, positionMs), gen);
+        }
         ScheduleControlPump();
         return gen;
     }
@@ -809,7 +855,7 @@ public sealed class PlayerService : IDisposable
         lock (_controlSync)
         {
             _pendingPauseState = -1;
-            _pendingImmediateSeekMs = -1;
+            _pendingImmediateSeek = null;
             _pendingVolume = -1;
             _pendingRate = -1f;
             _pendingSubtitleDelayMs = long.MinValue;
@@ -831,42 +877,37 @@ public sealed class PlayerService : IDisposable
         {
             while (!_disposed && !IsStopping)
             {
-                int pauseState;
-                long seekMs;
-                int volume;
-                float rate;
-                long subDelay;
-                long audDelay;
-                bool geometry;
-                lock (_controlSync)
-                {
-                    pauseState = _pendingPauseState;
-                    seekMs = _pendingImmediateSeekMs;
-                    volume = _pendingVolume;
-                    rate = _pendingRate;
-                    subDelay = _pendingSubtitleDelayMs;
-                    audDelay = _pendingAudioDelayMs;
-                    geometry = _pendingGeometryUpdate;
-
-                    _pendingPauseState = -1;
-                    _pendingImmediateSeekMs = -1;
-                    _pendingVolume = -1;
-                    _pendingRate = -1f;
-                    _pendingSubtitleDelayMs = long.MinValue;
-                    _pendingAudioDelayMs = long.MinValue;
-                    _pendingGeometryUpdate = false;
-                }
-
-                if (pauseState < 0 && seekMs < 0 && volume < 0 && rate <= 0f &&
-                    subDelay == long.MinValue && audDelay == long.MinValue && !geometry)
-                {
-                    break;
-                }
-
                 await _nativeGate.WaitAsync().ConfigureAwait(false);
                 try
                 {
                     if (_disposed || IsStopping || _mediaPlayer is null) break;
+                    int pauseState;
+                    PlaybackSeek? pendingSeek;
+                    int volume;
+                    float rate;
+                    long subDelay;
+                    long audDelay;
+                    bool geometry;
+                    lock (_controlSync)
+                    {
+                        pauseState = _pendingPauseState;
+                        pendingSeek = _pendingImmediateSeek;
+                        volume = _pendingVolume;
+                        rate = _pendingRate;
+                        subDelay = _pendingSubtitleDelayMs;
+                        audDelay = _pendingAudioDelayMs;
+                        geometry = _pendingGeometryUpdate;
+                        _pendingPauseState = -1;
+                        _pendingImmediateSeek = null;
+                        _pendingVolume = -1;
+                        _pendingRate = -1f;
+                        _pendingSubtitleDelayMs = long.MinValue;
+                        _pendingAudioDelayMs = long.MinValue;
+                        _pendingGeometryUpdate = false;
+                    }
+                    if (pauseState < 0 && pendingSeek is null && volume < 0 && rate <= 0f &&
+                        subDelay == long.MinValue && audDelay == long.MinValue && !geometry)
+                        break;
 
                     // 1. Highest priority: deterministic play / pause (never invoke redundant Play() during Buffering/Opening!)
                     if (pauseState >= 0 && _currentMedia is not null)
@@ -883,53 +924,30 @@ public sealed class PlayerService : IDisposable
                             else if (currentState is not (VLCState.Playing or VLCState.Buffering or VLCState.Opening))
                                 _mediaPlayer.Play();
                         }
-                        _snapshot = _snapshot with
-                        {
-                            IsPlaying = !shouldPause,
-                            State = shouldPause ? VLCState.Paused : VLCState.Playing,
-                            CapturedAtTimestamp = Stopwatch.GetTimestamp()
-                        };
                         PlaybackChanged?.Invoke(this, EventArgs.Empty);
                     }
 
-                    // 2. Seek (coalesced to latest target, stamped with monotonic generation)
-                    if (seekMs >= 0)
+                    // Establish the new playback rate before requesting the clock discontinuity.
+                    if (rate > 0f) _mediaPlayer.SetRate(rate);
+
+                    // Keep target and generation together until the seek can be issued.
+                    if (pendingSeek is { } seek && _currentMedia is not null)
                     {
-                        var appliedGen = Volatile.Read(ref _seekGeneration);
-                        if (_mediaPlayer.Length > 0 && _mediaPlayer.IsSeekable)
-                        {
-                            _pendingSeekPosition = null;
-                            var target = Math.Clamp(seekMs, 0, _mediaPlayer.Length);
-                            _mediaPlayer.Time = target;
-                            _positionApplied = true;
-                            Volatile.Write(ref _appliedSeekGeneration, appliedGen);
-                            _snapshot = _snapshot with
-                            {
-                                TimeMs = target,
-                                SeekGeneration = appliedGen,
-                                CapturedAtTimestamp = Stopwatch.GetTimestamp()
-                            };
-                        }
-                        else if (CurrentRequest?.Kind == PlaybackKind.Vod)
-                        {
-                            _pendingSeekPosition = seekMs;
-                            Volatile.Write(ref _appliedSeekGeneration, appliedGen);
-                        }
+                        _pendingSeek = TryApplySeekCore(seek) || CurrentRequest?.Kind != PlaybackKind.Vod ? null : seek;
                     }
 
-                    // 3. Continuous / secondary controls
-                    if (rate > 0f)
-                    {
-                        _mediaPlayer.SetRate(rate);
-                        _snapshot = _snapshot with { Rate = rate };
-                    }
                     if (volume >= 0)
                     {
                         if (volume > 0 && _mediaPlayer.Mute) _mediaPlayer.Mute = false;
                         _mediaPlayer.Volume = volume;
                     }
                     if (subDelay != long.MinValue) _mediaPlayer.SetSpuDelay(subDelay * 1000L);
-                    if (audDelay != long.MinValue) _mediaPlayer.SetAudioDelay(audDelay * 1000L);
+                    if (audDelay != long.MinValue)
+                    {
+                        _audioDelayUs = audDelay * 1000;
+                        _audioDelayDirty = true;
+                        ApplyAudioDelayCore();
+                    }
                     if (geometry) ApplyGeometryCore(_mediaPlayer);
                 }
                 catch (Exception ex)
@@ -949,9 +967,9 @@ public sealed class PlayerService : IDisposable
             bool hasMore;
             lock (_controlSync)
             {
-                hasMore = _pendingPauseState >= 0 || _pendingImmediateSeekMs >= 0 || _pendingVolume >= 0 ||
+                hasMore = _mediaPlayer is not null && (_pendingPauseState >= 0 || _pendingImmediateSeek.HasValue || _pendingVolume >= 0 ||
                     _pendingRate > 0f || _pendingSubtitleDelayMs != long.MinValue ||
-                    _pendingAudioDelayMs != long.MinValue || _pendingGeometryUpdate;
+                    _pendingAudioDelayMs != long.MinValue || _pendingGeometryUpdate);
             }
             if (hasMore && !_disposed && !IsStopping) ScheduleControlPump();
         }
@@ -979,7 +997,9 @@ public sealed class PlayerService : IDisposable
             _currentMagnet = null;
             if (magnet is not null) magnet.DisposeAsync().AsTask().GetAwaiter().GetResult();
             _currentMedia = null;
-            _pendingSeekPosition = null;
+            _pendingSeek = null;
+            _positionSync.Reset();
+            _positionApplied = true;
             _pendingTracks = null;
             _pendingSoftAudioRestoreTrack = -1;
             _softAudioRestoreRetries = 0;
@@ -1014,27 +1034,36 @@ public sealed class PlayerService : IDisposable
 
     private void ApplyPendingPositionCore()
     {
-        if (_mediaPlayer is null || _positionApplied && !_pendingSeekPosition.HasValue) return;
-        if (_mediaPlayer.Length <= 0 || !_mediaPlayer.IsSeekable) return;
-        if (_pendingSeekPosition is { } seek)
+        if (_mediaPlayer is null || _positionApplied && !_pendingSeek.HasValue) return;
+        var playingOrPaused = _mediaPlayer.State is VLCState.Playing or VLCState.Paused;
+        if (_pendingSeek is { } seek)
         {
-            _mediaPlayer.Time = Math.Clamp(seek, 0, _mediaPlayer.Length);
-            _pendingSeekPosition = null;
-            _positionApplied = true;
+            if (TryApplySeekCore(seek) || playingOrPaused && Environment.TickCount64 - _playStartedTickMs >= 2600)
+            {
+                _pendingSeek = null;
+                _positionApplied = true;
+            }
         }
-        else if (!_positionApplied && _pendingStartPosition > 0)
+        else if (!_positionApplied && _pendingStartPosition > 0 && playingOrPaused)
         {
-            var state = _mediaPlayer.State;
-            if (state is not (VLCState.Playing or VLCState.Paused)) return;
-            // Wait briefly for initial audio track / audio slave attachment before seeking so LibVLC doesn't drop audio on resume.
+            var elapsed = Environment.TickCount64 - _playStartedTickMs;
             var audioReady = _audioDisabledByUser || _mediaPlayer.AudioTrack >= 0 ||
-                Environment.TickCount64 - _playStartedTickMs >= 1500;
+                _mediaPlayer.State == VLCState.Paused || elapsed >= 1200;
             if (!audioReady) return;
-            _mediaPlayer.Time = Math.Min(_pendingStartPosition, Math.Max(0, _mediaPlayer.Length - 3000));
-            _positionApplied = true;
-            if (_volume > 0 && _mediaPlayer.Mute) _mediaPlayer.Mute = false;
-            _mediaPlayer.Volume = _volume;
+            var target = Math.Min(_pendingStartPosition, Math.Max(0, _mediaPlayer.Length - 1));
+            _positionApplied = TryApplySeekCore(new(target, 0)) || elapsed >= 3600;
         }
+    }
+
+    private bool TryApplySeekCore(PlaybackSeek seek)
+    {
+        if (_mediaPlayer is not { Length: > 0, IsSeekable: true } player) return false;
+        var target = Math.Clamp(seek.TargetMs, 0, player.Length);
+        _positionSync.Begin(target, player.Time, Environment.TickCount64);
+        player.Time = target;
+        _positionApplied = true;
+        if (seek.Generation > 0) _appliedSeekGeneration = seek.Generation;
+        return true;
     }
 
     internal Task<PlaybackTrackSelection> CaptureTrackSelectionAsync(CancellationToken token) => RunNativeAsync(() =>
@@ -1044,7 +1073,13 @@ public sealed class PlayerService : IDisposable
         var current = currentId >= 0 ? DescribeTrack(_mediaPlayer.AudioTrackDescription, currentId) : null;
         var audio = SelectAudioTrackForTransfer(currentId, current, _audioDisabledByUser, _lastStableAudioTrack);
         var subtitle = DescribeTrack(_mediaPlayer.SpuDescription, _mediaPlayer.Spu);
-        return new PlaybackTrackSelection(audio, subtitle, _mediaPlayer.State == VLCState.Paused, _mediaPlayer.Rate);
+        lock (_controlSync)
+        {
+            var audioDelay = _pendingAudioDelayMs == long.MinValue ? _audioDelayUs : _pendingAudioDelayMs * 1000;
+            var paused = _pendingPauseState < 0 ? _mediaPlayer.State == VLCState.Paused : _pendingPauseState == 1;
+            var rate = _pendingRate > 0 ? _pendingRate : _mediaPlayer.Rate;
+            return new PlaybackTrackSelection(audio, subtitle, paused, rate, audioDelay);
+        }
     }, token);
 
     private void ApplyPendingTracksCore()
@@ -1052,8 +1087,8 @@ public sealed class PlayerService : IDisposable
         if (_mediaPlayer is null || _pendingTracks is not { } tracks || _mediaPlayer.State is not (VLCState.Playing or VLCState.Paused)) return;
         if (_trackAttempts == 0)
         {
-            if (tracks.Rate > 0 && tracks.Rate != 1) _mediaPlayer.SetRate(tracks.Rate);
-            if (tracks.Paused) _mediaPlayer.SetPause(true);
+            if (tracks.Rate > 0) _mediaPlayer.SetRate(tracks.Rate);
+            if (tracks.Paused && _mediaPlayer.State != VLCState.Paused) _mediaPlayer.SetPause(true);
         }
         var allowFallback = _trackAttempts >= 3;
         var audio = tracks.Audio is { } a && !RestoreTrack(a, _mediaPlayer.AudioTrackDescription, SelectAudioTrackCore, allowFallback) ? a : null;
@@ -1065,7 +1100,19 @@ public sealed class PlayerService : IDisposable
     {
         if (_disposed || _mediaPlayer is null) return false;
         if (_pendingTracks is { } tracks) _pendingTracks = subtitle ? tracks with { Subtitle = null } : tracks with { Audio = null };
-        return subtitle ? _mediaPlayer.SetSpu(id) : SelectAudioTrackCore(id);
+        if (subtitle) return _mediaPlayer.SetSpu(id);
+        var changed = _mediaPlayer.AudioTrack != id;
+        if (!SelectAudioTrackCore(id)) return false;
+        _pendingSoftAudioRestoreTrack = -1;
+        _deadAudioOutputReads = 0;
+        Interlocked.Exchange(ref _audioOutputFaultPending, 0);
+        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
+        bool seekQueued;
+        lock (_controlSync) seekQueued = _pendingImmediateSeek.HasValue;
+        if (changed && id >= 0 && CurrentRequest?.SeekOnAudioTrackChange == true &&
+            _mediaPlayer.Time is >= 0 and var position && _positionApplied && _pendingSeek is null && !seekQueued)
+            TryApplySeekCore(new(position, 0));
+        return true;
     }, CancellationToken.None);
 
     private bool SelectAudioTrackCore(int id)
@@ -1073,13 +1120,18 @@ public sealed class PlayerService : IDisposable
         if (_mediaPlayer is null) return false;
         if (_mediaPlayer.AudioTrack != id)
         {
-            var position = _mediaPlayer.Time;
             if (!_mediaPlayer.SetAudioTrack(id)) return false;
-            if (id >= 0 && position >= 0 && CurrentRequest?.SeekOnAudioTrackChange == true && _mediaPlayer.IsSeekable) _mediaPlayer.Time = position;
+            _audioDelayDirty = true;
         }
         _audioDisabledByUser = id < 0;
         if (id >= 0) _lastStableAudioTrack = DescribeTrack(_mediaPlayer.AudioTrackDescription, id);
         return true;
+    }
+
+    private void ApplyAudioDelayCore()
+    {
+        if (_audioDelayDirty && _mediaPlayer is { AudioTrack: >= 0 } player && player.SetAudioDelay(_audioDelayUs))
+            _audioDelayDirty = false;
     }
 
     internal Task<bool> AddSubtitleAsync(Uri file) => RunNativeAsync(() =>

@@ -415,7 +415,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                         _callbacksIdle.Set();
                 }
 
-                if (!rendered) break;
+                // Animation-only redraws are paced by the timer. Real frames wake the worker independently.
+                if (!rendered || isRedraw) break;
             }
         }
     }

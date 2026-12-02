@@ -10,20 +10,28 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $version = $Tag.Substring(1)
-$releaseJson = gh release view $Tag --repo $Repository --json assets
+$releaseJson = gh release view $Tag --repo $Repository --json assets,body
 if ($LASTEXITCODE -ne 0) { throw "Could not read the assets for $Tag." }
-$assets = @(($releaseJson | ConvertFrom-Json).assets)
-$packages = if ($BaselineOnly) {
-    foreach ($name in "TV-$version-win-x64-portable.zip", "TV-Setup-$version-x64.exe") {
-        $package = $assets | Where-Object Name -eq $name
-        if (!$package) { throw "$Tag does not publish $name." }
-        $package
+$release = $releaseJson | ConvertFrom-Json
+$assets = @($release.assets)
+$packages = @(foreach ($name in "TV-$version-win-x64-portable.zip", "TV-Setup-$version-x64.exe") {
+    $package = $assets | Where-Object Name -eq $name
+    if (!$package) { throw "$Tag does not publish $name." }
+    $package
+})
+if (!$BaselineOnly) {
+    $pattern = '^TV-Update-{0}-from-\d+\.\d+\.\d+-x64\.exe$' -f [regex]::Escape($version)
+    $incrementals = @($assets | Where-Object { $_.name -match $pattern })
+    $notesPath = Join-Path $PSScriptRoot "../docs/releases/release-$version.md"
+    $fullOnly = ($release.body -match '\[FORCE-FULL-UPDATE\]') -or
+        ((Test-Path -LiteralPath $notesPath) -and ((Get-Content -LiteralPath $notesPath -Raw) -match '\[FORCE-FULL-UPDATE\]'))
+    if ($fullOnly) {
+        if ($incrementals.Count) { throw "$Tag is full-only but has incremental packages." }
+    } else {
+        if (!$incrementals.Count) { throw "$Tag does not publish any incremental package." }
+        $packages += $incrementals
     }
-} else {
-    $pattern = '^TV-(Setup-{0}-x64\.exe|{0}-win-x64-portable\.zip|Update-{0}-from-\d+\.\d+\.\d+-x64\.exe)$' -f [regex]::Escape($version)
-    @($assets | Where-Object { $_.name -match $pattern })
 }
-if (-not $packages) { throw "No matching Windows x64 packages were found for $Tag." }
 
 $archive = (New-Item -ItemType Directory -Path $Destination -Force).FullName
 foreach ($package in $packages) {

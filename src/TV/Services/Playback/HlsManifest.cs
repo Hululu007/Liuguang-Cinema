@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 using TV.Models;
+using TV.Services.Spider;
 
 namespace TV.Services.Playback;
 
@@ -15,6 +16,7 @@ internal sealed record HlsSelection(string? Playlist, IReadOnlySet<int> Heights,
     public bool IsDolbyProfile5 { get; init; }
     public long SelectedBandwidthBps { get; init; }
     public IReadOnlyList<long> SameResolutionBitratesBps { get; init; } = [];
+    public bool AudioOnly { get; init; }
 }
 
 internal static partial class HlsManifest
@@ -37,6 +39,7 @@ internal static partial class HlsManifest
     public static string? RecognizeResponse(string url, string? mediaType)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) return null;
+        mediaType = AudioMedia.NormalizeType(mediaType);
         var path = uri.AbsolutePath;
         if (path.EndsWith(".m4s", StringComparison.OrdinalIgnoreCase) ||
             path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
@@ -57,13 +60,7 @@ internal static partial class HlsManifest
             ".flv" => "video/x-flv",
             ".mov" => "video/quicktime",
             ".iso" => "application/x-iso9660-image",
-            ".mp3" => "audio/mpeg",
-            ".m4a" => "audio/mp4",
-            ".aac" => "audio/aac",
-            ".flac" => "audio/flac",
-            ".wav" => "audio/wav",
-            ".ogg" or ".opus" => "audio/ogg",
-            _ => null
+            _ => AudioMedia.ContentTypeForPath(url)
         };
     }
 
@@ -73,7 +70,8 @@ internal static partial class HlsManifest
     public static HlsSelection? ResolveVariants(string master, int height, bool? hdrDisplay)
         => SelectQualities(master, new QualityOption(string.Empty, height), hdrDisplay);
 
-    internal static HlsSelection? SelectQualities(string master, QualityOption quality, bool? hdrDisplay, bool colorRestoration = false, long? maxBandwidthBps = null)
+    internal static HlsSelection? SelectQualities(string master, QualityOption quality, bool? hdrDisplay, bool colorRestoration = false,
+        long? maxBandwidthBps = null, bool expectAudio = false)
     {
         if (!IsManifest(master)) return null;
         var lines = master.TrimStart('\uFEFF').Split('\n').Select(line => line.Trim()).ToArray();
@@ -96,6 +94,10 @@ internal static partial class HlsManifest
             variants.Add(new Variant(line, lines[index], attributes, new VideoFormat(variantHeight, frameRate), bandwidth, GetVideoRange(attributes)));
         }
         if (variants.Count == 0) return null;
+        if (variants.All(variant => variant.Format.Height == 0 &&
+            (AudioCodec(variant) is not null || expectAudio && !variant.Values.ContainsKey("CODECS"))))
+            return SelectAudioQualities(tags, variants, quality);
+
         var original = variants.ToArray();
         var originalVariantCount = original.Length;
         var heights = variants.Where(item => item.Format.Height > 0).Select(item => item.Format.Height).ToHashSet();
@@ -244,6 +246,58 @@ internal static partial class HlsManifest
             IsDolbyProfile5 = isProfile5,
             SelectedBandwidthBps = selectedBandwidth,
             SameResolutionBitratesBps = sameResBitrates
+        };
+    }
+
+    private static HlsSelection SelectAudioQualities(List<string> tags, List<Variant> variants, QualityOption quality)
+    {
+        // Prefer the stream's native lossless representation, then the highest advertised bitrate.
+        var ranked = variants.Select(variant => (Item: variant, Codec: AudioCodec(variant)))
+            .DistinctBy(entry => (entry.Codec, entry.Item.Bandwidth))
+            .OrderByDescending(entry => entry.Codec is "FLAC" or "ALAC")
+            .ThenByDescending(entry => entry.Item.Bandwidth).Take(24).ToArray();
+        var options = ranked.Select((entry, index) =>
+        {
+            var format = entry.Codec ?? "音轨";
+            var bandwidth = entry.Item.Bandwidth;
+            var label = bandwidth > 0 ? string.Create(CultureInfo.InvariantCulture, $"{format} · {bandwidth / 1000.0:0.#} kbps") : format;
+            return new QualityOption(label, 0)
+            {
+                ProviderId = AudioVariant.FirstHlsOptionId + index,
+                BandwidthBps = bandwidth > 0 ? bandwidth : null
+            };
+        }).ToArray();
+        var index = quality.ProviderId is >= AudioVariant.FirstHlsOptionId and < AudioVariant.FirstHlsOptionId + 24
+            ? Array.FindIndex(options, option => option.Name == quality.Name && option.BandwidthBps == quality.BandwidthBps)
+            : !quality.IsSpecific ? 0 : -1;
+        var requiresRouting = tags.Any(tag => tag.StartsWith("#EXT-X-CONTENT-STEERING:", StringComparison.Ordinal) ||
+            tag.StartsWith("#EXT-X-DEFINE:", StringComparison.Ordinal));
+        var chosen = index >= 0 && (!requiresRouting || quality.IsSpecific) ? ranked[index].Item : null;
+        return new HlsSelection(chosen is null ? null : WritePlaylist(tags, [chosen]), new HashSet<int>(), HlsVideoRange.Unknown,
+            chosen is not null ? 1 : index >= 0 ? variants.Count : 0)
+        {
+            AudioOnly = true,
+            QualityOptions = options,
+            SelectedQuality = chosen is not null ? options[index] : null,
+            SelectedBandwidthBps = chosen?.Bandwidth ?? 0
+        };
+    }
+
+    private static string? AudioCodec(Variant variant)
+    {
+        var codecs = variant.Values.GetValueOrDefault("CODECS", "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (codecs.Length != 1) return null;
+        return codecs[0].Split('.', 2)[0].ToLowerInvariant() switch
+        {
+            "mp4a" => "AAC",
+            "ac-3" => "AC-3",
+            "ec-3" => "E-AC-3",
+            "ac-4" => "AC-4",
+            "opus" => "Opus",
+            "flac" => "FLAC",
+            "alac" => "ALAC",
+            "mp3" => "MP3",
+            _ => null
         };
     }
 

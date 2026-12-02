@@ -10,6 +10,8 @@ internal static class DanmakuCache
     private const int MaxEntries = 160;
     private const long MaxTotalBytes = 96 * 1024 * 1024;
     private const int MaxEntryBytes = 16 * 1024 * 1024;
+    private static readonly TimeSpan CommentsLifetime = TimeSpan.FromDays(2);
+    private static readonly TimeSpan EmptyLifetime = TimeSpan.FromMinutes(15);
     private static readonly SemaphoreSlim WriteGate = new(1, 1);
 
     internal static string DirectoryPath => Path.Combine(AppPaths.Root, "cache", "danmaku");
@@ -38,11 +40,16 @@ internal static class DanmakuCache
     {
         try
         {
-            await using var file = new FileStream(CachePath(key), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            var path = CachePath(key);
+            var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(path);
+            if (age >= CommentsLifetime) return null;
+            await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                 8192, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (file.Length is 0 or > MaxEntryBytes) return null;
             var entry = await JsonSerializer.DeserializeAsync<Entry>(file, cancellationToken: token).ConfigureAwait(false);
-            return entry is not null && (entry.Comments is { Length: <= 30000 } || !string.IsNullOrEmpty(entry.NotMatched)) ? entry : null;
+            if (entry?.Comments is { Length: > 0 and <= 30000 }) return entry;
+            return age < EmptyLifetime && (entry?.Comments is { Length: 0 } || !string.IsNullOrEmpty(entry?.NotMatched))
+                ? entry : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }

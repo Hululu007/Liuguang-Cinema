@@ -102,6 +102,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         _presentation = MusicMetadataService.Describe(request);
         TrackTitle.Text = _presentation.Title;
         AudioQualityButton.Visibility = _player.AudioQualityOptions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        AudioQualityButton.Content = _player.SelectedQuality.Height <= 0 ? _player.SelectedQuality.Name : "音质";
         EnsureSolarField();
         _ = LoadMetadataAsync(request, _track.Token);
     }
@@ -149,6 +150,8 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         AudioQualityButton.Visibility = Visibility.Collapsed;
         TrackArtist.Text = "";
         TrackArtist.Visibility = Visibility.Collapsed;
+        TrackFormat.Text = "";
+        TrackFormat.Visibility = Visibility.Collapsed;
         TrackTitle.Text = "";
         SetMetadataStatus("");
     }
@@ -167,7 +170,12 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         Seek.IsEnabled = snapshot.CanSeek && snapshot.LengthMs > 0;
         if (!_dragging) Seek.Value = Math.Clamp(snapshot.TimeMs, 0, Seek.Maximum);
         _updatingClock = false;
-        SyncLine(snapshot.TimeMs);
+        if (TrackFormat.Text != snapshot.AudioInfo)
+        {
+            TrackFormat.Text = snapshot.AudioInfo;
+            TrackFormat.Visibility = snapshot.AudioInfo.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (!snapshot.PositionPending) SyncLine(snapshot.TimeMs);
         UpdateLight(snapshot.IsPlaying);
     }
 

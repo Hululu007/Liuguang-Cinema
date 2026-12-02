@@ -49,6 +49,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     }
     private long _loadGeneration;
     private int _tickRunning;
+    private long _clockEpoch;
     private int _recoveryRunning;
     private int _recoveryAttempts;
     private long _nextRecoveryMs;
@@ -98,7 +99,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _dispatcher = dispatcher;
         _historyWriter = new(services.Database);
         _timer = dispatcher.CreateTimer();
-        _timer.Interval = TimeSpan.FromMilliseconds(250);
+        _timer.Interval = TimeSpan.FromMilliseconds(150);
         _timer.IsRepeating = true;
         _timer.Tick += OnTick;
         if (!services.PlayerOnly) _services.Cloud.AuthenticationRequired += OnCloudAuthenticationRequired;
@@ -112,10 +113,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private void OnAudioOutputFallbackRequired(object? sender, EventArgs e)
     {
         if (Interlocked.CompareExchange(ref _audioOutputFallbackQueued, 1, 0) != 0) return;
-        _dispatcher.TryEnqueue(() => _ = ApplyAudioOutputFallbackAsync());
+        var mediaGeneration = _services.Player.LastSnapshot.MediaGeneration;
+        if (!_dispatcher.TryEnqueue(() => _ = ApplyAudioOutputFallbackAsync(mediaGeneration)))
+            Interlocked.Exchange(ref _audioOutputFallbackQueued, 0);
     }
 
-    private async Task ApplyAudioOutputFallbackAsync()
+    private async Task ApplyAudioOutputFallbackAsync(long mediaGeneration)
     {
         var generation = _loadGeneration;
         var token = _loadCts.Token;
@@ -126,6 +129,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             entered = true;
             if (!IsCurrentLoad(generation, token) ||
                 _request is null ||
+                _services.Player.LastSnapshot.MediaGeneration != mediaGeneration ||
                 _resolvedMedia is not { Magnet: null } media ||
                 _services.Player.IsDirectSoundFallbackActive)
                 return;
@@ -908,17 +912,15 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void AdjustAudioDelay(long deltaMs)
+    public void AdjustAudioDelay(long deltaMs) => SetAudioDelay(AudioDelayMs + deltaMs);
+
+    public void SetAudioDelay(long delayMs)
     {
-        AudioDelayMs = Math.Clamp(AudioDelayMs + deltaMs, -10_000, 10_000);
+        AudioDelayMs = Math.Clamp(delayMs, -10_000, 10_000);
         _services.Player.SetAudioDelayMs(AudioDelayMs);
     }
 
-    public void ResetAudioDelay()
-    {
-        AudioDelayMs = 0;
-        _services.Player.SetAudioDelayMs(0);
-    }
+    public void ResetAudioDelay() => SetAudioDelay(0);
 
     public void StepFrame()
     {
@@ -1020,10 +1022,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _settingQuality = true;
         _qualityCts?.Cancel();
         _qualityCts?.Dispose();
-        _qualityCts = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
-        var token = _qualityCts.Token;
+        var switching = _qualityCts = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
+        var token = switching.Token;
         if (automaticNotice is null) QualityMessage = string.Empty;
         PlaybackRequest? media = null;
+        PlaybackRequest? previous = null;
+        PlaybackTrackSelection? tracks = null;
+        var entered = false;
+        var interrupted = false;
         try
         {
             var resolveSource = current.Copy();
@@ -1035,21 +1041,30 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             // Pre-warm target quality playlist/initial segment into loopback RAM BEFORE stopping current playback
             // so the switch feels near-instant and avoids rebuffer stalls!
             var prewarmPosMs = current.Kind == PlaybackKind.Vod ? Math.Max(0, CurrentTransportSnapshot().TimeMs) : 0;
-            if (_services.HasCloud && current.Kind == PlaybackKind.Vod && !media.IsMusic && IsLoopbackProxyUrl(media.Url))
+            if (_services.HasCloud && current.Kind == PlaybackKind.Vod && IsLoopbackProxyUrl(media.Url))
             {
                 var plan = EvaluateSmartPlan(media, default);
                 using var prewarmCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 prewarmCts.CancelAfter(TimeSpan.FromMilliseconds(plan.PrewarmTimeoutMs));
-                await _services.Cloud.PrewarmMediaAsync(media.Url, prewarmPosMs, (long)Math.Max(0, DurationMs), prewarmCts.Token);
+                var duration = (long)Math.Max(0, DurationMs);
+                var videoPrewarm = _services.Cloud.PrewarmMediaAsync(media.Url, prewarmPosMs, duration, prewarmCts.Token);
+                var audioPrewarm = media.AudioTracks.FirstOrDefault(track => track.IsLoopback) is { } audio
+                    ? _services.Cloud.PrewarmMediaAsync(audio.AbsoluteUri, prewarmPosMs, duration, prewarmCts.Token)
+                    : Task.CompletedTask;
+                await Task.WhenAll(videoPrewarm, audioPrewarm);
             }
-            token.ThrowIfCancellationRequested();
+            await _loadGate.WaitAsync(token);
+            entered = true;
+            if (!ReferenceEquals(_request, current)) return;
+            previous = _resolvedMedia;
 
             // Re-sample live playback timestamp right after pre-warm to eliminate backward jump on switch.
-            media.StartPositionMs = current.Kind == PlaybackKind.Vod ? Math.Max(0, CurrentTransportSnapshot().TimeMs) : 0;
+            tracks = await _services.Player.CaptureTrackSelectionAsync(token);
+            media.StartPositionMs = current.Kind == PlaybackKind.Vod
+                ? ResolveEffectiveHistoryPositionMs(null, CurrentTransportSnapshot().TimeMs) : 0;
             if (_resolvedMedia?.AvailableQualities?.FirstOrDefault(option => option.IsOriginal && option.Height > 0) is { } original &&
                 media.AvailableQualities is { } available && available.Any(option => option.RequestsOriginal && option.Height < 0))
                 media.AvailableQualities = available.Select(option => option.RequestsOriginal ? original : option).ToArray();
-            var tracks = await _services.Player.CaptureTrackSelectionAsync(token);
             CancelCloudSubtitleLoad();
             if (SelectedCloudSubtitle is { } currentSubtitle && _selectedCloudSubtitleAddress is { } address &&
                 media.CloudSubtitles.Any(track => track.Source == currentSubtitle.Source))
@@ -1058,11 +1073,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
             else ClearCloudSubtitleSelection();
             StopTimerAndSave();
+            interrupted = true;
             if (_customRenderingActive) CustomSeamlessTransitionRequested?.Invoke();
             await _services.StopPlayerAsync();
             if (_customRenderingActive) CustomVideoOutputDetached?.Invoke();
+            token.ThrowIfCancellationRequested();
             _hasPlayedMedia = false;
-            var previous = _resolvedMedia;
+            _seek.Reset(PlaybackSeekCoordinator.NowMs(), media.StartPositionMs, tracks.Paused);
+            if (!media.IsMusic) SeekPerformed?.Invoke(this, media.StartPositionMs);
             if (await FollowCastAsync(media, token))
             {
                 if (tracks?.Paused == true) SetTransportPause(true);
@@ -1072,12 +1090,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 await ConfigureVideoProcessingAsync(media, token);
                 await _services.Player.PlayAsync(media, tracks, token);
             }
+            token.ThrowIfCancellationRequested();
             var previousBandwidthCap = _activeMaxBandwidthBps;
             _activeMaxBandwidthBps = targetMaxBandwidthBps;
             _resolvedMedia = media;
             if (media.IsMusic) MusicRequest = media;
             ReleaseMedia(previous, media);
-            DanmakuChanged?.Invoke(this, media.Danmaku);
+            if (!media.IsMusic && !current.IsIncomingCast) DanmakuChanged?.Invoke(this, media.Danmaku);
             SelectedQuality = DisplayQuality(media, quality);
             if (automaticNotice is { } kind)
             {
@@ -1094,11 +1113,34 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _timer.Start();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) { if (!token.IsCancellationRequested && automaticNotice is null) QualityMessage = ex.Message; }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested) return;
+            if (interrupted && previous is not null && media is not null && !IsCasting)
+            {
+                try
+                {
+                    var rollback = previous.Copy();
+                    rollback.StartPositionMs = media.StartPositionMs;
+                    await ConfigureVideoProcessingAsync(rollback, token);
+                    await _services.Player.PlayAsync(rollback, tracks, token);
+                    if (!token.IsCancellationRequested) _timer.Start();
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                catch (Exception retry) { Diagnostics.Log($"恢复原清晰度失败: {retry.GetType().Name} {retry.Message}"); }
+            }
+            if (!token.IsCancellationRequested && automaticNotice is null) QualityMessage = ex.Message;
+        }
         finally
         {
+            if (entered) _loadGate.Release();
             if (!ReferenceEquals(_resolvedMedia, media)) ReleaseMedia(media, _resolvedMedia);
-            _settingQuality = false;
+            if (ReferenceEquals(_qualityCts, switching))
+            {
+                _qualityCts = null;
+                _settingQuality = false;
+            }
+            switching.Dispose();
         }
     }
 
@@ -1831,12 +1873,18 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private async void OnTick(object? sender, object e)
     {
-        if (Interlocked.CompareExchange(ref _tickRunning, 1, 0) != 0 || _services.Player.IsStopping) return;
+        if (_services.Player.IsStopping || Interlocked.CompareExchange(ref _tickRunning, 1, 0) != 0) return;
         try
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var generation = _loadGeneration;
+            var clockEpoch = _clockEpoch;
+            var request = _request;
+            if (request is null) return;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(2));
             var snapshot = _outgoingCast is { Connected: true } cast ? cast.Snapshot() : await _services.Player.ReadSnapshotAsync(deadline.Token);
-            if (_request is null || _loadCts.IsCancellationRequested) return;
+            if (!IsCurrentLoad(generation, deadline.Token) || clockEpoch != _clockEpoch ||
+                !ReferenceEquals(request, _request) || _services.Player.IsStopping) return;
             var nowMs = PlaybackSeekCoordinator.NowMs();
             var decision = _seek.EvaluateTick(snapshot, (long)PositionMs, nowMs, _isLocalFile);
 
@@ -1871,14 +1919,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 if (BufferingText != nextBufText) BufferingText = nextBufText;
             }
 
-            var uiSnapshot = snapshot with
-            {
-                IsPlaying = decision.EffectivePlaying,
-                TimeMs = decision.DisplayPositionMs
-            };
-            SnapshotUpdated?.Invoke(this, uiSnapshot);
+            var positionPending = snapshot.PositionPending || _seek.ActiveSeekTargetMs >= 0;
+            SnapshotUpdated?.Invoke(this, IsMusicMode
+                ? snapshot with { IsPlaying = decision.EffectivePlaying, TimeMs = decision.DisplayPositionMs, PositionPending = positionPending }
+                : snapshot with { PositionPending = positionPending });
 
-            if (_request.Kind == PlaybackKind.Vod)
+            if (request.Kind == PlaybackKind.Vod)
             {
                 if (snapshot.LengthMs > 0 && Math.Abs(DurationMs - snapshot.LengthMs) > 1)
                 {
@@ -1891,10 +1937,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     PositionMs = decision.DisplayPositionMs;
                     UpdatePositionText(decision.DisplayPositionMs);
                 }
-                if (!IsMusicMode && !IsCasting && !_request.IsIncomingCast) ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
+                if (!positionPending && !IsMusicMode && !IsCasting && !request.IsIncomingCast) ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
                 if (!_externalSubtitleSpeedBaked && Math.Abs(SubtitleSpeed - 1.0) > 0.0005)
                     ApplyEffectiveSubtitleDelay(decision.DisplayPositionMs);
-                if (!IsMusicMode && !IsCasting && !_request.IsIncomingCast)
+                if (!positionPending && !IsMusicMode && !IsCasting && !request.IsIncomingCast)
                     EvaluateAdaptiveQuality(snapshot, decision, nowMs);
             }
             else UpdateLiveClock(snapshot, decision);
@@ -2346,6 +2392,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private void StopTimerAndSave()
     {
+        _clockEpoch++;
         _timer.Stop();
         _ = SaveHistoryAsync();
     }

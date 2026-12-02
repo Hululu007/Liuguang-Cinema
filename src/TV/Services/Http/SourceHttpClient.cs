@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using TV.Models;
+using TV.Services.Playback;
 
 // CA1068 定向豁免：本类四个核心方法的 CancellationToken 参数位置已作为公共契约被全仓 60+ 站点适配器调用，
 // 全量重排收益（纯 API 卫生）远小于回归风险，保持既有签名稳定。
@@ -248,12 +250,46 @@ public sealed class SourceHttpClient : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(4));
         try
         {
-            using var response = await SendFollowingAsync(HttpMethod.Head, uri, headers, null, true, timeout.Token).ConfigureAwait(false);
-            return response.IsSuccessStatusCode ? response.Content.Headers.ContentType?.MediaType : null;
+            using (var head = await SendFollowingAsync(HttpMethod.Head, uri, headers, null, true, timeout.Token).ConfigureAwait(false))
+            {
+                if (head.IsSuccessStatusCode && !IsGenericMediaType(head.Content.Headers.ContentType?.MediaType))
+                    return HlsManifest.RecognizeResponse(uri.AbsoluteUri, head.Content.Headers.ContentType?.MediaType);
+                if (head.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone) return null;
+            }
+
+            // Some signed/CDN URLs only support GET or advertise application/octet-stream.
+            const int probeSize = 4096;
+            using var response = await SendFollowingAsync(HttpMethod.Get, uri, headers, null, true, timeout.Token,
+                range: new RangeHeaderValue(0, probeSize - 1)).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return null;
+            var address = response.RequestMessage?.RequestUri ?? uri;
+            var type = response.Content.Headers.ContentType?.MediaType;
+            if (HlsManifest.RecognizeResponse(address.AbsoluteUri, type) is { } recognized) return recognized;
+            if (!IsGenericMediaType(type) || response.StatusCode == HttpStatusCode.PartialContent &&
+                response.Content.Headers.ContentRange?.From != 0) return null;
+
+            var prefix = new byte[probeSize];
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            var count = await stream.ReadAtLeastAsync(prefix, 64, false, timeout.Token).ConfigureAwait(false);
+            var detected = RecognizeMediaPrefix(prefix.AsSpan(0, count));
+            if (detected is not null || count < 64 || count == probeSize) return detected;
+            count += await stream.ReadAtLeastAsync(prefix.AsMemory(count), probeSize - count, false, timeout.Token).ConfigureAwait(false);
+            return RecognizeMediaPrefix(prefix.AsSpan(0, count));
         }
         catch (HttpRequestException) { return null; }
+        catch (IOException) { return null; }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
     }
+
+    private static string? RecognizeMediaPrefix(ReadOnlySpan<byte> prefix)
+    {
+        if (prefix.StartsWith("\uFEFF"u8)) prefix = prefix[3..];
+        if (prefix.StartsWith("#EXTM3U"u8) && prefix.IndexOf("#EXT-X-"u8) >= 0)
+            return "application/vnd.apple.mpegurl";
+        return AudioMedia.ProbeSignature(prefix);
+    }
+
+    private static bool IsGenericMediaType(string? type) => type is null or "" or "application/octet-stream" or "binary/octet-stream";
 
     internal async Task<HttpPayload> GetTrustedBytesAsync(Uri uri, IReadOnlyDictionary<string, string>? headers, int maxBytes,
         Func<Uri, bool> allowDestination, CancellationToken token)
@@ -278,7 +314,7 @@ public sealed class SourceHttpClient : IDisposable
 
     private async Task<HttpResponseMessage> SendFollowingAsync(HttpMethod method, Uri origin,
         IReadOnlyDictionary<string, string>? headers, HttpContent? content, bool scopeReferer, CancellationToken token,
-        Func<Uri, bool>? allowDestination = null)
+        Func<Uri, bool>? allowDestination = null, RangeHeaderValue? range = null)
     {
         if (!MediaRequestHeaders.IsHttpAddress(origin)) throw new HttpRequestException("请求地址无效。");
         var target = origin;
@@ -289,7 +325,7 @@ public sealed class SourceHttpClient : IDisposable
             var sameOrigin = MediaRequestHeaders.SameOrigin(origin, target);
             var scoped = headers is null ? null : MediaRequestHeaders.ForTarget(headers, origin, target);
             var response = await SendWithSessionAsync(_client, method, target, scoped, content, token,
-                addDefaultReferer: !scopeReferer || sameOrigin, allowSession: sameOrigin && allowDestination is null).ConfigureAwait(false);
+                addDefaultReferer: !scopeReferer || sameOrigin, allowSession: sameOrigin && allowDestination is null, range: range).ConfigureAwait(false);
             if (!MediaRequestHeaders.IsRedirect(response.StatusCode) || response.Headers.Location is not { } location)
                 return response;
             using (response)
@@ -308,7 +344,7 @@ public sealed class SourceHttpClient : IDisposable
 
     private async Task<HttpResponseMessage> SendWithSessionAsync(HttpClient client, HttpMethod method, Uri uri,
         IReadOnlyDictionary<string, string>? headers, HttpContent? content, CancellationToken token,
-        bool addDefaultReferer = true, bool allowSession = true)
+        bool addDefaultReferer = true, bool allowSession = true, RangeHeaderValue? range = null)
     {
         var effectiveHeaders = headers;
         if (allowSession && _sessions is not null)
@@ -329,11 +365,12 @@ public sealed class SourceHttpClient : IDisposable
                 }
             }
         }
-        return await SendAsync(client, method, uri, effectiveHeaders, content, token, addDefaultReferer).ConfigureAwait(false);
+        return await SendAsync(client, method, uri, effectiveHeaders, content, token, addDefaultReferer, range).ConfigureAwait(false);
     }
 
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, HttpMethod method, Uri uri,
-        IReadOnlyDictionary<string, string>? headers, HttpContent? content, CancellationToken token, bool addDefaultReferer = true)
+        IReadOnlyDictionary<string, string>? headers, HttpContent? content, CancellationToken token, bool addDefaultReferer = true,
+        RangeHeaderValue? range = null)
     {
         uri = AsWireUri(uri);
         using var request = new HttpRequestMessage(method, uri) { Content = content };
@@ -355,6 +392,7 @@ public sealed class SourceHttpClient : IDisposable
                 request.Headers.TryAddWithoutValidation(key, value);
             }
         }
+        if (range is not null) request.Headers.Range = range;
 
         try { return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
         finally { request.Content = null; }

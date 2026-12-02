@@ -300,7 +300,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                         ? VideoColorCompatibility.UseSdrNotice : null;
 
         // Prefer a complete progressive file when it delivers the same tier as DASH.
-        if (video?.Id == actualDirect) video = null;
+        if (video?.Id == actualDirect && ProgressiveAddress(direct) is not null) video = null;
         if (video?.Address is { } address)
         {
             var dolbyAudio = Array(Value(dash, "dolby"), "audio");
@@ -310,7 +310,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 .Concat(extraAudio.OrderByDescending(track => Int(track, "bandwidth")))
                 .Select(track => (Track: track, Address: ReadAudioTrackAddress(track)))
                 .Where(track => track.Address is not null).DistinctBy(track => track.Address)
-                .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, "audio/mp4", ".m4a")
+                .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, AudioMimeType(track.Track), ".m4a")
                 {
                     // Bounded range block caching prevents upstream CDN idle-TCP disconnects on low-bitrate
                     // audio slaves (64-192 kbps) and automatically retries / fails over to backup_url.
@@ -440,7 +440,17 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var type = Text(track, "mime_type");
         if (type.Length == 0) type = Text(track, "mimeType");
         if (type.Length > 0 && !type.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return null;
-        return AsHttpUri(Text(track, "base_url")) ?? AsHttpUri(Text(track, "baseUrl"));
+        return AsHttpUri(Text(track, "base_url")) ?? AsHttpUri(Text(track, "baseUrl")) ??
+            Array(track, "backup_url").Concat(Array(track, "backupUrl"))
+                .Where(value => value.ValueKind == JsonValueKind.String)
+                .Select(value => AsHttpUri(value.GetString() ?? "")).FirstOrDefault(uri => uri?.Scheme == "https");
+    }
+
+    private static string AudioMimeType(JsonElement track)
+    {
+        var type = Text(track, "mime_type");
+        if (type.Length == 0) type = Text(track, "mimeType");
+        return AudioMedia.IsAudioType(type) ? type : "audio/mp4";
     }
 
     private static Uri? ReadTrackAddress(JsonElement track, string mediaType)

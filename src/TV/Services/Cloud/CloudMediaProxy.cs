@@ -322,7 +322,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 {
                     if (AcceptInitialRange(response, planned) && response.Content.Headers.ContentRange is { Length: { } totalLen } received && totalLen > planned.BlockSize)
                     {
-                        var contentType = response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+                        var contentType = ResolveContentType(response, session.Result.ContentType);
                         var cache = EnsureBlockCache(session, origin, upstream.FinalUri, upstream.Headers, totalLen, contentType, response.Headers.ETag, planned.BlockSize);
                         session.ResolvedUri = upstream.FinalUri;
                         session.ResolvedHeaders = upstream.Headers;
@@ -658,7 +658,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var disposeResponseHere = true;
                 try
                 {
-                    var contentType = response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+                    var contentType = ResolveContentType(response, session.Result.ContentType);
                     var length = response.Content.Headers.ContentLength ?? -1;
                     var sessionHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var name in new[] { "Content-Range", "ETag", "Last-Modified", "Content-Disposition" })
@@ -1118,6 +1118,14 @@ public sealed partial class CloudMediaProxy : IDisposable
 
     private sealed record PlannedBlock(long Start, long? ClientEnd, bool ClientHasRange, long BlockIndex, int BlockSize, string InitialRange);
 
+    internal static string ResolveContentType(HttpResponseMessage response, string? declared)
+    {
+        var upstream = AudioMedia.NormalizeType(response.Content.Headers.ContentType?.MediaType);
+        if (upstream is null or "application/octet-stream" or "binary/octet-stream" && AudioMedia.IsAudioType(declared))
+            return declared!;
+        return upstream ?? "application/octet-stream";
+    }
+
     private static PlannedBlock? PlanBlockFetch(Session session, string? range)
     {
         if (session.Provider is null && !session.Result.UseBoundedRanges) return null;
@@ -1127,8 +1135,8 @@ public sealed partial class CloudMediaProxy : IDisposable
         if (session.Result.FileExtension is { } ext && CloudSubtitleFiles.IsSubtitle("a" + ext))
             return null;
 
-        var isAudio = session.Result.ContentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true ||
-            session.Result.FileExtension is ".m4a" or ".aac" or ".mp3" or ".flac" or ".opus" or ".ogg" or ".wav";
+        var isAudio = AudioMedia.IsAudioType(session.Result.ContentType) ||
+            session.Result.FileExtension is { } audioExt && AudioMedia.Extensions.Contains(audioExt);
         var blockSize = isAudio
             ? Math.Clamp(Math.Min(session.ChunkSize, 512 * 1024), 512 * 1024, 1024 * 1024)
             : Math.Clamp(session.ChunkSize, 1024 * 1024, 4 * 1024 * 1024);

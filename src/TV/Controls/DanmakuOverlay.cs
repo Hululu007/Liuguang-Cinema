@@ -9,174 +9,17 @@ using Windows.UI;
 
 namespace TV.Controls;
 
-/// <summary>
-/// Strictly monotonic PLL-slewed playback clock for danmaku rendering.
-/// Absorbs coarse/jittery LibVLC MediaPlayer.Time updates without ever rewinding or wiping active comments.
-/// </summary>
-internal sealed class DanmakuClock
-{
-    private bool _initialized;
-    private double _clockSec;
-    private double _lastMediaSec;
-    private long _lastMediaTs;
-    private long _lastFrameTs;
-    private double _playbackRate = 1.0;
-    private bool _isPlaying;
-    private bool _isBuffering;
-
-    public bool IsInitialized => _initialized;
-    public double ClockSec => _clockSec;
-    public bool IsPlaying => _isPlaying;
-    public bool IsBuffering => _isBuffering;
-    public double PlaybackRate => _playbackRate;
-
-    public void Reset()
-    {
-        _initialized = false;
-        _clockSec = 0;
-        _lastMediaSec = 0;
-        _lastMediaTs = 0;
-        _lastFrameTs = 0;
-        _playbackRate = 1.0;
-        _isPlaying = false;
-        _isBuffering = false;
-    }
-
-    public void SeekTo(double targetSec, long nowTs)
-    {
-        if (!double.IsFinite(targetSec) || targetSec < 0) return;
-        _initialized = true;
-        _clockSec = targetSec;
-        _lastMediaSec = targetSec;
-        _lastMediaTs = nowTs;
-        _lastFrameTs = nowTs;
-    }
-
-    public void SetPlayingImmediate(bool isPlaying, long nowTs)
-    {
-        var resuming = !_isPlaying && isPlaying;
-        _isPlaying = isPlaying;
-        if (resuming)
-        {
-            _lastMediaSec = _clockSec;
-            _lastMediaTs = nowTs;
-            _lastFrameTs = nowTs;
-        }
-    }
-
-    /// <summary>
-    /// Syncs authoritative media snapshot. Returns true ONLY when a genuine discontinuity/seek occurred
-    /// that requires clearing active comments and repositioning the cursor.
-    /// </summary>
-    public bool Sync(double mediaTimeSec, long capturedTs, double playbackRate, bool isPlaying, bool isBuffering, long nowTs)
-    {
-        if (!double.IsFinite(mediaTimeSec) || mediaTimeSec < 0) return false;
-        var rate = playbackRate > 0.05 && double.IsFinite(playbackRate) ? playbackRate : 1.0;
-        var wasRunning = _isPlaying && !_isBuffering;
-        var willRun = isPlaying && !isBuffering;
-
-        _playbackRate = rate;
-        _isPlaying = isPlaying;
-        _isBuffering = isBuffering;
-
-        if (!_initialized)
-        {
-            _initialized = true;
-            _clockSec = mediaTimeSec;
-            _lastMediaSec = mediaTimeSec;
-            _lastMediaTs = capturedTs != 0 ? capturedTs : nowTs;
-            _lastFrameTs = nowTs;
-            return true;
-        }
-
-        // Compare authoritative mediaTimeSec against previous authoritative _lastMediaSec (NOT extrapolated _clockSec!)
-        // so coarse LibVLC PTS updates or brief frame jitter NEVER trigger false backward seeks.
-        var rawJump = mediaTimeSec - _lastMediaSec;
-        if (rawJump < -1.5 || rawJump > 3.5)
-        {
-            _clockSec = mediaTimeSec;
-            _lastMediaSec = mediaTimeSec;
-            _lastMediaTs = capturedTs != 0 ? capturedTs : nowTs;
-            _lastFrameTs = nowTs;
-            return true;
-        }
-
-        // Only refresh anchor timestamp when VLC actually advanced its reported media time,
-        // or when transitioning out of pause/buffering. Keeping the anchor when VLC repeats the same
-        // coarse timestamp prevents sawtooth pull-back.
-        var mediaAdvanced = Math.Abs(mediaTimeSec - _lastMediaSec) > 0.004;
-        if (mediaAdvanced)
-        {
-            _lastMediaSec = mediaTimeSec;
-            _lastMediaTs = capturedTs != 0 ? capturedTs : nowTs;
-        }
-        else if (!wasRunning && willRun)
-        {
-            // Resumed from pause/buffering: anchor smoothly from current rendered clock if close
-            if (Math.Abs(mediaTimeSec - _clockSec) > 1.0)
-                _lastMediaSec = mediaTimeSec;
-            else
-                _lastMediaSec = Math.Max(_clockSec, mediaTimeSec);
-            _lastMediaTs = nowTs;
-        }
-
-        if (!wasRunning && willRun)
-            _lastFrameTs = nowTs;
-
-        return false;
-    }
-
-    /// <summary>
-    /// Advances the display clock by one frame using PLL slewing.
-    /// Guaranteed to return a non-negative stepSec >= 0 so scrolling danmaku can NEVER move backward.
-    /// </summary>
-    public double StepFrame(long nowTs, out bool jumpedForward)
-    {
-        jumpedForward = false;
-        if (!_initialized || !_isPlaying || _isBuffering) return 0;
-
-        var realDt = _lastFrameTs == 0
-            ? 0.016
-            : Math.Clamp(Stopwatch.GetElapsedTime(_lastFrameTs, nowTs).TotalSeconds, 0.0, 0.05);
-        _lastFrameTs = nowTs;
-        if (realDt <= 0) return 0;
-
-        var sinceAnchor = _lastMediaTs == 0
-            ? 0.0
-            : Math.Clamp(Stopwatch.GetElapsedTime(_lastMediaTs, nowTs).TotalSeconds, 0.0, 0.85);
-        var targetSec = _lastMediaSec + sinceAnchor * _playbackRate;
-        var err = targetSec - _clockSec;
-
-        if (err > 2.5)
-        {
-            // Large forward recovery after UI freeze: fast-forward clock cleanly without moving backward
-            _clockSec = targetSec;
-            jumpedForward = true;
-            return realDt * _playbackRate;
-        }
-
-        double slew;
-        if (err > 0.05)
-            slew = Math.Clamp(1.0 + err * 0.50, 1.0, 1.35);
-        else if (err < -1.5)
-            slew = 0.0; // Hold gently in place if video stalled without reporting buffering; never rewind!
-        else if (err < -0.05)
-            slew = Math.Clamp(1.0 + err * 0.45, 0.45, 1.0);
-        else
-            slew = 1.0;
-
-        var stepSec = realDt * _playbackRate * slew;
-        _clockSec += stepSec;
-        return stepSec;
-    }
-}
-
-/// <summary>
-/// High-performance VSync-driven danmaku overlay using TranslateTransform (zero layout thrash),
-/// strictly monotonic PLL-slewed clock (zero mid-scroll rewind), element pooling, and collision-free lane scheduling.
-/// </summary>
 public sealed class DanmakuOverlay : Canvas
 {
+    private const int MaxRows = 24;
+    private const int MaxSpawnsPerFrame = 6;
+    private const int MaxCandidatesPerFrame = 24;
+    private const double MaxLateness = 0.65;
+    private const double CursorLead = 0.12;
+    private const double OffscreenPadding = 12;
+    private const double TitleSafeArea = 60;
+    private const double TransportSafeArea = 106;
+
     private sealed class DanmakuNode
     {
         public DanmakuNode()
@@ -195,50 +38,58 @@ public sealed class DanmakuOverlay : Canvas
                 RenderTransform = Transform,
                 Children = { Shadow, Label }
             };
-            SetLeft(Root, 0);
-            SetTop(Root, 0);
         }
 
         public Grid Root { get; }
         public TextBlock Shadow { get; }
         public TextBlock Label { get; }
         public TranslateTransform Transform { get; }
-
-        public DanmakuMode Mode;
-        public uint RawRgb;
-        public int Lane;
-        public double ElapsedSec;
-        public double DurationSec;
-        public double WidthPx;
-        public double SpeedPx;
-        public double CurrentX;
+        public DanmakuEntry Entry = null!;
+        public int Row;
+        public double Started;
+        public double Duration;
+        public double Width;
         public int AppliedFontSize;
         public bool AppliedBold;
-        public bool AppliedOutline = true;
+    }
+
+    private struct Row
+    {
+        public DanmakuNode? Tail;
+        public int Count;
     }
 
     private static readonly SolidColorBrush ShadowBrush = new(Color.FromArgb(204, 0, 0, 0));
     private static readonly Size InfiniteSize = new(double.PositiveInfinity, double.PositiveInfinity);
 
-    private readonly List<DanmakuNode> _active = [];
-    private readonly DanmakuNode?[] _lastInScrollLane = new DanmakuNode?[24];
-    private readonly Stack<DanmakuNode> _pool = new();
+    private readonly List<DanmakuNode> _active = new(180);
+    private readonly Row[] _rows = new Row[MaxRows];
+    private readonly Stack<DanmakuNode> _pool = new(180);
+    private readonly Dictionary<string, double> _textWidths = new(StringComparer.Ordinal);
     private readonly Dictionary<uint, SolidColorBrush> _brushes = [];
-    private readonly RectangleGeometry _clipGeometry = new();
+    private readonly RectangleGeometry _clip = new();
     private readonly DanmakuClock _clock = new();
 
     private DanmakuEntry[] _comments = [];
     private DanmakuPreferences _prefs = new();
-    private int _nextIndex;
-    private double _lastWidth;
-    private bool _renderingHooked;
+    private int _next;
+    private int _rowCount;
+    private int _displayRows;
+    private double _width;
+    private double _rowStride;
+    private double _rowTop;
+    private bool _hooked;
+    private bool _seeking;
 
     public DanmakuOverlay()
     {
         IsHitTestVisible = false;
         HorizontalAlignment = HorizontalAlignment.Stretch;
         VerticalAlignment = VerticalAlignment.Stretch;
-        SizeChanged += OnOverlaySizeChanged;
+        Clip = _clip;
+        SizeChanged += OnSizeChanged;
+        Loaded += (_, _) => UpdateRendering();
+        Unloaded += (_, _) => UnhookRendering();
     }
 
     public int LoadedCount => _comments.Length;
@@ -248,43 +99,41 @@ public sealed class DanmakuOverlay : Canvas
     {
         var previous = _prefs;
         _prefs = preferences.Normalize();
+        if (_prefs == previous) return;
         Opacity = _prefs.Opacity;
-        if (!_prefs.Enabled)
+        var changedMetrics = _prefs.Size != previous.Size || _prefs.Bold != previous.Bold ||
+            _prefs.TextOutline != previous.TextOutline;
+        if (changedMetrics) _textWidths.Clear();
+        if (changedMetrics || _prefs.DisplayArea != previous.DisplayArea) UpdateRows(ActualHeight);
+        if (changedMetrics || _prefs.DisplayArea != previous.DisplayArea ||
+            _prefs.TimeOffsetSeconds != previous.TimeOffsetSeconds || !_prefs.Enabled)
         {
             ClearActive();
-            UpdateRenderingHook();
-            return;
+            Reposition();
         }
-
-        var changedMetrics = previous.Size != _prefs.Size || previous.Bold != _prefs.Bold ||
-            previous.TextOutline != _prefs.TextOutline;
-        var changedStyle = changedMetrics || previous.Color != _prefs.Color;
-        var changedTypes = previous.ShowScroll != _prefs.ShowScroll || previous.ShowTop != _prefs.ShowTop ||
-            previous.ShowBottom != _prefs.ShowBottom || previous.ShowColor != _prefs.ShowColor;
-
-        if (changedStyle || changedTypes)
+        else
         {
             for (var i = _active.Count - 1; i >= 0; i--)
             {
                 var node = _active[i];
-                if (changedTypes && !IsAllowed(node.Mode, node.RawRgb))
+                if (!IsAllowed(node.Entry)) Recycle(i);
+                else
                 {
-                    RecycleNode(i);
-                    continue;
+                    if (_prefs.Color != previous.Color) ApplyColor(node);
+                    if (_prefs.Speed != previous.Speed)
+                    {
+                        var progress = (_clock.Time - node.Started) / node.Duration;
+                        var ratio = node.Entry.Mode == DanmakuMode.Scroll ? previous.Speed / _prefs.Speed
+                            : PinnedDuration(_prefs.Speed) / PinnedDuration(previous.Speed);
+                        node.Duration *= ratio;
+                        node.Started = _clock.Time - progress * node.Duration;
+                    }
                 }
-                if (changedStyle) ApplyNodeStyle(node, node.RawRgb);
-                if (!changedMetrics) continue;
-                node.Root.Measure(InfiniteSize);
-                node.WidthPx = Math.Max(20, node.Root.DesiredSize.Width);
-                if (node.Mode != DanmakuMode.Scroll)
-                    node.Transform.X = Math.Max(8, (ActualWidth - node.WidthPx) * 0.5);
             }
         }
 
-        if (_clock.IsInitialized && (!previous.Enabled || previous.TimeOffsetSeconds != _prefs.TimeOffsetSeconds))
-            ResetCursor(_clock.ClockSec);
-
-        UpdateRenderingHook();
+        if (!previous.Enabled && _prefs.Enabled) Reposition();
+        UpdateRendering();
     }
 
     public void SetComments(DanmakuEntry[] comments)
@@ -292,48 +141,48 @@ public sealed class DanmakuOverlay : Canvas
         if (ReferenceEquals(_comments, comments)) return;
         ClearActive();
         _comments = comments;
-        _nextIndex = 0;
-        if (_comments.Length > 0 && _clock.IsInitialized)
-            ResetCursor(_clock.ClockSec);
-        UpdateRenderingHook();
+        Reposition();
+        UpdateRendering();
     }
 
-    /// <summary>
-    /// Immediately freezes or resumes danmaku motion on user Play/Pause click (0ms visual sync).
-    /// </summary>
     public void SetPlayingImmediate(bool isPlaying)
     {
-        _clock.SetPlayingImmediate(isPlaying, Stopwatch.GetTimestamp());
-        UpdateRenderingHook();
+        if (isPlaying) return; // Resume on the first confirmed native clock sample.
+        _clock.Hold();
+        UnhookRendering();
     }
 
-    /// <summary>
-    /// Explicit seek notification: clears active comments and repositions cleanly to the seek target.
-    /// </summary>
-    public void NotifySeek(double targetSec)
+    public void NotifySeek()
     {
-        if (!double.IsFinite(targetSec) || targetSec < 0) return;
-        _clock.SeekTo(targetSec, Stopwatch.GetTimestamp());
+        _seeking = true;
+        _clock.Hold();
         ClearActive();
-        ResetCursor(targetSec);
-        UpdateRenderingHook();
+        UnhookRendering();
     }
 
-    public void SyncPlayback(double mediaTimeSec, long capturedTimestamp, double playbackRate, bool isPlaying, bool isBuffering)
+    internal void SyncPlayback(PlayerSnapshot snapshot, bool buffering, bool positionPending)
     {
-        var nowTs = Stopwatch.GetTimestamp();
-        var discontinuity = _clock.Sync(mediaTimeSec, capturedTimestamp, playbackRate, isPlaying, isBuffering, nowTs);
-        if (discontinuity)
+        if (positionPending)
+        {
+            if (!_seeking) NotifySeek();
+            return;
+        }
+        if (_seeking)
+        {
+            _seeking = false;
+            _clock.Reset();
+        }
+
+        var now = Stopwatch.GetTimestamp();
+        var running = snapshot.IsPlaying && snapshot.State == LibVLCSharp.Shared.VLCState.Playing && !buffering;
+        if (_clock.Sync(snapshot.TimeMs / 1000d, snapshot.CapturedAtTimestamp, snapshot.Rate, running, now))
         {
             ClearActive();
-            ResetCursor(mediaTimeSec);
+            Reposition();
         }
-        else if (!_renderingHooked && _active.Count == 0)
-        {
-            // No frame callbacks run for a disabled or exhausted overlay. Keep its clock current for the next enable or reload.
-            _clock.SeekTo(mediaTimeSec, nowTs);
-        }
-        UpdateRenderingHook();
+
+        if (!_hooked && _clock.Running) _clock.Wake(now);
+        UpdateRendering();
     }
 
     public void Clear()
@@ -341,329 +190,234 @@ public sealed class DanmakuOverlay : Canvas
         UnhookRendering();
         ClearActive();
         _comments = [];
-        _nextIndex = 0;
+        _next = 0;
         _clock.Reset();
+        _seeking = false;
     }
 
     public void ReleasePool()
     {
         Clear();
         _pool.Clear();
+        _textWidths.Clear();
         _brushes.Clear();
     }
 
-    private void UpdateRenderingHook()
+    private void UpdateRendering()
     {
-        var hasWork = _nextIndex < _comments.Length || _active.Count > 0;
-        var shouldRun = _prefs.Enabled && hasWork && _clock.IsPlaying && !_clock.IsBuffering;
-        if (shouldRun && !_renderingHooked)
+        var nearby = _next < _comments.Length && _comments[_next].Seconds <=
+            _clock.Time + _prefs.TimeOffsetSeconds + 0.40 * _clock.Rate;
+        var shouldRun = IsLoaded && _prefs.Enabled && _clock.Running && _width > 0 && _rowCount > 0 &&
+            (_active.Count > 0 || nearby && (_prefs.ShowScroll || _prefs.ShowTop || _prefs.ShowBottom));
+        if (shouldRun && !_hooked)
         {
             CompositionTarget.Rendering += OnRendering;
-            _renderingHooked = true;
+            _hooked = true;
         }
-        else if (!shouldRun && _renderingHooked)
-        {
-            UnhookRendering();
-        }
+        else if (!shouldRun) UnhookRendering();
     }
 
     private void UnhookRendering()
     {
-        if (!_renderingHooked) return;
+        if (!_hooked) return;
         CompositionTarget.Rendering -= OnRendering;
-        _renderingHooked = false;
+        _hooked = false;
     }
 
-    private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
+    private void OnSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var newWidth = e.NewSize.Width;
-        var newHeight = e.NewSize.Height;
-        if (newWidth <= 0 || newHeight <= 0) return;
-        _clipGeometry.Rect = new Rect(0, 0, newWidth, newHeight);
-        if (!ReferenceEquals(Clip, _clipGeometry)) Clip = _clipGeometry;
-
-        var scaleX = _lastWidth > 0 ? newWidth / _lastWidth : 1.0;
-        _lastWidth = newWidth;
-
-        foreach (var node in _active)
+        var width = e.NewSize.Width;
+        _width = width;
+        _clip.Rect = new Rect(0, 0, width, e.NewSize.Height);
+        var previousRows = _rowCount;
+        UpdateRows(e.NewSize.Height);
+        if (previousRows != _rowCount || width <= 0)
         {
-            if (node.Mode != DanmakuMode.Scroll)
+            ClearActive();
+            Reposition();
+        }
+        else
+        {
+            foreach (var node in _active)
             {
-                node.Transform.X = Math.Max(8, (newWidth - node.WidthPx) * 0.5);
-            }
-            else if (Math.Abs(scaleX - 1.0) > 0.005)
-            {
-                node.CurrentX *= scaleX;
-                node.SpeedPx *= scaleX;
-                node.Transform.X = node.CurrentX;
+                node.Transform.X = PositionX(node);
+                node.Transform.Y = _rowTop + node.Row * _rowStride;
             }
         }
+        UpdateRendering();
+    }
+
+    private void UpdateRows(double height)
+    {
+        var rowHeight = _prefs.Size + 10;
+        _rowTop = Math.Min(TitleSafeArea, height * 0.14);
+        var bottom = Math.Min(TransportSafeArea, height * 0.21);
+        var usable = height - _rowTop - bottom;
+        _rowCount = height > 0 ? Math.Clamp((int)(usable / rowHeight), 1, MaxRows) : 0;
+        _rowStride = _rowCount > 1 ? (usable - rowHeight) / (_rowCount - 1) : rowHeight;
+        _displayRows = Math.Min(_rowCount, Math.Max(1, (int)Math.Ceiling(_rowCount * _prefs.DisplayArea)));
     }
 
     private void OnRendering(object? sender, object e)
     {
-        if (!_prefs.Enabled || !_clock.IsPlaying || _clock.IsBuffering || _comments.Length == 0) return;
-        var width = ActualWidth;
-        var height = ActualHeight;
-        if (width <= 0 || height <= 0) return;
-        if (_lastWidth <= 0) _lastWidth = width;
-
-        var stepSec = _clock.StepFrame(Stopwatch.GetTimestamp(), out var jumpedForward);
-        if (stepSec <= 0 && !jumpedForward) return;
-        if (jumpedForward) ResetCursor(_clock.ClockSec);
-
-        // 1. Monotonically advance all active items & recycle finished ones
+        _clock.Step(Stopwatch.GetTimestamp());
         for (var i = _active.Count - 1; i >= 0; i--)
         {
             var node = _active[i];
-            node.ElapsedSec += stepSec;
-
-            if (node.Mode == DanmakuMode.Scroll)
-            {
-                node.CurrentX -= stepSec * node.SpeedPx;
-                if (node.CurrentX + node.WidthPx < -12 || node.ElapsedSec >= node.DurationSec + 1.0)
-                {
-                    RecycleNode(i);
-                    continue;
-                }
-                node.Transform.X = node.CurrentX;
-            }
-            else if (node.ElapsedSec >= node.DurationSec)
-            {
-                RecycleNode(i);
-            }
+            if (_clock.Time - node.Started >= node.Duration) Recycle(i);
+            else if (node.Entry.Mode == DanmakuMode.Scroll) node.Transform.X = PositionX(node);
         }
 
-        // 2. Spawn newly due comments up to density cap
-        var effectiveNow = _clock.ClockSec + _prefs.TimeOffsetSeconds;
+        var due = _clock.Time + _prefs.TimeOffsetSeconds;
+        if (_next < _comments.Length && _comments[_next].Seconds < due - MaxLateness)
+            _next = DanmakuTimeline.LowerBound(_comments, _next, due - MaxLateness);
+
         var maxOnScreen = _prefs.Density switch { 0 => 25, 1 => 60, 2 => 110, _ => 180 };
-        var spawnedThisFrame = 0;
-        var laneHeight = _prefs.Size + 10.0;
-        var topMargin = 52.0;
-        var bottomMargin = 68.0;
-        var usableHeight = Math.Max(laneHeight, (height - topMargin - bottomMargin) * _prefs.DisplayArea);
-        var laneCount = Math.Clamp((int)(usableHeight / laneHeight), 1, 24);
-        var gapPx = 22.0 + (3 - _prefs.Density) * 16.0;
-        var widthFactor = Math.Clamp(width / 1280.0, 0.72, 1.35);
-        var baseScrollDuration = (8.2 * widthFactor) / _prefs.Speed;
-        var pinnedDuration = 4.0 / Math.Clamp(_prefs.Speed, 0.75, 1.5);
-
-        while (_nextIndex < _comments.Length && _comments[_nextIndex].Seconds <= effectiveNow)
+        var spawned = 0;
+        for (var tried = 0; tried < MaxCandidatesPerFrame && spawned < MaxSpawnsPerFrame && _active.Count < maxOnScreen &&
+            _next < _comments.Length && _comments[_next].Seconds <= due; tried++)
         {
-            var entry = _comments[_nextIndex++];
+            var entry = _comments[_next++];
+            if (IsAllowed(entry) && TrySpawn(entry)) spawned++;
+        }
 
-            // Skip stale entries that are already too old (e.g. burst after lag)
-            if (effectiveNow - entry.Seconds > 0.8) continue;
-            if (_active.Count >= maxOnScreen || spawnedThisFrame >= 6) continue;
-            if (!IsAllowed(entry.Mode, entry.Rgb)) continue;
+        UpdateRendering();
+    }
 
-            var node = RentNode(entry);
-            node.Root.Measure(InfiniteSize);
-            var itemWidth = Math.Max(20, node.Root.DesiredSize.Width);
-            node.WidthPx = itemWidth;
-            node.Mode = entry.Mode;
-            node.ElapsedSec = 0;
-
-            if (entry.Mode == DanmakuMode.Scroll)
+    private bool TrySpawn(DanmakuEntry entry)
+    {
+        var scroll = entry.Mode == DanmakuMode.Scroll;
+        var bottom = entry.Mode == DanmakuMode.Bottom;
+        var gap = 22 + (3 - _prefs.Density) * 16;
+        DanmakuNode? node = null;
+        for (var i = 0; i < _displayRows; i++)
+        {
+            var row = bottom ? _rowCount - i - 1 : i;
+            ref var lane = ref _rows[row];
+            if (lane.Count > 0)
             {
-                // Slightly longer comments move a tiny bit faster to feel natural, matching Bilibili conventions
-                var lengthBoost = Math.Clamp(1.0 + itemWidth / (width * 2.5), 1.0, 1.28);
-                var duration = baseScrollDuration / lengthBoost;
-                var speed = (width + itemWidth) / duration;
-                var lane = FindScrollLane(laneCount, width, speed, gapPx);
-                if (lane < 0)
-                {
-                    ReturnToPool(node);
+                if (!scroll || lane.Tail is not { Entry.Mode: DanmakuMode.Scroll } tail ||
+                    PositionX(tail) + tail.Width + gap > _width) continue;
+                node ??= PrepareNode(entry);
+                if (!DanmakuTimeline.CanEnterLane(_width, PositionX(tail) + tail.Width, TravelSpeed(tail), TravelSpeed(node), gap))
                     continue;
-                }
-
-                node.Lane = lane;
-                node.DurationSec = duration;
-                node.SpeedPx = speed;
-                node.CurrentX = width;
-                node.Transform.X = width;
-                node.Transform.Y = topMargin + lane * laneHeight;
-                if (lane < _lastInScrollLane.Length) _lastInScrollLane[lane] = node;
             }
-            else
-            {
-                var lane = FindPinnedLane(entry.Mode, laneCount);
-                if (lane < 0)
-                {
-                    ReturnToPool(node);
-                    continue;
-                }
-
-                node.Lane = lane;
-                node.DurationSec = pinnedDuration;
-                node.SpeedPx = 0;
-                node.CurrentX = Math.Max(8, (width - itemWidth) * 0.5);
-                node.Transform.X = node.CurrentX;
-                node.Transform.Y = entry.Mode == DanmakuMode.Top
-                    ? topMargin + lane * laneHeight
-                    : Math.Max(topMargin, height - bottomMargin - (lane + 1) * laneHeight);
-            }
-
-            Children.Add(node.Root);
+            node ??= PrepareNode(entry);
+            node.Row = row;
+            node.Transform.X = PositionX(node);
+            node.Transform.Y = _rowTop + row * _rowStride;
+            lane.Tail = node;
+            lane.Count++;
             _active.Add(node);
-            spawnedThisFrame++;
+            Children.Add(node.Root);
+            return true;
         }
-
-        if (_nextIndex >= _comments.Length && _active.Count == 0) UnhookRendering();
+        if (node is not null) ReturnToPool(node);
+        return false;
     }
 
-    private int FindScrollLane(int laneCount, double canvasWidth, double newSpeed, double gapPx)
+    private DanmakuNode PrepareNode(DanmakuEntry entry)
     {
-        var count = Math.Min(laneCount, _lastInScrollLane.Length);
-        for (var lane = 0; lane < count; lane++)
-        {
-            var latest = _lastInScrollLane[lane];
-            if (latest is null) return lane;
-
-            var prevRight = latest.CurrentX + latest.WidthPx;
-
-            // Tail of previous comment must have cleared right edge with safety gap
-            if (prevRight + gapPx > canvasWidth) continue;
-
-            // Ensure faster new comment will not overtake previous before previous leaves screen
-            if (newSpeed > latest.SpeedPx && prevRight > 0)
-            {
-                var timeForPrevExit = prevRight / latest.SpeedPx;
-                var timeForNewHitLeft = canvasWidth / newSpeed;
-                if (timeForNewHitLeft < timeForPrevExit) continue;
-            }
-
-            return lane;
-        }
-
-        return -1;
-    }
-
-    private int FindPinnedLane(DanmakuMode mode, int laneCount)
-    {
-        for (var lane = 0; lane < laneCount; lane++)
-        {
-            var occupied = false;
-            for (var i = 0; i < _active.Count; i++)
-            {
-                var candidate = _active[i];
-                if (candidate.Mode == mode && candidate.Lane == lane)
-                {
-                    occupied = true;
-                    break;
-                }
-            }
-            if (!occupied) return lane;
-        }
-        return -1;
-    }
-
-    private bool IsAllowed(DanmakuMode mode, uint rgb) => (_prefs.ShowColor || rgb == 0xFFFFFFu) && mode switch
-    {
-        DanmakuMode.Scroll => _prefs.ShowScroll,
-        DanmakuMode.Top => _prefs.ShowTop,
-        DanmakuMode.Bottom => _prefs.ShowBottom,
-        _ => true
-    };
-
-    private DanmakuNode RentNode(DanmakuEntry entry)
-    {
-        var node = _pool.Count > 0 ? _pool.Pop() : new DanmakuNode();
-        node.RawRgb = entry.Rgb;
+        var node = _pool.TryPop(out var pooled) ? pooled : new DanmakuNode();
+        node.Entry = entry;
         node.Label.Text = entry.Text;
-        node.Shadow.Text = _prefs.TextOutline ? entry.Text : string.Empty;
-        ApplyNodeStyle(node, entry.Rgb);
+        node.Shadow.Text = _prefs.TextOutline ? entry.Text : "";
+        node.Shadow.Visibility = _prefs.TextOutline ? Visibility.Visible : Visibility.Collapsed;
+        if (node.AppliedFontSize != _prefs.Size || node.AppliedBold != _prefs.Bold)
+        {
+            node.AppliedFontSize = _prefs.Size;
+            node.AppliedBold = _prefs.Bold;
+            node.Label.FontSize = node.Shadow.FontSize = _prefs.Size;
+            node.Label.FontWeight = node.Shadow.FontWeight = _prefs.Bold ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+        ApplyColor(node);
+        if (!_textWidths.TryGetValue(entry.Text, out var width))
+        {
+            node.Root.Measure(InfiniteSize);
+            width = Math.Max(20, node.Root.DesiredSize.Width);
+            if (_textWidths.Count == 768) _textWidths.Clear();
+            _textWidths.Add(entry.Text, width);
+        }
+
+        node.Started = _clock.Time;
+        node.Width = width;
+        node.Duration = entry.Mode == DanmakuMode.Scroll
+            ? 8.2 * Math.Clamp(_width / 1280, 0.72, 1.35) /
+                (_prefs.Speed * Math.Clamp(1 + width / (_width * 2.5), 1, 1.28))
+            : PinnedDuration(_prefs.Speed);
         return node;
     }
 
-    private void ApplyNodeStyle(DanmakuNode node, uint rawRgb)
-    {
-        if (node.AppliedFontSize != _prefs.Size)
-        {
-            node.AppliedFontSize = _prefs.Size;
-            node.Label.FontSize = _prefs.Size;
-            node.Shadow.FontSize = _prefs.Size;
-        }
-        if (node.AppliedBold != _prefs.Bold)
-        {
-            node.AppliedBold = _prefs.Bold;
-            var weight = _prefs.Bold ? FontWeights.SemiBold : FontWeights.Normal;
-            node.Label.FontWeight = weight;
-            node.Shadow.FontWeight = weight;
-        }
-        if (node.AppliedOutline != _prefs.TextOutline)
-        {
-            node.AppliedOutline = _prefs.TextOutline;
-            node.Shadow.Visibility = _prefs.TextOutline ? Visibility.Visible : Visibility.Collapsed;
-            node.Shadow.Text = _prefs.TextOutline ? node.Label.Text : string.Empty;
-        }
+    private static double PinnedDuration(double speed) => 4 / Math.Clamp(speed, 0.75, 1.5);
 
+    private double TravelSpeed(DanmakuNode node) => (_width + node.Width + OffscreenPadding) / node.Duration;
+
+    private double PositionX(DanmakuNode node) => node.Entry.Mode == DanmakuMode.Scroll
+        ? _width - (_clock.Time - node.Started) * TravelSpeed(node)
+        : Math.Max(8, (_width - node.Width) * 0.5);
+
+    private bool IsAllowed(DanmakuEntry entry) => (_prefs.ShowColor || entry.Rgb == 0xFFFFFF) && entry.Mode switch
+    {
+        DanmakuMode.Top => _prefs.ShowTop,
+        DanmakuMode.Bottom => _prefs.ShowBottom,
+        _ => _prefs.ShowScroll
+    };
+
+    private void ApplyColor(DanmakuNode node)
+    {
         var rgb = _prefs.Color switch
         {
             1 => 0xFFFFFFu,
             2 => 0xFFD18Au,
             3 => 0xA7B8FFu,
-            _ => rawRgb
+            _ => node.Entry.Rgb
         };
-        node.Label.Foreground = GetBrush(rgb);
-    }
-
-    private SolidColorBrush GetBrush(uint rgb)
-    {
-        if (_brushes.TryGetValue(rgb, out var brush)) return brush;
-        if (_brushes.Count > 64) _brushes.Clear();
-        brush = new SolidColorBrush(Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
-        _brushes[rgb] = brush;
-        return brush;
-    }
-
-    private void RecycleNode(int activeIndex)
-    {
-        var node = _active[activeIndex];
-        if (node.Mode == DanmakuMode.Scroll && node.Lane >= 0 && node.Lane < _lastInScrollLane.Length &&
-            ReferenceEquals(_lastInScrollLane[node.Lane], node))
+        if (!_brushes.TryGetValue(rgb, out var brush))
         {
-            _lastInScrollLane[node.Lane] = null;
+            if (_brushes.Count == 128) _brushes.Clear();
+            brush = new SolidColorBrush(Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+            _brushes.Add(rgb, brush);
         }
-        _active.RemoveAt(activeIndex);
+        node.Label.Foreground = brush;
+    }
+
+    private void Recycle(int index)
+    {
+        var node = _active[index];
+        ref var row = ref _rows[node.Row];
+        row.Count--;
+        if (ReferenceEquals(row.Tail, node))
+        {
+            row.Tail = null;
+            // A style/type filter can remove the newest item while an older one remains visible.
+            for (var i = index - 1; i >= 0 && row.Count > 0; i--)
+            {
+                if (_active[i].Row != node.Row) continue;
+                row.Tail = _active[i];
+                break;
+            }
+        }
+        _active.RemoveAt(index);
         Children.Remove(node.Root);
         ReturnToPool(node);
     }
 
-    private void ReturnToPool(DanmakuNode node)
-    {
-        if (_pool.Count < 160)
-        {
-            node.Label.Text = string.Empty;
-            node.Shadow.Text = string.Empty;
-            _pool.Push(node);
-        }
-    }
-
     private void ClearActive()
     {
-        for (var i = _active.Count - 1; i >= 0; i--)
-        {
-            var node = _active[i];
-            Children.Remove(node.Root);
-            ReturnToPool(node);
-        }
+        Children.Clear();
+        foreach (var node in _active) ReturnToPool(node);
         _active.Clear();
-        Array.Clear(_lastInScrollLane);
+        Array.Clear(_rows);
     }
 
-    private void ResetCursor(double mediaSec)
+    private void ReturnToPool(DanmakuNode node)
     {
-        var target = mediaSec + _prefs.TimeOffsetSeconds - 0.15;
-        // Binary search for first entry >= target
-        var lo = 0;
-        var hi = _comments.Length;
-        while (lo < hi)
-        {
-            var mid = lo + ((hi - lo) >> 1);
-            if (_comments[mid].Seconds < target) lo = mid + 1;
-            else hi = mid;
-        }
-        _nextIndex = lo;
+        node.Entry = null!;
+        node.Label.Text = "";
+        node.Shadow.Text = "";
+        if (_pool.Count < 180) _pool.Push(node);
     }
+
+    private void Reposition() => _next = DanmakuTimeline.LowerBound(_comments, 0,
+        _clock.Time + _prefs.TimeOffsetSeconds - CursorLead);
 }
