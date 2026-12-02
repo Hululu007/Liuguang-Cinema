@@ -943,6 +943,25 @@
                                         <TextBlock Text="{Binding StorageDetailBreakdown}" Style="{StaticResource MetaText}" TextWrapping="Wrap"
                                                    Visibility="{Binding StorageDetailBreakdown, Converter={StaticResource StringToVisibility}}" />
                                     </StackPanel>
+                                    <!-- 可视化存储分布条 -->
+                                    <StackPanel Spacing="8" Visibility="{Binding HasStorageSegments, Converter={StaticResource BoolToVisibility}}">
+                                        <Grid x:Name="StorageDistributionBar" Height="8" CornerRadius="4" Background="{ThemeResource SurfaceTintBrush}" />
+                                        <ItemsControl ItemsSource="{Binding StorageSegments}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <controls:WrapPanel HorizontalSpacing="12" VerticalSpacing="6" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                        <Ellipse Width="7" Height="7" Fill="{Binding Fill}" VerticalAlignment="Center" />
+                                                        <TextBlock Text="{Binding LegendText}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
                                     <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="8">
                                         <Button Content="一键安全清理" Command="{Binding QuickCleanSafeCachesCommand}" Style="{StaticResource PrimaryButtonStyle}"
                                                 AutomationProperties.Name="一键安全清理" />
@@ -985,6 +1004,7 @@
                                             <DropDownButton.Flyout>
                                                 <MenuFlyout Placement="BottomEdgeAlignedRight">
                                                     <MenuFlyoutItem Text="全部安全缓存" Command="{Binding ClearCachesCommand}" />
+                                                    <MenuFlyoutItem Text="视频缓存" Command="{Binding ClearVideoCacheCommand}" />
                                                     <MenuFlyoutItem Text="图片缓存" Command="{Binding ClearImagesCommand}" />
                                                     <MenuFlyoutItem Text="元数据与转存缓存" Command="{Binding ClearMetadataCommand}" />
                                                     <MenuFlyoutItem Text="日志与更新包缓存" Command="{Binding ClearLogsAndUpdatesCommand}" />
@@ -996,11 +1016,32 @@
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceMedium}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="视频缓存" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="流媒体内存预读分块、进度条预览帧、磁力及投屏临时视频缓存，可安全清除" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding VideoCacheBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="video-cache" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
+                                            <Button Content="清除" Command="{Binding ClearVideoCacheCommand}" AutomationProperties.Name="清除视频缓存"
+                                                    Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceMedium}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
                                             <TextBlock Text="图片缓存" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="海报与剧照缩略图缓存，可安全重建" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding ImageCacheBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="images" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Command="{Binding ClearImagesCommand}" AutomationProperties.Name="清除图片缓存"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1012,8 +1053,12 @@
                                             <TextBlock Text="元数据与转存索引缓存" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="站点详情、搜索缓存及网盘历史转存映射，清理后自动压缩数据库" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding MetadataCacheBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="metadata" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Command="{Binding ClearMetadataCommand}" AutomationProperties.Name="清除元数据缓存"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1023,10 +1068,14 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
                                             <TextBlock Text="更新包与诊断日志" Style="{StaticResource LabelText}" />
-                                            <TextBlock Text="旧版更新安装包、投屏/磁力临时缓存及诊断运行日志" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                            <TextBlock Text="旧版更新安装包、应用杂项临时文件及诊断运行日志" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding LogsAndUpdatesBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="logs-and-updates" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Command="{Binding ClearLogsAndUpdatesCommand}" AutomationProperties.Name="清除日志与更新缓存"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1038,8 +1087,12 @@
                                             <TextBlock Text="播放记录" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="继续观看进度、已看集数与历史记录" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding HistoryCountBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="history" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearHistoryClick" AutomationProperties.Name="清除播放记录"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1051,8 +1104,12 @@
                                             <TextBlock Text="收藏" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="跨站点影视收藏列表" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding FavoritesCountBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="favorites" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearFavoritesClick" AutomationProperties.Name="清除收藏"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1064,8 +1121,12 @@
                                             <TextBlock Text="搜索历史" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="最近搜索词与联想历史" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding SearchHistoryBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="search-history" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearSearchHistoryClick" AutomationProperties.Name="清除搜索历史"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1077,8 +1138,12 @@
                                             <TextBlock Text="分集片头片尾跳过记录" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="按剧集保存的片头/片尾跳过时间点" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding SkipTimingsBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="skip-timings" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearSkipTimingsClick" AutomationProperties.Name="清除跳过记录"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1090,8 +1155,12 @@
                                             <TextBlock Text="本地媒体库索引" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="仅清空已导入的本地目录监视与索引，不会删除硬盘上的任何视频文件" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding LocalIndexBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="local-index" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearLocalIndexClick" AutomationProperties.Name="清除本地索引"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1103,8 +1172,12 @@
                                             <TextBlock Text="自建影视库配置" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="移除已保存的 Emby、Jellyfin、WebDAV 与 NAS 连接配置及加密凭据" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding MediaServersBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="media-servers" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearMediaServersClick" AutomationProperties.Name="清除自建影视库"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1116,8 +1189,12 @@
                                             <TextBlock Text="下载记录列表" Style="{StaticResource LabelText}" />
                                             <TextBlock Text="仅清空离线下载记录条目，不会删除已下载到磁盘的视频文件" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding DownloadsCountBadge}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                            <Button Content="明细" Tag="download-records" Click="OnInspectStorageDetailClick"
+                                                    Style="{StaticResource GhostButtonStyle}" Padding="10,4"
+                                                    Height="{StaticResource SecondaryButtonHeight}" MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                    VerticalAlignment="Center" />
                                             <Button Content="清除" Click="OnClearDownloadRecordsClick" AutomationProperties.Name="清除下载记录"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -1195,20 +1272,68 @@
                                                   Visibility="{Binding HasCleanupResults, Converter={StaticResource BoolToVisibility}}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
-                                                <CheckBox IsChecked="{Binding Selected, Mode=TwoWay}" MinHeight="64" Padding="0,8"
-                                                          HorizontalContentAlignment="Stretch">
-                                                    <StackPanel Spacing="{StaticResource SpaceTiny}">
-                                                        <Grid ColumnSpacing="{StaticResource SpaceSmall}">
-                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                                                <TextBlock Text="{Binding Name}" Style="{StaticResource LabelText}" TextTrimming="CharacterEllipsis" />
-                                                                <TextBlock Text="{Binding RiskLabel}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                <Border CornerRadius="10" Padding="12,10" Margin="0,0,0,8"
+                                                        Background="{ThemeResource SurfaceTintBrush}"
+                                                        BorderBrush="{ThemeResource StrokeBrush}" BorderThickness="1">
+                                                    <StackPanel Spacing="8">
+                                                        <Grid ColumnSpacing="10">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox IsChecked="{Binding Selected, Mode=TwoWay}" MinWidth="0" VerticalAlignment="Top" Margin="0,2,0,0" />
+                                                            <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                                                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Name}" Style="{StaticResource LabelText}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Text="{Binding RiskLabel}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                                    <TextBlock Text="{Binding ProportionText}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                                </StackPanel>
+                                                                <TextBlock Text="{Binding Description}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                                                <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProportionPercent}" Height="4"
+                                                                             Background="{ThemeResource ControlFillColorSecondaryBrush}" />
                                                             </StackPanel>
-                                                            <TextBlock Grid.Column="1" Text="{Binding DetailMeta}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                            <StackPanel Grid.Column="2" Spacing="4" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding DetailMeta}" Style="{StaticResource MonoMetaText}" HorizontalAlignment="Right" />
+                                                                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right"
+                                                                            Visibility="{Binding HasItems, Converter={StaticResource BoolToVisibility}}">
+                                                                    <Button Content="{Binding ExpandButtonText}" Tag="{Binding}" Click="OnToggleCategoryDetailsClick"
+                                                                            Style="{StaticResource GhostButtonStyle}" Padding="8,3"
+                                                                            Height="28" MinHeight="28" />
+                                                                    <Button Content="查看全部" Tag="{Binding Id}" Click="OnInspectStorageDetailClick"
+                                                                            Style="{StaticResource GhostButtonStyle}" Padding="8,3"
+                                                                            Height="28" MinHeight="28" />
+                                                                </StackPanel>
+                                                            </StackPanel>
                                                         </Grid>
-                                                        <TextBlock Text="{Binding Description}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+
+                                                        <StackPanel Margin="32,2,0,0" Spacing="6"
+                                                                    Visibility="{Binding IsExpanded, Converter={StaticResource BoolToVisibility}}">
+                                                            <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                                            <ItemsControl ItemsSource="{Binding PreviewItems}">
+                                                                <ItemsControl.ItemTemplate>
+                                                                    <DataTemplate>
+                                                                        <Grid ColumnSpacing="10" Padding="0,4">
+                                                                            <Grid.ColumnDefinitions>
+                                                                                <ColumnDefinition Width="*" />
+                                                                                <ColumnDefinition Width="Auto" />
+                                                                            </Grid.ColumnDefinitions>
+                                                                            <StackPanel Spacing="1" VerticalAlignment="Center">
+                                                                                <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" TextTrimming="CharacterEllipsis"
+                                                                                           ToolTipService.ToolTip="{Binding Name}" />
+                                                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis"
+                                                                                           ToolTipService.ToolTip="{Binding Detail}" />
+                                                                            </StackPanel>
+                                                                            <TextBlock Grid.Column="1" Text="{Binding MetaLine}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                                                                        </Grid>
+                                                                    </DataTemplate>
+                                                                </ItemsControl.ItemTemplate>
+                                                            </ItemsControl>
+                                                            <TextBlock Text="{Binding MoreItemsHint}" Style="{StaticResource MetaText}"
+                                                                       Visibility="{Binding HasMoreItems, Converter={StaticResource BoolToVisibility}}" />
+                                                        </StackPanel>
                                                     </StackPanel>
-                                                </CheckBox>
+                                                </Border>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>

@@ -14,6 +14,10 @@ cbuffer RenderSettings : register(b0)
     float2 VisibleUvScale;
     float TargetNits;
     int OutputHdr;        // 0 = 8-bit sRGB, 1 = 10-bit PQ BT.2020 HDR
+    float ClarityBlend;       // 0..1 active strength blend
+    float ClarityBoost;       // 1.0 normal, up to 1.35 when adaptive bitrate/resolution steps down
+    float TransitionProgress; // < 0 inactive; 0..1 active 650ms sweep frontier
+    float TransitionDirection;// +1 turning ON (left=enhanced), -1 turning OFF (left=original)
 };
 
 Texture2D Source0 : register(t0);
@@ -270,6 +274,83 @@ float3 ConvertColor(float2 uv)
     return sdr;
 }
 
+float3 ApplyDualScaleClarity(float2 uv, float2 minUv, float2 maxUv, float3 color)
+{
+    // Single-pass EDSR-Lite + Dual-Scale Adaptive Clarity (luma-only, hue-invariant original color preservation).
+    float2 texel = SourceTexel;
+    float c = SamplePerceptualLuma(uv);
+    float n = SamplePerceptualLuma(clamp(uv - float2(0.0, texel.y), minUv, maxUv));
+    float s = SamplePerceptualLuma(clamp(uv + float2(0.0, texel.y), minUv, maxUv));
+    float w = SamplePerceptualLuma(clamp(uv - float2(texel.x, 0.0), minUv, maxUv));
+    float e = SamplePerceptualLuma(clamp(uv + float2(texel.x, 0.0), minUv, maxUv));
+    float nw = SamplePerceptualLuma(clamp(uv + float2(-texel.x, -texel.y), minUv, maxUv));
+    float ne = SamplePerceptualLuma(clamp(uv + float2( texel.x, -texel.y), minUv, maxUv));
+    float sw = SamplePerceptualLuma(clamp(uv + float2(-texel.x,  texel.y), minUv, maxUv));
+    float se = SamplePerceptualLuma(clamp(uv + float2( texel.x,  texel.y), minUv, maxUv));
+
+    float minCard = min(c, min(min(n, s), min(w, e)));
+    float maxCard = max(c, max(max(n, s), max(w, e)));
+    float minDiag = min(min(nw, ne), min(sw, se));
+    float maxDiag = max(max(nw, ne), max(sw, se));
+    float minL = min(minCard, minDiag);
+    float maxL = max(maxCard, maxDiag);
+    float range = maxL - minL;
+
+    // Directional edge tangent estimation to suppress jagged aliasing along diagonals.
+    float gx = (e - w) * 0.5 + (ne - nw + se - sw) * 0.25;
+    float gy = (s - n) * 0.5 + (sw - nw + se - ne) * 0.25;
+    float gradMag = sqrt(gx * gx + gy * gy) + 1e-4;
+    float2 tangent = float2(-gy, gx) / gradMag;
+    float t1 = SamplePerceptualLuma(clamp(uv + tangent * texel * 0.75, minUv, maxUv));
+    float t2 = SamplePerceptualLuma(clamp(uv - tangent * texel * 0.75, minUv, maxUv));
+    float cAligned = lerp(c, (c * 2.0 + t1 + t2) * 0.25, saturate(gradMag * 3.0) * 0.38);
+
+    // Upscale factor awareness + fractional sub-pixel edge crispness.
+    float upscaleRatio = max(OutputSize.x / max(1.0, SourceSize.x), OutputSize.y / max(1.0, SourceSize.y));
+    float upscaleGain = saturate((upscaleRatio - 1.0) * 0.85);
+    float2 subPhase = abs(frac(uv * SourceSize - 0.5) - 0.5) * 2.0;
+    float subPixelCrisp = dot(subPhase, float2(0.5, 0.5)) * upscaleGain * 0.22;
+
+    // Fine 8-neighbor detail band.
+    float avgFine = (n + s + w + e) * 0.175 + (nw + ne + sw + se) * 0.075;
+    float lapFine = cAligned - avgFine;
+
+    // Medium 2px texture detail band (automatically skipped under GPU load when Enhancement < 0.65).
+    float lapMed = 0.0;
+    if (Enhancement >= 0.65)
+    {
+        float2 medStep = texel * 1.75;
+        float n2 = SamplePerceptualLuma(clamp(uv - float2(0.0, medStep.y), minUv, maxUv));
+        float s2 = SamplePerceptualLuma(clamp(uv + float2(0.0, medStep.y), minUv, maxUv));
+        float w2 = SamplePerceptualLuma(clamp(uv - float2(medStep.x, 0.0), minUv, maxUv));
+        float e2 = SamplePerceptualLuma(clamp(uv + float2(medStep.x, 0.0), minUv, maxUv));
+        float avgMed = (n2 + s2 + w2 + e2) * 0.25;
+        lapMed = c - avgMed;
+    }
+
+    float detailRaw = lapFine * (1.15 + 0.35 * upscaleGain + subPixelCrisp) + lapMed * (0.38 + 0.22 * upscaleGain);
+
+    // Perceptual noise floor gate, shadow/highlight protection lobe, and soft anti-ringing envelope.
+    float noiseGate = smoothstep(0.010, 0.032, range);
+    float lobe = smoothstep(0.015, 0.09, c) * smoothstep(0.015, 0.09, 1.0 - c);
+    float edgeComp = 1.0 / (1.0 + range * 1.45);
+    float boost = clamp(ClarityBoost, 0.85, 1.35);
+    float gain = (0.92 + 0.36 * upscaleGain) * boost * Enhancement * noiseGate * (0.35 + 0.65 * lobe) * edgeComp;
+
+    float overshoot = 0.18 * range * (1.0 - range);
+    float delta = clamp(detailRaw * gain, (minCard - c) - overshoot, (maxCard - c) + overshoot);
+    delta = clamp(delta, -0.16, 0.16);
+
+    float outLuma = dot(color, OutputHdr != 0 ? Luma2020 : Luma709);
+    float targetLuma = saturate(outLuma + delta);
+    float ratio = clamp(targetLuma / max(outLuma, 0.025), 0.72, 1.32);
+    float3 scaled = color * ratio;
+    float3 additive = color + delta;
+    float maxScaled = max(scaled.r, max(scaled.g, scaled.b));
+    float ratioBlend = smoothstep(0.015, 0.08, outLuma) * (1.0 - smoothstep(0.90, 0.99, maxScaled));
+    return saturate(lerp(additive, scaled, ratioBlend));
+}
+
 float4 PSMain(VertexOutput input) : SV_TARGET
 {
     float2 normUv = (input.Position.xy / OutputSize - 0.5) * ContentScale + 0.5;
@@ -280,45 +361,32 @@ float4 PSMain(VertexOutput input) : SV_TARGET
     float2 maxUv = VisibleUvScale - 0.5 * SourceTexel;
     float2 uv = clamp(normUv * VisibleUvScale, minUv, maxUv);
 
-    float3 color = ConvertColor(uv);
+    float3 original = ConvertColor(uv);
+    float3 color = original;
 
-    if (ClarityEnabled != 0 && Enhancement > 0.001)
+    bool hasTransition = TransitionProgress >= 0.0 && TransitionProgress <= 1.0;
+    if ((ClarityEnabled != 0 && ClarityBlend > 0.001 || hasTransition) && Enhancement > 0.001)
     {
-        // Single-pass luma-only noise-gated Contrast Adaptive Sharpening (CAS) with strict anti-ringing clamp.
-        // Preserves film grain / smooth skin / sky gradients, never creates color fringes or edge halos.
-        float c = SamplePerceptualLuma(uv);
-        float l = SamplePerceptualLuma(clamp(uv - float2(SourceTexel.x, 0.0), minUv, maxUv));
-        float r = SamplePerceptualLuma(clamp(uv + float2(SourceTexel.x, 0.0), minUv, maxUv));
-        float u = SamplePerceptualLuma(clamp(uv - float2(0.0, SourceTexel.y), minUv, maxUv));
-        float d = SamplePerceptualLuma(clamp(uv + float2(0.0, SourceTexel.y), minUv, maxUv));
+        float3 enhanced = ApplyDualScaleClarity(uv, minUv, maxUv, original);
+        if (hasTransition)
+        {
+            float sweepPos = normUv.x - (normUv.y - 0.5) * 0.06;
+            float frontier = lerp(-0.08, 1.08, TransitionProgress);
+            float dist = sweepPos - frontier;
+            float leftMask = 1.0 - smoothstep(-0.0125, 0.0125, dist);
+            float enhanceMask = TransitionDirection >= 0.0 ? leftMask : (1.0 - leftMask);
+            color = lerp(original, enhanced, enhanceMask);
 
-        float minL = min(c, min(min(l, r), min(u, d)));
-        float maxL = max(c, max(max(l, r), max(u, d)));
-        float range = maxL - minL;
-
-        // 1. Noise floor gate: zero gain on flat noisy regions (skin, sky, compression blocks).
-        float noiseGate = smoothstep(0.012, 0.042, range);
-        // 2. CAS headroom term: attenuates near blacks/whites to prevent crush and clipping.
-        float headroom = sqrt(saturate(min(minL, 1.0 - maxL) / max(maxL, 1e-4)));
-        // 3. Edge guard: avoids double-edge over-sharpening on already crisp subtitles/lines.
-        float edgeGuard = 1.0 / (1.0 + range * 4.5);
-        // 4. Slight upscale boost when displaying lower-resolution content on high-DPI monitors.
-        float upscaleFactor = saturate((max(OutputSize.x / max(1.0, SourceSize.x), OutputSize.y / max(1.0, SourceSize.y)) - 1.0) * 0.5);
-        float strength = (0.38 + 0.14 * upscaleFactor) * Enhancement * noiseGate * headroom * edgeGuard;
-
-        float avg = (l + r + u + d) * 0.25;
-        float detail = (c - avg) * strength;
-        float delta = clamp(detail, minL - c, maxL - c);
-        delta = clamp(delta, -0.070, 0.070);
-
-        float outLuma = dot(color, OutputHdr != 0 ? Luma2020 : Luma709);
-        float targetLuma = saturate(outLuma + delta);
-        float ratio = clamp(targetLuma / max(outLuma, 0.03), 0.86, 1.16);
-        float3 scaled = color * ratio;
-        float3 additive = color + delta;
-        float maxScaled = max(scaled.r, max(scaled.g, scaled.b));
-        float ratioBlend = smoothstep(0.02, 0.10, outLuma) * (1.0 - smoothstep(0.88, 0.98, maxScaled));
-        color = saturate(lerp(additive, scaled, ratioBlend));
+            // Restrained Shiro architectural optical sheen along the sweep frontier.
+            float env = sin(TransitionProgress * 3.14159265);
+            float sheen = exp(-(dist * dist) / (0.0055 * 0.0055)) * env * 0.22;
+            float3 sheenTint = TransitionDirection >= 0.0 ? float3(0.92, 0.96, 1.0) : float3(1.0, 0.94, 0.90);
+            color = saturate(color + sheenTint * sheen);
+        }
+        else
+        {
+            color = lerp(original, enhanced, saturate(ClarityBlend));
+        }
     }
 
     // Interleaved Gradient Noise (IGN) dithering — blue-noise spectrum, zero moire, gated off at pure black/white.

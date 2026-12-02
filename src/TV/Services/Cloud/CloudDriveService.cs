@@ -178,6 +178,17 @@ public sealed class CloudDriveService : IDisposable
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetAdaptiveProfile(targetBufferSeconds, recommendedConcurrency, streamBitrateBytesPerSec);
     }
 
+    internal void ApplyMemoryBudget(long globalMaxBytes, long ownerMaxBytes)
+    {
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ApplyMemoryBudget(globalMaxBytes, ownerMaxBytes);
+    }
+
+    internal (long Bytes, int Items, IReadOnlyList<(string Name, string Detail, long Bytes)> Entries) GetVideoMemoryCacheStats() =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetMemoryCacheStats() : (0L, 0, []);
+
+    internal (long FreedBytes, int ClearedItems) ClearVideoMemoryCaches() =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.ClearMemoryCaches() : (0L, 0);
+
     internal Task PrewarmMediaAsync(string? address, long startPositionMs, long durationMs, CancellationToken token) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrewarmAddressAsync(address, startPositionMs, durationMs, token) : Task.CompletedTask;
 

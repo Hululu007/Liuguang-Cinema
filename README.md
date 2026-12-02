@@ -57,8 +57,8 @@
 > 社区开源发行版未附带商业 Authenticode 代码签名证书，在开启 Windows 11 **智能应用控制（SAC）** 或 SmartScreen 的设备上可能出现拦截，详见 [智能应用控制与签名说明](docs/smart-app-control.md)。下载后建议校验官方 SHA-256：
 
 ```powershell
-Get-FileHash .\TV-Setup-2.1.2-x64.exe -Algorithm SHA256
-Get-Content .\TV-Setup-2.1.2-x64.exe.sha256
+Get-FileHash .\TV-Setup-2.1.3-x64.exe -Algorithm SHA256
+Get-Content .\TV-Setup-2.1.3-x64.exe.sha256
 ```
 
 ---

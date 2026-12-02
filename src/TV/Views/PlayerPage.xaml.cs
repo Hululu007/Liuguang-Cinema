@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.UI.Core;
 using VirtualKey = Windows.System.VirtualKey;
 using TV.ViewModels;
@@ -19,6 +20,7 @@ using TV.Models;
 using TV.Controls;
 using TV.Services;
 using TV.Services.AI;
+using TV.Services.Library;
 using TV.Services.Playback;
 using LibVLCSharp.Shared;
 
@@ -298,29 +300,26 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnVideoOutputRequested(object? sender, EventArgs e)
     {
         if (VideoView is not null || _enhancedVideo is not null) return;
-        var view = ViewModel.RetainedNativeVideo ?? new LibVLCSharp.Platforms.Windows.VideoView
+        // Always create a fresh VideoView whenever attaching to the visual tree so WinUI issues a live SwapChainPanel
+        // and OnVideoViewInitialized synchronizes LibVLC before NotifyVideoReady() unblocks playback.
+        ViewModel.RetainedNativeVideo = null;
+        var view = new LibVLCSharp.Platforms.Windows.VideoView
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
             Margin = new Thickness(0)
         };
-        view.HorizontalAlignment = HorizontalAlignment.Stretch;
-        view.VerticalAlignment = VerticalAlignment.Stretch;
-        view.Margin = new Thickness(0);
         ViewModel.RetainedNativeVideo = view;
         VideoView = view;
         view.Initialized -= OnVideoViewInitialized;
         view.Initialized += OnVideoViewInitialized;
         VideoStageHost.Children.Insert(0, view);
-        if (!ViewModel.Service.IsVideoOutputReady) return;
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (!IsLoaded || !ReferenceEquals(VideoView, view) || !view.IsLoaded) return;
-            view.MediaPlayer = ViewModel.Service.MediaPlayer;
-            ViewModel.Service.SetVolume(ViewModel.Volume);
-            ViewModel.NotifyVideoReady();
-            Diagnostics.Log("VideoView output reattached without recreating LibVLC");
-        });
+    }
+
+    private void OnMediaPlayerDetaching(object? sender, EventArgs e)
+    {
+        if (VideoView is { } view) view.MediaPlayer = null;
+        _enhancedVideo?.DetachCallbacks();
     }
 
     private void OnMediaPlayerRebound(object? sender, EventArgs e)
@@ -379,6 +378,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.SourceRecoveryOffered += OnSourceRecoveryOffered;
         ViewModel.VideoOutputRequested -= OnVideoOutputRequested;
         ViewModel.VideoOutputRequested += OnVideoOutputRequested;
+        ViewModel.MediaPlayerDetaching -= OnMediaPlayerDetaching;
+        ViewModel.MediaPlayerDetaching += OnMediaPlayerDetaching;
         ViewModel.MediaPlayerRebound -= OnMediaPlayerRebound;
         ViewModel.MediaPlayerRebound += OnMediaPlayerRebound;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
@@ -390,7 +391,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.CustomEnhancementScaleChanged = scale => _enhancedVideo?.SetEnhancementScale(scale);
         ViewModel.CustomAspectModeChanged = mode => _enhancedVideo?.SetAspectMode(mode);
         ViewModel.CustomVisibleSizeChanged = (width, height) => _enhancedVideo?.SetVisibleVideoSize(width, height);
-        ViewModel.CustomClarityChanged = enabled => _enhancedVideo?.SetClarity(enabled);
+        ViewModel.CustomClarityChanged = enabled => _enhancedVideo?.SetClarity(enabled, animate: true);
+        ViewModel.CustomClarityBoostChanged = boost => _enhancedVideo?.SetClarityBoost(boost);
         ViewModel.CustomSeamlessTransitionRequested = () => _enhancedVideo?.BeginSeamlessTransition();
         ViewModel.CustomTelemetryProvider = () => _enhancedVideo?.TelemetrySummary;
         ViewModel.ColorRestorationPromptRequested = ShowColorRestorationPromptAsync;
@@ -422,6 +424,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _lastPointerPos = new(double.NaN, double.NaN);
         _ = InputCursorHelper.GetBlankCursor();
         SyncAnimatedOverlays();
+        if (App.PlayerOnly) ToolTipService.SetToolTip(PlayerBackButton, "关闭播放器 (Esc)");
 
         Diagnostics.Log($"Player page loaded, output ready={ViewModel.Service.IsVideoOutputReady}, appMotion={MotionService.Enabled}, motion={MotionService.CanAnimate}");
         if (RateFlyout.Items.Count == 0) BuildFlyouts();
@@ -496,6 +499,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.PlaybackStateChanged -= OnPlaybackStateChanged;
         ViewModel.SourceRecoveryOffered -= OnSourceRecoveryOffered;
         ViewModel.VideoOutputRequested -= OnVideoOutputRequested;
+        ViewModel.MediaPlayerDetaching -= OnMediaPlayerDetaching;
         ViewModel.MediaPlayerRebound -= OnMediaPlayerRebound;
         ViewModel.MusicPresentationRequested -= OnMusicPresentationRequested;
         _musicSurface?.ClearTrack();
@@ -525,6 +529,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.CustomAspectModeChanged = null;
         ViewModel.CustomVisibleSizeChanged = null;
         ViewModel.CustomClarityChanged = null;
+        ViewModel.CustomClarityBoostChanged = null;
         ViewModel.CustomSeamlessTransitionRequested = null;
         ViewModel.CustomTelemetryProvider = null;
         ViewModel.ColorRestorationPromptRequested = null;
@@ -550,6 +555,8 @@ public sealed partial class PlayerPage : Page, IDisposable
             view.MediaPlayer = null;
             VideoStageHost.Children.Remove(view);
             VideoView = null;
+            ViewModel.RetainedNativeVideo = null;
+            ViewModel.Service.MarkVideoOutputDetached();
         }
     }
 
@@ -567,9 +574,10 @@ public sealed partial class PlayerPage : Page, IDisposable
                 renderer.Failed += OnCustomVideoFailed;
                 VideoStageHost.Children.Insert(0, renderer);
             }
-            _enhancedVideo.SetClarity(clarity);
+            _enhancedVideo.SetClarity(clarity, animate: false);
             ViewModel.Service.MarkCustomCallbackRuntime();
             var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
+            var animateClarity = clarity && ViewModel.ConsumeClarityRevealAnimation();
             _enhancedVideo.Attach(
                 ViewModel.Service.MediaPlayer,
                 request.ColorKind,
@@ -579,13 +587,16 @@ public sealed partial class PlayerPage : Page, IDisposable
                 masteringPeakNits: request.MasteringPeakNits,
                 aspectModeIndex: ViewModel.AspectModeIndex,
                 visibleWidth: ViewModel.Service.CurrentVideoWidth,
-                visibleHeight: ViewModel.Service.CurrentVideoHeight);
+                visibleHeight: ViewModel.Service.CurrentVideoHeight,
+                animateClarityOnFirstFrame: animateClarity);
             if (VideoView is { } view)
             {
                 view.Initialized -= OnVideoViewInitialized;
                 view.MediaPlayer = null;
                 VideoStageHost.Children.Remove(view);
                 VideoView = null;
+                ViewModel.RetainedNativeVideo = null;
+                ViewModel.Service.MarkVideoOutputDetached();
             }
             _videoSwapChainPanel = _enhancedVideo.VideoPanel;
             ApplyCursorToVideoTree(ProtectedCursor);
@@ -911,6 +922,166 @@ public sealed partial class PlayerPage : Page, IDisposable
         await App.Window.OpenMagnetDialogAsync();
     }
 
+    private async void OnOpenLocalFilesClick(object sender, RoutedEventArgs e)
+    {
+        PlaybackOptionsFlyout.Hide();
+        await OpenLocalFilesInteractiveAsync();
+    }
+
+    private async Task OpenLocalFilesInteractiveAsync()
+    {
+        try
+        {
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+            foreach (var ext in LocalMediaService.Extensions) picker.FileTypeFilter.Add(ext);
+            picker.FileTypeFilter.Add(".m3u8");
+            picker.FileTypeFilter.Add(".m3u");
+            var picked = await picker.PickMultipleFilesAsync();
+            if (picked is not { Count: > 0 }) return;
+            var paths = picked.Select(f => f.Path).Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+            if (paths.Length > 0) App.OpenLocal(paths);
+        }
+        catch (Exception ex) { ViewModel.QualityMessage = "打开本地文件失败：" + ex.Message; }
+    }
+
+    private void OnPlayerDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        e.AcceptedOperation = DataPackageOperation.Copy;
+        e.DragUIOverride.Caption = "拖放以播放媒体 / 加载字幕或弹幕";
+        e.DragUIOverride.IsCaptionVisible = true;
+    }
+
+    private async void OnPlayerDrop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            var mediaPaths = new List<string>();
+            string? subtitlePath = null;
+            string? danmakuPath = null;
+            foreach (var item in items)
+            {
+                if (item is not Windows.Storage.StorageFile file || string.IsNullOrWhiteSpace(file.Path)) continue;
+                var ext = Path.GetExtension(file.Path);
+                if (LocalMediaService.IsLocalLaunchMedia(file.Path))
+                    mediaPaths.Add(file.Path);
+                else if (ext.Equals(".srt", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".ass", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".ssa", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".vtt", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".sub", StringComparison.OrdinalIgnoreCase))
+                    subtitlePath ??= file.Path;
+                else if (ext.Equals(".xml", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".json", StringComparison.OrdinalIgnoreCase))
+                    danmakuPath ??= file.Path;
+            }
+
+            if (mediaPaths.Count > 0)
+            {
+                App.OpenLocal(mediaPaths);
+                ShowOsd($"正在打开 {mediaPaths.Count} 个本地媒体");
+            }
+            if (!string.IsNullOrWhiteSpace(subtitlePath))
+            {
+                if (await ViewModel.AddSubtitleAsync(new Uri(subtitlePath)))
+                    ShowOsd($"已加载字幕：{Path.GetFileName(subtitlePath)}");
+                else
+                    ViewModel.QualityMessage = "无法加载拖放的字幕文件。";
+            }
+            if (!string.IsNullOrWhiteSpace(danmakuPath))
+                await LoadLocalDanmakuFileAsync(danmakuPath);
+        }
+        catch (Exception ex) { ViewModel.QualityMessage = "拖放加载失败：" + ex.Message; }
+    }
+
+    private async Task LoadLocalDanmakuFileAsync(string filePath)
+    {
+        var chosen = new Uri(filePath);
+        _localDanmakuOverride = chosen;
+        _manualDanDanPlayEpisodeId = null;
+        _danmaku = _danmaku with { Enabled = true, Source = "origin" };
+        await PersistDanmakuPreferencesAsync();
+        UpdateDanmakuToggle();
+        await ReloadDanmakuAsync(false);
+        if (IsLoaded && _localDanmakuOverride == chosen && _rawComments.Length > 0)
+            ShowOsd($"已加载本地弹幕：{Path.GetFileName(filePath)}");
+    }
+
+    private async void OnOpenMainAppClick(object sender, RoutedEventArgs e)
+    {
+        PlaybackOptionsFlyout.Hide();
+        await App.Window.LaunchMainAppFromPlayerOnlyAsync();
+    }
+
+    private async void OnOpenPlayerOnlySettingsClick(object sender, RoutedEventArgs e)
+    {
+        PlaybackOptionsFlyout.Hide();
+        if (XamlRoot is not { } root) return;
+        _hideTimer.Stop();
+        try
+        {
+            var db = App.Services.Database;
+            var hwSwitch = new ToggleSwitch { Header = "硬件解码加速", IsOn = !string.Equals(await db.GetSettingAsync("playback.hardware"), "false", StringComparison.OrdinalIgnoreCase) };
+            var resumeSwitch = new ToggleSwitch { Header = "记住播放进度并自动续播", IsOn = !string.Equals(await db.GetSettingAsync("playback.resume"), "false", StringComparison.OrdinalIgnoreCase) };
+            var autoNextSwitch = new ToggleSwitch { Header = "剧集/同目录自动连播下一集", IsOn = !string.Equals(await db.GetSettingAsync("playback.autoNext"), "false", StringComparison.OrdinalIgnoreCase) };
+            var nativeHdrSwitch = new ToggleSwitch { Header = "原生 HDR / 杜比色彩输出", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.NativeAdvancedColorKey, CancellationToken.None) };
+            var colorRestoreSwitch = new ToggleSwitch { Header = "智能色彩还原（SDR 自动色调映射）", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ColorRestorationKey, CancellationToken.None) };
+            var claritySwitch = new ToggleSwitch { Header = "双尺度清晰度增强", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None) };
+            var prefetchSwitch = new ToggleSwitch { Header = "智能预读加速", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.SmartPrefetchKey, CancellationToken.None) };
+            var adaptiveSwitch = new ToggleSwitch { Header = "智能自适应画质", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.AdaptiveQualityKey, CancellationToken.None) };
+
+            var panel = new StackPanel { Spacing = 8 };
+            panel.Children.Add(hwSwitch);
+            panel.Children.Add(resumeSwitch);
+            panel.Children.Add(autoNextSwitch);
+            panel.Children.Add(nativeHdrSwitch);
+            panel.Children.Add(colorRestoreSwitch);
+            panel.Children.Add(claritySwitch);
+            panel.Children.Add(prefetchSwitch);
+            panel.Children.Add(adaptiveSwitch);
+
+            var dialog = DialogKit.Configure(new ContentDialog
+            {
+                Title = DialogKit.BuildHeader("播放器偏好设置", "PLAYER · 本地播放配置"),
+                Content = panel,
+                PrimaryButtonText = "保存并应用",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary
+            }, root, ElementTheme.Dark, maxWidth: 460);
+
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+            var prevClarity = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None);
+            var prevRestore = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ColorRestorationKey, CancellationToken.None);
+            var prevHdr = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.NativeAdvancedColorKey, CancellationToken.None);
+            var prevHw = !string.Equals(await db.GetSettingAsync("playback.hardware"), "false", StringComparison.OrdinalIgnoreCase);
+
+            await db.SetSettingsAsync([
+                ("playback.hardware", hwSwitch.IsOn ? "true" : "false"),
+                ("playback.resume", resumeSwitch.IsOn ? "true" : "false"),
+                ("playback.autoNext", autoNextSwitch.IsOn ? "true" : "false"),
+                (PlaybackFeatures.NativeAdvancedColorKey, nativeHdrSwitch.IsOn ? "true" : "false"),
+                (PlaybackFeatures.ColorRestorationKey, colorRestoreSwitch.IsOn ? "true" : "false"),
+                (PlaybackFeatures.ClarityEnhancementKey, claritySwitch.IsOn ? "true" : "false"),
+                (PlaybackFeatures.SmartPrefetchKey, prefetchSwitch.IsOn ? "true" : "false"),
+                (PlaybackFeatures.AdaptiveQualityKey, adaptiveSwitch.IsOn ? "true" : "false")
+            ], CancellationToken.None);
+
+            if (claritySwitch.IsOn != prevClarity)
+                await ViewModel.ToggleClarityEnhancementAsync();
+            if (prevHw != hwSwitch.IsOn || prevRestore != colorRestoreSwitch.IsOn || prevHdr != nativeHdrSwitch.IsOn)
+            {
+                var resume = ViewModel.GetResumeRequest();
+                if (resume is not null) await ViewModel.LoadAsync(resume);
+            }
+            ShowOsd("播放器设置已保存");
+        }
+        catch (Exception ex) { ViewModel.QualityMessage = "保存播放器设置失败：" + ex.Message; }
+        finally { if (IsLoaded) ShowControls(); }
+    }
+
     private void OnPlaybackOptionsOpening(object? sender, object e)
     {
         OnMenuFlyoutOpening(sender, e);
@@ -1002,6 +1173,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         LoopEpisodeItem.IsChecked = ViewModel.LoopCurrentEpisode;
         MediaInfoToggleItem.IsChecked = ViewModel.ShowMediaInfo;
         RealtimeSubtitleToggleItem.IsChecked = ViewModel.IsRealtimeSubtitleActive;
+        var playerOnlyVis = App.PlayerOnly ? Visibility.Visible : Visibility.Collapsed;
+        PlayerOnlySeparator.Visibility = playerOnlyVis;
+        PlayerOnlySettingsItem.Visibility = playerOnlyVis;
+        OpenMainAppItem.Visibility = playerOnlyVis;
     }
 
     private void UpdateSubtitleIndicator()
@@ -1088,7 +1263,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             if (result == ContentDialogResult.Primary)
             {
                 if (!App.PlayerOnly) App.Window.OpenAiSettings();
-                else ViewModel.QualityMessage = "直达播放模式请打开主应用“设置 → 弹幕与 AI”配置阿里云百炼 API Key。";
+                else return await ShowInlineBailianConfigDialogAsync();
             }
             else if (result == ContentDialogResult.Secondary)
             {
@@ -1097,6 +1272,69 @@ public sealed partial class PlayerPage : Page, IDisposable
         }
         finally { if (IsLoaded) ShowControls(); }
         return false;
+    }
+
+    private async Task<bool> ShowInlineBailianConfigDialogAsync()
+    {
+        if (XamlRoot is not { } root) return false;
+        var cfg = await App.Services.BailianSubtitle.GetConfigAsync();
+        var keyBox = new PasswordBox
+        {
+            Header = "阿里云百炼 (DashScope) API Key",
+            PlaceholderText = cfg.HasApiKey ? "已保存密钥（留空保留原密钥）" : "sk-…",
+            Password = string.Empty
+        };
+        var asrBox = new ComboBox
+        {
+            Header = "语音识别模型",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Items = { "qwen3-asr-flash-filetrans（高精度）", "paraformer-v2（极速）" },
+            SelectedIndex = cfg.AsrModel == AiSubtitleModels.ParaformerV2 ? 1 : 0
+        };
+        var mtBox = new ComboBox
+        {
+            Header = "字幕翻译模型",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Items = { "qwen-mt-flash（轻快）", "qwen-mt-plus（高质）" },
+            SelectedIndex = cfg.MtModel == AiSubtitleModels.QwenMtPlus ? 1 : 0
+        };
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(keyBox);
+        panel.Children.Add(asrBox);
+        panel.Children.Add(mtBox);
+
+        var dialog = DialogKit.Configure(new ContentDialog
+        {
+            Title = DialogKit.BuildHeader("AI 智能字幕配置", "AI · 阿里云百炼密钥与模型"),
+            Content = panel,
+            PrimaryButtonText = "保存并应用",
+            SecondaryButtonText = "前往百炼获取密钥",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        }, root, ElementTheme.Dark, maxWidth: 460);
+
+        var res = await dialog.ShowAsync();
+        if (res == ContentDialogResult.Secondary)
+        {
+            await Windows.System.Launcher.LaunchUriAsync(new Uri(AiSubtitleModels.BailianApiKeyConsoleUrl));
+            return false;
+        }
+        if (res != ContentDialogResult.Primary) return false;
+
+        var db = App.Services.Database;
+        await db.SetSettingsAsync([
+            (AiSubtitleModels.SettingAsrModel, asrBox.SelectedIndex == 1 ? AiSubtitleModels.ParaformerV2 : AiSubtitleModels.Qwen3AsrFlashFiletrans),
+            (AiSubtitleModels.SettingMtModel, mtBox.SelectedIndex == 1 ? AiSubtitleModels.QwenMtPlus : AiSubtitleModels.QwenMtFlash)
+        ], CancellationToken.None);
+
+        var rawKey = keyBox.Password.Trim();
+        if (!string.IsNullOrEmpty(rawKey))
+        {
+            await App.Services.BailianSubtitle.SaveApiKeyAsync(rawKey);
+            ShowOsd("百炼 API Key 与模型设置已保存");
+            return true;
+        }
+        return cfg.HasApiKey;
     }
 
     private async Task OpenSubtitleSettingsAsync(FrameworkElement target)
@@ -1344,11 +1582,11 @@ public sealed partial class PlayerPage : Page, IDisposable
                 flyout.Hide();
                 await ExportSubtitleInteractiveAsync();
             };
-            openSettingsBtn.Click += (_, _) =>
+            openSettingsBtn.Click += async (_, _) =>
             {
                 flyout.Hide();
                 if (!App.PlayerOnly) App.Window.OpenAiSettings();
-                else _ = Windows.System.Launcher.LaunchUriAsync(new Uri(AiSubtitleModels.BailianApiKeyConsoleUrl));
+                else await ShowInlineBailianConfigDialogAsync();
             };
 
             _subtitleFlyout = flyout;
@@ -2286,7 +2524,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     }
 
     private static async Task<string?> ReadDanmakuOrderAsync(CancellationToken token = default) =>
-        App.Window.ViewModel.Settings?.SelectedDanmakuOrder ??
+        App.Window.ViewModel.TryGetSettings()?.SelectedDanmakuOrder ??
         await App.Services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey, token);
 
     private void CancelDanmakuLoad()
@@ -2963,8 +3201,15 @@ public sealed partial class PlayerPage : Page, IDisposable
         var focused = FocusManager.GetFocusedElement(root);
         if (focused is TextBox or NumberBox or PasswordBox or RichEditBox) return;
         if ((focused is Slider or Selector) && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down) return;
-        if ((InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0 ||
-            (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu) & CoreVirtualKeyStates.Down) != 0) return;
+        var ctrl = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0;
+        var alt = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu) & CoreVirtualKeyStates.Down) != 0;
+        if (ctrl && !alt && e.Key == VirtualKey.O)
+        {
+            e.Handled = true;
+            _ = OpenLocalFilesInteractiveAsync();
+            return;
+        }
+        if (ctrl || alt) return;
         var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
         switch (e.Key)
         {

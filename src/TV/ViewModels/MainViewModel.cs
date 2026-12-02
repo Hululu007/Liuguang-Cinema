@@ -65,6 +65,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public LibraryViewModel Library => _library!.Value;
     public CloudDriveViewModel CloudDrive => _cloudDrive!.Value;
     public SettingsViewModel Settings => _settings!.Value;
+    public SettingsViewModel? TryGetSettings() => _settings?.IsValueCreated == true ? _settings.Value : null;
 
     internal bool HasVod => _vod is { IsValueCreated: true };
     internal bool HasSearch => _search is { IsValueCreated: true };

@@ -67,7 +67,7 @@
         </Style>
     </Page.Resources>
 
-    <Grid x:Name="RootGrid" Background="Black">
+    <Grid x:Name="RootGrid" Background="Black" AllowDrop="True" DragOver="OnPlayerDragOver" Drop="OnPlayerDrop">
         <!-- 底层影片与弹幕画布（避免在高频刷新 SwapChainPanel 上叠加 DWM ThemeShadow） -->
         <Grid x:Name="VideoStageHost" Background="Black">
             <controls:DanmakuOverlay x:Name="DanmakuLayer" />
@@ -284,6 +284,7 @@
                                 <MenuFlyout x:Name="PlaybackOptionsFlyout" Placement="BottomEdgeAlignedRight"
                                             MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
                                             Opening="OnPlaybackOptionsOpening" Closed="OnMenuFlyoutClosed">
+                                    <MenuFlyoutItem Text="打开本地文件… (Ctrl+O)" Click="OnOpenLocalFilesClick" />
                                     <MenuFlyoutItem Text="打开磁力链接…" Click="OnOpenMagnetClick" />
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutSubItem x:Name="AudioTracks" Text="音轨" />
@@ -314,6 +315,9 @@
                                     <MenuFlyoutItem Text="视频截图" Click="OnSnapshotClick" />
                                     <ToggleMenuFlyoutItem x:Name="MediaInfoToggleItem" Text="显示视频信息 (I)" Click="OnMediaInfoToggleClick" />
                                     <MenuFlyoutItem Text="画中画" Command="{Binding CompactOverlayCommand}" />
+                                    <MenuFlyoutSeparator x:Name="PlayerOnlySeparator" Visibility="Collapsed" />
+                                    <MenuFlyoutItem x:Name="PlayerOnlySettingsItem" Text="播放器偏好设置…" Click="OnOpenPlayerOnlySettingsClick" Visibility="Collapsed" />
+                                    <MenuFlyoutItem x:Name="OpenMainAppItem" Text="打开流光影院主界面" Click="OnOpenMainAppClick" Visibility="Collapsed" />
                                 </MenuFlyout>
                             </Button.Flyout>
                         </Button>

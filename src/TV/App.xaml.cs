@@ -26,12 +26,17 @@ public sealed partial class App : Application
     public static AppServices Services { get; private set; } = null!;
     public static bool PlayerOnly { get; internal set; }
     public static string? StartupVideoPath { get; internal set; }
+    public static IReadOnlyList<string> StartupVideoPaths { get; internal set; } = [];
     internal static MainWindow Window { get; private set; } = null!;
 
-    internal static void OpenLocal(string path)
+    internal static void OpenLocal(string path) => OpenLocal([path]);
+
+    internal static void OpenLocal(IReadOnlyList<string> paths)
     {
-        StartupVideoPath = path;
-        Window?.OpenLocal(path);
+        if (paths.Count == 0) return;
+        StartupVideoPath = paths[0];
+        StartupVideoPaths = paths;
+        Window?.OpenLocal(paths);
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

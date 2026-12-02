@@ -13,6 +13,22 @@ internal static class NativeShaderCompiler
     internal static byte[] VertexShader => Vertex.Value;
     internal static byte[] PixelShader => Pixel.Value;
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VideoRenderSettings
+    {
+        internal float SourceX, SourceY, OutputX, OutputY;
+        internal float PeakNits, Enhancement;
+        internal int InputMode, ColorMode;
+        internal int Clarity, FullRange;
+        internal float OutputWidth, OutputHeight;
+        internal float SourceWidth, SourceHeight, ContentScaleX, ContentScaleY;
+        internal float VisibleUvX, VisibleUvY, TargetNits;
+        internal int OutputHdr;
+        internal float ClarityBlend, ClarityBoost, TransitionProgress, TransitionDirection;
+    }
+
+    internal static int RenderSettingsByteSize => Marshal.SizeOf<VideoRenderSettings>();
+
     private static byte[] Compile(string entryPoint, string profile)
     {
         using var stream = typeof(NativeShaderCompiler).Assembly.GetManifestResourceStream("TV.Assets.Shaders.EnhancedVideo.hlsl")

@@ -8,6 +8,7 @@ public static class AppPaths
     public static string Database { get; } = Path.Combine(Root, "tv.db");
     public static string Config { get; } = Path.Combine(Root, "config", "last-good.json");
     public static string Images { get; } = Path.Combine(Root, "cache", "images");
+    public static string VideoCache { get; } = Path.Combine(Root, "cache", "video");
     public static string UpdateCache { get; } = Path.Combine(Root, "cache", "updates");
     public static string RepoPacks { get; } = Path.Combine(Root, "packs");
     public static string DefaultDownloads { get; } = UserContentDirectory(Environment.SpecialFolder.MyVideos, "Videos", "流光影院");

@@ -48,7 +48,7 @@ $env:TV_DATA_ROOT = Join-Path $PWD 'artifacts/tmp/dev-profile'
 | `src/TV/Services/Vod/`、`Spider/` | `VodClientRouter` 三层调度、22 个原生站点适配器、`UniversalProtocolVodProvider`、`UniversalAutoHtmlVodProvider`、`JsSpiderClient`（`drpy2 js:` + `CryptoJS.AES` + T3）、`PySpiderClient` 与 Java IPC |
 | `src/TV/Services/Packs/` | `RepoPackService` / `RepoPackVodProvider`：独立 GitHub 资源包清单解析、自动匹配安装、SHA-256 与 Zip-Slip 校验、热重载 |
 | `src/TV/Services/Http/`、`Imaging/` | `GitHubMirrorService`（5 条国内镜像加速 + 流式 SHA-256）、自定义 DNS、跨域请求头隔离、分片头部探测与 HTTP/2 图片池 |
-| `src/TV/Services/Playback/` | `PlaybackSeekCoordinator` 无回弹状态机、`AdaptivePlaybackController`（无极码率与自动画质统一联动 + 防震荡 + 右上角轻提示）、`MediaColorProbe`（杜比视界 Profile 5/8 与漏标 HDR `.m3u8`/`.ts` SPS VUI 自动探测）、`VideoColorRestorer`（默认开启 BT.2390 + HLG OOTF 色彩还原与噪声门控清晰度）、`IsoMediaReader`（`.iso` 光盘镜像播放）、`SeekThumbnailService`（热复用解码器与视口钳制）、`PlaybackHistoryWriter`（即时落盘与退出同步冲刷）、字幕、弹幕匹配（`MediaMatching`）、防休眠与离线下载 |
+| `src/TV/Services/Playback/` | `PlaybackSeekCoordinator` 无回弹状态机、`AdaptivePlaybackController`（无极码率与自动画质统一联动 + 防震荡 + 右上角轻提示）、`SmartPlaybackOrchestrator`（智能画质与弱网全项深度联动 + 内存与清晰度补偿协同）、`MediaColorProbe`（杜比视界 Profile 5/8 与漏标 HDR `.m3u8`/`.ts` SPS VUI 自动探测）、`VideoColorRestorer`（预计算 LUT 加速 BT.2390 + HLG OOTF 色彩还原与双尺度自适应清晰度增强 + 650ms 光学扫描切换动画）、`IsoMediaReader`（`.iso` 光盘镜像播放）、`SeekThumbnailService`（热复用解码器、弱网带宽护航与视口钳制）、`PlaybackHistoryWriter`（即时落盘与退出同步冲刷）、字幕、弹幕匹配（`MediaMatching`）、防休眠与离线下载 |
 | `src/TV/Services/Cloud/` | 四网盘接口、纯 C# secp256k1 阿里设备签名、跳转感知 `CloudBlockCache` 与回环安全媒体代理 `CloudMediaProxy`（VOD 首片独占预热、3 次 HTTP Range 206 断流续传、动态前向预取与实时吞吐/缓冲遥测） |
 | `src/TV/Services/AI/` | 阿里云百炼字幕生成、双语翻译、无头音轨提取与 WASAPI 进程环回实时字幕 |
 | `src/TV/Services/Live/`、`Casting/` | 直播源聚合、EPG 节目单、DLNA/UPnP 与手机扫码投屏接收 |

@@ -224,6 +224,44 @@ public sealed class DatabaseService : IDisposable
         finally { _writeLock.Release(); }
     }
 
+    internal async Task<List<(string Key, int ValueBytes, DateTimeOffset ExpiresAt)>> GetMetadataSummaryAsync(
+        int limit = 200,
+        CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT key, LENGTH(CAST(json AS BLOB)), expires FROM metadata ORDER BY expires DESC LIMIT $limit";
+        command.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 1000));
+        var rows = new List<(string Key, int ValueBytes, DateTimeOffset ExpiresAt)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add((reader.GetString(0), reader.IsDBNull(1) ? 0 : reader.GetInt32(1),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2))));
+        }
+        return rows;
+    }
+
+    internal async Task<List<(string Key, string Value)>> GetSettingsByPrefixAsync(
+        string prefix,
+        int limit = 200,
+        CancellationToken cancellationToken = default)
+    {
+        await InitializeAsync(cancellationToken).ConfigureAwait(false);
+        if (prefix.Contains("Token", StringComparison.OrdinalIgnoreCase) ||
+            prefix.Contains("Cookie", StringComparison.OrdinalIgnoreCase) ||
+            prefix.Contains("Key", StringComparison.OrdinalIgnoreCase))
+            return [];
+
+        return _settings
+            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Clamp(limit, 1, 1000))
+            .Select(pair => (pair.Key, pair.Value ?? string.Empty))
+            .ToList();
+    }
+
     public async Task<int> CountSettingsByPrefixAsync(string prefix, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(prefix)) return 0;

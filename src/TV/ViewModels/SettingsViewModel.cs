@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
 using TV.Models;
 using TV.Services;
 using TV.Services.AI;
@@ -120,6 +121,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private SourceRepository? _selectedRepository;
     public ObservableCollection<CloudAccountInfo> CloudAccounts { get; } = [];
     public ObservableCollection<CleanupCategory> CleanupCategories { get; } = [];
+    public ObservableCollection<StorageBarSegment> StorageSegments { get; } = [];
+    [ObservableProperty] private bool _hasStorageSegments;
     [ObservableProperty] private bool _hasCleanupResults;
     [ObservableProperty] private bool _isCleaning;
     [ObservableProperty] private string _cleanupSummary = string.Empty;
@@ -142,6 +145,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _lastSourceRefresh = string.Empty;
     [ObservableProperty] private string _storageSummary = string.Empty;
     [ObservableProperty] private string _storageDetailBreakdown = string.Empty;
+    [ObservableProperty] private string _videoCacheBadge = "0 B";
     [ObservableProperty] private string _imageCacheBadge = "0 MB";
     [ObservableProperty] private string _metadataCacheBadge = "0 项";
     [ObservableProperty] private string _logsAndUpdatesBadge = "0 MB";
@@ -854,12 +858,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         StatusMessage = "已恢复安全加速默认值";
     }
 
+    public sealed record StorageBarSegment(string Label, string SizeText, double Bytes, double Percent, Brush Fill)
+    {
+        public string LegendText => $"{Label} {SizeText} ({Percent:0.#}%)";
+    }
+
     [RelayCommand]
     private async Task RefreshStorageAsync()
     {
         try
         {
-            var usage = await CleanupService.MeasureStorageAsync(CancellationToken.None);
+            var usage = await _services.Cleanup.MeasureStorageSnapshotAsync(CancellationToken.None);
             var history = await _services.Database.CountRowsAsync("history");
             var favorites = await _services.Database.CountRowsAsync("favorites");
             var downloads = await _services.Database.CountRowsAsync("downloads");
@@ -875,6 +884,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 catch (System.Text.Json.JsonException) { }
             }
 
+            VideoCacheBadge = usage.VideoCacheMemoryBytes > 0
+                ? $"{FormatSize(usage.VideoCacheBytes)}（磁盘 {FormatSize(usage.VideoCacheDiskBytes)} · 内存 {FormatSize(usage.VideoCacheMemoryBytes)}）"
+                : FormatSize(usage.VideoCacheDiskBytes);
             ImageCacheBadge = FormatSize(usage.ImageCacheBytes);
             MetadataCacheBadge = $"{metadata + cloudSaved} 项";
             LogsAndUpdatesBadge = FormatSize(usage.UpdateCacheBytes + usage.LogsBytes + usage.OtherCacheBytes);
@@ -887,11 +899,39 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DownloadsCountBadge = $"{downloads} 项";
 
             var subtitleAndDanmaku = usage.DanmakuCacheBytes + usage.SubtitleCacheBytes;
-            StorageSummary = $"数据目录总占用 {FormatSize(usage.TotalRootBytes)}（数据库 {FormatSize(usage.DatabaseBytes)} · 图片 {FormatSize(usage.ImageCacheBytes)} · 更新包 {FormatSize(usage.UpdateCacheBytes)} · 浏览器缓存 {FormatSize(usage.WebView2CacheBytes)}）";
-            StorageDetailBreakdown = $"弹幕与字幕 {FormatSize(subtitleAndDanmaku)} · 扩展引擎 {FormatSize(usage.SpiderCacheBytes)} · 日志 {FormatSize(usage.LogsBytes)} · 播放记录 {history} 项 · 收藏 {favorites} 项 · 本地索引 {localFiles} 项 · 自建影视库 {servers} 个";
+            StorageSummary = $"数据目录总占用 {FormatSize(usage.TotalRootBytes)}（视频缓存 {FormatSize(usage.VideoCacheBytes)} · 数据库 {FormatSize(usage.DatabaseBytes)} · 图片 {FormatSize(usage.ImageCacheBytes)} · 浏览器缓存 {FormatSize(usage.WebView2CacheBytes)}）";
+            StorageDetailBreakdown = $"弹幕与字幕 {FormatSize(subtitleAndDanmaku)} · 更新与日志 {FormatSize(usage.UpdateCacheBytes + usage.LogsBytes)} · 扩展引擎 {FormatSize(usage.SpiderCacheBytes)} · 播放记录 {history} 项 · 收藏 {favorites} 项 · 本地索引 {localFiles} 项 · 自建影视库 {servers} 个";
+
+            UpdateStorageSegments(usage, subtitleAndDanmaku);
         }
         catch (Exception ex) { StorageSummary = "存储统计暂不可用：" + ex.Message; }
     }
+
+    private void UpdateStorageSegments(StorageUsageSnapshot usage, long subtitleAndDanmaku)
+    {
+        var items = new (string Label, long Bytes, Windows.UI.Color Color)[]
+        {
+            ("视频缓存", usage.VideoCacheBytes, Windows.UI.Color.FromArgb(255, 224, 90, 71)),
+            ("图片缓存", usage.ImageCacheBytes, Windows.UI.Color.FromArgb(255, 76, 154, 255)),
+            ("浏览器缓存", usage.WebView2CacheBytes, Windows.UI.Color.FromArgb(255, 130, 118, 244)),
+            ("弹幕与字幕", subtitleAndDanmaku, Windows.UI.Color.FromArgb(255, 52, 199, 148)),
+            ("更新与日志", usage.UpdateCacheBytes + usage.LogsBytes + usage.OtherCacheBytes, Windows.UI.Color.FromArgb(255, 245, 166, 35)),
+            ("扩展引擎", usage.SpiderCacheBytes, Windows.UI.Color.FromArgb(255, 208, 112, 194)),
+            ("数据库", usage.DatabaseBytes, Windows.UI.Color.FromArgb(255, 132, 144, 162))
+        };
+        var total = Math.Max(1L, items.Sum(i => Math.Max(0, i.Bytes)));
+        StorageSegments.Clear();
+        foreach (var (label, bytes, color) in items)
+        {
+            if (bytes <= 0) continue;
+            var pct = bytes * 100.0 / total;
+            StorageSegments.Add(new StorageBarSegment(label, FormatSize(bytes), bytes, pct, new SolidColorBrush(color)));
+        }
+        HasStorageSegments = StorageSegments.Count > 0;
+    }
+
+    internal Task<(string Title, string Summary, IReadOnlyList<CleanupDetailItem> Items)> InspectStorageDetailsAsync(string key) =>
+        _services.Cleanup.InspectDetailsAsync(key, CancellationToken.None);
 
     [RelayCommand]
     private async Task SelectDownloadFolderAsync()
@@ -1081,10 +1121,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         await _services.Database.ClearTableAsync("metadata");
         await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
         _services.Cloud.ClearShareCache();
-        await _services.Cleanup.CleanAsync([CleanupService.Danmaku, CleanupService.Subtitles, CleanupService.AppTemporary], null, CancellationToken.None);
+        await _services.Cleanup.CleanAsync([CleanupService.VideoCache, CleanupService.Danmaku, CleanupService.Subtitles, CleanupService.AppTemporary], null, CancellationToken.None);
         await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "图片、元数据、弹幕、字幕与临时缓存已全部清理";
+        StatusMessage = "视频缓存、图片、元数据、弹幕、字幕与临时缓存已全部清理";
+    }
+
+    [RelayCommand]
+    private async Task ClearVideoCacheAsync()
+    {
+        var result = await _services.Cleanup.CleanAsync([CleanupService.VideoCache], null, CancellationToken.None);
+        await RefreshStorageAsync();
+        StatusMessage = "视频缓存已清除：" + result.Summary;
     }
 
     [RelayCommand]
@@ -1268,7 +1316,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
     partial void OnAllowExternalExecutablesChanged(bool value) => Save(ExternalSpiderPolicy.SettingKey, value);
     partial void OnAutoCheckUpdatesChanged(bool value) => Save("updates.autoCheck", value);
-    partial void OnNetworkCacheChanged(int value) => Save("playback.networkCache", Math.Clamp(value, 1200, 12000));
+    partial void OnNetworkCacheChanged(int value) => Save("playback.networkCache", Math.Clamp(value, 800, 12000));
     partial void OnLiveCacheChanged(int value) => Save("playback.liveCache", Math.Clamp(value, 500, 8000));
     partial void OnAdaptiveQualityChanged(bool value) => Save(PlaybackFeatures.AdaptiveQualityKey, value);
     partial void OnNativeAdvancedColorChanged(bool value) => Save(PlaybackFeatures.NativeAdvancedColorKey, value);

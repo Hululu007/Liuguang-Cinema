@@ -120,7 +120,52 @@ public sealed class AppServices : IDisposable
         _onlineMedia = new Lazy<OnlineMediaService>(() => new OnlineMediaService(_http.Value, _bilibili.Value));
         _localMedia = new Lazy<LocalMediaService>(() => new LocalMediaService(Database));
         _mediaServers = new Lazy<MediaServerService>(() => new MediaServerService(Database, _dns.Value, _cloud.Value));
-        _cleanup = new Lazy<CleanupService>(() => new CleanupService(Database));
+        _cleanup = new Lazy<CleanupService>(() => new CleanupService(Database)
+        {
+            ReadVideoMemoryCache = ReadLiveVideoMemoryCache,
+            ClearVideoMemoryCache = ClearLiveVideoMemoryCache
+        });
+    }
+
+    private (long Bytes, int Items, IReadOnlyList<(string Name, string Detail, long Bytes)> Entries) ReadLiveVideoMemoryCache()
+    {
+        var entries = new List<(string Name, string Detail, long Bytes)>();
+        long total = 0;
+        if (_cloud.IsValueCreated)
+        {
+            var (bytes, _, cloudEntries) = _cloud.Value.GetVideoMemoryCacheStats();
+            total += bytes;
+            entries.AddRange(cloudEntries);
+        }
+        if (_thumbnails.IsValueCreated)
+        {
+            var (thumbBytes, thumbCount) = _thumbnails.Value.GetMemoryCacheStats();
+            if (thumbBytes > 0)
+            {
+                total += thumbBytes;
+                entries.Add(($"进度条预览缩略图缓存 ({thumbCount} 张)", "实时解码悬浮预览帧内存池", thumbBytes));
+            }
+        }
+        return (total, entries.Count, entries);
+    }
+
+    private (long FreedBytes, int ClearedItems) ClearLiveVideoMemoryCache()
+    {
+        long freed = 0;
+        var cleared = 0;
+        if (_cloud.IsValueCreated)
+        {
+            var (bytes, items) = _cloud.Value.ClearVideoMemoryCaches();
+            freed += bytes;
+            cleared += items;
+        }
+        if (_thumbnails.IsValueCreated)
+        {
+            var (thumbBytes, thumbCount) = _thumbnails.Value.ClearCache();
+            freed += thumbBytes;
+            cleared += thumbCount;
+        }
+        return (freed, cleared);
     }
 
     public bool PlayerOnly { get; }
@@ -162,6 +207,9 @@ public sealed class AppServices : IDisposable
     internal SeekThumbnailService Thumbnails => _thumbnails.Value;
     public PlaybackKeepAwakeService KeepAwake { get; }
 
+    internal bool HasCloud => _cloud.IsValueCreated;
+    internal bool HasImages => _images.IsValueCreated;
+
     public Task StopPlayerAsync() => _player.IsValueCreated ? _player.Value.StopAsync() : Task.CompletedTask;
 
     public void AttachSnifferHost(Canvas host)
@@ -189,22 +237,19 @@ public sealed class AppServices : IDisposable
         if (_player.IsValueCreated) _player.Value.Dispose();
         if (_thumbnails.IsValueCreated) _thumbnails.Value.Dispose();
         if (_aggregateDanmaku.IsValueCreated) (_aggregateDanmaku.Value as IDisposable)?.Dispose();
-        if (!PlayerOnly)
-        {
-            if (_images.IsValueCreated) _images.Value.Dispose();
-            if (_updates.IsValueCreated) _updates.Value.Dispose();
-            if (_downloads.IsValueCreated) _downloads.Value.Dispose();
-            if (_localMedia.IsValueCreated) _localMedia.Value.Dispose();
-            if (_mediaServers.IsValueCreated) _mediaServers.Value.Dispose();
-            if (_cloudLogin.IsValueCreated) _cloudLogin.Value.Dispose();
-            if (_cloud.IsValueCreated) _cloud.Value.Dispose();
-            if (_config.IsValueCreated) _config.Value.Dispose();
-            if (_repoPacks.IsValueCreated) _repoPacks.Value.Dispose();
-            if (_spiderRuntime.IsValueCreated) _spiderRuntime.Value.Dispose();
-            if (_epg.IsValueCreated) _epg.Value.Dispose();
-            if (_douban.IsValueCreated) _douban.Value.Dispose();
-            if (_sniffer.IsValueCreated) _sniffer.Value.Dispose();
-        }
+        if (_images.IsValueCreated) _images.Value.Dispose();
+        if (_updates.IsValueCreated) _updates.Value.Dispose();
+        if (_downloads.IsValueCreated) _downloads.Value.Dispose();
+        if (_localMedia.IsValueCreated) _localMedia.Value.Dispose();
+        if (_mediaServers.IsValueCreated) _mediaServers.Value.Dispose();
+        if (_cloudLogin.IsValueCreated) _cloudLogin.Value.Dispose();
+        if (_cloud.IsValueCreated) _cloud.Value.Dispose();
+        if (_config.IsValueCreated) _config.Value.Dispose();
+        if (_repoPacks.IsValueCreated) _repoPacks.Value.Dispose();
+        if (_spiderRuntime.IsValueCreated) _spiderRuntime.Value.Dispose();
+        if (_epg.IsValueCreated) _epg.Value.Dispose();
+        if (_douban.IsValueCreated) _douban.Value.Dispose();
+        if (_sniffer.IsValueCreated) _sniffer.Value.Dispose();
         if (_bilibiliAccount.IsValueCreated) _bilibiliAccount.Value.Dispose();
         if (_http.IsValueCreated) _http.Value.Dispose();
         if (_dns.IsValueCreated) _dns.Value.Dispose();

@@ -2376,6 +2376,155 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         "Diagnostics.ResetWriter cleanly reopens diagnostic.log on disk after log cleanup");
 }
 
+// --- 2.1.3 Regressions: Crash/Audio Self-Healing, Storage VideoCache+Details, Clarity 96B Shader, Local Playlist, LUTs & Synergy ---
+{
+    // Item 1: Broadened audio failure / fatal detection, dead-aout recovery threshold, and ParseNetwork HLS/proxy bypass
+    Check(PlayerService.IsAudioOutputFailureLog("wasapi", "cannot reset audio endpoint") &&
+          PlayerService.IsAudioOutputFailureLog("mmdevice", "audio client deadlock") &&
+          PlayerService.IsAudioOutputFailureLog("main", "failed to create audio output") &&
+          PlayerService.IsFatalAudioOutputFailureLog("wasapi", "AUDCLNT_E_DEVICE_INVALIDATED") &&
+          !PlayerService.IsFatalAudioOutputFailureLog("wasapi", "cannot write sample"),
+        "PlayerService broadened audio fault and fatal MMDevice/WASAPI classification");
+
+    Check(PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, -1, 3) &&
+          !PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, -1, 2) &&
+          !PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, 80, 5) &&
+          !PlayerService.ShouldTriggerDeadAudioRecovery(true, true, 1, -1, 5),
+        "PlayerService detects dead audio output (volume == -1) after 3 playing samples");
+
+    Check(!PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example/live.m3u8" }, false) &&
+          !PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "http://127.0.0.1:12345/proxy/1" }, true) &&
+          PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example/movie.mp4" }, false),
+        "PlayerService skips Media.Parse(ParseNetwork) on HLS manifests and local loopback proxy URLs");
+
+    // Item 2: VideoCache (disk + cast-* + outgoing-cast + memory) & detailed inspection visualization
+    var vidCacheDir = AppPaths.VideoCache;
+    var magDir = Path.Combine(AppPaths.Root, "cache", "magnet");
+    var castSubDir = Path.Combine(AppPaths.Root, "cache", "cast-session42");
+    var outCastDir = Path.Combine(AppPaths.Root, "cache", "outgoing-cast");
+    Directory.CreateDirectory(vidCacheDir);
+    Directory.CreateDirectory(magDir);
+    Directory.CreateDirectory(castSubDir);
+    Directory.CreateDirectory(outCastDir);
+    await File.WriteAllBytesAsync(Path.Combine(vidCacheDir, "seg.ts"), new byte[2048]);
+    await File.WriteAllBytesAsync(Path.Combine(magDir, "tor.dat"), new byte[1024]);
+    await File.WriteAllBytesAsync(Path.Combine(castSubDir, "chunk.bin"), new byte[4096]);
+    await File.WriteAllBytesAsync(Path.Combine(outCastDir, "relay.mp4"), new byte[512]);
+    var memCleared = false;
+    var cleanupDb = new DatabaseService();
+    var vCleanup = new CleanupService(cleanupDb)
+    {
+        ReadVideoMemoryCache = () => (3072L, 1, [("内存流缓存 #1", "HLS 预取", 3072L)]),
+        ClearVideoMemoryCache = () => { memCleared = true; return (3072L, 1); }
+    };
+    var vUsage = await vCleanup.MeasureStorageSnapshotAsync();
+    var vScan = await vCleanup.ScanAsync(CancellationToken.None);
+    var vCat = vScan.FirstOrDefault(c => c.Id == CleanupService.VideoCache);
+    var vTempCat = vScan.FirstOrDefault(c => c.Id == CleanupService.AppTemporary);
+    var (_, _, vDetails) = await vCleanup.InspectDetailsAsync(CleanupService.VideoCache);
+    Check(vUsage.VideoCacheDiskBytes >= 7680 && vUsage.VideoCacheMemoryBytes == 3072 &&
+          vCat is { IsSafe: true, Files: >= 5, Items.Count: >= 5 } &&
+          vTempCat is { Files: 0 } &&
+          vDetails.Any(d => d.Name == "内存流缓存 #1") &&
+          vDetails.Any(d => d.Name == "chunk.bin"),
+        "CleanupService measures disk+cast+magnet+outgoing+RAM video cache without AppTemporary double-counting and exposes detailed items");
+
+    var vCleanRes = await vCleanup.CleanAsync([CleanupService.VideoCache], null, CancellationToken.None);
+    Check(memCleared && vCleanRes.FreedBytes >= 10752 && !File.Exists(Path.Combine(castSubDir, "chunk.bin")),
+        "CleanupService cleans both disk video caches (including cast-* subdirs) and live RAM caches");
+
+    // Item 3: 96-byte HLSL ConstantBuffer alignment + shader bytecode compilation
+    Check(NativeShaderCompiler.RenderSettingsByteSize == 96 &&
+          NativeShaderCompiler.RenderSettingsByteSize % 16 == 0 &&
+          NativeShaderCompiler.VertexShader.Length > 0 &&
+          NativeShaderCompiler.PixelShader.Length > 0,
+        "EnhancedVideo.hlsl compiles cleanly under D3DCompile ps_4_0 and matches 96-byte 16B-aligned VideoRenderSettings");
+
+    // Item 4: Multi-file / file URI launch args & sibling folder natural playlist sorting
+    var localFixtureDir = Directory.CreateDirectory(Path.Combine(args[0], "local-playlist-fixture")).FullName;
+    var ep10 = Path.Combine(localFixtureDir, "Show EP10.mp4");
+    var ep2 = Path.Combine(localFixtureDir, "Show EP2.mp4");
+    var ep1 = Path.Combine(localFixtureDir, "Show EP1.mp4");
+    var nonMedia = Path.Combine(localFixtureDir, "notes.txt");
+    await File.WriteAllBytesAsync(ep10, new byte[64]);
+    await File.WriteAllBytesAsync(ep2, new byte[64]);
+    await File.WriteAllBytesAsync(ep1, new byte[64]);
+    await File.WriteAllTextAsync(nonMedia, "ignore");
+    var parsedArgs = LocalMediaService.NormalizeLaunchArguments([new Uri(ep2).AbsoluteUri, ep10, ep2, nonMedia]);
+    Check(parsedArgs.Count == 2 && parsedArgs[0] == ep2 && parsedArgs[1] == ep10,
+        "LocalMediaService.NormalizeLaunchArguments handles file:// URIs, deduplicates, and filters non-media");
+    var siblingReq = LocalMediaService.CreateRequest(ep2);
+    Check(siblingReq.Lines.Count == 1 &&
+          siblingReq.Lines[0].Episodes.Count == 3 &&
+          siblingReq.Lines[0].Episodes[0].Name == "Show EP1" &&
+          siblingReq.Lines[0].Episodes[1].Name == "Show EP2" &&
+          siblingReq.Lines[0].Episodes[2].Name == "Show EP10" &&
+          siblingReq.EpisodeIndex == 1,
+        "LocalMediaService.CreateRequest auto-builds naturally sorted sibling playlist with accurate active index");
+
+    // Items 5 & 6: VideoColorRestorer LUT accuracy, SmartPlaybackOrchestrator cross-feature synergy, & pooled buffers
+    var maxPqErr = 0.0;
+    var maxHlgErr = 0.0;
+    foreach (var code in new[] { 64, 128, 256, 512, 768, 940, 1023 })
+    {
+        var exactPq = VideoColorMath.PqInverse(code / 1023.0);
+        var lutPq = VideoColorRestorer.LookupPqInverseNits(code);
+        if (exactPq > 0.01) maxPqErr = Math.Max(maxPqErr, Math.Abs(lutPq - exactPq) / exactPq);
+
+        var hlgScene = VideoColorMath.HlgInverse(code / 1023.0) / 1000.0;
+        var exactHlg = Math.Pow(Math.Max(1e-6, hlgScene), 1.2) * 1000.0;
+        var lutHlg = VideoColorRestorer.LookupHlgNits(code);
+        if (exactHlg > 0.01) maxHlgErr = Math.Max(maxHlgErr, Math.Abs(lutHlg - exactHlg) / exactHlg);
+    }
+    Check(maxPqErr < 1e-9 && maxHlgErr < 1e-9,
+        "VideoColorRestorer PQ/HLG 10-bit LUT matches exact analytical curve with zero drift");
+
+    var clarityDowngradePlan = SmartPlaybackOrchestrator.Evaluate(new(
+        new PlaybackFeatureFlags(true, true, true, true, true),
+        DisplayIsHdr: true, VideoColorKind.Hdr10, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 2, WeakNetworkActive: true, GpuFrameCostMs: 8.0, GpuFrameBudgetMs: 15.0, IsNetworkStream: true));
+    var locked4kPlan = SmartPlaybackOrchestrator.Evaluate(new(
+        new PlaybackFeatureFlags(true, true, false, true, false),
+        DisplayIsHdr: true, VideoColorKind.Hdr10, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 0, WeakNetworkActive: true, GpuFrameCostMs: 0, GpuFrameBudgetMs: 0, IsNetworkStream: true));
+    var gpuGuardPlan = SmartPlaybackOrchestrator.Evaluate(new(
+        new PlaybackFeatureFlags(false, false, true, false, true),
+        DisplayIsHdr: false, VideoColorKind.Sdr, IsHighResolution: false,
+        AdaptiveDowngradeSteps: 2, WeakNetworkActive: false, GpuFrameCostMs: 18.0, GpuFrameBudgetMs: 15.0, IsNetworkStream: false));
+    Check(clarityDowngradePlan.UseCustomRenderer && clarityDowngradePlan.OutputHdr10 &&
+          clarityDowngradePlan.SkipNativeVideoViewPreInit &&
+          clarityDowngradePlan.ClarityBoost >= 1.29 &&
+          clarityDowngradePlan.ProxyGlobalCacheCapBytes == 128L * 1024 * 1024 &&
+          clarityDowngradePlan.ProxyOwnerCacheCapBytes == 72L * 1024 * 1024 &&
+          clarityDowngradePlan.PauseRemoteSeekThumbnails &&
+          locked4kPlan.TargetBufferSeconds >= 36.0 &&
+          gpuGuardPlan.EnhancementScaleCap <= 0.65 && gpuGuardPlan.ClarityBoost <= 1.15,
+        "SmartPlaybackOrchestrator coordinates HDR+Clarity single-pass, downgrade clarity boost, 4K memory ceiling, locked-quality 36s buffer, and GPU guard");
+
+    using (var segBuf = new ProgressiveSegmentBuffer())
+    {
+        var payload = new byte[150_000];
+        Random.Shared.NextBytes(payload);
+        segBuf.Start(payload.Length, "video/mp2t");
+        segBuf.Append(payload.AsSpan(0, 70_000));
+        segBuf.Append(payload.AsSpan(70_000));
+        segBuf.Complete();
+        await using var reader = segBuf.OpenStream();
+        using var ms = new MemoryStream();
+        await reader.CopyToAsync(ms);
+        Check(ms.ToArray().SequenceEqual(payload), "ProgressiveSegmentBuffer pooled chunks round-trip multi-chunk payload accurately");
+    }
+
+    using var cacheHttp = new HttpClient();
+    using var blockCacheGate = new SemaphoreSlim(2);
+    using var blkCache = new CloudBlockCache(cacheHttp, new Uri("https://example.invalid/v.mp4"), new Uri("https://example.invalid/v.mp4"),
+        new Dictionary<string, string>(), 32L * 1024 * 1024, "video/mp4", null, 1024 * 1024, 2, blockCacheGate, null, null, CancellationToken.None,
+        maxCacheBytes: CloudBlockCache.DefaultAudioMaxCacheBytes);
+    blkCache.SetMaxBytes(8 * 1024 * 1024);
+    var (freedBlocks, _) = blkCache.ClearCachedBlocks();
+    Check(freedBlocks == 0 && blkCache.BlockSize == 1024 * 1024, "CloudBlockCache audio cap, dynamic max-byte update, and cleanup work safely");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)

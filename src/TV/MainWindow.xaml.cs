@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             ShellRoot.Children.Remove(NavPane);
             PaneColumn.Width = new GridLength(0);
+            AppBackdrop.Visibility = Visibility.Collapsed;
         }
         else
         {
@@ -135,6 +136,19 @@ public sealed partial class MainWindow : Window, IDisposable
             App.Services.AttachSnifferHost(BackgroundBrowserHost);
         }
         ViewModel = new MainViewModel(App.Services, DispatcherQueue);
+        if (App.PlayerOnly)
+        {
+            ViewModel.Player.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(PlayerViewModel.Title))
+                {
+                    var mediaTitle = ViewModel.Player.Title;
+                    Title = string.IsNullOrWhiteSpace(mediaTitle) || mediaTitle == "尚未播放"
+                        ? "流光影院"
+                        : $"{mediaTitle} - 流光影院";
+                }
+            };
+        }
         Diagnostics.Log("ViewModel initialized");
         ShellRoot.DataContext = ViewModel;
         ContentFrame.Navigated += (_, args) =>
@@ -190,10 +204,14 @@ public sealed partial class MainWindow : Window, IDisposable
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (_closing) return;
-            if (App.PlayerOnly && App.StartupVideoPath is { } path)
+            if (App.PlayerOnly && (App.StartupVideoPaths.Count > 0 || App.StartupVideoPath is not null))
             {
                 Navigate("player");
-                try { _ = ViewModel.Player.LoadAsync(LocalMediaService.CreateRequest(path)); }
+                try
+                {
+                    var paths = App.StartupVideoPaths.Count > 0 ? App.StartupVideoPaths : [App.StartupVideoPath!];
+                    _ = ViewModel.Player.LoadAsync(LocalMediaService.CreateRequest(paths[0], paths));
+                }
                 catch (Exception ex) { ViewModel.Player.StatusMessage = ex.Message; }
             }
             else Navigate("vod");
@@ -307,7 +325,16 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public void GoBack()
     {
-        if (App.PlayerOnly) { _ = ShutdownAsync(); return; }
+        if (App.PlayerOnly)
+        {
+            if (_fullScreen || _compact)
+            {
+                SetPlayerPresenter(AppWindowPresenterKind.Overlapped);
+                return;
+            }
+            _ = ShutdownAsync();
+            return;
+        }
         if (_leavingPlayer || _closing) return;
         if (_fullScreen || _compact)
         {
@@ -537,16 +564,42 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void OnBackClick(object sender, RoutedEventArgs e) => GoBack();
 
-    internal void OpenLocal(string path)
+    internal void OpenLocal(string path) => OpenLocal([path]);
+
+    internal void OpenLocal(IReadOnlyList<string> paths)
     {
+        if (paths.Count == 0) return;
         try
         {
-            var request = LocalMediaService.CreateRequest(path);
+            var request = LocalMediaService.CreateRequest(paths[0], paths);
             if (_currentTag != "player") Navigate("player");
             _ = ViewModel.Player.LoadAsync(request);
             RestoreWindow();
         }
         catch (Exception ex) { Diagnostics.Log($"打开本地视频失败: {ex.GetType().Name} {ex.Message}"); }
+    }
+
+    internal async Task LaunchMainAppFromPlayerOnlyAsync()
+    {
+        if (!App.PlayerOnly || _closing) return;
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exe)) return;
+        try
+        {
+            if (_currentTag == "player")
+                await (_leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync());
+            Program.ReleaseActivationKey();
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe)
+            {
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory,
+                UseShellExecute = true
+            });
+            await ShutdownAsync();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"从播放器打开主界面失败: {ex.GetType().Name} {ex.Message}");
+        }
     }
 
     private const string PeerPlaybackNotice = "播放期间会连接其他节点并交换文件分片。停止播放后会断开连接并清除本次缓存。";

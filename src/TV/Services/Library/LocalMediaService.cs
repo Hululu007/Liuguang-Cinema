@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using TV.Models;
 using TV.Services.Persistence;
@@ -216,19 +217,138 @@ public sealed class LocalMediaService : IDisposable
 
     public static bool IsSupportedMedia(string path) => SupportedExtensions.Contains(Path.GetExtension(path));
 
+    public static bool IsLocalLaunchMedia(string path)
+    {
+        var ext = Path.GetExtension(path);
+        return SupportedExtensions.Contains(ext) ||
+               ext.Equals(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".m3u", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string? NormalizeLaunchArgument(string? argument)
+    {
+        var path = argument?.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.IsFile)
+            path = uri.LocalPath;
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            return File.Exists(fullPath) && IsLocalLaunchMedia(fullPath) ? fullPath : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    internal static IReadOnlyList<string> NormalizeLaunchArguments(IEnumerable<string> rawArgs)
+    {
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var arg in rawArgs)
+        {
+            if (NormalizeLaunchArgument(arg) is { } full && seen.Add(full))
+                results.Add(full);
+        }
+        return results;
+    }
+
     private static bool IsExtension(string path, params string[] extensions) =>
         extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
 
-    public static PlaybackRequest CreateRequest(string path)
+    public static PlaybackRequest CreateRequest(string path, IReadOnlyList<string>? extraPaths = null)
     {
         var file = Path.GetFullPath(path);
-        if (!File.Exists(file) || !IsSupportedMedia(file)) throw new FileNotFoundException("本地媒体不存在或格式不受支持。", file);
-        var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(file).AbsoluteUri,
-            Title = Path.GetFileNameWithoutExtension(file), SiteKey = "local", VodId = file, IsMusic = AudioMedia.IsAudio(file),
-            Subtitle = Path.GetFileName(Path.GetDirectoryName(file) ?? string.Empty) };
+        if (!File.Exists(file) || !IsLocalLaunchMedia(file)) throw new FileNotFoundException("本地媒体不存在或格式不受支持。", file);
+
+        var isAudio = AudioMedia.IsAudio(file);
+        var request = new PlaybackRequest
+        {
+            Kind = PlaybackKind.Vod,
+            Url = new Uri(file).AbsoluteUri,
+            Title = Path.GetFileNameWithoutExtension(file),
+            SiteKey = "local",
+            VodId = file,
+            IsMusic = isAudio,
+            Subtitle = Path.GetFileName(Path.GetDirectoryName(file) ?? string.Empty)
+        };
         AttachSidecars(request, file);
+        AttachLocalPlaylist(request, file, isAudio, extraPaths);
         return request;
     }
+
+    private static void AttachLocalPlaylist(
+        PlaybackRequest request,
+        string activeFile,
+        bool isAudio,
+        IReadOnlyList<string>? explicitPaths)
+    {
+        var candidates = new List<string>();
+        if (explicitPaths is { Count: > 1 })
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in explicitPaths)
+            {
+                try
+                {
+                    var full = Path.GetFullPath(raw);
+                    if (File.Exists(full) && IsLocalLaunchMedia(full) && seen.Add(full))
+                        candidates.Add(full);
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
+            }
+        }
+        else
+        {
+            var dir = Path.GetDirectoryName(activeFile);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                try
+                {
+                    foreach (var sibling in Directory.EnumerateFiles(dir).Take(500))
+                    {
+                        var full = Path.GetFullPath(sibling);
+                        if (!IsLocalLaunchMedia(full)) continue;
+                        if (AudioMedia.IsAudio(full) != isAudio) continue;
+                        candidates.Add(full);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+
+        if (candidates.Count <= 1) return;
+        candidates.Sort(static (a, b) => StrCmpLogicalW(Path.GetFileName(a), Path.GetFileName(b)));
+
+        var activeIndex = candidates.FindIndex(p => string.Equals(p, activeFile, StringComparison.OrdinalIgnoreCase));
+        if (activeIndex < 0)
+        {
+            candidates.Insert(0, activeFile);
+            activeIndex = 0;
+        }
+
+        var episodes = new List<Episode>(candidates.Count);
+        foreach (var item in candidates)
+            episodes.Add(new Episode { Name = Path.GetFileNameWithoutExtension(item), Url = new Uri(item).AbsoluteUri });
+
+        request.Lines = [new PlaybackLine { Name = explicitPaths is { Count: > 1 } ? "已选文件" : "同目录文件", Episodes = episodes }];
+        request.LineIndex = 0;
+        request.EpisodeIndex = activeIndex;
+    }
+
+    internal static void RefreshLocalRequestSidecars(PlaybackRequest request, string filePath)
+    {
+        request.Subtitles.Clear();
+        request.Danmaku = null;
+        request.MusicLyrics = null;
+        request.MusicTranslatedLyrics = null;
+        request.MusicCover = null;
+        AttachSidecars(request, filePath);
+    }
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int StrCmpLogicalW(string psz1, string psz2);
 
     private static void AttachSidecars(PlaybackRequest request, string file)
     {

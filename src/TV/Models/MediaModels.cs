@@ -85,7 +85,7 @@ public enum PlaybackKind
 public sealed class PlaybackRequest
 {
     public PlaybackKind Kind { get; init; }
-    public string Title { get; init; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
     public string Subtitle { get; set; } = string.Empty;
     public string Url { get; set; } = string.Empty;
     public string SiteKey { get; set; } = string.Empty;

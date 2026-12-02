@@ -80,6 +80,9 @@ public sealed partial class CloudMediaProxy : IDisposable
     private const int MaxProxySessions = 4096;
     private const int MaxRequestHeaderBytes = 32 * 1024;
 
+    private long _dynamicMaxGlobalCacheBytes = MaxHlsSegmentCacheBytes;
+    private long _dynamicMaxOwnerCacheBytes = MaxOwnerHlsSegmentCacheBytes;
+
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly ConcurrentDictionary<CloudProviderKind, SemaphoreSlim> _gates = new();
@@ -179,6 +182,78 @@ public sealed partial class CloudMediaProxy : IDisposable
             Volatile.Write(ref _streamBitrateHintBytesPerSec, streamBitrateBytesPerSec);
         if (Volatile.Read(ref _activeBlockCache) is { IsDisposed: false } cache)
             cache.SetAdaptiveProfile(clampedBuffer, clampedConc, streamBitrateBytesPerSec);
+    }
+
+    internal void ApplyMemoryBudget(long globalMaxBytes, long ownerMaxBytes)
+    {
+        var global = Math.Clamp(globalMaxBytes, 32L * 1024 * 1024, MaxHlsSegmentCacheBytes);
+        var owner = Math.Clamp(ownerMaxBytes, 24L * 1024 * 1024, global);
+        Volatile.Write(ref _dynamicMaxGlobalCacheBytes, global);
+        Volatile.Write(ref _dynamicMaxOwnerCacheBytes, owner);
+
+        if (Volatile.Read(ref _activeBlockCache) is { IsDisposed: false } cache)
+        {
+            var isAudio = cache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase);
+            cache.SetMaxBytes(isAudio ? Math.Min(owner, CloudBlockCache.DefaultAudioMaxCacheBytes) : owner);
+        }
+        var activeOwner = Volatile.Read(ref _activeHlsOwner);
+        if (!string.IsNullOrEmpty(activeOwner)) TrimSegmentCache(activeOwner);
+    }
+
+    internal (long Bytes, int Items, IReadOnlyList<(string Name, string Detail, long Bytes)> Entries) GetMemoryCacheStats()
+    {
+        var entries = new List<(string Name, string Detail, long Bytes)>();
+        long totalBytes = 0;
+
+        foreach (var pair in _segmentPrefetches)
+        {
+            var seg = pair.Value;
+            var len = seg.Buffer.Length;
+            if (len <= 0) continue;
+            totalBytes += len;
+            entries.Add(($"HLS 预取分片 #{seg.SegmentIndex + 1}", $"会话 {seg.OwnerId} · 时长 {seg.DurationSeconds:0.#}s", len));
+        }
+
+        foreach (var session in _sessions.Values)
+        {
+            if (session.BlockCache is { IsDisposed: false } cache)
+            {
+                var bytes = cache.GetCachedBytes();
+                var blocks = cache.GetCachedBlockCount();
+                if (bytes <= 0) continue;
+                totalBytes += bytes;
+                var kind = cache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ? "音频流块缓存" : "视频流块缓存";
+                entries.Add(($"{kind} ({blocks} 块)", $"{cache.ContentType} · 总长 {Maintenance.CleanupCategory.FormatSize(cache.TotalLength)}", bytes));
+            }
+        }
+
+        return (totalBytes, entries.Count, entries);
+    }
+
+    internal (long FreedBytes, int ClearedItems) ClearMemoryCaches()
+    {
+        long freed = 0;
+        var cleared = 0;
+        foreach (var id in _segmentPrefetches.Keys.ToArray())
+        {
+            if (_segmentPrefetches.TryGetValue(id, out var entry))
+            {
+                var len = entry.Buffer.Length;
+                ReleaseSegmentEntry(id);
+                freed += len;
+                cleared++;
+            }
+        }
+        foreach (var session in _sessions.Values)
+        {
+            if (session.BlockCache is { IsDisposed: false } cache)
+            {
+                var (bytes, blocks) = cache.ClearCachedBlocks();
+                freed += bytes;
+                cleared += blocks;
+            }
+        }
+        return (freed, cleared);
     }
 
     internal async Task PrewarmAddressAsync(string? address, long startPositionMs, long durationMs, CancellationToken token)
@@ -693,6 +768,10 @@ public sealed partial class CloudMediaProxy : IDisposable
         {
             if (session.BlockCache is not null) return session.BlockCache;
             var gate = session.Provider is { } provider ? _gates.GetOrAdd(provider, _ => new SemaphoreSlim(6)) : _mediaRangeGate;
+            var isAudioTrack = contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase);
+            var maxCacheBytes = isAudioTrack
+                ? CloudBlockCache.DefaultAudioMaxCacheBytes
+                : (int)Math.Clamp(Volatile.Read(ref _dynamicMaxOwnerCacheBytes), 24L * 1024 * 1024, MaxOwnerHlsSegmentCacheBytes);
             session.BlockCache = new CloudBlockCache(_http, origin, resolved, headers, totalLength, contentType, entityTag,
                 blockSize, session.Threads, gate, session.Refresh,
                 (nextUri, nextHeaders, refreshedResult) =>
@@ -703,12 +782,12 @@ public sealed partial class CloudMediaProxy : IDisposable
                         session.ResolvedUri = nextUri;
                         session.ResolvedHeaders = nextHeaders;
                     }
-                }, _cts.Token, _throughput);
+                }, _cts.Token, _throughput, maxCacheBytes);
             session.BlockCache.SetAdaptiveProfile(
                 Volatile.Read(ref _targetBufferSeconds),
                 Volatile.Read(ref _recommendedConcurrency),
                 Volatile.Read(ref _streamBitrateHintBytesPerSec));
-            if (!contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
+            if (!isAudioTrack ||
                 Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true })
             {
                 Volatile.Write(ref _activeBlockCache, session.BlockCache);
@@ -732,7 +811,8 @@ public sealed partial class CloudMediaProxy : IDisposable
         foreach (var link in segments)
         {
             if (scheduledSeconds >= targetSeconds || scheduledSegments >= maxSegments ||
-                prefetchToken.IsCancellationRequested || Volatile.Read(ref _segmentCacheBytes) >= MaxHlsSegmentCacheBytes) break;
+                prefetchToken.IsCancellationRequested ||
+                Volatile.Read(ref _segmentCacheBytes) >= Volatile.Read(ref _dynamicMaxGlobalCacheBytes)) break;
             if (!_sessions.TryGetValue(link.Id, out var segSession) || segSession.Result.UnwrapPngHlsSegments) continue;
             // Never re-prefetch segments at or behind the active playback cursor (they were already served & popped!).
             if (lastRequested >= 0 && segSession.SegmentIndex <= lastRequested) continue;
@@ -923,8 +1003,10 @@ public sealed partial class CloudMediaProxy : IDisposable
         lock (_segmentBudgetSync)
         {
             var ownerBytes = _segmentOwnerBytes.GetValueOrDefault(entry.OwnerId);
-            var ownerLimit = entry.IsLive ? MaxLiveHlsSegmentCacheBytes : MaxOwnerHlsSegmentCacheBytes;
-            if (_segmentCacheBytes + count > MaxHlsSegmentCacheBytes || ownerBytes + count > ownerLimit) return false;
+            var dynamicOwner = Volatile.Read(ref _dynamicMaxOwnerCacheBytes);
+            var dynamicGlobal = Volatile.Read(ref _dynamicMaxGlobalCacheBytes);
+            var ownerLimit = entry.IsLive ? Math.Min(MaxLiveHlsSegmentCacheBytes, dynamicOwner) : dynamicOwner;
+            if (_segmentCacheBytes + count > dynamicGlobal || ownerBytes + count > ownerLimit) return false;
             _segmentCacheBytes += count;
             _segmentOwnerBytes[entry.OwnerId] = ownerBytes + count;
             entry.ReservedBytes += count;
@@ -960,13 +1042,14 @@ public sealed partial class CloudMediaProxy : IDisposable
             pair.Value.Buffer.Error is null && current >= 0 && pair.Value.SegmentIndex < current - (pair.Value.IsLive ? 0 : 2))
             .Select(pair => pair.Key).ToArray();
         foreach (var id in stale) ReleaseSegmentEntry(id);
-        if (Volatile.Read(ref _segmentCacheBytes) < MaxHlsSegmentCacheBytes * 0.85) return;
+        var globalLimit = Volatile.Read(ref _dynamicMaxGlobalCacheBytes);
+        if (Volatile.Read(ref _segmentCacheBytes) < globalLimit * 0.85) return;
         var oldest = _segmentPrefetches.Where(pair => pair.Value.Buffer.IsCompleted && pair.Value.Buffer.Error is null)
             .OrderBy(pair => pair.Value.CreatedAtTick).Select(pair => pair.Key).ToArray();
         foreach (var id in oldest)
         {
             ReleaseSegmentEntry(id);
-            if (Volatile.Read(ref _segmentCacheBytes) < MaxHlsSegmentCacheBytes * 0.75) break;
+            if (Volatile.Read(ref _segmentCacheBytes) < globalLimit * 0.75) break;
         }
     }
 

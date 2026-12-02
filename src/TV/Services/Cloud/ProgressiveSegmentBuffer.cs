@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace TV.Services.Cloud;
 
 internal sealed class ProgressiveSegmentBuffer : IDisposable
@@ -42,7 +44,7 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
             {
                 var chunkIndex = _length / ChunkSize;
                 var chunkOffset = _length % ChunkSize;
-                if (chunkIndex == _chunks.Count) _chunks.Add(new byte[ChunkSize]);
+                if (chunkIndex == _chunks.Count) _chunks.Add(ArrayPool<byte>.Shared.Rent(ChunkSize));
                 var count = Math.Min(data.Length, ChunkSize - chunkOffset);
                 data[..count].CopyTo(_chunks[chunkIndex].AsSpan(chunkOffset, count));
                 _length += count;
@@ -129,6 +131,8 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            for (var i = 0; i < _chunks.Count; i++)
+                ArrayPool<byte>.Shared.Return(_chunks[i]);
             _chunks.Clear();
             foreach (var waiter in _waiters) waiter.TrySetCanceled();
             _waiters.Clear();

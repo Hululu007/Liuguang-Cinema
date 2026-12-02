@@ -141,6 +141,8 @@ internal static class VideoColorMath
 internal sealed class VideoColorRestorer
 {
     private const int Bins = 64;
+    private static readonly double[] PqInverseLut = BuildPqInverseLut();
+    private static readonly double[] HlgNitsLut = BuildHlgNitsLut();
     private readonly int[] _histogram = new int[Bins];
     private readonly double[] _previousPdf = new double[Bins];
     private bool _hasPreviousHistogram;
@@ -152,6 +154,28 @@ internal sealed class VideoColorRestorer
     private long _lastSampleMs = -1000;
 
     internal VideoToneMapSettings Current { get; private set; } = new(1000, 100, 1, 203, false);
+
+    private static double[] BuildPqInverseLut()
+    {
+        var table = new double[1024];
+        for (var i = 0; i < table.Length; i++)
+            table[i] = VideoColorMath.PqInverse(i / 1023.0);
+        return table;
+    }
+
+    private static double[] BuildHlgNitsLut()
+    {
+        var table = new double[1024];
+        for (var i = 0; i < table.Length; i++)
+        {
+            var scene = VideoColorMath.HlgInverse(i / 1023.0) / 1000.0;
+            table[i] = Math.Pow(Math.Max(1e-6, scene), 1.2) * 1000.0;
+        }
+        return table;
+    }
+
+    internal static double LookupPqInverseNits(int code10) => PqInverseLut[Math.Clamp(code10, 0, 1023)];
+    internal static double LookupHlgNits(int code10) => HlgNitsLut[Math.Clamp(code10, 0, 1023)];
 
     internal void Reset(double? masteringPeakNits = null, bool? knownFullRange = null)
     {
@@ -198,20 +222,11 @@ internal sealed class VideoColorRestorer
                     var code10 = rowPtr[x] >> 6;
                     if (code10 < 44 || code10 > 964) outOfLimitedCount++;
 
-                    var normalized = useFullRange
-                        ? code10 / 1023d
-                        : Math.Clamp((code10 - 64) / 876d, 0, 1);
+                    var normalizedIndex = useFullRange
+                        ? code10
+                        : Math.Clamp((int)((code10 - 64) * 1023.0 / 876.0 + 0.5), 0, 1023);
 
-                    double nits;
-                    if (isHlg)
-                    {
-                        var scene = VideoColorMath.HlgInverse(normalized) / 1000d;
-                        nits = Math.Pow(Math.Max(1e-6, scene), 1.2) * 1000d;
-                    }
-                    else
-                    {
-                        nits = VideoColorMath.PqInverse(normalized);
-                    }
+                    var nits = isHlg ? HlgNitsLut[normalizedIndex] : PqInverseLut[normalizedIndex];
 
                     var bin = Math.Clamp((int)(Math.Log2(nits + 1) * logScale), 0, Bins - 1);
                     _histogram[bin]++;

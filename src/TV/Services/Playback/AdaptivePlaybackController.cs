@@ -273,6 +273,7 @@ internal sealed class AdaptivePlaybackController
     private int _lastProcessedStallCount;
 
     internal int OscillationPenaltyLevel => _oscillationPenaltyLevel;
+    internal bool IsWeakNetworkActive { get; private set; }
 
     internal AdaptivePlaybackDecision Evaluate(in AdaptivePlaybackSample sample)
     {
@@ -324,8 +325,8 @@ internal sealed class AdaptivePlaybackController
         if (sample.FrameCostMs > 0 && sample.FrameBudgetMs > 0)
         {
             var ratio = sample.FrameCostMs / sample.FrameBudgetMs;
-            var delta = ratio > 1.05 ? -Math.Clamp((ratio - 1.0) * 0.10, 0.015, 0.08)
-                : ratio < 0.72 ? 0.015 : 0;
+            var delta = ratio > 1.02 ? -Math.Clamp((ratio - 0.98) * 0.14, 0.02, 0.10)
+                : ratio < 0.75 ? 0.015 : 0;
             _enhancementScale = Math.Clamp(_enhancementScale + delta, 0.35, 1.0);
         }
 
@@ -444,6 +445,12 @@ internal sealed class AdaptivePlaybackController
             _oscillationPenaltyLevel--;
             _downgradeCooldownUntilMs = sample.NowMs;
         }
+
+        IsWeakNetworkActive = concurrency == 1 ||
+            action == AdaptiveAction.ProtectBuffer ||
+            sample.IsBuffering ||
+            (throughputRatio > 0 && throughputRatio < 0.90) ||
+            rttMs > 450;
 
         return new(targetBytes, targetBuffer, _enhancementScale, lower, raise, action, concurrency, preferSameResLowerBitrate);
     }

@@ -11,6 +11,7 @@ using SharpDX.DXGI;
 using SharpDX.Mathematics.Interop;
 using TV.Services;
 using TV.Services.Playback;
+using TV.Views;
 using D3DBuffer = SharpDX.Direct3D11.Buffer;
 using D3DDevice = SharpDX.Direct3D11.Device;
 
@@ -19,23 +20,12 @@ namespace TV.Controls;
 public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 {
     private const int InitialPoolFrames = 4;
-    private const int MaxPoolFrames = 10;
+    private const double ClarityTransitionDurationMs = 650.0;
     private const int HrDeviceRemoved = unchecked((int)0x887A0005);
     private const int HrDeviceReset = unchecked((int)0x887A0007);
     private const int HrDeviceHung = unchecked((int)0x887A0006);
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RenderSettings
-    {
-        internal float SourceX, SourceY, OutputX, OutputY;
-        internal float PeakNits, Enhancement;
-        internal int InputMode, ColorMode;
-        internal int Clarity, FullRange;
-        internal float OutputWidth, OutputHeight;
-        internal float SourceWidth, SourceHeight, ContentScaleX, ContentScaleY;
-        internal float VisibleUvX, VisibleUvY, TargetNits;
-        internal int OutputHdr;
-    }
+    internal static int RenderSettingsStructSize => NativeShaderCompiler.RenderSettingsByteSize;
 
     private enum InputPixelFormat
     {
@@ -55,18 +45,18 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
     private sealed class FrameBuffer : IDisposable
     {
-        internal unsafe FrameBuffer(int[] planeSizes, int generation)
+        internal unsafe FrameBuffer(long id, int[] planeSizes, int generation)
         {
+            Id = id;
             Generation = generation;
             Planes = new nint[planeSizes.Length];
             for (var i = 0; i < planeSizes.Length; i++)
                 Planes[i] = (nint)NativeMemory.AlignedAlloc((nuint)Math.Max(64, planeSizes[i]), 64);
-            Handle = GCHandle.Alloc(this);
         }
 
+        internal long Id { get; }
         internal int Generation { get; }
         internal nint[] Planes { get; }
-        internal GCHandle Handle { get; }
         internal FrameState State;
         internal bool Unlocked;
         internal bool Retired;
@@ -85,7 +75,6 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     Planes[i] = 0;
                 }
             }
-            if (Handle.IsAllocated) Handle.Free();
         }
     }
 
@@ -102,6 +91,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private readonly MediaPlayer.LibVLCVideoCleanupCb _cleanup;
     private readonly List<FrameBuffer> _frames = [];
     private readonly List<FrameBuffer> _retiredFrames = [];
+    private readonly Dictionary<long, FrameBuffer> _frameMap = [];
+    private long _nextFrameId;
 
     private Thread? _renderThread;
     private MediaPlayer? _player;
@@ -115,6 +106,14 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private bool? _knownFullRange;
     private double? _masteringPeakNits;
     private double _enhancementScale = 1;
+    private double _clarityBoost = 1.0;
+    private volatile bool _motionAllowed = true;
+    private volatile bool _clarityTransitionActive;
+    private volatile bool _clarityPendingFirstFrameAnim;
+    private long _clarityTransitionStartTick;
+    private int _clarityTransitionDir = 1;
+    private int _dynamicMaxPoolFrames = 8;
+    private long _lastPoolGrowTick;
     private double _frameCostMs;
     private double _presentedFps;
     private long _droppedFrames;
@@ -223,12 +222,16 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         double? masteringPeakNits = null,
         int aspectModeIndex = 0,
         int visibleWidth = 0,
-        int visibleHeight = 0)
+        int visibleHeight = 0,
+        bool animateClarityOnFirstFrame = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _player = player;
         _color = color;
         _clarity = clarity;
+        _motionAllowed = MotionService.CanAnimate;
+        _clarityTransitionActive = false;
+        _clarityPendingFirstFrameAnim = animateClarityOnFirstFrame && clarity && _motionAllowed;
         _knownFullRange = fullColorRange;
         _masteringPeakNits = masteringPeakNits;
         Volatile.Write(ref _aspectModeIndex, Math.Clamp(aspectModeIndex, 0, 4));
@@ -264,10 +267,31 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     internal void SetEnhancementScale(double value) =>
         Volatile.Write(ref _enhancementScale, double.IsFinite(value) ? Math.Clamp(value, 0, 1) : 1);
 
-    internal void SetClarity(bool enabled)
+    internal void SetClarityBoost(double boost)
     {
+        var clamped = double.IsFinite(boost) ? Math.Clamp(boost, 0.85, 1.35) : 1.0;
+        var prev = Volatile.Read(ref _clarityBoost);
+        if (Math.Abs(prev - clamped) < 0.02) return;
+        Volatile.Write(ref _clarityBoost, clamped);
+        if (_clarity) RequestRedraw();
+    }
+
+    internal void SetClarity(bool enabled, bool animate = true)
+    {
+        _motionAllowed = MotionService.CanAnimate;
         if (_clarity == enabled) return;
         _clarity = enabled;
+        _clarityPendingFirstFrameAnim = false;
+        if (animate && _motionAllowed && _lastPresentedFrame is not null)
+        {
+            _clarityTransitionDir = enabled ? 1 : -1;
+            _clarityTransitionStartTick = Stopwatch.GetTimestamp();
+            _clarityTransitionActive = true;
+        }
+        else
+        {
+            _clarityTransitionActive = false;
+        }
         RequestRedraw();
     }
 
@@ -309,7 +333,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     {
         while (!_disposed)
         {
-            _renderSignal.WaitOne(250);
+            _renderSignal.WaitOne(_clarityTransitionActive ? 14 : 250);
             if (_disposed) break;
 
             while (!_disposed)
@@ -325,7 +349,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                         frame.State = FrameState.Rendering;
                         Volatile.Write(ref _redrawRequested, 0);
                     }
-                    else if (Interlocked.Exchange(ref _redrawRequested, 0) != 0 && _lastPresentedFrame is not null)
+                    else if ((Interlocked.Exchange(ref _redrawRequested, 0) != 0 || _clarityTransitionActive) &&
+                             _lastPresentedFrame is not null)
                     {
                         frame = _lastPresentedFrame;
                         frame.State = FrameState.Rendering;
@@ -359,7 +384,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                         {
                             if (ReferenceEquals(_lastPresentedFrame, frame)) _lastPresentedFrame = null;
                             _retiredFrames.Remove(frame);
-                            frame.Dispose();
+                            DisposeFrameLocked(frame);
                         }
                         else if (isRedraw)
                         {
@@ -375,7 +400,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                                 if (previous.Retired)
                                 {
                                     _retiredFrames.Remove(previous);
-                                    previous.Dispose();
+                                    DisposeFrameLocked(previous);
                                 }
                                 else if (previous.State == FrameState.LastPresented)
                                 {
@@ -507,14 +532,32 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         Marshal.Copy(bytes, 0, destination, 4);
     }
 
+    private FrameBuffer CreateFrameLocked()
+    {
+        var frame = new FrameBuffer(Interlocked.Increment(ref _nextFrameId), _planeSizes, _formatGeneration);
+        _frameMap[frame.Id] = frame;
+        return frame;
+    }
+
+    private void DisposeFrameLocked(FrameBuffer frame)
+    {
+        _frameMap.Remove(frame.Id);
+        frame.Dispose();
+    }
+
     private void AllocateFrames()
     {
         lock (_frameSync)
         {
             RetireAllFramesLocked();
             _formatGeneration++;
+            long frameBytes = 0;
+            for (var i = 0; i < _planeSizes.Length; i++) frameBytes += _planeSizes[i];
+            // Cap 4K P010 pools at 6 frames (~100 MB savings) and 1080p NV12 pools at 8 frames.
+            _dynamicMaxPoolFrames = frameBytes >= 12L * 1024 * 1024 ? 6 : 8;
+            _lastPoolGrowTick = Environment.TickCount64;
             for (var i = 0; i < InitialPoolFrames; i++)
-                _frames.Add(new FrameBuffer(_planeSizes, _formatGeneration));
+                _frames.Add(CreateFrameLocked());
         }
         lock (_renderSync) ReleaseSources();
     }
@@ -529,115 +572,158 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             if (frame.State is FrameState.LockedByVlc or FrameState.Rendering)
                 _retiredFrames.Add(frame);
             else
-                frame.Dispose();
+                DisposeFrameLocked(frame);
         }
         _frames.Clear();
     }
 
     private nint LockFrame(nint opaque, nint planes)
     {
-        lock (_frameSync)
+        try
         {
-            if (_disposed || _planeSizes.Length == 0) return 0;
-
-            FrameBuffer? frame = null;
-            for (var i = 0; i < _frames.Count; i++)
+            lock (_frameSync)
             {
-                if (_frames[i].State == FrameState.Free)
-                {
-                    frame = _frames[i];
-                    break;
-                }
-            }
+                if (_disposed || _planeSizes.Length == 0 || planes == 0) return 0;
 
-            // Reclaim any picture that LibVLC unlocked >120ms ago without calling Display (dropped during seek/flush).
-            if (frame is null)
-            {
-                var now = Environment.TickCount64;
+                FrameBuffer? frame = null;
                 for (var i = 0; i < _frames.Count; i++)
                 {
-                    var candidate = _frames[i];
-                    if (candidate.State == FrameState.LockedByVlc && candidate.Unlocked && now - candidate.UnlockTick >= 120)
+                    if (_frames[i].State == FrameState.Free)
                     {
-                        frame = candidate;
+                        frame = _frames[i];
                         break;
                     }
                 }
+
+                // Reclaim any picture that LibVLC unlocked >250ms ago without calling Display (dropped during seek/flush).
+                if (frame is null)
+                {
+                    var now = Environment.TickCount64;
+                    for (var i = 0; i < _frames.Count; i++)
+                    {
+                        var candidate = _frames[i];
+                        if (!candidate.Retired &&
+                            candidate.Generation == _formatGeneration &&
+                            candidate.State == FrameState.LockedByVlc &&
+                            candidate.Unlocked &&
+                            now - candidate.UnlockTick >= 250)
+                        {
+                            frame = candidate;
+                            break;
+                        }
+                    }
+                }
+
+                // Trim excess transient pool frames back to InitialPoolFrames after 10s of steady playback.
+                var tickNow = Environment.TickCount64;
+                if (_frames.Count > InitialPoolFrames && tickNow - _lastPoolGrowTick > 10_000)
+                {
+                    for (var i = _frames.Count - 1; i >= 0 && _frames.Count > InitialPoolFrames; i--)
+                    {
+                        var candidate = _frames[i];
+                        if (candidate.State == FrameState.Free && !ReferenceEquals(candidate, frame))
+                        {
+                            _frames.RemoveAt(i);
+                            DisposeFrameLocked(candidate);
+                            break;
+                        }
+                    }
+                }
+
+                // Grow pool dynamically up to _dynamicMaxPoolFrames so deep HEVC/AV1 decoder pipelines never starve.
+                if (frame is null && _frames.Count < _dynamicMaxPoolFrames)
+                {
+                    frame = CreateFrameLocked();
+                    _frames.Add(frame);
+                    _lastPoolGrowTick = tickNow;
+                }
+
+                // Last resort at _dynamicMaxPoolFrames: drop oldest unrendered pending frame rather than returning 0 (which causes black frames).
+                if (frame is null && _pendingFrame is { } pending)
+                {
+                    _pendingFrame = null;
+                    frame = pending;
+                    Interlocked.Increment(ref _droppedFrames);
+                }
+
+                if (frame is null) return 0;
+
+                frame.State = FrameState.LockedByVlc;
+                frame.Unlocked = false;
+                for (var i = 0; i < frame.Planes.Length; i++)
+                    Marshal.WriteIntPtr(planes, i * nint.Size, frame.Planes[i]);
+                return checked((nint)frame.Id);
             }
-
-            // Grow pool dynamically up to MaxPoolFrames so deep HEVC/AV1 decoder pipelines never starve.
-            if (frame is null && _frames.Count < MaxPoolFrames)
-            {
-                frame = new FrameBuffer(_planeSizes, _formatGeneration);
-                _frames.Add(frame);
-            }
-
-            // Last resort at MaxPoolFrames: drop oldest unrendered pending frame rather than returning 0 (which causes black frames).
-            if (frame is null && _pendingFrame is { } pending)
-            {
-                _pendingFrame = null;
-                frame = pending;
-                Interlocked.Increment(ref _droppedFrames);
-            }
-
-            if (frame is null) return 0;
-
-            frame.State = FrameState.LockedByVlc;
-            frame.Unlocked = false;
-            for (var i = 0; i < frame.Planes.Length; i++)
-                Marshal.WriteIntPtr(planes, i * nint.Size, frame.Planes[i]);
-            return GCHandle.ToIntPtr(frame.Handle);
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频 LockFrame 异常: {ex.GetType().Name}");
+            return 0;
         }
     }
 
     private void UnlockFrame(nint opaque, nint picture, nint planes)
     {
-        if (picture == 0 || GCHandle.FromIntPtr(picture).Target is not FrameBuffer frame) return;
-        lock (_frameSync)
+        if (picture == 0) return;
+        try
         {
-            frame.Unlocked = true;
-            frame.UnlockTick = Environment.TickCount64;
-            if (frame.Retired && frame.State == FrameState.LockedByVlc)
+            var id = picture.ToInt64();
+            lock (_frameSync)
             {
-                // Keep valid until Display or pool cleanup; if already disposed, dispose now.
-                if (_disposed)
+                if (!_frameMap.TryGetValue(id, out var frame)) return;
+                frame.Unlocked = true;
+                frame.UnlockTick = Environment.TickCount64;
+                if (frame.Retired && frame.State == FrameState.LockedByVlc && _disposed)
                 {
                     _retiredFrames.Remove(frame);
-                    frame.Dispose();
+                    DisposeFrameLocked(frame);
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频 UnlockFrame 异常: {ex.GetType().Name}");
         }
     }
 
     private void DisplayFrame(nint opaque, nint picture)
     {
-        if (picture == 0 || GCHandle.FromIntPtr(picture).Target is not FrameBuffer frame) return;
-        var shouldSignal = false;
-        lock (_frameSync)
+        if (picture == 0) return;
+        try
         {
-            if (_disposed || frame.Retired || frame.Generation != _formatGeneration)
+            var id = picture.ToInt64();
+            var shouldSignal = false;
+            lock (_frameSync)
             {
-                if (frame.Retired)
+                if (!_frameMap.TryGetValue(id, out var frame)) return;
+                if (_disposed || frame.Retired || frame.Generation != _formatGeneration)
                 {
-                    _retiredFrames.Remove(frame);
-                    frame.Dispose();
+                    if (frame.Retired)
+                    {
+                        _retiredFrames.Remove(frame);
+                        DisposeFrameLocked(frame);
+                    }
+                    else
+                    {
+                        frame.State = FrameState.Free;
+                    }
+                    return;
                 }
-                else
+                if (_pendingFrame is { } obsolete && !ReferenceEquals(obsolete, frame))
                 {
-                    frame.State = FrameState.Free;
+                    obsolete.State = FrameState.Free;
+                    Interlocked.Increment(ref _droppedFrames);
                 }
-                return;
+                frame.State = FrameState.PendingRender;
+                _pendingFrame = frame;
+                shouldSignal = true;
             }
-            if (_pendingFrame is { } obsolete && !ReferenceEquals(obsolete, frame))
-            {
-                obsolete.State = FrameState.Free;
-                Interlocked.Increment(ref _droppedFrames);
-            }
-            frame.State = FrameState.PendingRender;
-            _pendingFrame = frame;
-            shouldSignal = true;
+            if (shouldSignal) _renderSignal.Set();
         }
-        if (shouldSignal) _renderSignal.Set();
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频 DisplayFrame 异常: {ex.GetType().Name}");
+        }
     }
 
     private void DropPendingFrame()
@@ -649,7 +735,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 if (frame.Retired)
                 {
                     _retiredFrames.Remove(frame);
-                    frame.Dispose();
+                    DisposeFrameLocked(frame);
                 }
                 else
                 {
@@ -721,8 +807,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 tone = new VideoToneMapSettings(_masteringPeakNits ?? 1000, 100, enhancementScale, 203, _knownFullRange == true);
             }
 
-            var outputWidth = Math.Max(1, Volatile.Read(ref _outputWidth));
-            var outputHeight = Math.Max(1, Volatile.Read(ref _outputHeight));
+            var outputWidth = Volatile.Read(ref _outputWidth);
+            var outputHeight = Volatile.Read(ref _outputHeight);
+            if (outputWidth <= 1 || outputHeight <= 1) return false;
             var aspectMode = Volatile.Read(ref _aspectModeIndex);
             var sourceAspect = aspectMode switch
             {
@@ -755,7 +842,38 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 _ => 0
             };
 
-            var settings = new RenderSettings
+            if (_clarityPendingFirstFrameAnim)
+            {
+                _clarityPendingFirstFrameAnim = false;
+                if (_clarity && _motionAllowed)
+                {
+                    _clarityTransitionDir = 1;
+                    _clarityTransitionStartTick = Stopwatch.GetTimestamp();
+                    _clarityTransitionActive = true;
+                }
+            }
+
+            float clarityBlend = _clarity ? 1f : 0f;
+            float transitionProgress = -1f;
+            float transitionDirection = _clarity ? 1f : -1f;
+            if (_clarityTransitionActive)
+            {
+                var elapsedMs = (Stopwatch.GetTimestamp() - _clarityTransitionStartTick) * 1000.0 / Stopwatch.Frequency;
+                if (elapsedMs >= ClarityTransitionDurationMs)
+                {
+                    _clarityTransitionActive = false;
+                    transitionProgress = -1f;
+                }
+                else
+                {
+                    var t = Math.Clamp(elapsedMs / ClarityTransitionDurationMs, 0.0, 1.0);
+                    var eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+                    transitionProgress = (float)eased;
+                    transitionDirection = _clarityTransitionDir;
+                }
+            }
+
+            var settings = new NativeShaderCompiler.VideoRenderSettings
             {
                 SourceX = 1f / Math.Max(1, width),
                 SourceY = 1f / Math.Max(1, height),
@@ -776,14 +894,20 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 VisibleUvX = Math.Clamp(visW / (float)Math.Max(1, width), 0.1f, 1f),
                 VisibleUvY = Math.Clamp(visH / (float)Math.Max(1, height), 0.1f, 1f),
                 TargetNits = (float)tone.TargetNits,
-                OutputHdr = _swapChainIsHdr ? 1 : 0
+                OutputHdr = _swapChainIsHdr ? 1 : 0,
+                ClarityBlend = clarityBlend,
+                ClarityBoost = (float)Math.Clamp(Volatile.Read(ref _clarityBoost), 0.85, 1.35),
+                TransitionProgress = transitionProgress,
+                TransitionDirection = transitionDirection
             };
 
             var mappedSettings = _context.MapSubresource(_settings, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
             try { Marshal.StructureToPtr(settings, mappedSettings.DataPointer, false); }
             finally { _context.UnmapSubresource(_settings, 0); }
 
-            _context.ClearRenderTargetView(_renderTarget, new RawColor4(0, 0, 0, 1));
+            // Skip full-viewport clear when video fills the entire swapchain without letterbox/pillarbox bars.
+            if (scaleX > 1.0005f || scaleY > 1.0005f)
+                _context.ClearRenderTargetView(_renderTarget, new RawColor4(0, 0, 0, 1));
             _context.Rasterizer.SetViewport(0, 0, outputWidth, outputHeight, 0, 1);
             _context.Rasterizer.State = _rasterizer;
             _context.OutputMerger.SetRenderTargets(_renderTarget);
@@ -939,7 +1063,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             _initializationStage = "constant-buffer";
             _settings = new D3DBuffer(_device, new BufferDescription
             {
-                SizeInBytes = Marshal.SizeOf<RenderSettings>(),
+                SizeInBytes = NativeShaderCompiler.RenderSettingsByteSize,
                 BindFlags = BindFlags.ConstantBuffer,
                 Usage = ResourceUsage.Dynamic,
                 CpuAccessFlags = CpuAccessFlags.Write,
@@ -1231,12 +1355,19 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
     private void CleanupFormat(ref nint opaque)
     {
-        lock (_frameSync)
+        try
         {
-            RetireAllFramesLocked();
-            _planeSizes = [];
+            lock (_frameSync)
+            {
+                RetireAllFramesLocked();
+                _planeSizes = [];
+            }
+            lock (_renderSync) ReleaseSources();
         }
-        lock (_renderSync) ReleaseSources();
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"增强视频 CleanupFormat 异常: {ex.GetType().Name}");
+        }
     }
 
     private void ReleaseSources()
@@ -1281,11 +1412,19 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         _player = null;
         if (player is not null)
         {
-            try { player.Scale = 0f; } catch (Exception ex) { Diagnostics.Log("恢复原生视频缩放: " + ex.GetType().Name); }
-            try { libvlc_video_set_callbacks(player.NativeReference, 0, 0, 0, 0); }
-            catch (Exception ex) { Diagnostics.Log("增强视频回调分离: " + ex.GetType().Name); }
-            try { libvlc_video_set_format_callbacks(player.NativeReference, 0, 0); }
-            catch (Exception ex) { Diagnostics.Log("增强视频格式分离: " + ex.GetType().Name); }
+            try
+            {
+                if (player.NativeReference != 0)
+                {
+                    try { player.Scale = 0f; } catch (Exception ex) { Diagnostics.Log("恢复原生视频缩放: " + ex.GetType().Name); }
+                    try { libvlc_video_set_callbacks(player.NativeReference, 0, 0, 0, 0); }
+                    catch (Exception ex) { Diagnostics.Log("增强视频回调分离: " + ex.GetType().Name); }
+                    try { libvlc_video_set_format_callbacks(player.NativeReference, 0, 0); }
+                    catch (Exception ex) { Diagnostics.Log("增强视频格式分离: " + ex.GetType().Name); }
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { Diagnostics.Log("增强视频分离异常: " + ex.GetType().Name); }
         }
         DropPendingFrame();
         if (!_callbacksIdle.Wait(TimeSpan.FromSeconds(2)))
@@ -1316,10 +1455,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         UnbindSwapChain();
         lock (_frameSync)
         {
-            foreach (var retired in _retiredFrames) retired.Dispose();
+            foreach (var retired in _retiredFrames) DisposeFrameLocked(retired);
             _retiredFrames.Clear();
-            foreach (var frame in _frames) frame.Dispose();
+            foreach (var frame in _frames) DisposeFrameLocked(frame);
             _frames.Clear();
+            _frameMap.Clear();
             _pendingFrame = null;
             _lastPresentedFrame = null;
         }

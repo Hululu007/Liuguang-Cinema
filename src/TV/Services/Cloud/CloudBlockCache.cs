@@ -16,6 +16,8 @@ namespace TV.Services.Cloud;
 internal sealed class CloudBlockCache : IDisposable
 {
     private const int DefaultMaxCacheBytes = 128 * 1024 * 1024;
+    internal const int DefaultAudioMaxCacheBytes = 16 * 1024 * 1024;
+    private const int MaxRecycledBuffers = 8;
     private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(15);
 
@@ -29,21 +31,36 @@ internal sealed class CloudBlockCache : IDisposable
         public bool IsPrefetch { get; }
         public long LastAccessTick;
         private int _written;
+        private int _activeReaders;
         private bool _completed;
+        private bool _recycled;
         private Exception? _error;
 
-        public ProgressiveBlock(long blockIndex, int expectedLength, bool isPrefetch = false)
+        public ProgressiveBlock(long blockIndex, int expectedLength, bool isPrefetch = false, byte[]? recycledBuffer = null)
         {
             BlockIndex = blockIndex;
             ExpectedLength = expectedLength;
             IsPrefetch = isPrefetch;
-            Buffer = GC.AllocateUninitializedArray<byte>(expectedLength);
+            Buffer = recycledBuffer is not null && recycledBuffer.Length == expectedLength
+                ? recycledBuffer
+                : GC.AllocateUninitializedArray<byte>(expectedLength);
             LastAccessTick = Environment.TickCount64;
         }
 
         public int Written => Volatile.Read(ref _written);
         public bool IsCompleted => Volatile.Read(ref _completed);
         public Exception? Error => Volatile.Read(ref _error);
+        public bool TryTakeBufferForRecycle(int expectedLength, out byte[]? buffer)
+        {
+            buffer = null;
+            lock (_sync)
+            {
+                if (_recycled || !_completed || _activeReaders > 0 || Buffer.Length != expectedLength) return false;
+                _recycled = true;
+                buffer = Buffer;
+                return true;
+            }
+        }
 
         public void Append(ReadOnlySpan<byte> data)
         {
@@ -107,11 +124,14 @@ internal sealed class CloudBlockCache : IDisposable
                 TaskCompletionSource<bool>? waiter = null;
                 lock (_sync)
                 {
+                    ObjectDisposedException.ThrowIf(_recycled, this);
                     var available = _written - offsetInBlock;
                     if (available > 0)
                     {
                         var count = Math.Min(available, destination.Length);
-                        Buffer.AsMemory(offsetInBlock, count).CopyTo(destination);
+                        _activeReaders++;
+                        try { Buffer.AsMemory(offsetInBlock, count).CopyTo(destination); }
+                        finally { _activeReaders--; }
                         return count;
                     }
                     if (_completed)
@@ -151,8 +171,10 @@ internal sealed class CloudBlockCache : IDisposable
     private long _totalLength;
     private string _contentType;
     private readonly int _blockSize;
-    private readonly int _maxBlocks;
+    private int _maxBlocks;
     private readonly int _maxThreads;
+    private readonly Stack<byte[]> _bufferPool = new();
+    private readonly object _poolSync = new();
     private readonly NetworkThroughputMeter? _throughput;
     private int _activeThreads;
     private int _preferredConcurrency;
@@ -178,7 +200,8 @@ internal sealed class CloudBlockCache : IDisposable
         Func<CancellationToken, Task<CloudPlayResult>>? refresh,
         Action<Uri, IReadOnlyDictionary<string, string>, CloudPlayResult?>? onUpstreamUpdated,
         CancellationToken parentToken,
-        NetworkThroughputMeter? throughput = null)
+        NetworkThroughputMeter? throughput = null,
+        int maxCacheBytes = DefaultMaxCacheBytes)
     {
         _http = http;
         _originUri = originUri;
@@ -188,7 +211,7 @@ internal sealed class CloudBlockCache : IDisposable
         _contentType = contentType;
         _entityTag = entityTag;
         _blockSize = Math.Clamp(blockSize, 512 * 1024, 4 * 1024 * 1024);
-        _maxBlocks = Math.Clamp(DefaultMaxCacheBytes / _blockSize, 8, 128);
+        _maxBlocks = Math.Clamp(maxCacheBytes / _blockSize, 4, 128);
         _maxThreads = Math.Clamp(maxThreads, 1, 6);
         _throughput = throughput;
         _activeThreads = _maxThreads;
@@ -206,6 +229,61 @@ internal sealed class CloudBlockCache : IDisposable
     public int BlockSize => _blockSize;
     internal int PrefetchCancellations => Volatile.Read(ref _prefetchCancellations);
     internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal long GetCachedBytes()
+    {
+        long bytes = 0;
+        foreach (var block in _blocks.Values) bytes += block.Written;
+        return bytes;
+    }
+
+    internal int GetCachedBlockCount() => _blocks.Count;
+
+    internal void SetMaxBytes(long maxBytes)
+    {
+        var blocks = Math.Clamp((int)(maxBytes / _blockSize), 4, 128);
+        Volatile.Write(ref _maxBlocks, blocks);
+        var demand = Volatile.Read(ref _lastDemandBlock);
+        EvictIfNeeded(Math.Max(0, demand));
+    }
+
+    internal (long FreedBytes, int RemovedBlocks) ClearCachedBlocks()
+    {
+        long freed = 0;
+        var removed = 0;
+        foreach (var key in _blocks.Keys.ToArray())
+        {
+            if (_blocks.TryRemove(key, out var block))
+            {
+                freed += block.Written;
+                removed++;
+            }
+        }
+        lock (_poolSync) _bufferPool.Clear();
+        return (freed, removed);
+    }
+
+    private byte[]? TryRentRecycledBuffer(int expectedLength)
+    {
+        if (expectedLength != _blockSize) return null;
+        lock (_poolSync)
+            return _bufferPool.Count > 0 ? _bufferPool.Pop() : null;
+    }
+
+    private void ReturnUnusedBuffer(byte[] buffer)
+    {
+        if (buffer.Length != _blockSize) return;
+        lock (_poolSync)
+        {
+            if (_bufferPool.Count < MaxRecycledBuffers) _bufferPool.Push(buffer);
+        }
+    }
+
+    private void RecycleBuffer(ProgressiveBlock block)
+    {
+        if (!block.TryTakeBufferForRecycle(_blockSize, out var buffer) || buffer is null) return;
+        ReturnUnusedBuffer(buffer);
+    }
 
     internal void SetAdaptiveProfile(double targetBufferSeconds, int preferredConcurrency, double streamBitrateBytesPerSec = 0)
     {
@@ -387,13 +465,17 @@ internal sealed class CloudBlockCache : IDisposable
 
         var blockStart = blockIndex * _blockSize;
         var expected = (int)Math.Min(_blockSize, _totalLength - blockStart);
-        var created = new ProgressiveBlock(blockIndex, expected, isPrefetch: !isDemand);
+        var created = new ProgressiveBlock(blockIndex, expected, isPrefetch: !isDemand, TryRentRecycledBuffer(expected));
         var actual = _blocks.GetOrAdd(blockIndex, created);
         if (ReferenceEquals(actual, created))
         {
             EvictIfNeeded(blockIndex);
             var fetchToken = isDemand ? _lifetime.Token : CurrentPrefetchToken();
             _ = FetchBlockAsync(blockIndex, created, isDemand, fetchToken);
+        }
+        else
+        {
+            ReturnUnusedBuffer(created.Buffer);
         }
         return actual;
     }
@@ -427,7 +509,8 @@ internal sealed class CloudBlockCache : IDisposable
 
     private void EvictIfNeeded(long protectedBlockIndex)
     {
-        if (_blocks.Count <= _maxBlocks) return;
+        var limit = Volatile.Read(ref _maxBlocks);
+        if (_blocks.Count <= limit) return;
         var lastBlockIndex = (_totalLength - 1) / _blockSize;
         var candidates = _blocks.Values
             .Where(b => b.IsCompleted
@@ -436,11 +519,12 @@ internal sealed class CloudBlockCache : IDisposable
                 && b.BlockIndex != lastBlockIndex
                 && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + 16))
             .OrderBy(b => b.LastAccessTick)
-            .Take(_blocks.Count - _maxBlocks + 2)
+            .Take(_blocks.Count - limit + 2)
             .ToArray();
 
         foreach (var candidate in candidates)
-            _blocks.TryRemove(new KeyValuePair<long, ProgressiveBlock>(candidate.BlockIndex, candidate));
+            if (_blocks.TryRemove(new KeyValuePair<long, ProgressiveBlock>(candidate.BlockIndex, candidate)))
+                RecycleBuffer(candidate);
     }
 
     private async Task FetchBlockAsync(long blockIndex, ProgressiveBlock block, bool isDemand, CancellationToken token)
@@ -666,6 +750,7 @@ internal sealed class CloudBlockCache : IDisposable
         _lifetime.Cancel();
         _lifetime.Dispose();
         _blocks.Clear();
+        lock (_poolSync) _bufferPool.Clear();
         _refreshLock.Dispose();
     }
 

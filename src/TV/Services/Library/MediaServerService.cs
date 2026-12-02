@@ -58,7 +58,7 @@ public sealed class MediaServerService : IDisposable
             if (dns is not null) handler.ConnectCallback = dns.ConnectAsync;
             _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
         }
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("LiuguangCinema/2.1.2");
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("LiuguangCinema/2.1.3");
     }
 
     public async Task<IReadOnlyList<MediaServerConfig>> GetServersAsync(CancellationToken cancellationToken = default)

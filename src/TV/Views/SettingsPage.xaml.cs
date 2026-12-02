@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using TV.ViewModels;
 using TV.Controls;
+using TV.Services.Maintenance;
 using TV.Services.Playback;
 
 namespace TV.Views;
@@ -15,6 +16,7 @@ public sealed partial class SettingsPage : Page
     private Flyout? _loginFlyout;
     private int _activeSectionIndex;
     private bool _compactNav;
+    private bool _storageSegmentsWired;
 
     public SettingsPage()
     {
@@ -84,7 +86,13 @@ public sealed partial class SettingsPage : Page
             var version = typeof(SettingsPage).Assembly.GetName().Version;
             AppVersionText.Text = version is null ? "版本未知" : $"版本 {version.Major}.{version.Minor}.{version.Build}";
             SettingsSections.SelectedItem ??= SourceSection;
+            if (!_storageSegmentsWired)
+            {
+                _storageSegmentsWired = true;
+                ViewModel.StorageSegments.CollectionChanged += (_, _) => RenderStorageDistributionBar();
+            }
             await ViewModel.LoadAsync();
+            RenderStorageDistributionBar();
         }
         catch (Exception ex) { ViewModel.StatusMessage = "设置读取失败：" + ex.Message; }
     }
@@ -326,5 +334,150 @@ public sealed partial class SettingsPage : Page
     {
         if (await ConfirmAsync("恢复默认设置", "将重置播放、画质、界面、网络等自定义偏好与分集跳过时间。\n\n片源仓库、自建影视库、观看历史、收藏、下载记录、本地目录、搜索历史与登录凭据都会保留。此操作无法撤销。", "恢复默认"))
             await ViewModel.ResetCustomSettingsCommand.ExecuteAsync(null);
+    }
+
+    private void RenderStorageDistributionBar()
+    {
+        if (StorageDistributionBar is null) return;
+        StorageDistributionBar.Children.Clear();
+        StorageDistributionBar.ColumnDefinitions.Clear();
+        var segments = ViewModel.StorageSegments;
+        if (segments.Count == 0) return;
+
+        for (var i = 0; i < segments.Count; i++)
+        {
+            var seg = segments[i];
+            StorageDistributionBar.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(Math.Max(seg.Percent, 2.0), GridUnitType.Star)
+            });
+            var bar = new Border
+            {
+                Background = seg.Fill,
+                CornerRadius = i == 0 && segments.Count == 1 ? new CornerRadius(4)
+                    : i == 0 ? new CornerRadius(4, 0, 0, 4)
+                    : i == segments.Count - 1 ? new CornerRadius(0, 4, 4, 0)
+                    : new CornerRadius(0),
+                Margin = i < segments.Count - 1 ? new Thickness(0, 0, 1.5, 0) : new Thickness(0)
+            };
+            ToolTipService.SetToolTip(bar, seg.LegendText);
+            Grid.SetColumn(bar, i);
+            StorageDistributionBar.Children.Add(bar);
+        }
+    }
+
+    private void OnToggleCategoryDetailsClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: CleanupCategory category })
+            category.IsExpanded = !category.IsExpanded;
+    }
+
+    private async void OnInspectStorageDetailClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string key } || XamlRoot is not { } root) return;
+        try
+        {
+            var (title, summary, items) = await ViewModel.InspectStorageDetailsAsync(key);
+            if (!IsLoaded) return;
+
+            var dialogWidth = DialogKit.ComputeResponsiveWidth(root, preferred: 600, min: 340, max: 640);
+            var listHeight = DialogKit.ComputeResponsiveHeight(root.Size.Height, preferred: 360, min: 180, max: 420);
+
+            var contentGrid = new Grid
+            {
+                MinWidth = Math.Min(320, dialogWidth - 48),
+                MaxWidth = dialogWidth - 40,
+                RowSpacing = 10
+            };
+            contentGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            contentGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var headerStack = new StackPanel { Spacing = 8 };
+            headerStack.Children.Add(new TextBlock
+            {
+                Text = summary,
+                TextWrapping = TextWrapping.Wrap,
+                Style = (Style)Application.Current.Resources["MetaText"]
+            });
+
+            var filterBox = new TextBox
+            {
+                PlaceholderText = "按名称、路径或类型筛选明细…"
+            };
+            if (items.Count > 4) headerStack.Children.Add(filterBox);
+            Grid.SetRow(headerStack, 0);
+            contentGrid.Children.Add(headerStack);
+
+            if (items.Count == 0)
+            {
+                var emptyText = new TextBlock
+                {
+                    Text = "当前类别暂无任何项目或缓存占用。",
+                    Style = (Style)Application.Current.Resources["SecondaryText"],
+                    Margin = new Thickness(0, 12, 0, 12)
+                };
+                Grid.SetRow(emptyText, 1);
+                contentGrid.Children.Add(emptyText);
+            }
+            else
+            {
+                var listView = new ListView
+                {
+                    MaxHeight = listHeight,
+                    SelectionMode = ListViewSelectionMode.None,
+                    ItemsSource = items,
+                    ItemTemplate = BuildDetailItemTemplate()
+                };
+                ScrollViewer.SetVerticalScrollBarVisibility(listView, ScrollBarVisibility.Auto);
+                filterBox.TextChanged += (_, _) =>
+                {
+                    var q = filterBox.Text.Trim();
+                    listView.ItemsSource = string.IsNullOrEmpty(q)
+                        ? items
+                        : items.Where(i =>
+                            i.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                            i.Detail.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                            i.KindLabel.Contains(q, StringComparison.OrdinalIgnoreCase)).ToArray();
+                };
+                Grid.SetRow(listView, 1);
+                contentGrid.Children.Add(listView);
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = DialogKit.BuildHeader(title, "STORAGE · 存储明细"),
+                Content = contentGrid,
+                CloseButtonText = "关闭",
+                DefaultButton = ContentDialogButton.Close
+            };
+            DialogKit.Configure(dialog, root, ActualTheme, maxWidth: 660);
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            ViewModel.StatusMessage = "读取明细失败：" + ex.Message;
+        }
+    }
+
+    private static DataTemplate BuildDetailItemTemplate()
+    {
+        const string xaml = """
+            <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+                <Border Padding="0,8" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Name}" />
+                            <TextBlock Text="{Binding Detail}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Detail}" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Text="{Binding MetaLine}" Style="{StaticResource MonoMetaText}" VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+            </DataTemplate>
+            """;
+        return (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(xaml);
     }
 }

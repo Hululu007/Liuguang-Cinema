@@ -24,7 +24,8 @@ internal static class Program
             return;
         }
         WinRT.ComWrappersSupport.InitializeComWrappers();
-        var startupVideo = VideoArgument(args.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)));
+        var startupVideos = VideoArguments(args);
+        var startupVideo = startupVideos.Count > 0 ? startupVideos[0] : null;
         AppInstance? instance = null;
         try
         {
@@ -54,6 +55,7 @@ internal static class Program
 
         App.PlayerOnly = startupVideo is not null;
         App.StartupVideoPath = startupVideo;
+        App.StartupVideoPaths = startupVideos;
         _activationOwner = instance;
         try
         {
@@ -66,7 +68,8 @@ internal static class Program
                     instance.Activated += (_, activation) => dispatcher.TryEnqueue(() =>
                     {
                         if (App.Window?.IsClosing == true) return;
-                        if (VideoArgument(activation) is { } path) App.OpenLocal(path);
+                        var paths = VideoArguments(activation);
+                        if (paths.Count > 0) App.OpenLocal(paths);
                         else App.Window?.RestoreWindow();
                     });
                 }
@@ -96,14 +99,24 @@ internal static class Program
         }
     }
 
-    private static string? VideoArgument(AppActivationArguments activation)
+    private static IReadOnlyList<string> VideoArguments(AppActivationArguments activation)
     {
-        if (activation.Data is not Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch) return null;
-        if (string.IsNullOrWhiteSpace(launch.Arguments)) return null;
+        if (activation.Data is not Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch) return [];
+        if (string.IsNullOrWhiteSpace(launch.Arguments)) return [];
         // 非打包应用的重定向包含完整命令行，argv[0] 是可执行文件。
         var argv = CommandLineToArgvW(launch.Arguments, out var argc);
-        if (argv == 0) return null;
-        try { return argc > 1 ? VideoArgument(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, IntPtr.Size))) : null; }
+        if (argv == 0) return [];
+        try
+        {
+            if (argc <= 1) return [];
+            var raw = new List<string>(argc - 1);
+            for (var i = 1; i < argc; i++)
+            {
+                if (Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) is { Length: > 0 } arg)
+                    raw.Add(arg);
+            }
+            return VideoArguments(raw);
+        }
         finally { _ = LocalFree(argv); }
     }
 
@@ -113,18 +126,9 @@ internal static class Program
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern nint LocalFree(nint memory);
 
-    private static string? VideoArgument(string? argument)
-    {
-        var path = argument?.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(path)) return null;
-        try
-        {
-            var fullPath = Path.GetFullPath(path);
-            return File.Exists(fullPath) && LocalMediaService.IsSupportedMedia(fullPath) ? fullPath : null;
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return null;
-        }
-    }
+    internal static IReadOnlyList<string> VideoArguments(IEnumerable<string> rawArgs) =>
+        LocalMediaService.NormalizeLaunchArguments(rawArgs);
+
+    internal static string? VideoArgument(string? argument) =>
+        LocalMediaService.NormalizeLaunchArgument(argument);
 }

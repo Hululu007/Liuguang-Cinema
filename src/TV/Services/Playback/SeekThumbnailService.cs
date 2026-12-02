@@ -110,8 +110,9 @@ internal sealed class SeekThumbnailService : IDisposable
     private const int Height = 162;
     private const int Pitch = Width * 4;
     private const int FrameBytes = Pitch * Height;
-    private const int MaxCacheEntries = 48; // <= ~8.9 MB ceiling
-    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromSeconds(15);
+    private const int MaxCacheEntries = 32; // <= ~5.9 MB ceiling
+    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromSeconds(8);
+    internal volatile bool SuspendRemoteCapture;
 
     private sealed class Capture(long targetMs, long toleranceMs)
     {
@@ -166,6 +167,8 @@ internal sealed class SeekThumbnailService : IDisposable
         var bucketMs = QuantizeBucketMs(positionMs, durationMs);
         var key = BuildKey(request.Url, bucketMs);
         if (TryGetCached(key, out var cached)) return cached;
+        if (SuspendRemoteCapture && !(Uri.TryCreate(request.Url, UriKind.Absolute, out var localCheck) && localCheck.IsFile))
+            return null;
 
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -183,6 +186,33 @@ internal sealed class SeekThumbnailService : IDisposable
             if (!_disposed) _idleTimer.Change(IdleReleaseDelay, Timeout.InfiniteTimeSpan);
             _gate.Release();
         }
+    }
+
+    internal (long Bytes, int Count) GetMemoryCacheStats()
+    {
+        if (_disposed) return default;
+        lock (_cacheSync)
+        {
+            long bytes = 0;
+            foreach (var node in _lru) bytes += node.Frame.Bgra.Length;
+            return (bytes, _cache.Count);
+        }
+    }
+
+    internal (long FreedBytes, int ClearedItems) ClearCache()
+    {
+        if (_disposed) return default;
+        long bytes = 0;
+        var count = 0;
+        lock (_cacheSync)
+        {
+            count = _cache.Count;
+            foreach (var node in _lru) bytes += node.Frame.Bgra.Length;
+            _cache.Clear();
+            _lru.Clear();
+        }
+        _ = ReleaseWarmDecoderAsync();
+        return (bytes, count);
     }
 
     internal void ReleaseSession(string? url = null)
