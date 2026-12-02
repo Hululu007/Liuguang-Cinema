@@ -20,6 +20,7 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     private readonly ClientEngine _engine;
     private readonly TorrentManager _manager;
     private readonly Stream _stream;
+    private readonly SemaphoreSlim _streamGate = new(1, 1);
     private readonly string _directory;
     private readonly CancellationTokenSource _reading = new();
     private int _disposed;
@@ -47,18 +48,52 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _reading.Token);
         var buffer = new byte[128 * 1024];
-        // Open an independent MonoTorrent stream so saving or casting never races with LibVLC's playback stream.
-        await using var source = await _manager.StreamProvider!.CreateStreamAsync(_file, prebuffer: false, deadline.Token).ConfigureAwait(false);
         await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         long written = 0;
+        if (TryGetCompleteFile(out var completePath))
+        {
+            await using var disk = new FileStream(completePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                buffer.Length, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            while (written < _file.Length)
+            {
+                var count = (int)Math.Min(buffer.Length, _file.Length - written);
+                var length = await disk.ReadAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
+                if (length == 0) break;
+                await output.WriteAsync(buffer.AsMemory(0, length), deadline.Token).ConfigureAwait(false);
+                written += length;
+                progress.Report(Math.Min(99, written * 100d / _file.Length));
+            }
+            if (written >= _file.Length) return;
+        }
+        // MonoTorrent StreamProvider allows only one active stream per TorrentManager; serialize access and preserve playback cursor.
         try
         {
             while (written < _file.Length)
             {
                 deadline.CancelAfter(TimeSpan.FromSeconds(45));
                 var count = (int)Math.Min(buffer.Length, _file.Length - written);
-                var length = await source.ReadAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
+                int length;
+                await _streamGate.WaitAsync(deadline.Token).ConfigureAwait(false);
+                try
+                {
+                    if (Volatile.Read(ref _disposed) != 0) throw new OperationCanceledException();
+                    var savedPos = _stream.Position;
+                    try
+                    {
+                        if (_stream.Position != written) _stream.Position = written;
+                        length = await _stream.ReadAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (_stream.CanSeek && _stream.Position != savedPos)
+                            try { _stream.Position = savedPos; } catch { }
+                    }
+                }
+                finally
+                {
+                    _streamGate.Release();
+                }
                 if (length == 0) throw new EndOfStreamException("磁力资源提前结束，文件未保存。");
                 await output.WriteAsync(buffer.AsMemory(0, length), deadline.Token).ConfigureAwait(false);
                 written += length;
@@ -332,6 +367,7 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     {
         private const int BufferBytes = 128 * 1024;
         private readonly MagnetPlayback _session;
+        private long _cursor;
 
         internal TorrentInput(MagnetPlayback session)
         {
@@ -365,8 +401,20 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_session._reading.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(35));
-                var count = _session._stream.ReadAsync(data, 0, (int)Math.Min(length, BufferBytes), deadline.Token)
-                    .GetAwaiter().GetResult();
+                int count;
+                _session._streamGate.Wait(deadline.Token);
+                try
+                {
+                    if (Volatile.Read(ref _session._disposed) != 0) return -1;
+                    if (_session._stream.Position != _cursor) _session._stream.Position = _cursor;
+                    count = _session._stream.ReadAsync(data, 0, (int)Math.Min(length, BufferBytes), deadline.Token)
+                        .GetAwaiter().GetResult();
+                    _cursor += count;
+                }
+                finally
+                {
+                    _session._streamGate.Release();
+                }
                 Marshal.Copy(data, 0, buffer, count);
                 return count;
             }
@@ -390,8 +438,18 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             {
                 if (Volatile.Read(ref _session._disposed) != 0 ||
                     _session._reading.IsCancellationRequested || offset > (ulong)_session._stream.Length) return false;
-                _session._stream.Position = (long)offset;
-                return true;
+                _session._streamGate.Wait(_session._reading.Token);
+                try
+                {
+                    if (Volatile.Read(ref _session._disposed) != 0) return false;
+                    _cursor = (long)offset;
+                    _session._stream.Position = _cursor;
+                    return true;
+                }
+                finally
+                {
+                    _session._streamGate.Release();
+                }
             }
             catch (Exception)
             {
