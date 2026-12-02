@@ -384,8 +384,8 @@ internal sealed class CloudBlockCache : IDisposable
         });
     }
 
-    public Stream OpenRangeStream(long start, long endInclusive) =>
-        new RangeReaderStream(this, start, endInclusive);
+    public Stream OpenRangeStream(long start, long endInclusive, bool isPreview = false) =>
+        new RangeReaderStream(this, start, endInclusive, isPreview);
 
     internal void NotifyDemandBlock(long blockIndex, int offsetInBlock = 0)
     {
@@ -754,7 +754,7 @@ internal sealed class CloudBlockCache : IDisposable
         _refreshLock.Dispose();
     }
 
-    private sealed class RangeReaderStream(CloudBlockCache cache, long start, long endInclusive) : Stream
+    private sealed class RangeReaderStream(CloudBlockCache cache, long start, long endInclusive, bool isPreview = false) : Stream
     {
         private readonly long _start = start;
         private long _position = start;
@@ -771,10 +771,10 @@ internal sealed class CloudBlockCache : IDisposable
             var remainingInRange = _endExclusive - _position;
             var slice = buffer.Length > remainingInRange ? buffer[..(int)remainingInRange] : buffer;
 
-            // Start/verify demand block FIRST so any stale prefetches are cancelled before scheduling new lookahead
-            var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
+            // Preview thumbnail probes must not shift demand cursor or cancel main playback lookahead.
+            var block = cache.GetOrStartBlock(blockIndex, isDemand: !isPreview, offsetInBlock: offsetInBlock);
 
-            if (blockIndex != _lastLookaheadBlock)
+            if (!isPreview && blockIndex != _lastLookaheadBlock)
             {
                 _lastLookaheadBlock = blockIndex;
                 cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
@@ -784,16 +784,16 @@ internal sealed class CloudBlockCache : IDisposable
             {
                 var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                 _position += read;
-                cache.RecordConsumption(read);
+                if (!isPreview) cache.RecordConsumption(read);
                 return read;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && block.IsPrefetch)
             {
                 // The block was a speculative prefetch cancelled by a concurrent seek; retry cleanly as a demand block
-                block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
+                block = cache.GetOrStartBlock(blockIndex, isDemand: !isPreview, offsetInBlock: offsetInBlock);
                 var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                 _position += read;
-                cache.RecordConsumption(read);
+                if (!isPreview) cache.RecordConsumption(read);
                 return read;
             }
         }

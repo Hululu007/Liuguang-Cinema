@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using TV.Models;
 
 namespace TV.Services.Persistence;
 
-public sealed class DatabaseService : IDisposable
+public sealed partial class DatabaseService : IDisposable
 {
     private readonly string _connectionString = $"Data Source={AppPaths.Database};Pooling=True";
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -34,6 +36,12 @@ public sealed class DatabaseService : IDisposable
                     subtitle TEXT NOT NULL, position INTEGER NOT NULL, duration INTEGER NOT NULL,
                     updated INTEGER NOT NULL, request TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_history_updated ON history(updated DESC);
+                CREATE TABLE IF NOT EXISTS episode_history (
+                    history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,
+                    episode_key TEXT NOT NULL, name TEXT NOT NULL, line_index INTEGER NOT NULL, episode_index INTEGER NOT NULL,
+                    position INTEGER NOT NULL, duration INTEGER NOT NULL, updated INTEGER NOT NULL,
+                    PRIMARY KEY(history_id,episode_key));
+                CREATE INDEX IF NOT EXISTS idx_episode_history_recent ON episode_history(history_id,updated DESC);
                 CREATE TABLE IF NOT EXISTS favorites (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, picture TEXT NOT NULL, kind TEXT NOT NULL,
                     subtitle TEXT NOT NULL, added INTEGER NOT NULL, data TEXT NOT NULL);
@@ -313,24 +321,41 @@ public sealed class DatabaseService : IDisposable
         try
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = connection.BeginTransaction();
+            var id = GetRequestId(request);
+            var updated = DateTimeOffset.UtcNow;
+            var episode = WatchedEpisode.Capture(request, positionMs, durationMs, updated);
+            if (episode is not null && await ReadLegacyEpisodeAsync(connection, id, transaction, cancellationToken).ConfigureAwait(false) is { } legacy)
+                await WriteEpisodeAsync(connection, transaction, id, legacy, recording: false, cancellationToken).ConfigureAwait(false);
             await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO history(id,title,picture,kind,subtitle,position,duration,updated,request)
                 VALUES($id,$title,$picture,$kind,$subtitle,$position,$duration,$updated,$request)
                 ON CONFLICT(id) DO UPDATE SET title=excluded.title,subtitle=excluded.subtitle,position=excluded.position,
-                    duration=excluded.duration,updated=excluded.updated,request=excluded.request,picture=excluded.picture;
-                DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY updated DESC LIMIT 200);
+                    duration=CASE WHEN excluded.duration > 0 THEN excluded.duration WHEN history.subtitle = excluded.subtitle THEN history.duration ELSE excluded.duration END,
+                    updated=excluded.updated,request=excluded.request,picture=excluded.picture;
                 """;
-            command.Parameters.AddWithValue("$id", GetRequestId(request));
+            command.Parameters.AddWithValue("$id", id);
             command.Parameters.AddWithValue("$title", request.Title);
             command.Parameters.AddWithValue("$picture", request.Picture ?? request.Item?.BestPicture ?? string.Empty);
             command.Parameters.AddWithValue("$kind", request.Kind.ToString());
             command.Parameters.AddWithValue("$subtitle", request.Subtitle);
             command.Parameters.AddWithValue("$position", positionMs);
             command.Parameters.AddWithValue("$duration", durationMs);
-            command.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            command.Parameters.AddWithValue("$updated", updated.ToUnixTimeMilliseconds());
             command.Parameters.AddWithValue("$request", System.Text.Json.JsonSerializer.Serialize(request, JsonUtil.Options));
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (episode is not null)
+            {
+                await WriteEpisodeAsync(connection, transaction, id, episode, recording: true, cancellationToken).ConfigureAwait(false);
+                await TrimEpisodeHistoryAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false);
+            }
+            await using var trim = connection.CreateCommand();
+            trim.Transaction = transaction;
+            trim.CommandText = "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY updated DESC,rowid DESC LIMIT 200)";
+            await trim.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally { _writeLock.Release(); }
     }
@@ -650,6 +675,7 @@ public sealed class DatabaseService : IDisposable
         public DateTimeOffset ExportedAt { get; set; } = DateTimeOffset.UtcNow;
         public Dictionary<string, string> Settings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<HistoryEntry> History { get; set; } = [];
+        public Dictionary<string, List<WatchedEpisode>> EpisodeHistory { get; set; } = new(StringComparer.Ordinal);
         public List<FavoriteEntry> Favorites { get; set; } = [];
     }
 
@@ -667,6 +693,24 @@ public sealed class DatabaseService : IDisposable
             History = await GetHistoryAsync(cancellationToken).ConfigureAwait(false),
             Favorites = await GetFavoritesAsync(cancellationToken).ConfigureAwait(false)
         };
+        await using (var connection = await OpenAsync(cancellationToken).ConfigureAwait(false))
+        {
+            foreach (var series in doc.History.Where(entry => entry.Kind == "Vod"))
+            {
+                var episodes = await ReadEpisodeHistoryAsync(connection, series.Id, cancellationToken).ConfigureAwait(false);
+                if (episodes.Count > 0) doc.EpisodeHistory[series.Id] = episodes;
+            }
+        }
+        foreach (var entry in doc.History)
+        {
+            entry.Picture = StripUrlCredentials(entry.Picture);
+            entry.RequestJson = BackupMediaJson(entry.RequestJson);
+        }
+        foreach (var entry in doc.Favorites)
+        {
+            entry.Picture = StripUrlCredentials(entry.Picture);
+            entry.DataJson = BackupMediaJson(entry.DataJson);
+        }
         foreach (var (key, value) in _settings)
         {
             if (value is null || IsSensitiveCredentialKey(key)) continue;
@@ -702,6 +746,7 @@ public sealed class DatabaseService : IDisposable
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = connection.BeginTransaction();
+            var appliedSettings = new List<(string Key, string Value)>();
 
             if (doc.Settings is { Count: > 0 })
             {
@@ -716,7 +761,7 @@ public sealed class DatabaseService : IDisposable
                     pKey.Value = key;
                     pVal.Value = value;
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    _settings[key] = value;
+                    appliedSettings.Add((key, value));
                     settingsCount++;
                 }
             }
@@ -731,6 +776,7 @@ public sealed class DatabaseService : IDisposable
                     ON CONFLICT(id) DO UPDATE SET title=excluded.title,picture=excluded.picture,kind=excluded.kind,
                         subtitle=excluded.subtitle,position=excluded.position,duration=excluded.duration,
                         updated=excluded.updated,request=excluded.request
+                    WHERE excluded.updated > history.updated
                     """;
                 var pId = cmd.Parameters.Add("$id", SqliteType.Text);
                 var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
@@ -744,6 +790,8 @@ public sealed class DatabaseService : IDisposable
                 foreach (var entry in doc.History.Take(200))
                 {
                     if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
+                    if (await ReadLegacyEpisodeAsync(connection, entry.Id, transaction, cancellationToken).ConfigureAwait(false) is { } legacy)
+                        await WriteEpisodeAsync(connection, transaction, entry.Id, legacy, recording: false, cancellationToken).ConfigureAwait(false);
                     pId.Value = entry.Id;
                     pTitle.Value = entry.Title;
                     pPic.Value = entry.Picture ?? string.Empty;
@@ -752,9 +800,18 @@ public sealed class DatabaseService : IDisposable
                     pPos.Value = Math.Max(0, entry.PositionMs);
                     pDur.Value = Math.Max(0, entry.DurationMs);
                     pUpd.Value = entry.UpdatedAt.ToUnixTimeMilliseconds();
-                    pReq.Value = string.IsNullOrWhiteSpace(entry.RequestJson) ? "{}" : entry.RequestJson;
+                    pReq.Value = BackupMediaJson(entry.RequestJson);
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     historyCount++;
+                    if (CaptureLegacyEpisode(entry) is { } imported)
+                        await WriteEpisodeAsync(connection, transaction, entry.Id, imported, recording: false, cancellationToken).ConfigureAwait(false);
+                    if (doc.EpisodeHistory is { } allEpisodes && allEpisodes.TryGetValue(entry.Id, out var episodes) && episodes is not null)
+                    {
+                        foreach (var episode in episodes.Where(episode => episode is { Key.Length: > 0, Name: not null })
+                            .OrderByDescending(episode => episode.UpdatedAt).Take(WatchedEpisode.RetentionLimit))
+                            await WriteEpisodeAsync(connection, transaction, entry.Id, episode, recording: false, cancellationToken).ConfigureAwait(false);
+                    }
+                    await TrimEpisodeHistoryAsync(connection, transaction, entry.Id, cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -784,17 +841,96 @@ public sealed class DatabaseService : IDisposable
                     pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
                     pSub.Value = entry.Subtitle ?? string.Empty;
                     pAdd.Value = entry.AddedAt.ToUnixTimeMilliseconds();
-                    pData.Value = string.IsNullOrWhiteSpace(entry.DataJson) ? "{}" : entry.DataJson;
+                    pData.Value = BackupMediaJson(entry.DataJson);
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     favoritesCount++;
                 }
             }
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var (key, value) in appliedSettings)
+                _settings[key] = value;
         }
         finally { _writeLock.Release(); }
 
         return new UserDataBackupSummary(settingsCount, historyCount, favoritesCount);
+    }
+
+    internal static string StripUrlCredentials(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Query))
+            return url;
+        var rawQuery = uri.Query.TrimStart('?');
+        if (rawQuery.Length == 0) return url;
+        var parts = rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(parts.Length);
+        var removed = false;
+        foreach (var part in parts)
+        {
+            var eq = part.IndexOf('=');
+            var key = eq >= 0 ? part[..eq] : part;
+            if (key.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("x-emby-token", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("x-mediabrowser-token", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("access_token", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("token", StringComparison.OrdinalIgnoreCase))
+            {
+                removed = true;
+                continue;
+            }
+            kept.Add(part);
+        }
+        if (!removed) return url;
+        var builder = new UriBuilder(uri)
+        {
+            Query = kept.Count > 0 ? string.Join("&", kept) : string.Empty
+        };
+        if (builder.Uri.IsDefaultPort) builder.Port = -1;
+        return builder.Uri.AbsoluteUri;
+    }
+
+    private static string BackupMediaJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return "{}";
+        try
+        {
+            if (JsonNode.Parse(json, new JsonNodeOptions { PropertyNameCaseInsensitive = true }) is not JsonObject item) return "{}";
+            var changed = SanitizeObject(item);
+            return changed ? item.ToJsonString() : json;
+        }
+        catch (JsonException) { return "{}"; }
+        catch (ArgumentException) { return "{}"; }
+
+        static bool SanitizeObject(JsonObject obj)
+        {
+            var changed = RemovePrivateHeaders(obj);
+            foreach (var key in new[] { "picture", "pic", "vodPic", "vod_pic", "logo" })
+            {
+                if (obj[key] is JsonValue val && val.TryGetValue<string>(out var raw) && !string.IsNullOrWhiteSpace(raw))
+                {
+                    var cleaned = StripUrlCredentials(raw);
+                    if (!string.Equals(cleaned, raw, StringComparison.Ordinal))
+                    {
+                        obj[key] = cleaned;
+                        changed = true;
+                    }
+                }
+            }
+            if (obj["item"] is JsonObject nestedItem) changed |= SanitizeObject(nestedItem);
+            if (obj["channel"] is JsonObject channel) changed |= SanitizeObject(channel);
+            return changed;
+        }
+
+        static bool RemovePrivateHeaders(JsonObject item)
+        {
+            if (item["headers"] is not JsonObject headers) return false;
+            var publicHeaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "User-Agent", "Accept", "Accept-Language", "Referer", "Referrer", "Origin" };
+            var removed = headers.Select(pair => pair.Key).Where(key => !publicHeaders.Contains(key)).ToArray();
+            foreach (var key in removed) headers.Remove(key);
+            return removed.Length > 0;
+        }
     }
 
     public static string GetVodId(string siteKey, string vodId) => $"vod:{siteKey}:{vodId}";
@@ -863,7 +999,7 @@ public sealed class DatabaseService : IDisposable
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var timeout = connection.CreateCommand();
-            timeout.CommandText = "PRAGMA busy_timeout=3000;";
+            timeout.CommandText = "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON;";
             await timeout.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return connection;
         }

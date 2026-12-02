@@ -79,8 +79,14 @@ public sealed partial class PlayerViewModel
         QualityMessage = media.Magnet is null ? "正在连接投送设备…" : "正在准备磁力文件，完成后投送…";
         try
         {
-            await cast.StartAsync(device, media, snapshot.TimeMs, Volume, !IsPlaying, CastProgress(cast), operation.Token);
-            if (_outgoingCast != cast || operation.IsCancellationRequested) return;
+            var wasPlaying = IsPlaying;
+            if (media.Magnet is not null && wasPlaying) _services.Player.SetPause(true);
+            await cast.StartAsync(device, media, snapshot.TimeMs, Volume, !wasPlaying, CastProgress(cast), operation.Token);
+            if (_outgoingCast != cast || operation.IsCancellationRequested)
+            {
+                if (_outgoingCast == cast) await StopCastingAsync(resume: false);
+                return;
+            }
             _services.Player.SetPause(true);
             await StopRealtimeSubtitleAsync();
             _seek.Reset(PlaybackSeekCoordinator.NowMs(), snapshot.TimeMs);

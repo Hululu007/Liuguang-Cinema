@@ -9,11 +9,11 @@ internal sealed class WindowTray : IDisposable
     private const uint IconId = 1;
     private const uint WmSize = 0x0005;
     private const uint WmEraseBkgnd = 0x0014;
+    private const uint WmNcCalcSize = 0x0083;
     private const uint WmQueryEndSession = 0x0011;
     private const uint WmEndSession = 0x0016;
     private const uint WmSystemCommand = 0x0112;
     private const uint MinimizeCommand = 0xF020;
-    private const uint RestoreCommand = 0xF120;
     private const uint SizeMinimized = 1;
     private const int BlackBrush = 4;
     private const uint WmContextMenu = 0x007B;
@@ -34,7 +34,6 @@ internal sealed class WindowTray : IDisposable
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _restore;
     private readonly Action _exit;
-    private readonly Action? _restoreWindowChrome;
     private readonly bool _allowTrayIcon;
     private NotifyIconData _data;
     private bool _registered;
@@ -43,15 +42,23 @@ internal sealed class WindowTray : IDisposable
     private bool _hidden;
     private bool _wasMaximized;
     private volatile bool _useBlackBackground;
+    private bool _fillPlayerResizeEdge;
+
+    public void SetPlayerResizeEdge(bool enabled)
+    {
+        if (_fillPlayerResizeEdge == enabled) return;
+        _fillPlayerResizeEdge = enabled;
+        const uint recalculateFrame = 0x0020 | 0x0010 | 0x0004 | 0x0002 | 0x0001;
+        _ = SetWindowPos(_window, 0, 0, 0, 0, 0, recalculateFrame);
+    }
 
     public WindowTray(nint window, DispatcherQueue dispatcher, string title, Action restore, Action exit,
-        Action? restoreWindowChrome = null, bool allowTrayIcon = true)
+        bool allowTrayIcon = true)
     {
         _window = window;
         _dispatcher = dispatcher;
         _restore = restore;
         _exit = exit;
-        _restoreWindowChrome = restoreWindowChrome;
         _allowTrayIcon = allowTrayIcon;
         _callback = OnMessage;
         _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
@@ -186,7 +193,12 @@ internal sealed class WindowTray : IDisposable
                 _ = FillRect((nint)wParam, in rect, GetStockObject(BlackBrush));
             return 1;
         }
-        if (message == WmSystemCommand && (wParam & 0xfff0) == RestoreCommand) _restoreWindowChrome?.Invoke();
+        if (window == _window && _fillPlayerResizeEdge && message == WmNcCalcSize && lParam != 0)
+        {
+            var result = DefSubclassProc(window, message, wParam, lParam);
+            FitPlayerClientToBottomEdge(window, lParam);
+            return result;
+        }
         if (message == WmSystemCommand && (wParam & 0xfff0) == MinimizeCommand && Hide())
             return 0;
         if (message == WmSize && wParam == SizeMinimized && Enabled)
@@ -208,6 +220,18 @@ internal sealed class WindowTray : IDisposable
             return 0;
         }
         return DefSubclassProc(window, message, wParam, lParam);
+    }
+
+    private static void FitPlayerClientToBottomEdge(nint window, nint clientRect)
+    {
+        const int visibleFrameBorderThickness = 37;
+        if (IsZoomed(window) || IsIconic(window) ||
+            DwmGetWindowAttribute(window, visibleFrameBorderThickness, out var pixels, sizeof(int)) != 0 ||
+            pixels is <= 0 or > 8) return;
+        // Keep the caption and invisible resize margin; let the opaque video canvas fill the visible lower edge.
+        var client = Marshal.PtrToStructure<Rect>(clientRect);
+        client.Bottom += pixels;
+        Marshal.StructureToPtr(client, clientRect, fDeleteOld: false);
     }
 
     private void ShowMenu(Point position)
@@ -271,6 +295,8 @@ internal sealed class WindowTray : IDisposable
     private delegate nint SubclassProc(nint window, uint msg, nuint wParam, nint lParam, nuint id, nuint data);
 
     [DllImport("user32.dll")] private static extern bool GetClientRect(nint window, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
     [DllImport("user32.dll")] private static extern int FillRect(nint hdc, in Rect rect, nint brush);
     [DllImport("gdi32.dll")] private static extern nint GetStockObject(int stockObject);
 

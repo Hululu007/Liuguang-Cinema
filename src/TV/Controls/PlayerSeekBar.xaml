@@ -45,12 +45,7 @@
                             </Grid.RowDefinitions>
                             <Border x:Name="PreviewImageHost" Grid.Row="0" CornerRadius="9,9,0,0" Background="#FF0B0C0F"
                                     Visibility="Collapsed">
-                                <Grid>
-                                    <Image x:Name="PreviewImage" Stretch="UniformToFill" AutomationProperties.Name="进度缩略图" />
-                                    <ProgressBar x:Name="PreviewLoadingBar" IsIndeterminate="True" Height="2"
-                                                 VerticalAlignment="Bottom" Foreground="#FFE8503E"
-                                                 Background="Transparent" Visibility="Collapsed" />
-                                </Grid>
+                                <Image x:Name="PreviewImage" Stretch="UniformToFill" AutomationProperties.Name="进度缩略图" />
                             </Border>
                             <TextBlock x:Name="PreviewTime" Grid.Row="1" Text="00:00" Style="{StaticResource MonoMetaText}"
                                        Foreground="#FFF8F7F2" FontWeight="SemiBold"

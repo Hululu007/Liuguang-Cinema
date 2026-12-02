@@ -172,6 +172,9 @@ public sealed class CloudDriveService : IDisposable
     internal HlsCleanupReport? GetHlsCleanupReport(string address) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetCleanupReport(address) : null;
 
+    internal HlsVodTimeline? GetHlsVodTimeline(string address) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetVodTimeline(address) : null;
+
     internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
     internal void SetTargetBufferSeconds(double seconds)
     {
@@ -204,7 +207,7 @@ public sealed class CloudDriveService : IDisposable
 
     public async Task<VodItem> ExpandAsync(VodItem item, CancellationToken cancellationToken = default)
     {
-        if (!item.PlayUrl.Contains("pan.quark.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("drive.uc.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("aliyundrive.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("alipan.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("pan.baidu.com", StringComparison.OrdinalIgnoreCase)) return item;
+        if (!item.PlayUrl.Contains("pan.quark.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("drive.uc.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("aliyundrive.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("alipan.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("pan.baidu.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("yun.baidu.com", StringComparison.OrdinalIgnoreCase)) return item;
         var lines = PlaybackParsing.ParseLines(item);
         using var limiter = new SemaphoreSlim(2);
         var tasks = lines.Select(async line =>
@@ -305,7 +308,9 @@ public sealed class CloudDriveService : IDisposable
         {
             await _database.SetSettingAsync(CredentialKey(provider), SecretStore.Protect(credential), cancellationToken).ConfigureAwait(false);
             if (_providers[provider] is AliCloudProvider ali) ali.InvalidateAccountCache();
+            else if (_providers[provider] is BaiduCloudProvider baidu) baidu.ClearShareCache();
         }
+        ClearShareCache();
         AccountChanged?.Invoke(this, provider);
     }
 
@@ -318,7 +323,16 @@ public sealed class CloudDriveService : IDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(provider))
     };
 
-    public void ClearShareCache() => Interlocked.Exchange(ref _cache, new ShareCache());
+    public void ClearShareCache()
+    {
+        Interlocked.Exchange(ref _cache, new ShareCache());
+        foreach (var provider in _providers.Values)
+        {
+            if (provider is AliCloudProvider ali) ali.ClearSavedIds();
+            else if (provider is QuarkCloudProvider quark) quark.ClearSavedIds();
+            else if (provider is BaiduCloudProvider baidu) baidu.ClearShareCache();
+        }
+    }
 
     private static void CacheFiles(ShareCache cache, CloudShare share, DateTimeOffset expiresAt)
     {

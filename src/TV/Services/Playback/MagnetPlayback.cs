@@ -47,7 +47,8 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _reading.Token);
         var buffer = new byte[128 * 1024];
-        _stream.Position = 0;
+        // Open an independent MonoTorrent stream so saving or casting never races with LibVLC's playback stream.
+        await using var source = await _manager.StreamProvider!.CreateStreamAsync(_file, prebuffer: false, deadline.Token).ConfigureAwait(false);
         await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         long written = 0;
@@ -57,7 +58,7 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             {
                 deadline.CancelAfter(TimeSpan.FromSeconds(45));
                 var count = (int)Math.Min(buffer.Length, _file.Length - written);
-                var length = await _stream.ReadAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
+                var length = await source.ReadAsync(buffer.AsMemory(0, count), deadline.Token).ConfigureAwait(false);
                 if (length == 0) throw new EndOfStreamException("磁力资源提前结束，文件未保存。");
                 await output.WriteAsync(buffer.AsMemory(0, length), deadline.Token).ConfigureAwait(false);
                 written += length;
@@ -340,8 +341,21 @@ internal sealed class MagnetPlayback : IAsyncDisposable
 
         public override bool Open(out ulong size)
         {
-            size = (ulong)_session._stream.Length;
-            return Seek(0);
+            try
+            {
+                if (Volatile.Read(ref _session._disposed) != 0)
+                {
+                    size = 0;
+                    return false;
+                }
+                size = (ulong)_session._stream.Length;
+                return Seek(0);
+            }
+            catch (Exception)
+            {
+                size = 0;
+                return false;
+            }
         }
 
         public override int Read(nint buffer, uint length)
@@ -372,9 +386,17 @@ internal sealed class MagnetPlayback : IAsyncDisposable
 
         public override bool Seek(ulong offset)
         {
-            if (_session._reading.IsCancellationRequested || offset > (ulong)_session._stream.Length) return false;
-            _session._stream.Position = (long)offset;
-            return true;
+            try
+            {
+                if (Volatile.Read(ref _session._disposed) != 0 ||
+                    _session._reading.IsCancellationRequested || offset > (ulong)_session._stream.Length) return false;
+                _session._stream.Position = (long)offset;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         public override void Close() { }

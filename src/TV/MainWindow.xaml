@@ -213,7 +213,7 @@
         </Grid>
 
         <!-- 关闭行为面板锚点（贴在标题栏右上，系统按钮下方） -->
-        <Border x:Name="ClosePromptAnchor" Width="46" Height="32" HorizontalAlignment="Right"
+        <Border x:Name="ClosePromptAnchor" Grid.Column="1" Width="46" Height="32" HorizontalAlignment="Right"
                 VerticalAlignment="Top" IsHitTestVisible="False" />
     </Grid>
 </Window>

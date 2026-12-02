@@ -463,8 +463,9 @@ public sealed partial class BailianSubtitleService : IDisposable
     {
         var url = $"{config.HttpBaseUrl}/api/v1/tasks/{Uri.EscapeDataString(taskId)}";
         var pollCount = 0;
+        const int maxPolls = 450; // ~21 minutes hard upper bound
 
-        while (true)
+        while (pollCount < maxPolls)
         {
             token.ThrowIfCancellationRequested();
             await Task.Delay(pollCount == 0 ? 1500 : 2800, token).ConfigureAwait(false);
@@ -491,7 +492,9 @@ public sealed partial class BailianSubtitleService : IDisposable
                     return resultUrl;
                 throw new InvalidDataException("语音转写已完成，但未返回结果下载地址。");
             }
-            if (status.Equals("FAILED", StringComparison.OrdinalIgnoreCase) || status.Equals("CANCELED", StringComparison.OrdinalIgnoreCase))
+            if (status.Equals("FAILED", StringComparison.OrdinalIgnoreCase) ||
+                status.Equals("CANCELED", StringComparison.OrdinalIgnoreCase) ||
+                status.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase))
             {
                 var msg = output.TryGetProperty("message", out var msgProp) ? msgProp.GetString() : null;
                 if (string.IsNullOrWhiteSpace(msg) && output.TryGetProperty("results", out var res) && res.ValueKind == JsonValueKind.Array && res.GetArrayLength() > 0)
@@ -505,6 +508,7 @@ public sealed partial class BailianSubtitleService : IDisposable
                 : $"云端语音识别中（{config.AsrModel}，已用时 {pollCount * 3}s）…";
             progress?.Report(new AiSubtitleProgress(label, syntheticPct));
         }
+        throw new TimeoutException("云端语音转写等待超时，请稍后重试。");
     }
 
     internal static bool TryExtractTranscriptionUrl(JsonElement output, out string url)

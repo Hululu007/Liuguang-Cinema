@@ -40,6 +40,12 @@ public sealed class AudioExtractionService
             TryDelete(oggPath);
             throw;
         }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("95 MB", StringComparison.Ordinal))
+        {
+            // Never fall back to 8x larger uncompressed WAV when compact Opus already exceeded the upload ceiling.
+            TryDelete(oggPath);
+            throw;
+        }
         catch (Exception ex)
         {
             Diagnostics.Log($"Opus audio extraction fallback: {ex.GetType().Name} {ex.Message}");

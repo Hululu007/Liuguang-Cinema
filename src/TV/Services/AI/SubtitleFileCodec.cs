@@ -9,9 +9,11 @@ namespace TV.Services.AI;
 /// </summary>
 public static partial class SubtitleFileCodec
 {
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     public static List<SubtitleCue> ParseFile(string filePath)
     {
-        var text = File.ReadAllText(filePath, Encoding.UTF8);
+        var text = ReadSubtitleText(filePath);
         var ext = Path.GetExtension(filePath).ToLowerInvariant();
         return ext switch
         {
@@ -21,10 +23,30 @@ public static partial class SubtitleFileCodec
         };
     }
 
+    internal static string ReadSubtitleText(string filePath)
+    {
+        var bytes = File.ReadAllBytes(filePath);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        try
+        {
+            return StrictUtf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            return Encoding.GetEncoding(54936).GetString(bytes);
+        }
+    }
+
     public static List<SubtitleCue> ParseVttOrSrt(string raw)
     {
         var text = raw.TrimStart('\uFEFF').Replace("\r\n", "\n").Replace('\r', '\n');
-        var blocks = text.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+        var blocks = BlankLineSeparatorPattern().Split(text);
         var cues = new List<SubtitleCue>(blocks.Length);
 
         foreach (var block in blocks)
@@ -59,6 +81,9 @@ public static partial class SubtitleFileCodec
         cues.Sort(static (a, b) => a.Start.CompareTo(b.Start));
         return cues;
     }
+
+    [GeneratedRegex(@"\n[ \t]*\n+", RegexOptions.CultureInvariant)]
+    private static partial Regex BlankLineSeparatorPattern();
 
     public static List<SubtitleCue> ParseAss(string raw)
     {

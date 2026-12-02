@@ -283,6 +283,8 @@ internal sealed class AdaptivePlaybackController
         var streamRate = sample.StreamBitrateBytesPerSec > 0 && double.IsFinite(sample.StreamBitrateBytesPerSec)
             ? sample.StreamBitrateBytesPerSec : 0;
         var rttMs = double.IsFinite(sample.AverageRttMs) ? Math.Max(0, sample.AverageRttMs) : 0;
+        // Direct playback often has no proxy samples. Missing measurements cannot establish a weak network.
+        if (stability == 0 && throughput == 0 && buffered == 0 && rttMs == 0) stability = 0.85;
 
         // Track smoothed buffer drain velocity (dB/dt) to catch weak-network starvation before playback stalls.
         if (_lastEvaluateMs >= 0 && sample.NowMs > _lastEvaluateMs && _lastBufferedSeconds >= 0)

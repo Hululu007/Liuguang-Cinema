@@ -75,10 +75,16 @@ public sealed class LocalMediaService : IDisposable
     public async Task RemoveFolderAsync(string path, CancellationToken token = default)
     {
         path = Path.GetFullPath(path);
-        var folders = (await ReadFoldersAsync(token).ConfigureAwait(false)).Where(folder => !folder.Equals(path, StringComparison.OrdinalIgnoreCase)).ToArray();
-        await database.SetSettingAsync("local.folders", JsonSerializer.Serialize(folders), token).ConfigureAwait(false);
-        if (_watchers.TryRemove(path, out var watcher)) watcher.Dispose();
-        await database.RemoveLocalFileAsync(path, path, token).ConfigureAwait(false);
+        await _refreshGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            _pending.TryRemove(path, out _);
+            if (_watchers.TryRemove(path, out var watcher)) watcher.Dispose();
+            var folders = (await ReadFoldersAsync(token).ConfigureAwait(false)).Where(folder => !folder.Equals(path, StringComparison.OrdinalIgnoreCase)).ToArray();
+            await database.SetSettingAsync("local.folders", JsonSerializer.Serialize(folders), token).ConfigureAwait(false);
+            await database.RemoveLocalFileAsync(path, path, token).ConfigureAwait(false);
+        }
+        finally { _refreshGate.Release(); }
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -96,10 +102,16 @@ public sealed class LocalMediaService : IDisposable
     /// </summary>
     public async Task ClearIndexAsync(CancellationToken token = default)
     {
-        foreach (var (_, watcher) in _watchers) watcher.Dispose();
-        _watchers.Clear();
-        await database.DeleteSettingAsync("local.folders", token).ConfigureAwait(false);
-        await database.ClearTableAsync("local_files", token).ConfigureAwait(false);
+        await _refreshGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            _pending.Clear();
+            foreach (var (_, watcher) in _watchers) watcher.Dispose();
+            _watchers.Clear();
+            await database.DeleteSettingAsync("local.folders", token).ConfigureAwait(false);
+            await database.ClearTableAsync("local_files", token).ConfigureAwait(false);
+        }
+        finally { _refreshGate.Release(); }
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -134,6 +146,8 @@ public sealed class LocalMediaService : IDisposable
                 }
                 return result;
             }, token).ConfigureAwait(false);
+            var registered = await ReadFoldersAsync(token).ConfigureAwait(false);
+            if (!registered.Contains(folder, StringComparer.OrdinalIgnoreCase)) return 0;
             await database.SaveLocalFilesAsync(files, folder, token).ConfigureAwait(false);
             return files.Count;
         }
@@ -161,9 +175,9 @@ public sealed class LocalMediaService : IDisposable
         if (!Directory.Exists(folder) || _watchers.ContainsKey(folder)) return;
         try
         {
-            var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size };
-            FileSystemEventHandler changed = (_, args) => Schedule(args.FullPath, folder);
-            RenamedEventHandler renamed = (_, args) => Schedule(args.FullPath, folder);
+            var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
+            FileSystemEventHandler changed = (_, args) => Schedule(args.FullPath, null, folder);
+            RenamedEventHandler renamed = (_, args) => Schedule(args.FullPath, args.OldFullPath, folder);
             watcher.Created += changed;
             watcher.Changed += changed;
             watcher.Deleted += changed;
@@ -177,11 +191,20 @@ public sealed class LocalMediaService : IDisposable
         }
     }
 
-    private void Schedule(string path, string folder)
+    private void Schedule(string path, string? oldPath, string folder)
     {
-        if (!IsSupportedMedia(path) || _lifetime.IsCancellationRequested) return;
-        _pending.TryAdd(folder, 0);
-        _refreshTimer.Change(TimeSpan.FromMilliseconds(900), Timeout.InfiniteTimeSpan);
+        var isRelevant = IsSupportedMedia(path) ||
+            (!string.IsNullOrEmpty(oldPath) && IsSupportedMedia(oldPath)) ||
+            string.IsNullOrEmpty(Path.GetExtension(path)) ||
+            (!string.IsNullOrEmpty(oldPath) && string.IsNullOrEmpty(Path.GetExtension(oldPath)));
+        if (!isRelevant) return;
+        try
+        {
+            if (_lifetime.IsCancellationRequested) return;
+            _pending.TryAdd(folder, 0);
+            _refreshTimer.Change(TimeSpan.FromMilliseconds(900), Timeout.InfiniteTimeSpan);
+        }
+        catch (ObjectDisposedException) { }
     }
 
     private async Task DrainPendingAsync()

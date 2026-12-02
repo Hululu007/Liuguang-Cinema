@@ -102,13 +102,25 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         }
     }
 
+    internal void ClearShareCache() => _shareContexts.Clear();
+
     public async Task<CloudPlayResult> PlayAsync(CloudFile file, string quality, CancellationToken cancellationToken = default)
     {
         if (!quality.Contains("原画", StringComparison.OrdinalIgnoreCase) && quality != "自动")
             throw new NotSupportedException("百度网盘当前线路仅提供原画。");
         var credential = await RequireCredentialAsync(cancellationToken).ConfigureAwait(false);
         var savedId = file.ShareId == "drive" ? file.FileId : await SaveFileAsync(file, credential, cancellationToken).ConfigureAwait(false);
-        return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidDataException) when (file.ShareId != "drive")
+        {
+            var settingKey = $"cloud.saved.Baidu.{AccountKey(credential)}/{file.ShareId}/{file.FileId}";
+            await _database.DeleteSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
+            savedId = await SaveFileAsync(file, credential, cancellationToken).ConfigureAwait(false);
+            return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<string> SaveFileAsync(CloudFile file, string credential, CancellationToken cancellationToken)
@@ -134,6 +146,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             var saved = await FindSavedFileAsync(file.Name, file.Size, credential, cancellationToken).ConfigureAwait(false);
             if (saved.Length == 0) throw new InvalidDataException("百度转存后未找到播放文件，请在我的云盘中确认。");
             await _database.SetSettingAsync(settingKey, saved, cancellationToken).ConfigureAwait(false);
+            if (_shareContexts.Count > 512) _shareContexts.Clear();
             return saved;
         }
         finally { _saveLock.Release(); }
@@ -246,9 +259,12 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 
     private static string MergeShareCookie(string credential, IReadOnlyList<string> cookies)
     {
-        var values = credential.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(part => part.Split('=', 2)).Where(parts => parts.Length == 2)
-            .ToDictionary(parts => parts[0], parts => parts[1], StringComparer.Ordinal);
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var part in credential.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = part.Split('=', 2);
+            if (parts.Length == 2 && parts[0].Length > 0) values[parts[0]] = parts[1];
+        }
         foreach (var header in cookies)
         {
             var pair = header.Split(';', 2)[0].Split('=', 2);
@@ -277,7 +293,11 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 
     private static JsonElement ReadJson(CloudRawResult response)
     {
-        try { return JsonDocument.Parse(response.Text).RootElement.Clone(); }
+        try
+        {
+            using var doc = JsonDocument.Parse(response.Text);
+            return doc.RootElement.Clone();
+        }
         catch (JsonException ex) { throw new InvalidDataException($"百度网盘返回了非 JSON 内容（HTTP {(int)response.StatusCode}）。", ex); }
     }
 

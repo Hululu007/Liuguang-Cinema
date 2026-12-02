@@ -591,12 +591,22 @@ public sealed class RepoPackService : IDisposable
             if (Path.GetExtension(entry.Name).ToLowerInvariant() is not (".json" or ".js" or ".md" or ".txt" or ""))
                 throw new InvalidDataException("资源包只允许规则、JavaScript 和说明文本。");
 
-            totalUncompressed += entry.Length;
-            if (totalUncompressed > 64 * 1024 * 1024)
+            const long maxUncompressedBytes = 64L * 1024 * 1024;
+            if (entry.Length > maxUncompressedBytes - totalUncompressed)
                 throw new InvalidDataException("资源包解压体积超过安全上限。");
 
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
-            entry.ExtractToFile(destPath, overwrite: false);
+            using var source = entry.Open();
+            using var output = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var copyBuffer = new byte[64 * 1024];
+            int read;
+            while ((read = source.Read(copyBuffer, 0, copyBuffer.Length)) > 0)
+            {
+                totalUncompressed += read;
+                if (totalUncompressed > maxUncompressedBytes)
+                    throw new InvalidDataException("资源包解压体积超过安全上限。");
+                output.Write(copyBuffer, 0, read);
+            }
         }
     }
 

@@ -9,7 +9,8 @@ internal sealed class PlaybackHistoryWriter
 {
     private readonly Func<PlaybackHistorySave, CancellationToken, Task> _save;
     private readonly object _sync = new();
-    private PlaybackHistorySave? _pending;
+    private readonly LinkedList<PlaybackHistorySave> _pending = [];
+    private readonly Dictionary<(string SeriesId, string? EpisodeKey), LinkedListNode<PlaybackHistorySave>> _pendingById = [];
     private Task _drain = Task.CompletedTask;
     private long _latestGeneration = -1;
     private bool _running;
@@ -25,10 +26,13 @@ internal sealed class PlaybackHistoryWriter
         {
             if (generation < _latestGeneration) return;
             _latestGeneration = Math.Max(_latestGeneration, generation);
-            _pending = new(request.Copy(), Math.Max(0, positionMs), Math.Max(0, durationMs), generation);
+            var id = WriteKey(request);
+            if (_pendingById.Remove(id, out var existing)) _pending.Remove(existing);
+            _pendingById[id] = _pending.AddLast(new PlaybackHistorySave(request.Copy(),
+                Math.Max(0, positionMs), Math.Max(0, durationMs), generation));
             if (_running) return;
             _running = true;
-            _drain = DrainAsync();
+            _drain = Task.Run(DrainAsync);
         }
     }
 
@@ -36,25 +40,25 @@ internal sealed class PlaybackHistoryWriter
     {
         while (true)
         {
-            PlaybackHistorySave? work;
+            PlaybackHistorySave work;
             lock (_sync)
             {
-                work = _pending;
-                _pending = null;
+                if (_pending.First is not { } node)
+                {
+                    _running = false;
+                    return;
+                }
+                work = node.Value;
+                _pending.RemoveFirst();
+                _pendingById.Remove(WriteKey(work.Request));
             }
-            if (work is not null)
-            {
-                try { await _save(work, CancellationToken.None).ConfigureAwait(false); }
-                catch (Exception ex) { Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}"); }
-            }
-            lock (_sync)
-            {
-                if (_pending is not null) continue;
-                _running = false;
-                return;
-            }
+            try { await _save(work, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}"); }
         }
     }
+
+    private static (string, string?) WriteKey(PlaybackRequest request) =>
+        (DatabaseService.GetRequestId(request), WatchedEpisode.GetKey(request));
 
     internal async Task FlushAsync(CancellationToken token)
     {

@@ -141,12 +141,14 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
             if (text.Length == 0 || meta.Length == 0) continue;
             var parts = meta.Split(',');
             if (parts.Length < 7) continue;
-            var seconds = double.TryParse(parts[0], out var parsed) ? parsed : 0d;
+            var seconds = double.TryParse(parts[0], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed) && parsed >= 0 ? parsed : 0d;
             // dango renren 契约：原生 p 为 time,?,?,color,?,?,id —— 颜色在 parts[3]，模式固定滚动
             if (!AggregateDanmakuMatching.TryParseColor(parts[3], out var rgb)) rgb = 0xFFFFFF;
             comments.Add(new DanmakuEntry(seconds, text, rgb, DanmakuMode.Scroll));
             if (comments.Count >= 30_000) break;
         }
+        comments.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
         return [.. comments];
     }
 

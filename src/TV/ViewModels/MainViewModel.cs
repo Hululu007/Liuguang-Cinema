@@ -93,6 +93,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         (Player as IDisposable)?.Dispose();
         if (_vod is { IsValueCreated: true }) (_vod.Value as IDisposable)?.Dispose();
+        if (_search is { IsValueCreated: true }) (_search.Value as IDisposable)?.Dispose();
         if (_live is { IsValueCreated: true }) (_live.Value as IDisposable)?.Dispose();
         if (_library is { IsValueCreated: true }) (_library.Value as IDisposable)?.Dispose();
         if (_cloudDrive is { IsValueCreated: true }) (_cloudDrive.Value as IDisposable)?.Dispose();

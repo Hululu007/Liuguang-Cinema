@@ -17,6 +17,9 @@ public sealed partial class PlayerSeekBar : UserControl
     private int _inputVersion;
     private int _thumbnailGeneration;
     private long _thumbnailBucketMs = -1;
+    private long _displayedBucketMs = -1;
+    private long _retryAfterMs;
+    private uint _scrubPointerId;
     private CancellationTokenSource? _thumbnailRequest;
     private WriteableBitmap? _reusableBitmap;
     private bool _hasPreviewImage;
@@ -31,10 +34,9 @@ public sealed partial class PlayerSeekBar : UserControl
         Track.AddHandler(PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
         Track.AddHandler(PointerEnteredEvent, new PointerEventHandler(OnPointerEntered), true);
         Track.AddHandler(PointerMovedEvent, new PointerEventHandler(OnPointerMoved), true);
-        var released = new PointerEventHandler(OnPointerReleased);
-        Track.AddHandler(PointerReleasedEvent, released, true);
-        Track.AddHandler(PointerCanceledEvent, released, true);
-        Track.AddHandler(PointerCaptureLostEvent, released, true);
+        Track.AddHandler(PointerReleasedEvent, new PointerEventHandler(OnPointerReleased), true);
+        Track.AddHandler(PointerCanceledEvent, new PointerEventHandler(OnPointerCanceled), true);
+        Track.AddHandler(PointerCaptureLostEvent, new PointerEventHandler(OnPointerCaptureLost), true);
     }
 
     public static readonly DependencyProperty PositionProperty = DependencyProperty.Register(
@@ -51,6 +53,7 @@ public sealed partial class PlayerSeekBar : UserControl
 
     public event EventHandler? ScrubStarted;
     public event EventHandler<double>? ScrubMoved;
+    public event EventHandler? ScrubCanceled;
     public event EventHandler<double>? SeekRequested;
 
     internal static string FormatTime(TimeSpan time) => time.TotalHours >= 1
@@ -82,6 +85,7 @@ public sealed partial class PlayerSeekBar : UserControl
         var point = args.GetCurrentPoint(Track);
         if (!Track.IsEnabled || IsScrubbing || point.PointerDeviceType == PointerDeviceType.Mouse && !point.Properties.IsLeftButtonPressed) return;
         _inputVersion++;
+        _scrubPointerId = point.PointerId;
         IsScrubbing = true;
         ScrubStarted?.Invoke(this, EventArgs.Empty);
         ShowPreview(point.Position.X, Track.Value);
@@ -89,11 +93,26 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void OnPointerReleased(object sender, PointerRoutedEventArgs args)
     {
-        if (!IsScrubbing) return;
+        if (!IsScrubbing || args.Pointer.PointerId != _scrubPointerId) return;
         IsScrubbing = false;
         _inputVersion++;
         HidePreview();
         if (Track.IsEnabled) SeekRequested?.Invoke(this, Track.Value);
+    }
+
+    private void OnPointerCanceled(object sender, PointerRoutedEventArgs args)
+    {
+        if (IsScrubbing && args.Pointer.PointerId == _scrubPointerId) CancelScrub();
+    }
+
+    private void OnPointerCaptureLost(object sender, PointerRoutedEventArgs args)
+    {
+        if (!IsScrubbing || args.Pointer.PointerId != _scrubPointerId) return;
+        var version = _inputVersion;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsScrubbing && version == _inputVersion) CancelScrub();
+        });
     }
 
     private void OnPointerEntered(object sender, PointerRoutedEventArgs args)
@@ -114,6 +133,22 @@ public sealed partial class PlayerSeekBar : UserControl
     {
         if (IsScrubbing) return;
         HidePreview();
+    }
+
+    internal void SyncMousePreview(Windows.Foundation.Point? clientDip)
+    {
+        if (IsScrubbing || Track is null) return;
+        if (clientDip is { } pointer && Track.IsEnabled && Track.ActualWidth >= 1 && Track.ActualHeight >= 1)
+        {
+            var rect = Track.TransformToVisual(null).TransformBounds(new Windows.Foundation.Rect(0, 0, Track.ActualWidth, Track.ActualHeight));
+            if (rect.Contains(pointer))
+            {
+                var x = pointer.X - rect.X;
+                if (!PreviewPopup.IsOpen || Math.Abs(x - _previewX) >= 1) ShowPreview(x, explicitTimeMs: null);
+                return;
+            }
+        }
+        if (PreviewPopup.IsOpen) HidePreview();
     }
 
     private void OnValueChanged(object sender, RangeBaseValueChangedEventArgs args)
@@ -138,14 +173,18 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void ShowPreview(double x, double? explicitTimeMs)
     {
-        if (XamlRoot is null || Track.ActualWidth < 1 || Duration <= 0) return;
+        if (XamlRoot is not { } root || Track.ActualWidth < 1 || Duration <= 0) return;
         _previewX = x;
         var rawMs = explicitTimeMs ?? SeekPreviewPlacement.PositionFromPointer(x, Track.ActualWidth, Duration);
         var timeText = FormatTime(TimeSpan.FromMilliseconds(Math.Max(0, rawMs)));
         if (PreviewTime.Text != timeText) PreviewTime.Text = timeText;
 
         ApplyPreviewLayout(x, rawMs, timeText);
-        if (!PreviewPopup.IsOpen) PreviewPopup.IsOpen = true;
+        if (!PreviewPopup.IsOpen)
+        {
+            PreviewPopup.XamlRoot = root;
+            PreviewPopup.IsOpen = true;
+        }
 
         QueueThumbnail((long)Math.Max(0, rawMs));
     }
@@ -170,24 +209,22 @@ public sealed partial class PlayerSeekBar : UserControl
         if (ThumbnailProvider is not { } provider || !Track.IsEnabled || Duration <= 0) return;
         var durationMs = (long)Math.Max(0, Duration);
         var bucketMs = SeekThumbnailService.QuantizeBucketMs(milliseconds, durationMs);
-        if (bucketMs == _thumbnailBucketMs && (_thumbnailRequest is not null || _hasPreviewImage)) return;
+        if (bucketMs == _displayedBucketMs ||
+            bucketMs == _thumbnailBucketMs && (_thumbnailRequest is not null || Environment.TickCount64 < _retryAfterMs)) return;
 
-        // Instant zero-latency fast path when target bucket is already warm in LRU cache!
+        CancelPendingRequestOnly();
+        _thumbnailBucketMs = bucketMs;
+        _retryAfterMs = 0;
+        var generation = ++_thumbnailGeneration;
         if (ThumbnailCachePeek?.Invoke(milliseconds, durationMs) is { } cached)
         {
-            _thumbnailBucketMs = bucketMs;
-            CancelPendingRequestOnly();
             DisplayThumbnail(cached);
             return;
         }
 
-        _thumbnailBucketMs = bucketMs;
-        CancelPendingRequestOnly();
+        ClearDisplayedThumbnail();
         var request = new CancellationTokenSource();
         _thumbnailRequest = request;
-        var generation = ++_thumbnailGeneration;
-        // Keep the existing thumbnail image visible (with subtle progress filament) while next bucket loads -> ZERO flicker!
-        if (_hasPreviewImage) PreviewLoadingBar.Visibility = Visibility.Visible;
         _ = LoadThumbnailAsync(provider, milliseconds, durationMs, generation, request);
     }
 
@@ -198,23 +235,22 @@ public sealed partial class PlayerSeekBar : UserControl
         int generation,
         CancellationTokenSource request)
     {
+        var token = request.Token;
         try
         {
-            await Task.Delay(IsScrubbing ? 120 : 85, request.Token);
-            var frame = await provider(milliseconds, durationMs, request.Token);
-            if (generation != _thumbnailGeneration || request.IsCancellationRequested || !PreviewPopup.IsOpen) return;
-            PreviewLoadingBar.Visibility = Visibility.Collapsed;
-            if (frame is null) return;
-            DisplayThumbnail(frame);
+            await Task.Delay(IsScrubbing ? 120 : 85, token);
+            var frame = await provider(milliseconds, durationMs, token);
+            if (generation != _thumbnailGeneration || token.IsCancellationRequested || !PreviewPopup.IsOpen) return;
+            if (frame is not null) DisplayThumbnail(frame);
         }
-        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Diagnostics.Log($"进度缩略图显示失败: {ex.GetType().Name}"); }
         finally
         {
             if (ReferenceEquals(_thumbnailRequest, request))
             {
                 _thumbnailRequest = null;
-                PreviewLoadingBar.Visibility = Visibility.Collapsed;
+                _retryAfterMs = Environment.TickCount64 + 750;
             }
             request.Dispose();
         }
@@ -236,7 +272,7 @@ public sealed partial class PlayerSeekBar : UserControl
             _hasPreviewImage = true;
             PreviewImageHost.Visibility = Visibility.Visible;
         }
-        PreviewLoadingBar.Visibility = Visibility.Collapsed;
+        _displayedBucketMs = _thumbnailBucketMs;
         var currentMs = SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
         ApplyPreviewLayout(_previewX, IsScrubbing ? Track.Value : currentMs, PreviewTime.Text);
     }
@@ -244,8 +280,17 @@ public sealed partial class PlayerSeekBar : UserControl
     private void CancelPendingRequestOnly()
     {
         _thumbnailRequest?.Cancel();
-        _thumbnailRequest?.Dispose();
         _thumbnailRequest = null;
+    }
+
+    private void ClearDisplayedThumbnail()
+    {
+        _displayedBucketMs = -1;
+        if (!_hasPreviewImage) return;
+        _hasPreviewImage = false;
+        PreviewImageHost.Visibility = Visibility.Collapsed;
+        var timeMs = IsScrubbing ? Track.Value : SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
+        ApplyPreviewLayout(_previewX, timeMs, PreviewTime.Text);
     }
 
     private void HidePreview()
@@ -258,12 +303,11 @@ public sealed partial class PlayerSeekBar : UserControl
     {
         _thumbnailGeneration++;
         _thumbnailBucketMs = -1;
+        _retryAfterMs = 0;
         CancelPendingRequestOnly();
-        PreviewLoadingBar.Visibility = Visibility.Collapsed;
+        ClearDisplayedThumbnail();
         if (releaseBitmap)
         {
-            _hasPreviewImage = false;
-            PreviewImageHost.Visibility = Visibility.Collapsed;
             PreviewImage.Source = null;
             _reusableBitmap = null;
         }
@@ -279,8 +323,14 @@ public sealed partial class PlayerSeekBar : UserControl
     internal void CancelScrub()
     {
         _inputVersion++;
+        var wasScrubbing = IsScrubbing;
         IsScrubbing = false;
         ResetPreview();
+        if (wasScrubbing)
+        {
+            UpdatePlayback();
+            ScrubCanceled?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args) => CancelScrub();

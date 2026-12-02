@@ -39,7 +39,11 @@ public sealed partial class MainWindow
             // DisplayArea.WorkArea.X / Y are already in virtual screen coordinates (must NOT add OuterBounds.X/Y again).
             AppWindow.MoveAndResize(new RectInt32(work.X + left, work.Y + top, width, height));
             CapturePlacement();
-            if (saved?.Maximized == true && AppWindow.Presenter is OverlappedPresenter presenter) presenter.Maximize();
+            if (saved?.Maximized == true && AppWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.Maximize();
+                if (_placement is not null) _placement = _placement with { Maximized = true };
+            }
         }
         catch (Exception ex)
         {

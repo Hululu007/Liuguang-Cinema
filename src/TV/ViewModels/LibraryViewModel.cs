@@ -223,15 +223,27 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         if (entry is null) return;
         try
         {
-            var request = entry.ReadRequest();
-            if (request is not null)
-            {
-                request.StartPositionMs = entry.IsCompleted ? 0 : entry.PositionMs;
-                request.RecoverMissingSource = true;
-                _play(request);
-            }
+            if (entry.CreateResumeRequest() is { } request) _play(request);
         }
         catch (Exception ex) { _statusIsError = true; StatusMessage = "无法恢复播放记录：" + ex.Message; }
+    }
+
+    internal async Task<IReadOnlyList<WatchedEpisode>> GetWatchedEpisodesAsync(HistoryEntry entry)
+    {
+        try { return await _services.Database.GetWatchedEpisodesAsync(entry); }
+        catch (Exception ex) { ReportError(ex.Message); return []; }
+    }
+
+    internal void OpenWatchedEpisode(HistoryEntry series, WatchedEpisode episode)
+    {
+        try
+        {
+            if (series.ReadRequest() is { } request && episode.CreateResumeRequest(request) is { } saved)
+                _play(saved);
+            else
+                ReportError("当前来源列表中找不到这一集。可重新打开节目详情查看可用剧集。");
+        }
+        catch (Exception ex) { ReportError("无法恢复该集的播放记录：" + ex.Message); }
     }
 
     [RelayCommand]

@@ -51,10 +51,10 @@ public sealed class SourceRecoveryService(AppServices services)
         var lineIndex = oldLine is null ? 0 : lines.FindIndex(line => line.Name == oldLine.Name);
         if (lineIndex < 0) lineIndex = 0;
         var line = lines[lineIndex];
+        if (line.Episodes.Count == 0) throw new InvalidDataException("新来源没有可播放集数。");
         var episodeIndex = oldEpisode is null ? Math.Min(current.EpisodeIndex, line.Episodes.Count - 1)
             : line.Episodes.FindIndex(episode => episode.Name == oldEpisode.Name);
         if (episodeIndex < 0) episodeIndex = Math.Clamp(current.EpisodeIndex, 0, line.Episodes.Count - 1);
-        if (line.Episodes.Count == 0) throw new InvalidDataException("新来源没有可播放集数。");
         var episode = line.Episodes[episodeIndex];
         var site = services.Config?.FindSite(source.SiteKey);
         var copy = current.Copy();
@@ -71,12 +71,29 @@ public sealed class SourceRecoveryService(AppServices services)
             ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         copy.Subtitles = [];
         copy.AudioTracks = [];
+        copy.CloudSubtitles = [];
         copy.Danmaku = null;
+        copy.Notice = null;
         copy.AvailableQualities = null;
         copy.AvailableVideoHeights = null;
         copy.ResolvedQuality = null;
+        copy.CurrentStreamBandwidthBps = 0;
+        copy.TargetMaxBandwidthBps = null;
+        copy.SameResolutionBitratesBps = null;
+        copy.ColorKind = VideoColorKind.Unknown;
+        copy.FullColorRange = null;
+        copy.MasteringPeakNits = null;
+        copy.NativeHdrOutput = false;
+        copy.UseCustomColorRendering = false;
+        copy.PromptForColorRestoration = false;
         copy.HasFixedVideoTrack = false;
         copy.UsesProviderVideoHeights = false;
+        copy.UsesNativeAdaptiveBitrate = false;
+        copy.HlsVodTimelineProvider = null;
+        copy.SeekOnAudioTrackChange = false;
+        copy.UseAvformatDemuxer = false;
+        copy.IsDiscImage = false;
+        copy.UnwrapPngHlsSegments = false;
         return copy;
     }
 

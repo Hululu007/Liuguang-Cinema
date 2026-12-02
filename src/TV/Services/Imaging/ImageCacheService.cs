@@ -413,10 +413,15 @@ public sealed partial class ImageCacheService : IDisposable
         lock (_memoryLock) return (_memory.Count, _memoryPixels);
     }
 
-    public async Task ClearAsync()
+    public void ClearMemory()
     {
         lock (_memoryLock) { _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
         _failed.Clear();
+    }
+
+    public async Task ClearAsync()
+    {
+        ClearMemory();
         if (!Directory.Exists(AppPaths.Images)) return;
         await Task.Run(() =>
         {

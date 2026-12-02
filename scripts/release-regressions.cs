@@ -619,6 +619,55 @@ Check(positionSync.AwaitingPosition(28_120, true, 2, 1_200) &&
 positionSync.Begin(31_000, 8_300, 1400);
 Check(positionSync.AwaitingPosition(8_500, true, 1, 1800) &&
     !positionSync.AwaitingPosition(8_900, false, 1, 4000), "A failed native seek eventually releases the waiting state");
+var reopenPolicy = new PlaybackRecoveryPolicy();
+var networkClock = Snap(VLCState.Playing, true, 12_000, 120_000, 0) with { MediaGeneration = 1 };
+reopenPolicy.Reset(1000);
+Check(!reopenPolicy.ObserveStall(networkClock, 1000, false) &&
+      !reopenPolicy.ObserveStall(networkClock, 12900, false) &&
+      reopenPolicy.ObserveStall(networkClock, 13000, false) &&
+      !reopenPolicy.ObserveStall(networkClock, 15000, true) &&
+      !reopenPolicy.ObserveStall(networkClock, 20000, false),
+    "Stream recovery waits for a sustained frozen clock and re-arms after intentional seeks and pauses");
+Check(reopenPolicy.TryBeginAttempt(21000) && !reopenPolicy.TryBeginAttempt(22000) &&
+      reopenPolicy.TryBeginAttempt(23000), "Recovery attempts use a bounded backoff");
+reopenPolicy.RestartClock(24000);
+var shortRecovery = networkClock with { MediaGeneration = 2, TimeMs = 12200 };
+_ = reopenPolicy.ObserveStall(shortRecovery, 24000, false);
+_ = reopenPolicy.ObserveStall(shortRecovery with { TimeMs = 12400 }, 24300, false);
+Check(reopenPolicy.Attempts == 2, "A restarted decoder and its first advancing clock sample keep the retry budget");
+for (var second = 1; second <= 17; second++)
+    _ = reopenPolicy.ObserveStall(shortRecovery with { TimeMs = 12400 + second * 1000 }, 24300 + second * 1000, false);
+Check(reopenPolicy.Attempts == 0 && PlaybackRecoveryPolicy.IsPrematureEnd(13000, 80000) &&
+      !PlaybackRecoveryPolicy.IsPrematureEnd(78500, 80000),
+    "Stable forward playback renews the budget and a natural end stays distinct from stream loss");
+Check(reopenPolicy.TryBeginAttempt(50000) && reopenPolicy.TryBeginAttempt(52000) && reopenPolicy.TryBeginAttempt(56000) &&
+      reopenPolicy.TryBeginAttempt(64000) && reopenPolicy.TryBeginAttempt(80000) &&
+      reopenPolicy.IsExhausted && !reopenPolicy.TryBeginAttempt(120000), "Repeated failures stop reopening the same media after five attempts");
+var hlsDiscontinuous = HlsVodTimeline.Read("""
+    #EXTM3U
+    #EXT-X-TARGETDURATION:17
+    #EXTINF:17.0,
+    first.ts
+    #EXT-X-DISCONTINUITY
+    #EXTINF:17.0,
+    second.ts
+    #EXT-X-DISCONTINUITY
+    #EXTINF:17.0,
+    third.ts
+    #EXT-X-ENDLIST
+    """);
+var hlsClock = new HlsVodClock();
+Check(hlsDiscontinuous is { DurationMs: 51_000 } && hlsDiscontinuous.DiscontinuitiesMs.SequenceEqual(new long[] { 17000, 34000 }) &&
+      hlsClock.Observe(hlsDiscontinuous, 15_780) == 15_780 &&
+      hlsClock.Observe(hlsDiscontinuous, 160) == 17_160 &&
+      hlsClock.Observe(hlsDiscontinuous, 16_650) == 33_650 &&
+      hlsClock.Observe(hlsDiscontinuous, 185) == 34_185 &&
+      hlsClock.Observe(hlsDiscontinuous, 34_500) == 34_500,
+    "VOD HLS clock maps native timestamp resets to the actual discontinuity boundaries and accepts absolute time");
+hlsClock.Reset();
+Check(hlsClock.Observe(hlsDiscontinuous!, 4200) == 4200 &&
+      HlsVodTimeline.Read("#EXTM3U\n#EXTINF:5,\nlive.ts") is null,
+    "An intentional seek resets the HLS clock offset and live playlists keep their own time base");
 // Silent HTTP stall detection while LibVLC remains in VLCState.Playing with frozen TimeMs
 var stallCoord = new PlaybackSeekCoordinator();
 stallCoord.Reset(nowMs: 1_000);
@@ -1277,7 +1326,11 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     await dataDb.SetSettingAsync("mediaserver.configs", "[{\"id\":\"ms1\",\"protectedSecret\":\"ENC-MS\"}]");
     await dataDb.SetSettingAsync("search.history", "[\"三体\"]");
     await dataDb.SaveMetadataAsync("meta-key-1", "{\"ok\":true}", DateTimeOffset.UtcNow.AddHours(1));
-    await dataDb.SaveHistoryAsync(new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = "s1", VodId = "v9", Title = "备份测试剧", Subtitle = "第03集" }, 55_000, 120_000);
+    await dataDb.SaveHistoryAsync(new PlaybackRequest
+    {
+        Kind = PlaybackKind.Vod, SiteKey = "s1", VodId = "v9", Title = "备份测试剧", Subtitle = "第03集",
+        Headers = new() { ["cOoKiE"] = "TEST-ARTICLE-COOKIE", ["Authorization"] = "TEST-ARTICLE-SIGNER", ["User-Agent"] = "LG-BACKUP-QA" }
+    }, 55_000, 120_000);
     await dataDb.SetFavoriteAsync("vod:s1:v9", "备份测试剧", "", "Vod", "第03集", "{}", true);
 
     var backupPath = Path.Combine(Path.GetTempPath(), $"tv-backup-test-{Guid.NewGuid():N}.json");
@@ -1288,7 +1341,9 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
         Check(exported.HistoryCount >= 1 && exported.FavoritesCount >= 1 &&
               !backupRaw.Contains("ENC-QUARK-SECRET", StringComparison.Ordinal) &&
               !backupRaw.Contains("ENC-BAILIAN-KEY", StringComparison.Ordinal) &&
-              !backupRaw.Contains("ENC-MS", StringComparison.Ordinal),
+              !backupRaw.Contains("ENC-MS", StringComparison.Ordinal) &&
+              !backupRaw.Contains("TEST-ARTICLE-COOKIE", StringComparison.Ordinal) &&
+              !backupRaw.Contains("TEST-ARTICLE-SIGNER", StringComparison.Ordinal) && backupRaw.Contains("LG-BACKUP-QA", StringComparison.Ordinal),
             "User data backup exports settings/history/favorites while strictly excluding all encrypted credentials and media server secrets");
 
         await dataDb.ResetCustomSettingsAsync();
@@ -1949,6 +2004,15 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
     var replayed = await WaitForPlaybackAsync(sample => !sample.PositionPending && sample.SeekGeneration == backward &&
         sample.TimeMs is >= 1_500 and <= 2_600);
     Check(replayed.IsPlaying && replayed.AudioTrack == landed.AudioTrack, "A backward native seek preserves playback and the selected audio track");
+    long burstFinal = 0;
+    for (var step = 0; step < 16; step++)
+    {
+        burstFinal = nativePlayer.Seek(step % 2 == 0 ? 9500 : 4000);
+        await Task.Delay(12, deadline.Token);
+    }
+    var finalPosition = await WaitForPlaybackAsync(sample => sample.SeekGeneration == burstFinal && !sample.PositionPending);
+    Check(finalPosition.TimeMs is >= 3500 and < 5700 && finalPosition.MediaGeneration == before.MediaGeneration &&
+          finalPosition.AudioTrack == before.AudioTrack, "A rapid native seek burst lands at its latest target without reopening or losing its audio track");
     nativePlayer.SetPause(true);
     await WaitForPlaybackAsync(sample => sample.State == VLCState.Paused);
     var selection = await nativePlayer.CaptureTrackSelectionAsync(deadline.Token);
@@ -1958,6 +2022,94 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
     Check(resumed.TimeMs <= 3_500 && nativePlayer.MediaPlayer.AudioDelay == 80_000,
         "A paused media transfer keeps the requested position and the user's audio offset");
     await nativePlayer.StopAsync();
+}
+
+var thumbnailVideo = Path.Combine(args[0], "seek-frames.avi");
+using (var avi = new BinaryWriter(File.Create(thumbnailVideo)))
+{
+    const int side = 16, fps = 10, totalFrames = 120;
+    var pixels = new byte[side * side * 3];
+    var offsets = new List<int>();
+    void Tag(string value) => avi.Write(Encoding.ASCII.GetBytes(value));
+    void Ints(params int[] values) { foreach (var value in values) avi.Write(value); }
+    void Chunk(string tag, Action body)
+    {
+        Tag(tag);
+        var length = avi.BaseStream.Position;
+        avi.Write(0);
+        body();
+        var end = avi.BaseStream.Position;
+        avi.BaseStream.Position = length;
+        avi.Write((int)(end - length - 4));
+        avi.BaseStream.Position = end;
+    }
+    Chunk("RIFF", () =>
+    {
+        Tag("AVI ");
+        Chunk("LIST", () =>
+        {
+            Tag("hdrl");
+            Chunk("avih", () => Ints(100_000, pixels.Length * fps, 0, 0x10, totalFrames, 0, 1, pixels.Length, side, side, 0, 0, 0, 0));
+            Chunk("LIST", () =>
+            {
+                Tag("strl");
+                Chunk("strh", () =>
+                {
+                    Tag("vids");
+                    Tag("DIB ");
+                    Ints(0, 0, 0, 1, fps, 0, totalFrames, pixels.Length, -1, 0);
+                    foreach (var coord in new short[] { 0, 0, side, side }) avi.Write(coord);
+                });
+                Chunk("strf", () =>
+                {
+                    Ints(40, side, side);
+                    avi.Write((short)1);
+                    avi.Write((short)24);
+                    Ints(0, pixels.Length, 0, 0, 0, 0);
+                });
+            });
+        });
+        Chunk("LIST", () =>
+        {
+            var origin = avi.BaseStream.Position;
+            Tag("movi");
+            for (var frame = 0; frame < totalFrames; frame++)
+            {
+                for (var pixel = 0; pixel < pixels.Length; pixel += 3)
+                {
+                    pixels[pixel] = frame < 60 ? (byte)15 : (byte)220;
+                    pixels[pixel + 2] = frame < 60 ? (byte)220 : (byte)15;
+                }
+                offsets.Add((int)(avi.BaseStream.Position - origin));
+                Chunk("00db", () => avi.Write(pixels));
+            }
+        });
+        Chunk("idx1", () =>
+        {
+            foreach (var offset in offsets)
+            {
+                Tag("00db");
+                Ints(0x10, offset, pixels.Length);
+            }
+        });
+    });
+}
+using (var thumbnails = new SeekThumbnailService())
+using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+{
+    var media = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+    var cold = await thumbnails.CaptureAsync(media, 8000, 12000, thumbnailDeadline.Token);
+    var warm = await thumbnails.CaptureAsync(media, 2000, 12000, thumbnailDeadline.Token);
+    static bool VerifiesColor(SeekThumbnail? thumbnail, bool blue, int target)
+    {
+        if (thumbnail is not { } frame || Math.Abs(frame.TimestampMs - target) > 600) return false;
+        var center = (frame.Height / 2 * frame.Width + frame.Width / 2) * 4;
+        return frame.Bgra[center + (blue ? 0 : 2)] > 150 &&
+            frame.Bgra[center + (blue ? 2 : 0)] < 70 && frame.Bgra.Where((_, i) => i % 4 == 3).All(a => a == byte.MaxValue);
+    }
+    Check(VerifiesColor(cold, true, 8000) && VerifiesColor(warm, false, 2000) &&
+          thumbnails.TryPeekCached(media, 2400, 12000, out var cached) && ReferenceEquals(cached, warm),
+        "Cold and warm native thumbnail seeks return opaque pixels from the requested timeline position");
 }
 using (var bailian = new BailianSubtitleService(database, new BailianMusicFixture()))
 {
@@ -2096,6 +2248,55 @@ var historyBadge = new HistoryEntry { RequestJson = JsonSerializer.Serialize(nex
 Check(historyBadge.WatchedEpisodeLabel == "看到 第二集" &&
       new HistoryEntry { RequestJson = "not-json" }.WatchedEpisodeLabel.Length == 0,
     "History posters derive the watched episode and tolerate malformed legacy JSON");
+var series = new PlaybackRequest
+{
+    SiteKey = "library", VodId = "episode-progress", Title = "分集进度样例",
+    Lines = [
+        new PlaybackLine { Name = "一线", Episodes = Enumerable.Range(1, 34)
+            .Select(n => new Episode { Name = $"第{n}集", Url = $"https://example.invalid/a/{n}.mp4" }).ToList() },
+        new PlaybackLine { Name = "二线", Episodes = [
+            new Episode { Name = "EP02", Url = "https://example.invalid/b/2.mp4" },
+            new Episode { Name = "第一集", Url = "https://example.invalid/b/1.mp4" },
+            new Episode { Name = "S02E01", Url = "https://example.invalid/b/s2e1.mp4" }] }
+    ]
+};
+await database.SaveHistoryAsync(series, 59_000, 60_000);
+var seriesId = DatabaseService.GetRequestId(series);
+var originalEpisode = (await database.GetHistoryEntryAsync(seriesId))!.CreateResumeRequest();
+Check(originalEpisode is { StartPositionMs: 59000, PreserveRequestedPosition: true } &&
+      HistoryEntry.ResumePosition(60_000, 60_000) == 59_000,
+    "Opening a near-complete or completed recording explicitly preserves its position on the playable timeline");
+series.EpisodeIndex = 1;
+await database.SaveHistoryAsync(series, 12_500, 60_000);
+var alternateLine = series.Copy();
+alternateLine.LineIndex = 1;
+alternateLine.EpisodeIndex = 1;
+Check(await database.GetEpisodeProgressAsync(alternateLine, default) is { PositionMs: 59000 } &&
+      await database.GetEpisodeProgressAsync(series, default) is { PositionMs: 12500 },
+    "Previous episodes retain separate checkpoints across alternate line labels and reordered episode lists");
+alternateLine.EpisodeIndex = 2;
+await database.SaveHistoryAsync(alternateLine, 15_250, 60_000);
+Check(await database.GetEpisodeProgressAsync(alternateLine, default) is { PositionMs: 15250 } &&
+      WatchedEpisode.GetKey(alternateLine) == "episode:2:1", "Seasons with the same episode number retain separate checkpoints");
+for (var episode = 2; episode < 31; episode++)
+{
+    series.EpisodeIndex = episode;
+    await database.SaveHistoryAsync(series, (episode + 1) * 1000, 60_000);
+}
+var recentSeries = (await database.GetHistoryEntryAsync(seriesId))!;
+var recentEpisodes = await database.GetWatchedEpisodesAsync(recentSeries);
+Check(recentEpisodes.Count == 30 && recentEpisodes[0].Name == "第31集" &&
+      !recentEpisodes.Any(episode => episode.Key is "episode:1:1" or "episode:1:2") &&
+      recentEpisodes.Any(episode => episode.Key == "episode:2:1"),
+    "A series retains exactly the 30 most recently watched episodes");
+var episodeBackup = Path.Combine(args[0], "episode-history-backup.json");
+await database.ExportUserDataBackupAsync(episodeBackup);
+await database.DeleteHistoryAsync(seriesId);
+Check(await database.GetEpisodeProgressAsync(alternateLine, default) is null, "Deleting the series also deletes its per-episode checkpoints");
+await database.ImportUserDataBackupAsync(episodeBackup);
+Check((await database.GetWatchedEpisodesAsync((await database.GetHistoryEntryAsync(seriesId))!)).Count == 30 &&
+      await database.GetEpisodeProgressAsync(alternateLine, default) is { PositionMs: 15250 },
+    "Portable backup and restore preserve the separately recorded episodes and their retained positions");
 
 const string markedHls = """
     #EXTM3U
@@ -2878,6 +3079,108 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         }
     }
     Check(parsedTemplates >= 1, "Inline XamlReader DataTemplates parse as valid XML");
+}
+
+// 2.1.5 comprehensive audit regressions
+{
+    // 1. HlsVodClock never freezes on unmarked/shifted PTS resets (prevents false StalledClock restarts)
+    var auditTimeline = new HlsVodTimeline(120_000, [0, 30_000, 90_000]);
+    var auditClock = new HlsVodClock();
+    var p1 = auditClock.Observe(auditTimeline, 24_000);
+    var p2 = auditClock.Observe(auditTimeline, 35_000); // crosses unmarked/shifted boundary
+    var p3 = auditClock.Observe(auditTimeline, 2_000);  // raw PTS resets to 2s after 35s
+    var p4 = auditClock.Observe(auditTimeline, 4_500);  // advances 2.5s
+    Check(p1 == 24_000 && p2 == 35_000 && p3 >= p2 && p4 > p3,
+        "HlsVodClock continues advancing monotonically on unmarked/shifted PTS resets without freezing");
+
+    // 2. PlaybackPositionSync settles immediately when seek lands on preceding keyframe
+    var sync = new PlaybackPositionSync();
+    sync.Begin(targetMs: 120_000, beforeMs: 10_000, nowMs: 1_000);
+    var stillWaiting = sync.AwaitingPosition(reportedMs: 118_500, ready: true, rate: 1.0f, nowMs: 1_150);
+    Check(!stillWaiting,
+        "PlaybackPositionSync settles immediately when seek lands within preceding keyframe neighborhood");
+
+    // 3. MediaColorProbe: DV Profile 8.4 HLG (blCompat == 4) & oversized moov box prefix descent
+    static byte[] Box(string fourCc, byte[] payload, uint? overrideSize = null)
+    {
+        var size = overrideSize ?? (uint)(8 + payload.Length);
+        var buf = new byte[8 + payload.Length];
+        buf[0] = (byte)(size >> 24); buf[1] = (byte)(size >> 16); buf[2] = (byte)(size >> 8); buf[3] = (byte)size;
+        Encoding.ASCII.GetBytes(fourCc, 0, 4, buf, 4);
+        Buffer.BlockCopy(payload, 0, buf, 8, payload.Length);
+        return buf;
+    }
+    var ftyp = Box("ftyp", Encoding.ASCII.GetBytes("isom\0\0\x02\0isom"));
+    // dvcC payload: major=1, minor=0, profile=8 (bits 15..9 of bytes 2..3 => 8<<1 = 16), blCompat=4 (top 4 bits of byte 4 => 0x40)
+    var dvccPayload = new byte[] { 1, 0, 0x10, 0x00, 0x40, 0x00, 0x00, 0x00 };
+    var dvcc = Box("dvcC", dvccPayload);
+    var oversizedMoov = Box("moov", dvcc, overrideSize: 900_000); // larger than buffer
+    var mp4Sample = new byte[ftyp.Length + oversizedMoov.Length];
+    Buffer.BlockCopy(ftyp, 0, mp4Sample, 0, ftyp.Length);
+    Buffer.BlockCopy(oversizedMoov, 0, mp4Sample, ftyp.Length, oversizedMoov.Length);
+    var probedDv84 = MediaColorProbe.ProbeBytes(mp4Sample);
+    Check(probedDv84.ColorKind == VideoColorKind.Hlg && probedDv84.DolbyProfile == 8 && probedDv84.DolbyBlCompat == 4,
+        "MediaColorProbe descends into oversized moov prefix and classifies DV Profile 8.4 (blCompat=4) as HLG");
+
+    // 4. SubtitleFileCodec: whitespace-only blank lines & GB18030 decoding
+    var srtWithSpaces = "1\r\n00:00:01,000 --> 00:00:03,000\r\n第一句\r\n   \r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n第二句\r\n";
+    var parsedCues = SubtitleFileCodec.ParseVttOrSrt(srtWithSpaces);
+    Check(parsedCues.Count == 2 && parsedCues[0].Text == "第一句" && parsedCues[1].Text == "第二句",
+        "SubtitleFileCodec splits SRT cues across whitespace-only blank lines");
+    Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    var gbPath = Path.Combine(args[0], "gb18030-test.srt");
+    File.WriteAllBytes(gbPath, Encoding.GetEncoding(54936).GetBytes(srtWithSpaces));
+    var gbCues = SubtitleFileCodec.ParseFile(gbPath);
+    Check(gbCues.Count == 2 && gbCues[0].Text == "第一句" && !gbCues[0].Text.Contains('\uFFFD'),
+        "SubtitleFileCodec decodes GB18030 Chinese subtitles cleanly without replacement characters");
+
+    // 5. DanmakuBlockList aligned 32-regex limit & newline-inclusive max length check
+    var tooManyRegex = Enumerable.Range(0, 33).Select(i => new DanmakuBlockRule($"r{i}", IsRegex: true)).ToList();
+    Check(!DanmakuBlockList.TryNormalize(tooManyRegex, out _, out _),
+        "DanmakuBlockList rejects more than 32 regex rules to match DanmakuFilter");
+    var maxRegex = Enumerable.Range(0, 32).Select(i => new DanmakuBlockRule($"r{i}", IsRegex: true)).ToList();
+    Check(DanmakuBlockList.TryNormalize(maxRegex, out var normalizedRegex, out _) && normalizedRegex.Count == 32,
+        "DanmakuBlockList accepts up to 32 regex rules");
+
+    // 6. NasShareConnector.IsPathWithinRoot blocks parent '..' traversal
+    var rootDir = Path.Combine(args[0], "nas-root");
+    var insidePath = Path.Combine(rootDir, "movies", "a.mkv");
+    var escapedPath = Path.Combine(rootDir, "..", "secret.txt");
+    Check(NasShareConnector.IsPathWithinRoot(insidePath, rootDir) &&
+          !NasShareConnector.IsPathWithinRoot(escapedPath, rootDir),
+        "NasShareConnector.IsPathWithinRoot canonicalizes paths and rejects '..' traversal");
+
+    // 7. DatabaseService.StripUrlCredentials removes Emby/Jellyfin API keys from backup URLs
+    var rawPic = "https://emby.example.invalid:8920/Items/123/Images/Primary?maxWidth=480&api_key=secret123&quality=88&x-emby-token=tok9";
+    var cleanedPic = DatabaseService.StripUrlCredentials(rawPic);
+    Check(!cleanedPic.Contains("secret123", StringComparison.OrdinalIgnoreCase) &&
+          !cleanedPic.Contains("api_key", StringComparison.OrdinalIgnoreCase) &&
+          !cleanedPic.Contains("tok9", StringComparison.OrdinalIgnoreCase) &&
+          cleanedPic.Contains("maxWidth=480", StringComparison.Ordinal) &&
+          cleanedPic.Contains("quality=88", StringComparison.Ordinal),
+        "DatabaseService.StripUrlCredentials redacts Emby/Jellyfin tokens while preserving image sizing params");
+
+    // 8. DatabaseService.SaveHistoryAsync preserves known episode duration when initial save passes duration=0
+    var durReq = new PlaybackRequest
+    {
+        Kind = PlaybackKind.Vod, Title = "时长保护测试", SiteKey = "dur-site", VodId = "dur-1",
+        Lines = [new PlaybackLine
+        {
+            Name = "线路1",
+            Episodes =
+            [
+                new Episode { Name = "第1集", Url = "https://example.invalid/ep1.mp4" },
+                new Episode { Name = "第2集", Url = "https://example.invalid/ep2.mp4" }
+            ]
+        }],
+        LineIndex = 0, EpisodeIndex = 0, Url = "https://example.invalid/ep1.mp4", Subtitle = "线路1 · 第1集"
+    };
+    await database.SaveHistoryAsync(durReq, positionMs: 600_000, durationMs: 2_700_000);
+    await database.SaveHistoryAsync(durReq, positionMs: 600_000, durationMs: 0);
+    var savedDur = await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(durReq));
+    var savedEpDur = savedDur is null ? [] : await database.GetWatchedEpisodesAsync(savedDur);
+    Check(savedDur is { DurationMs: 2_700_000 } && savedEpDur.Count == 1 && savedEpDur[0].DurationMs == 2_700_000,
+        "DatabaseService preserves existing episode duration when a transient save passes duration=0");
 }
 
 Console.WriteLine($"{checks} checks passed");

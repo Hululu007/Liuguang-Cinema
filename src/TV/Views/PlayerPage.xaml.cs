@@ -71,16 +71,13 @@ public sealed partial class PlayerPage : Page, IDisposable
     private const long HideIdleMs = 3000;
     private const long MoveSampleThrottleMs = 200;
 
-    private readonly HashSet<object> _hoveredControls = [];
     private readonly HashSet<FlyoutBase> _openMenus = [];
-    private bool _pointerOverControls;
-    private bool _pointerInsidePage;
     private bool _cursorHidden;
+    private bool _compactLayout;
     private NativePoint _hiddenCursorScreenPos;
     private bool _hasHiddenCursorPos;
     private NativePoint _lastScreenCursorPos;
     private bool _hasLastScreenCursorPos;
-    private Windows.Foundation.Point _lastPointerPos = new(double.NaN, double.NaN);
     private long _lastPointerActivityTick;
     private long _lastMoveSampleTick;
     private nint _windowHwnd;
@@ -90,15 +87,13 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct NativePoint { public int X, Y; }
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    private struct NativeRect { public int Left, Top, Right, Bottom; }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")] [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] private static extern bool GetCursorPos(out NativePoint lpPoint);
     [System.Runtime.InteropServices.DllImport("user32.dll")] [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] private static extern bool ScreenToClient(nint hWnd, ref NativePoint lpPoint);
-    [System.Runtime.InteropServices.DllImport("user32.dll")] [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern nint GetForegroundWindow();
-
-    private bool IsPointerOverControls => _hoveredControls.Count > 0 || _pointerOverControls;
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern nint WindowFromPoint(NativePoint point);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    private const uint RootWindow = 2;
 
     private nint GetCachedWindowHwnd()
     {
@@ -110,21 +105,34 @@ public sealed partial class PlayerPage : Page, IDisposable
         return _windowHwnd;
     }
 
+    private bool IsPlayerWindowForeground()
+    {
+        var hwnd = GetCachedWindowHwnd();
+        return hwnd != 0 && GetForegroundWindow() == hwnd;
+    }
+
+    private bool TryGetOwnedScreenCursor(out NativePoint point)
+    {
+        point = default;
+        var hwnd = GetCachedWindowHwnd();
+        if (hwnd == 0 || (!_compactLayout && GetForegroundWindow() != hwnd) || !GetCursorPos(out point)) return false;
+        var hit = WindowFromPoint(point);
+        return hit == hwnd || (hit != 0 && GetAncestor(hit, RootWindow) == hwnd);
+    }
+
     private bool TryGetClientDipCursor(out Windows.Foundation.Point dipPoint)
     {
         dipPoint = default;
-        if (XamlRoot is null) return false;
-        var scale = XamlRoot.RasterizationScale;
-        if (scale <= 0) return false;
-        try
-        {
-            var hwnd = GetCachedWindowHwnd();
-            if (hwnd == 0 || !GetCursorPos(out var pt)) return false;
-            if (!ScreenToClient(hwnd, ref pt)) return false;
-            dipPoint = new Windows.Foundation.Point(pt.X / scale, pt.Y / scale);
-            return true;
-        }
-        catch { return false; }
+        return TryGetOwnedScreenCursor(out var screen) && TryConvertToClientDip(screen, out dipPoint);
+    }
+
+    private bool TryConvertToClientDip(NativePoint screen, out Windows.Foundation.Point dipPoint)
+    {
+        dipPoint = default;
+        if (XamlRoot is not { RasterizationScale: > 0 } root ||
+            !ScreenToClient(GetCachedWindowHwnd(), ref screen)) return false;
+        dipPoint = new(screen.X / root.RasterizationScale, screen.Y / root.RasterizationScale);
+        return true;
     }
 
     private static bool IsPointInsideElement(FrameworkElement? element, Windows.Foundation.Point clientDip)
@@ -141,46 +149,20 @@ public sealed partial class PlayerPage : Page, IDisposable
         catch { return false; }
     }
 
-    /// <summary>
-    /// Authoritative geometric check of whether the physical pointer is currently resting on any
-    /// visible interactive player chrome island. Reconciles stale PointerEntered/Exited state after
-    /// fullscreen transitions, window resizes, or flyout dismissals.
-    /// </summary>
-    private bool SyncAndCheckPointerOverControls()
+    private bool IsCursorOverControls()
     {
-        if (GetForegroundWindow() != GetCachedWindowHwnd())
-        {
-            _hoveredControls.Clear();
-            _pointerOverControls = false;
-            return false;
-        }
-        if (!TryGetClientDipCursor(out var dip))
-            return IsPointerOverControls;
-
+        if (!TryGetClientDipCursor(out var dip)) return false;
+        if (_compactLayout) return IsPointInsideElement(CompactPlaybackControls, dip);
         var overChrome = _controlsVisible && ControlsLayer.Visibility == Visibility.Visible && ControlsLayer.IsHitTestVisible
             && (IsPointInsideElement(TopGlassSurface, dip)
                 || IsPointInsideElement(TopActionsGlassSurface, dip)
                 || IsPointInsideElement(BottomGlassSurface, dip));
-        var overFloating = IsPointInsideElement(AiSubtitleBanner, dip)
-            || IsPointInsideElement(CenterPlayHost, dip);
-
-        var actuallyOver = overChrome || overFloating;
-        if (!actuallyOver && (_hoveredControls.Count > 0 || _pointerOverControls))
-        {
-            _hoveredControls.Clear();
-            _pointerOverControls = false;
-        }
-        else if (actuallyOver)
-        {
-            _pointerOverControls = true;
-        }
-        return actuallyOver;
+        return overChrome || IsPointInsideElement(AiSubtitleBanner, dip) || IsPointInsideElement(CenterPlayHost, dip);
     }
 
     private bool IsCursorInsidePlayerPage()
     {
-        if (!TryGetClientDipCursor(out var dip)) return _pointerInsidePage;
-        return IsPointInsideElement(this, dip);
+        return TryGetClientDipCursor(out var dip) && IsPointInsideElement(this, dip);
     }
 
     private UIElement? ResolveVideoSwapChainPanel()
@@ -222,7 +204,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (!_cursorHidden && ProtectedCursor is null) return;
         _cursorHidden = false;
         ApplyCursorToVideoTree(null);
-        if (fromPointerMove)
+        if (fromPointerMove && TryGetOwnedScreenCursor(out _))
         {
             // Never call SetCursorPos while the user is actively moving the mouse (causes physical cursor hitch).
             InputCursorHelper.RefreshStationaryCursor(hide: false, nudgeStationary: false);
@@ -270,7 +252,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _singleTapTimer.Tick += (_, _) =>
         {
             _singleTapTimer.Stop();
-            if (!IsLoaded || ViewModel.IsMusicMode) return;
+            if (!IsLoaded || ViewModel.IsMusicMode || !IsPlayerWindowForeground()) return;
             ViewModel.TogglePauseCommand.Execute(null);
             ShowControls();
         };
@@ -416,15 +398,13 @@ public sealed partial class PlayerPage : Page, IDisposable
         _ = GetCachedWindowHwnd();
         App.Window.Activated -= OnWindowActivated;
         App.Window.Activated += OnWindowActivated;
-        _hoveredControls.Clear();
-        _pointerOverControls = false;
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
         _lastPointerActivityTick = Environment.TickCount64;
         _lastMoveSampleTick = 0;
         _videoSwapChainPanel = null;
-        _lastPointerPos = new(double.NaN, double.NaN);
         _ = InputCursorHelper.GetBlankCursor();
+        SetCompactLayout(App.Window.IsPlayerCompact);
         SyncAnimatedOverlays();
         if (App.PlayerOnly) ToolTipService.SetToolTip(PlayerBackButton, "关闭播放器 (Esc)");
 
@@ -519,9 +499,6 @@ public sealed partial class PlayerPage : Page, IDisposable
         _danmakuSearchDialog?.Hide();
         _danmakuSearchDialog = null;
         App.Window.Activated -= OnWindowActivated;
-        _hoveredControls.Clear();
-        _pointerOverControls = false;
-        _pointerInsidePage = false;
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
         ViewModel.CustomVideoOutputRequested = null;
@@ -705,15 +682,24 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (args.WindowActivationState == Microsoft.UI.Xaml.WindowActivationState.Deactivated)
         {
-            _hoveredControls.Clear();
-            _pointerOverControls = false;
-            _pointerInsidePage = false;
+            _hasLastScreenCursorPos = false;
+            _hasHiddenCursorPos = false;
+            _singleTapTimer.Stop();
+            ProgressRow.CancelScrub();
+            _musicSurface?.CancelSeekDrag();
+            if (!_controlsVisible && !_compactLayout) _hideTimer.Stop();
             RestoreCursor();
         }
         else if (IsLoaded)
         {
             if (_controlsVisible) RestartHideTimerIfEligible();
-            else if (IsCursorInsidePlayerPage()) HideCursor();
+            else if (!ViewModel.IsPlaying) ShowControls();
+            else
+            {
+                _hasHiddenCursorPos = TryGetOwnedScreenCursor(out _hiddenCursorScreenPos);
+                if (IsCursorInsidePlayerPage()) HideCursor();
+                ArmHiddenWakeTimer();
+            }
             RestorePlayerKeyboardFocus();
         }
     }
@@ -736,7 +722,13 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (ViewModel.IsMusicMode)
             _musicSurface?.UpdateClock(snapshot);
-        else DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
+        else
+        {
+            DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
+            // Swap-chain input can swallow the routed mouse event. Sample the owned pointer with the playback clock.
+            if (_controlsVisible && !_compactLayout && !ProgressRow.IsScrubbing)
+                ProgressRow.SyncMousePreview(!AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer) ? pointer : null);
+        }
         if (ViewModel.ShowMediaInfo) UpdateMediaInfoDetails(snapshot);
     }
 
@@ -790,6 +782,33 @@ public sealed partial class PlayerPage : Page, IDisposable
         ShowControls();
     }
 
+    private void OnCompactPlayPauseClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.TogglePauseCommand.Execute(null);
+        ShowControls();
+    }
+
+    internal void SetCompactLayout(bool enabled)
+    {
+        if (_compactLayout == enabled) return;
+        _compactLayout = enabled;
+        _singleTapTimer.Stop();
+        ProgressRow.CancelScrub();
+        HideOsd();
+        if (enabled)
+        {
+            MotionService.SetPlayerChromeVisible(ControlsLayer, TopChromeBar, BottomChromeBar, false);
+            ControlsLayer.Visibility = Visibility.Collapsed;
+            ControlsLayer.IsHitTestVisible = false;
+        }
+        else
+        {
+            CompactPlaybackControls.Visibility = Visibility.Collapsed;
+        }
+        _controlsVisible = false;
+        ShowControls();
+    }
+
     private void OnCenterPlayClick(object sender, RoutedEventArgs e)
     {
         MotionService.PulseElement(CenterPlayButton, 0.90f);
@@ -799,7 +818,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void ShowOsd(string message)
     {
-        if (string.IsNullOrWhiteSpace(message)) return;
+        if (_compactLayout || string.IsNullOrWhiteSpace(message)) return;
         OsdText.Text = message;
         OsdBadge.Opacity = 1;
         _osdTimer.Stop();
@@ -859,6 +878,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (e.PropertyName == nameof(PlayerViewModel.ShowMediaInfo) && ViewModel.ShowMediaInfo)
             UpdateMediaInfoDetails(ViewModel.Service.LastSnapshot);
         if (e.PropertyName == nameof(PlayerViewModel.IsMusicMode)) SyncMusicStage();
+        if (_compactLayout && (ViewModel.IsMusicMode || ViewModel.IsCasting))
+            ViewModel.CompactOverlayCommand.Execute(null);
         if (e.PropertyName == nameof(PlayerViewModel.RequiredLoginProvider) && ViewModel.RequiredLoginProvider is not null && IsLoaded)
             _ = ShowCloudLoginAsync();
         if (ViewModel.IsMusicMode) return;
@@ -875,7 +896,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                     if (_controlsVisible && !_hideTimer.IsRunning)
                         RestartHideTimerIfEligible();
                 }
-                else
+                else if (IsPlayerWindowForeground())
                 {
                     _hideTimer.Stop();
                     RestoreCursor();
@@ -886,7 +907,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                     }
                 }
             }
-            if (e.PropertyName == nameof(PlayerViewModel.ShowStatusPanel) && ViewModel.ShowStatusPanel && IsLoaded)
+            if (e.PropertyName == nameof(PlayerViewModel.ShowStatusPanel) && ViewModel.ShowStatusPanel && IsLoaded && IsPlayerWindowForeground())
                 ShowControls();
         }
         if (e.PropertyName is nameof(PlayerViewModel.IsAiSubtitleBusy) or nameof(PlayerViewModel.HasLiveCaption))
@@ -899,12 +920,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (showAi != _aiBannerVisible)
         {
             _aiBannerVisible = showAi;
-            if (!showAi)
-            {
-                _hoveredControls.Remove(AiSubtitleBanner);
-                if (_hoveredControls.Count == 0) _pointerOverControls = false;
-                RestartHideTimerIfEligible();
-            }
+            if (!showAi) RestartHideTimerIfEligible();
             MotionService.SetFloatingVisible(AiSubtitleBanner, showAi, offsetY: -10, hiddenScale: 0.94f);
         }
         var showLive = ViewModel.HasLiveCaption;
@@ -2572,9 +2588,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnControlPointerEntered(object sender, PointerRoutedEventArgs e)
     {
-        _pointerInsidePage = true;
-        _hoveredControls.Add(sender);
-        _pointerOverControls = true;
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse &&
+            (_controlsVisible ? !TryGetOwnedScreenCursor(out _) : !HasPhysicalWakeMovement())) return;
         _lastPointerActivityTick = Environment.TickCount64;
         RestoreCursor(fromPointerMove: true);
         if (!_controlsVisible)
@@ -2588,9 +2603,6 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnControlPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        _hoveredControls.Remove(sender);
-        if (_hoveredControls.Count == 0)
-            _pointerOverControls = false;
         _lastPointerActivityTick = Environment.TickCount64;
         RestartHideTimerIfEligible();
     }
@@ -2602,7 +2614,6 @@ public sealed partial class PlayerPage : Page, IDisposable
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             if (!IsLoaded) return;
-            SyncAndCheckPointerOverControls();
             if (_controlsVisible) RestartHideTimerIfEligible();
         });
     }
@@ -2610,7 +2621,6 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
     {
         if (ViewModel.IsMusicMode) return;
-        _pointerInsidePage = true;
         var now = Environment.TickCount64;
 
         // 高频移动快路径：控制条已显示时严禁执行 TransformToVisual / VisualTree 遍历 / Stop+Start 计时器，
@@ -2628,57 +2638,18 @@ public sealed partial class PlayerPage : Page, IDisposable
                 return;
             }
 
-            if (GetCursorPos(out var pt))
-            {
-                if (_hasLastScreenCursorPos
-                    && Math.Abs(pt.X - _lastScreenCursorPos.X) < 2
-                    && Math.Abs(pt.Y - _lastScreenCursorPos.Y) < 2)
-                {
-                    return; // 忽略静止 0px 合成 PointerMoved
-                }
-                _lastScreenCursorPos = pt;
-                _hasLastScreenCursorPos = true;
-            }
-            else
-            {
-                var ptDip = e.GetCurrentPoint(this).Position;
-                if (!double.IsNaN(_lastPointerPos.X)
-                    && Math.Abs(ptDip.X - _lastPointerPos.X) < 2.0
-                    && Math.Abs(ptDip.Y - _lastPointerPos.Y) < 2.0)
-                {
-                    return;
-                }
-                _lastPointerPos = ptDip;
-            }
+            if (!TryGetOwnedScreenCursor(out var pt)) return;
+            if (_hasLastScreenCursorPos &&
+                Math.Abs(pt.X - _lastScreenCursorPos.X) < 2 && Math.Abs(pt.Y - _lastScreenCursorPos.Y) < 2) return;
+            _lastScreenCursorPos = pt;
+            _hasLastScreenCursorPos = true;
 
             _lastPointerActivityTick = now;
             EnsureHideTimerArmed();
             return;
         }
 
-        // 控制条隐藏态唤醒路径：触控/手写笔直接唤醒；鼠标需真实物理位移 >= 3px 以屏蔽隐藏期合成事件。
-        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
-        {
-            if (GetCursorPos(out var curPt))
-            {
-                if (_hasHiddenCursorPos
-                    && Math.Abs(curPt.X - _hiddenCursorScreenPos.X) < 3
-                    && Math.Abs(curPt.Y - _hiddenCursorScreenPos.Y) < 3)
-                {
-                    return;
-                }
-                _lastScreenCursorPos = curPt;
-                _hasLastScreenCursorPos = true;
-            }
-            else
-            {
-                var pos = e.GetCurrentPoint(this).Position;
-                var moved = !double.IsNaN(_lastPointerPos.X)
-                    && (Math.Abs(pos.X - _lastPointerPos.X) >= 2.0 || Math.Abs(pos.Y - _lastPointerPos.Y) >= 2.0);
-                _lastPointerPos = pos;
-                if (!moved) return;
-            }
-        }
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && !HasPhysicalWakeMovement()) return;
 
         _lastPointerActivityTick = now;
         _lastMoveSampleTick = now;
@@ -2688,9 +2659,6 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnPointerExited(object sender, PointerRoutedEventArgs e)
     {
         if (TryGetClientDipCursor(out var dip) && IsPointInsideElement(this, dip)) return;
-        _pointerInsidePage = false;
-        _hoveredControls.Clear();
-        _pointerOverControls = false;
         RestoreCursor();
         RestartHideTimerIfEligible();
     }
@@ -2742,6 +2710,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         _singleTapTimer.Stop();
         if (e.Handled) return;
         if (e.OriginalSource is FrameworkElement element && IsInsideControls(element)) return;
+        if (_compactLayout)
+        {
+            ViewModel.CompactOverlayCommand.Execute(null);
+            e.Handled = true;
+            return;
+        }
         if (_controlsVisible) HideControlsNow(); else ShowControls();
         e.Handled = true;
     }
@@ -2754,6 +2728,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             if (ReferenceEquals(current, TopChromeBar) || ReferenceEquals(current, TopGlassSurface) ||
                 ReferenceEquals(current, TopActionsGlassSurface) ||
                 ReferenceEquals(current, BottomChromeBar) || ReferenceEquals(current, BottomGlassSurface) ||
+                ReferenceEquals(current, CompactPlaybackControls) ||
                 ReferenceEquals(current, AiSubtitleBanner) || ReferenceEquals(current, CenterPlayHost) ||
                 ReferenceEquals(current, CenterPlayButton) ||
                 current is ButtonBase or Slider or Selector or TextBox or NumberBox or ToggleSwitch)
@@ -2799,15 +2774,19 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void HideControlsNow()
     {
         _hideTimer.Stop();
-        _hoveredControls.Clear();
-        _pointerOverControls = false;
-        _hasHiddenCursorPos = GetCursorPos(out _hiddenCursorScreenPos);
+        _hasHiddenCursorPos = TryGetOwnedScreenCursor(out _hiddenCursorScreenPos);
+        if (!ProgressRow.IsScrubbing) ProgressRow.ResetPreview();
         _controlsVisible = false;
         if (XamlRoot is { } root && FocusManager.GetFocusedElement(root) is FrameworkElement focused && IsInsideControls(focused))
             Focus(FocusState.Programmatic);
         SetChromeVisible(false, fromPointerMove: false);
         UpdateCenterPlayVisibility();
-        if (IsLoaded && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
+        ArmHiddenWakeTimer();
+    }
+
+    private void ArmHiddenWakeTimer()
+    {
+        if (IsLoaded && (_compactLayout || IsPlayerWindowForeground()) && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
         {
             _hideTimer.Interval = TimeSpan.FromMilliseconds(400);
             _hideTimer.Start();
@@ -2816,7 +2795,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private bool HasPhysicalWakeMovement()
     {
-        if (!IsCursorInsidePlayerPage() || !GetCursorPos(out var current)) return false;
+        if (!TryGetOwnedScreenCursor(out var current) || !TryConvertToClientDip(current, out var client) ||
+            !IsPointInsideElement(this, client)) return false;
         var moved = !_hasHiddenCursorPos || Math.Abs(current.X - _hiddenCursorScreenPos.X) >= 3 ||
             Math.Abs(current.Y - _hiddenCursorScreenPos.Y) >= 3;
         _lastScreenCursorPos = current;
@@ -2826,6 +2806,13 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void SetChromeVisible(bool visible, bool fromPointerMove = false)
     {
+        if (_compactLayout)
+        {
+            CompactPlaybackControls.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (visible) RestoreCursor(fromPointerMove);
+            else HideCursor();
+            return;
+        }
         if (visible)
         {
             _hasHiddenCursorPos = false;
@@ -2841,17 +2828,11 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void UpdateCenterPlayVisibility()
     {
-        var show = !ViewModel.IsMusicMode && _controlsVisible && ViewModel.HasMedia && !ViewModel.IsPlaying
+        var show = !_compactLayout && !ViewModel.IsMusicMode && _controlsVisible && ViewModel.HasMedia && !ViewModel.IsPlaying
             && !ViewModel.IsBuffering && !ViewModel.ShowStatusPanel;
         if (show == _centerPlayVisible) return;
         _centerPlayVisible = show;
-        if (!show)
-        {
-            _hoveredControls.Remove(CenterPlayHost);
-            _hoveredControls.Remove(CenterPlayButton);
-            if (_hoveredControls.Count == 0) _pointerOverControls = false;
-            RestartHideTimerIfEligible();
-        }
+        if (!show) RestartHideTimerIfEligible();
         MotionService.SetFloatingVisible(CenterPlayHost, show, offsetY: 0, hiddenScale: 0.86f);
     }
 
@@ -2864,19 +2845,12 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (!_controlsVisible)
         {
-            if (IsLoaded && ViewModel.IsPlaying && !ViewModel.IsMusicMode)
-            {
-                if (HasPhysicalWakeMovement()) ShowControls(fromPointerMove: true);
-                else
-                {
-                    _hideTimer.Interval = TimeSpan.FromMilliseconds(400);
-                    _hideTimer.Start();
-                }
-            }
+            if (HasPhysicalWakeMovement()) ShowControls(fromPointerMove: true);
+            else ArmHiddenWakeTimer();
             return;
         }
         if (!ViewModel.IsPlaying || ViewModel.IsMusicMode) return;
-        if (AnyFlyoutOpen() || ProgressRow.IsScrubbing || SyncAndCheckPointerOverControls())
+        if (AnyFlyoutOpen() || ProgressRow.IsScrubbing || IsCursorOverControls())
         {
             // Capture, flyout dismissal and layout changes can suppress a routed PointerExited.
             _lastPointerActivityTick = Environment.TickCount64;
@@ -3215,6 +3189,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnScrubMoved(object? sender, double milliseconds) => ViewModel.PreviewSeek(milliseconds);
 
+    private void OnScrubCanceled(object? sender, EventArgs e) => ViewModel.CancelSeek();
+
     private void OnSeekRequested(object? sender, double milliseconds)
     {
         ViewModel.EndSeek(milliseconds);
@@ -3265,7 +3241,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 e.Handled = true;
                 break;
             case VirtualKey.P:
-                if (PlaylistFlyout.IsOpen) PlaylistFlyout.Hide();
+                if (shift)
+                {
+                    if (!e.KeyStatus.WasKeyDown) ViewModel.CompactOverlayCommand.Execute(null);
+                }
+                else if (_compactLayout) break;
+                else if (PlaylistFlyout.IsOpen) PlaylistFlyout.Hide();
                 else if (ViewModel.HasPlaylist)
                 {
                     ShowControls();
@@ -3330,7 +3311,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                 e.Handled = true;
                 break;
             case VirtualKey.Escape:
-                if (App.Window.IsPlayerFullScreen)
+                if (_compactLayout) ViewModel.CompactOverlayCommand.Execute(null);
+                else if (App.Window.IsPlayerFullScreen)
                 {
                     ViewModel.FullScreenCommand.Execute(null);
                     ShowControls();

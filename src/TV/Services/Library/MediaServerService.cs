@@ -198,20 +198,23 @@ public sealed class MediaServerService : IDisposable
         if (config.Kind is not (MediaServerKind.Emby or MediaServerKind.Jellyfin)) return [];
         var (token, userId) = await EnsureEmbySessionAsync(config, forceReauth: false, cancellationToken).ConfigureAwait(false);
         var url = $"{TrimTrailingSlash(config.Address)}/Users/{Uri.EscapeDataString(userId)}/Views";
-        using var json = await SendEmbyJsonAsync(config, HttpMethod.Get, url, token, null, cancellationToken).ConfigureAwait(false);
-        var views = new List<MediaServerView>();
-        if (json.RootElement.TryGetProperty("Items", out var items) && items.ValueKind == JsonValueKind.Array)
+        var (json, _) = await SendEmbyJsonAsync(config, HttpMethod.Get, url, token, null, cancellationToken).ConfigureAwait(false);
+        using (json)
         {
-            foreach (var item in items.EnumerateArray())
+            var views = new List<MediaServerView>();
+            if (json.RootElement.TryGetProperty("Items", out var items) && items.ValueKind == JsonValueKind.Array)
             {
-                var id = ReadString(item, "Id");
-                var name = ReadString(item, "Name");
-                var collectionType = ReadString(item, "CollectionType");
-                if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(name))
-                    views.Add(new MediaServerView(id, name, collectionType));
+                foreach (var item in items.EnumerateArray())
+                {
+                    var id = ReadString(item, "Id");
+                    var name = ReadString(item, "Name");
+                    var collectionType = ReadString(item, "CollectionType");
+                    if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(name))
+                        views.Add(new MediaServerView(id, name, collectionType));
+                }
             }
+            return views;
         }
-        return views;
     }
 
     public Task<MediaServerPage> BrowseAsync(
@@ -244,7 +247,8 @@ public sealed class MediaServerService : IDisposable
         var (token, userId) = await EnsureEmbySessionAsync(config, forceReauth: false, cancellationToken).ConfigureAwait(false);
         var baseUrl = TrimTrailingSlash(config.Address);
         var url = $"{baseUrl}/Shows/{Uri.EscapeDataString(series.Id)}/Episodes?UserId={Uri.EscapeDataString(userId)}&Fields=Overview,MediaSources,RunTimeTicks&EnableUserData=true";
-        using var json = await SendEmbyJsonAsync(config, HttpMethod.Get, url, token, null, cancellationToken).ConfigureAwait(false);
+        var (json, _) = await SendEmbyJsonAsync(config, HttpMethod.Get, url, token, null, cancellationToken).ConfigureAwait(false);
+        using var _jsonDoc = json;
 
         var seasons = new SortedDictionary<int, List<(int EpNum, string Name, string Url)>>();
         if (json.RootElement.TryGetProperty("Items", out var items) && items.ValueKind == JsonValueKind.Array)
@@ -487,7 +491,7 @@ public sealed class MediaServerService : IDisposable
         return (freshToken, userId);
     }
 
-    private async Task<JsonDocument> SendEmbyJsonAsync(MediaServerConfig config, HttpMethod method, string url,
+    private async Task<(JsonDocument Document, string AccessToken)> SendEmbyJsonAsync(MediaServerConfig config, HttpMethod method, string url,
         string accessToken, HttpContent? content, CancellationToken token, bool allowRetryOn401 = true)
     {
         var deviceId = await GetDeviceIdAsync(token).ConfigureAwait(false);
@@ -505,7 +509,7 @@ public sealed class MediaServerService : IDisposable
         }
         resp.EnsureSuccessStatusCode();
         var text = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
-        return JsonDocument.Parse(text);
+        return (JsonDocument.Parse(text), accessToken);
     }
 
     private async Task<MediaServerPage> BrowseEmbyJellyfinAsync(
@@ -529,7 +533,9 @@ public sealed class MediaServerService : IDisposable
             qs.Add("SearchTerm=" + Uri.EscapeDataString(searchQuery.Trim()));
 
         var url = $"{baseUrl}/Users/{Uri.EscapeDataString(userId)}/Items?{string.Join('&', qs)}";
-        using var doc = await SendEmbyJsonAsync(config, HttpMethod.Get, url, accessToken, null, token).ConfigureAwait(false);
+        var (doc, effectiveToken) = await SendEmbyJsonAsync(config, HttpMethod.Get, url, accessToken, null, token).ConfigureAwait(false);
+        accessToken = effectiveToken;
+        using var _docScope = doc;
 
         var total = ReadInt(doc.RootElement, "TotalRecordCount") ?? 0;
         var list = new List<MediaServerItem>();
@@ -589,7 +595,9 @@ public sealed class MediaServerService : IDisposable
         try
         {
             var detailUrl = $"{baseUrl}/Users/{Uri.EscapeDataString(userId)}/Items/{Uri.EscapeDataString(itemId)}";
-            using var doc = await SendEmbyJsonAsync(config, HttpMethod.Get, detailUrl, accessToken, null, token).ConfigureAwait(false);
+            var (doc, effectiveToken) = await SendEmbyJsonAsync(config, HttpMethod.Get, detailUrl, accessToken, null, token).ConfigureAwait(false);
+            accessToken = effectiveToken;
+            using var _ = doc;
             if (string.IsNullOrWhiteSpace(title)) title = ReadString(doc.RootElement, "Name");
             if (doc.RootElement.TryGetProperty("MediaSources", out var sources) && sources.ValueKind == JsonValueKind.Array && sources.GetArrayLength() > 0)
             {

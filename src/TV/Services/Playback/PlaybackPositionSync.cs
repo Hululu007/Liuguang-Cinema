@@ -1,6 +1,6 @@
 namespace TV.Services.Playback;
 
-internal readonly record struct PlaybackSeek(long TargetMs, long Generation);
+internal readonly record struct PlaybackSeek(long TargetMs, long Generation, long ExpiresAtMs = 0);
 
 /// <summary>Waits for a real clock sample from the new position after libvlc_media_player_set_time.</summary>
 internal sealed class PlaybackPositionSync
@@ -32,9 +32,10 @@ internal sealed class PlaybackPositionSync
         }
 
         if (!ready || reportedMs < 0) return true;
-        // Leave room for target/keyframe and native reporting granularity, but reject the old clock.
+        // Leave room for keyframe landing before target and native reporting granularity, while rejecting the old clock.
+        var backTolerance = Math.Min(2500L, Math.Max(500L, Math.Abs(_beforeMs - _targetMs) / 2));
         var lead = 500 + elapsed * Math.Clamp((double)rate, 0, 4);
-        if (reportedMs >= _targetMs - 500 && reportedMs <= _targetMs + lead &&
+        if (reportedMs >= _targetMs - backTolerance && reportedMs <= _targetMs + lead &&
             (Math.Abs(_beforeMs - _targetMs) <= 500 || Math.Abs(reportedMs - _targetMs) < Math.Abs(reportedMs - _beforeMs)))
             _waiting = false;
         return _waiting;

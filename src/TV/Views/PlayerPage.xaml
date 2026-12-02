@@ -234,6 +234,20 @@
             </controls:GlassSurface>
         </Grid>
 
+        <Border x:Name="CompactPlaybackControls" VerticalAlignment="Bottom" HorizontalAlignment="Center"
+                Margin="0,0,0,12" Padding="4" CornerRadius="18" Background="#CC151515" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <Button x:Name="CompactPlayPauseButton" Style="{StaticResource PlayerIconButtonStyle}"
+                        Click="OnCompactPlayPauseClick" AutomationProperties.Name="播放或暂停 (空格)" ToolTipService.ToolTip="播放或暂停 (空格)">
+                    <FontIcon Glyph="{Binding PlayPauseGlyph}" FontSize="17" />
+                </Button>
+                <Button Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding CompactOverlayCommand}"
+                        AutomationProperties.Name="退出画中画" ToolTipService.ToolTip="退出画中画 (Esc)">
+                    <controls:LineIcon PathData="{StaticResource IconExitFullscreen}" IconSize="17" Foreground="#FFF8F7F2" />
+                </Button>
+            </StackPanel>
+        </Border>
+
         <!-- 控制层：顶部左右分体悬浮五层光学玻璃浮岛 + 底部修身光学控制坞，无操作 3 秒且鼠标不在控件上时连同鼠标同步隐藏 -->
         <Grid x:Name="ControlsLayer">
             <Grid.RowDefinitions>
@@ -315,7 +329,8 @@
                                                           Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                     <MenuFlyoutItem Text="视频截图" Click="OnSnapshotClick" />
                                     <ToggleMenuFlyoutItem x:Name="MediaInfoToggleItem" Text="显示媒体信息 (I)" Click="OnMediaInfoToggleClick" />
-                                    <MenuFlyoutItem Text="画中画" Command="{Binding CompactOverlayCommand}" />
+                                    <MenuFlyoutItem Text="画中画 (Shift+P)" AutomationProperties.Name="画中画"
+                                                    Command="{Binding CompactOverlayCommand}" />
                                     <MenuFlyoutSeparator x:Name="PlayerOnlySeparator" Visibility="Collapsed" />
                                     <MenuFlyoutItem x:Name="PlayerOnlySettingsItem" Text="播放器偏好设置…" Click="OnOpenPlayerOnlySettingsClick" Visibility="Collapsed" />
                                     <MenuFlyoutItem x:Name="OpenMainAppItem" Text="打开流光影院主界面" Click="OnOpenMainAppClick" Visibility="Collapsed" />
@@ -336,8 +351,8 @@
                                        Foreground="{ThemeResource VermilionBrush}" MaxLines="1" TextTrimming="CharacterEllipsis"
                                        Visibility="{Binding QualityMessage, Converter={StaticResource StringToVisibility}}" />
 
-                            <controls:PlayerSeekBar x:Name="ProgressRow" Position="{Binding PositionMs}" Duration="{Binding DurationMs}"
-                                                    ScrubStarted="OnScrubStarted" ScrubMoved="OnScrubMoved" SeekRequested="OnSeekRequested"
+                            <controls:PlayerSeekBar x:Name="ProgressRow" Position="{Binding PositionMs}" Duration="{Binding DurationMs}" CanSeek="{Binding CanSeekTimeline}"
+                                                    ScrubStarted="OnScrubStarted" ScrubMoved="OnScrubMoved" ScrubCanceled="OnScrubCanceled" SeekRequested="OnSeekRequested"
                                                     Visibility="{Binding DurationText, Converter={StaticResource StringToVisibility}}" />
 
                             <!-- 底部第二行：播放/选集/倍速/音量 ； 画质/跳过/字幕/弹幕/投屏/全屏 -->

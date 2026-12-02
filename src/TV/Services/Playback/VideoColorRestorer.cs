@@ -206,7 +206,8 @@ internal sealed class VideoColorRestorer
         var columns = Math.Min(48, width);
         var rows = Math.Min(27, height);
         var isHlg = color == VideoColorKind.Hlg;
-        var useFullRange = knownFullRange ?? _detectedFullRange;
+        var effectiveKnownFullRange = knownFullRange ?? (color == VideoColorKind.DolbyVisionProfile5 ? true : (bool?)null);
+        var useFullRange = effectiveKnownFullRange ?? _detectedFullRange;
         var logScale = (Bins - 1) / Math.Log2(10_001);
 
         unsafe
@@ -238,7 +239,7 @@ internal sealed class VideoColorRestorer
 
         if (total == 0) return Current with { EnhancementScale = enhancementScale };
 
-        if (!knownFullRange.HasValue)
+        if (!effectiveKnownFullRange.HasValue)
         {
             // Confirm full-range only on repeated evidence (>1.5% of samples outside limited [44..964]) so single noise pixels never flip range.
             if (outOfLimitedCount * 1000 >= total * 15) _fullRangeVotes = Math.Min(6, _fullRangeVotes + 1);

@@ -108,6 +108,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                         // Some drivers reject process-loopback PCM format; cleanly fall back to default render loopback.
                         Diagnostics.Log($"Process loopback Initialize failed (0x{hr:X8}), falling back to default render loopback");
                         Marshal.ReleaseComObject(client);
+                        client = null!;
                         client = ActivateDefaultRenderLoopback() ?? throw new InvalidOperationException("无法初始化默认音频捕获设备。");
                         if (ownFormatPtr && formatPtr != 0) { Marshal.FreeCoTaskMem(formatPtr); formatPtr = 0; }
                         Marshal.ThrowExceptionForHR(client.GetMixFormat(out formatPtr));
@@ -175,7 +176,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                     if (ownFormatPtr && formatPtr != 0) Marshal.FreeCoTaskMem(formatPtr);
                 }
             }
-            finally { Marshal.ReleaseComObject(client); }
+            finally { if (client is not null) Marshal.ReleaseComObject(client); }
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {
@@ -203,6 +204,8 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         var paramSize = Marshal.SizeOf<AudioClientActivationParams>();
         var paramPtr = Marshal.AllocCoTaskMem(paramSize);
         var pvPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<PropVariantBlob>());
+        var completed = false;
+        IActivateAudioInterfaceAsyncOperation? operation = null;
         try
         {
             Marshal.StructureToPtr(loopbackParams, paramPtr, false);
@@ -218,20 +221,35 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             try
             {
                 var iid = typeof(IAudioClient).GUID;
-                var hr = ActivateAudioInterfaceAsync(VirtualAudioDeviceProcessLoopback, ref iid, pvPtr, handler, out _);
-                if (hr < 0) return null;
-                return handler.WaitResult(TimeSpan.FromSeconds(3));
+                var hr = ActivateAudioInterfaceAsync(VirtualAudioDeviceProcessLoopback, ref iid, pvPtr, handler, out operation);
+                if (hr < 0)
+                {
+                    completed = true;
+                    return null;
+                }
+                var result = handler.WaitResult(TimeSpan.FromSeconds(3));
+                completed = handler.Completed;
+                return result;
             }
             finally
             {
                 // COM 激活回调可能在等待超时后才从系统线程触发：仅在回调已运行时释放事件句柄，避免原生回调内抛 ObjectDisposedException
-                if (handler.Completed) handler.Dispose();
+                if (handler.Completed)
+                {
+                    completed = true;
+                    handler.Dispose();
+                }
+                if (operation is not null && Marshal.IsComObject(operation))
+                    Marshal.ReleaseComObject(operation);
             }
         }
         finally
         {
-            Marshal.FreeCoTaskMem(pvPtr);
-            Marshal.FreeCoTaskMem(paramPtr);
+            if (completed)
+            {
+                Marshal.FreeCoTaskMem(pvPtr);
+                Marshal.FreeCoTaskMem(paramPtr);
+            }
         }
     }
 

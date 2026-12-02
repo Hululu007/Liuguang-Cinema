@@ -44,6 +44,7 @@ internal static class DanmakuBlockList
         rules = [];
         error = string.Empty;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var regexCount = 0;
         var regexLength = 0;
         foreach (var rule in input)
         {
@@ -61,7 +62,12 @@ internal static class DanmakuBlockList
             }
             if (rule.IsRegex)
             {
-                regexLength += text.Length;
+                if (regexCount >= DanmakuFilter.MaxRegexRules)
+                {
+                    error = $"正则表达式最多 {DanmakuFilter.MaxRegexRules} 条。";
+                    return false;
+                }
+                regexLength += (regexCount > 0 ? 1 : 0) + text.Length;
                 if (regexLength > DanmakuFilter.MaxPatternTextLength)
                 {
                     error = $"正则表达式总长度不能超过 {DanmakuFilter.MaxPatternTextLength} 个字符。";
@@ -73,6 +79,7 @@ internal static class DanmakuBlockList
                     error = $"第 {rules.Count + 1} 条正则表达式语法有误。";
                     return false;
                 }
+                regexCount++;
             }
             rules.Add(new DanmakuBlockRule(text, rule.IsRegex));
         }

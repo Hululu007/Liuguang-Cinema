@@ -92,6 +92,7 @@ public sealed class PlaybackRequest
     public string VodId { get; set; } = string.Empty;
     public string? Picture { get; set; }
     public long StartPositionMs { get; set; }
+    [JsonIgnore] internal bool PreserveRequestedPosition { get; set; }
     public bool IsMusic { get; set; }
     public string? MusicCover { get; set; }
     public string? MusicLyrics { get; set; }
@@ -126,6 +127,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool PromptForColorRestoration { get; set; }
     [JsonIgnore] internal bool UsesProviderVideoHeights { get; set; }
     [JsonIgnore] internal bool UsesNativeAdaptiveBitrate { get; set; }
+    [JsonIgnore] internal Func<TV.Services.Playback.HlsVodTimeline?>? HlsVodTimelineProvider { get; set; }
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
@@ -140,6 +142,7 @@ public sealed class PlaybackRequest
     {
         Kind = Kind, Title = Title, Subtitle = Subtitle, Url = Url, SiteKey = SiteKey, VodId = VodId,
         Picture = Picture, StartPositionMs = StartPositionMs, Headers = new(Headers, StringComparer.OrdinalIgnoreCase),
+        PreserveRequestedPosition = PreserveRequestedPosition,
         IsMusic = IsMusic, MusicCover = MusicCover, MusicLyrics = MusicLyrics,
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
         Item = Item, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
@@ -154,6 +157,7 @@ public sealed class PlaybackRequest
         UseCustomColorRendering = UseCustomColorRendering,
         PromptForColorRestoration = PromptForColorRestoration,
         UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
+        HlsVodTimelineProvider = HlsVodTimelineProvider,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         UnwrapPngHlsSegments = UnwrapPngHlsSegments, MagnetApproved = MagnetApproved
     };

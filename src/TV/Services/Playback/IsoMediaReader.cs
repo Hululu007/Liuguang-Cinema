@@ -332,7 +332,7 @@ internal static class IsoMediaReader
         if (ctx.HasMetadataPartition)
         {
             if (!ctx.ReadLogicalBlock(stream, metadataFileBlock, metadataPartRef, blockBuf)) return;
-            var metaExtents = ReadUdfFileExtents(ctx, blockBuf, out _, out _);
+            var metaExtents = ReadUdfFileExtents(ctx, blockBuf, metadataPartRef, out _, out _);
             if (metaExtents.Count == 0) return;
             ctx.MetadataFileExtents = metaExtents;
         }
@@ -355,7 +355,7 @@ internal static class IsoMediaReader
             var feTag = ReadUdfTagId(blockBuf);
             if (feTag is not (261 or 266)) continue;
 
-            var dirBytes = ReadUdfDirectoryData(stream, ctx, blockBuf);
+            var dirBytes = ReadUdfDirectoryData(stream, ctx, blockBuf, icbPart);
             if (dirBytes.Length == 0) continue;
 
             var pos = 0;
@@ -389,7 +389,7 @@ internal static class IsoMediaReader
                             if (ctx.ReadLogicalBlock(stream, childBlock, childPart, fileBuf) &&
                                 ReadUdfTagId(fileBuf) is 261 or 266)
                             {
-                                var extents = ReadUdfFileExtents(ctx, fileBuf, out var infoLen, out _);
+                                var extents = ReadUdfFileExtents(ctx, fileBuf, childPart, out var infoLen, out _);
                                 if (extents.Count > 0 && infoLen > 0)
                                     output.Add((full, extents, infoLen));
                             }
@@ -402,9 +402,9 @@ internal static class IsoMediaReader
         }
     }
 
-    private static byte[] ReadUdfDirectoryData(Stream stream, UdfPartitionContext ctx, ReadOnlySpan<byte> fe)
+    private static byte[] ReadUdfDirectoryData(Stream stream, UdfPartitionContext ctx, ReadOnlySpan<byte> fe, ushort icbPart)
     {
-        var extents = ReadUdfFileExtents(ctx, fe, out var infoLen, out var inlineData);
+        var extents = ReadUdfFileExtents(ctx, fe, icbPart, out var infoLen, out var inlineData);
         if (inlineData.Length > 0) return inlineData;
         if (extents.Count == 0 || infoLen <= 0) return [];
         var toRead = (int)Math.Min(infoLen, MaxDirectorySectors * SectorSize);
@@ -421,7 +421,7 @@ internal static class IsoMediaReader
     }
 
     private static List<IsoExtent> ReadUdfFileExtents(UdfPartitionContext ctx, ReadOnlySpan<byte> fe,
-        out long infoLength, out byte[] inlineData)
+        ushort icbPart, out long infoLength, out byte[] inlineData)
     {
         infoLength = 0;
         inlineData = [];
@@ -458,7 +458,7 @@ internal static class IsoMediaReader
             if (len == 0) break;
             if (extType != 0) continue; // Only recorded & allocated extents
             uint block;
-            ushort part = 0;
+            ushort part = icbPart;
             if (adType == 0)
             {
                 block = BinaryPrimitives.ReadUInt32LittleEndian(adSpan.Slice(i + 4, 4));
@@ -626,6 +626,8 @@ internal sealed class IsoExtentMediaInput : MediaInput
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing && _ownsStream && _stream is HttpRangeIsoStream httpStream)
+            httpStream.CancelPending();
         lock (_sync)
         {
             if (_disposed) return;
@@ -647,11 +649,17 @@ internal sealed class HttpRangeIsoStream : Stream
     private readonly Uri _uri;
     private readonly IReadOnlyDictionary<string, string> _headers;
     private readonly long _length;
+    private readonly CancellationTokenSource _lifetime = new();
     private byte[] _cache = [];
     private long _cacheStart = -1;
     private int _cacheLength;
     private long _position;
     private bool _disposed;
+
+    internal void CancelPending()
+    {
+        try { _lifetime.Cancel(); } catch (ObjectDisposedException) { }
+    }
 
     private HttpRangeIsoStream(HttpClient http, Uri uri, IReadOnlyDictionary<string, string> headers, long length)
     {
@@ -717,17 +725,30 @@ internal sealed class HttpRangeIsoStream : Stream
             try
             {
                 using var req = CreateRequest(_uri, _headers, fetchStart, fetchEnd);
-                using var res = _http.Send(req, HttpCompletionOption.ResponseContentRead);
-                if (!res.IsSuccessStatusCode) return 0;
-                var bytes = res.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-                if (bytes.Length == 0) return 0;
+                using var res = _http.Send(req, HttpCompletionOption.ResponseHeadersRead, _lifetime.Token);
+                if (res.StatusCode != System.Net.HttpStatusCode.PartialContent ||
+                    res.Content.Headers.ContentRange is not { Unit: "bytes", From: var from } || from != fetchStart)
+                    throw new IOException($"HTTP ISO 分段响应无效 ({(int)res.StatusCode})。");
+                var expected = (int)(fetchEnd - fetchStart + 1);
+                if (res.Content.Headers.ContentLength is { } cl && cl > expected + 4096)
+                    throw new IOException("HTTP ISO 分段响应超过请求范围。");
+                using var body = res.Content.ReadAsStream(_lifetime.Token);
+                var bytes = new byte[expected];
+                var filled = 0;
+                while (filled < expected)
+                {
+                    var n = body.Read(bytes, filled, expected - filled);
+                    if (n == 0) break;
+                    filled += n;
+                }
+                if (filled == 0) throw new IOException("HTTP ISO 分段响应为空。");
                 _cache = bytes;
                 _cacheStart = fetchStart;
-                _cacheLength = bytes.Length;
+                _cacheLength = filled;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException or ObjectDisposedException)
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or ObjectDisposedException)
             {
-                return 0;
+                throw new IOException("HTTP ISO 分段读取失败。", ex);
             }
         }
         var cacheOffset = (int)(_position - _cacheStart);
@@ -759,7 +780,13 @@ internal sealed class HttpRangeIsoStream : Stream
     {
         if (_disposed) return;
         _disposed = true;
-        if (disposing) _http.Dispose();
+        CancelPending();
+        if (disposing)
+        {
+            _http.Dispose();
+            _lifetime.Dispose();
+            _cache = [];
+        }
         base.Dispose(disposing);
     }
 }

@@ -16,6 +16,7 @@ public sealed record PlayerSnapshot(VLCState State, bool IsPlaying, long TimeMs,
 {
     internal bool AudioOnly { get; init; }
     internal bool PositionPending { get; init; }
+    internal bool DecoderFailureReported { get; init; }
     internal string AudioInfo { get; init; } = string.Empty;
     public int Volume { get; init; }
     public long MediaGeneration { get; init; }
@@ -40,6 +41,9 @@ public sealed class PlayerService : IDisposable
     private PlaybackSeek? _pendingSeek;
     private bool _positionApplied;
     private readonly PlaybackPositionSync _positionSync = new();
+    private readonly HlsVodClock _hlsClock = new();
+    private HlsVodTimeline? _hlsTimeline;
+    private long _nextHlsTimelineCheckMs;
     private bool _disposed;
     private string[]? _swapChainOptions;
     private nint _swapChain;
@@ -58,8 +62,8 @@ public sealed class PlayerService : IDisposable
     private int _missingAudioReads;
     private int _audioRecoveryAttempts;
     private long _nextAudioRecoveryMs;
-    private int _audioOutputFaultPending;
-    private int _fatalAudioOutputFault;
+    private long _audioEndpointFailureMs;
+    private int _decoderFailureReported;
     private long _lastAudioStarvationLogMs;
     private long _lastHealthyAudioMs;
     private long _nextSoftAudioResetMs;
@@ -69,6 +73,7 @@ public sealed class PlayerService : IDisposable
     private long _pendingSoftAudioRestoreDueMs;
     private int _softAudioRestoreRetries;
     private long _playStartedTickMs;
+    private long _firstReadyTickMs;
     private bool _useDirectSoundFallback;
     private long _playbackGeneration;
     private string _mediaInfo = string.Empty;
@@ -86,6 +91,8 @@ public sealed class PlayerService : IDisposable
     private PlaybackSeek? _pendingImmediateSeek;
     private long _seekGeneration;
     private long _appliedSeekGeneration;
+    private long _nextImmediateSeekMs;
+    private const long NativeSeekIntervalMs = 110;
     private int _pendingVolume = -1;
     private float _pendingRate = -1f;
     private long _pendingSubtitleDelayMs = long.MinValue;
@@ -223,13 +230,10 @@ public sealed class PlayerService : IDisposable
         if (_disposed || _stopping != 0 || _currentMedia is null) return;
 
         if (IsHardwareDecodeFailureLog(e.Module, e.Message))
-            CompatibilityRecoveryRequired?.Invoke(null, EventArgs.Empty);
-        if (!_audioDisabledByUser && IsAudioOutputFailureLog(e.Module, e.Message))
-        {
-            Interlocked.Exchange(ref _audioOutputFaultPending, 1);
-            if (IsFatalAudioOutputFailureLog(e.Module, e.Message))
-                Interlocked.Exchange(ref _fatalAudioOutputFault, 1);
-        }
+            Interlocked.Exchange(ref _decoderFailureReported, 1);
+        if (!_audioDisabledByUser && IsAudioOutputFailureLog(e.Module, e.Message) &&
+            IsFatalAudioOutputFailureLog(e.Module, e.Message))
+            Interlocked.Exchange(ref _audioEndpointFailureMs, Environment.TickCount64);
     }
 
     internal static bool IsAudioOutputFailureLog(string? module, string? message)
@@ -241,19 +245,16 @@ public sealed class PlayerService : IDisposable
                    message.Contains("cannot negotiate", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot initialize", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot write", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("cannot get", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot reset", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot flush", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot drain", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("stream invalidated", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("device invalidated", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("device changed", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("audio client", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("deadlock", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("no audio", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("AUDCLNT_E_", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("0x8889", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("failed to", StringComparison.OrdinalIgnoreCase);
+                   message.Contains("0x8889", StringComparison.OrdinalIgnoreCase);
         if (module == "main")
             return message.Contains("cannot open audio", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("audio output failed", StringComparison.OrdinalIgnoreCase) ||
@@ -269,8 +270,14 @@ public sealed class PlayerService : IDisposable
     {
         if (string.IsNullOrEmpty(message)) return false;
         if (module is "mmdevice" or "wasapi")
-            return message.Contains("AUDCLNT_E_", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("0x8889", StringComparison.OrdinalIgnoreCase) ||
+            return message.Contains("device invalidated", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("stream invalidated", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_DEVICE_INVALIDATED", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_RESOURCES_INVALIDATED", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_SERVICE_NOT_RUNNING", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890004", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890026", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890010", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot initialize", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("cannot create", StringComparison.OrdinalIgnoreCase);
         if (module == "main")
@@ -359,17 +366,14 @@ public sealed class PlayerService : IDisposable
     private bool _allowHdrSurface = true;
     internal bool HasHdrSurface { get; private set; }
     internal bool IsVideoOutputReady => _videoOutputReady;
-    internal bool IsDirectSoundFallbackActive => _useDirectSoundFallback;
     internal void AllowHdrOutput() => _allowHdrSurface = true;
-    internal static event EventHandler? CompatibilityRecoveryRequired;
-    internal event EventHandler? AudioOutputFallbackRequired;
+    internal event EventHandler<long>? AudioOutputFallbackRequired;
 
     internal async Task EnableDirectSoundFallbackAsync(CancellationToken token)
     {
         if (_disposed || _useDirectSoundFallback) return;
         _useDirectSoundFallback = true;
-        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
-        Interlocked.Exchange(ref _audioOutputFaultPending, 0);
+        Interlocked.Exchange(ref _audioEndpointFailureMs, 0);
         var options = _swapChainOptions;
         _swapChainOptions = null;
         if (options is not null)
@@ -427,7 +431,11 @@ public sealed class PlayerService : IDisposable
         CurrentRequest = request;
         _pendingStartPosition = request.StartPositionMs;
         _pendingSeek = null;
+        _nextImmediateSeekMs = 0;
         _positionSync.Reset();
+        _hlsClock.Reset();
+        _hlsTimeline = null;
+        _nextHlsTimelineCheckMs = 0;
         _positionApplied = request.StartPositionMs <= 0;
         _audioDelayUs = tracks?.AudioDelayUs ?? 0;
         _audioDelayDirty = _audioDelayUs != 0;
@@ -444,8 +452,8 @@ public sealed class PlayerService : IDisposable
         _missingAudioReads = 0;
         _audioRecoveryAttempts = 0;
         _nextAudioRecoveryMs = 0;
-        Interlocked.Exchange(ref _audioOutputFaultPending, 0);
-        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
+        Interlocked.Exchange(ref _audioEndpointFailureMs, 0);
+        Interlocked.Exchange(ref _decoderFailureReported, 0);
         Interlocked.Exchange(ref _lastAudioStarvationLogMs, 0);
         _lastHealthyAudioMs = 0;
         _nextSoftAudioResetMs = 0;
@@ -455,6 +463,7 @@ public sealed class PlayerService : IDisposable
         _pendingSoftAudioRestoreDueMs = 0;
         _softAudioRestoreRetries = 0;
         _playStartedTickMs = Environment.TickCount64;
+        _firstReadyTickMs = 0;
         _playbackGeneration++;
         _mediaInfo = string.Empty;
         _audioInfo = string.Empty;
@@ -603,9 +612,17 @@ public sealed class PlayerService : IDisposable
         var nowTick = Environment.TickCount64;
         var settling = _positionSync.AwaitingPosition(timeMs, state is VLCState.Playing or VLCState.Paused, rate, nowTick);
         var positionPending = settling || queuedSeek || !_positionApplied || _pendingSeek.HasValue;
+        if (_hlsTimeline is null && CurrentRequest?.HlsVodTimelineProvider is { } readTimeline && nowTick >= _nextHlsTimelineCheckMs)
+        {
+            _nextHlsTimelineCheckMs = nowTick + 1000;
+            _hlsTimeline = readTimeline();
+        }
+        if (!positionPending && state is VLCState.Playing or VLCState.Paused && _hlsTimeline is { } timeline)
+            timeMs = _hlsClock.Observe(timeline, timeMs);
         var video = ReadVideoFormatCore(state);
         var audioTrack = _mediaPlayer.AudioTrack;
-        var audioFaultPending = Volatile.Read(ref _audioOutputFaultPending) != 0;
+        var endpointFailureAt = Interlocked.Read(ref _audioEndpointFailureMs);
+        var endpointFailure = endpointFailureAt > 0 && nowTick - endpointFailureAt < 10_000;
         var volume = _mediaPlayer.Volume;
         var canRecoverAudio = state == VLCState.Playing && !positionPending && BufferingPercent >= 99.5f &&
             nowTick - _playStartedTickMs >= 1200;
@@ -628,25 +645,21 @@ public sealed class PlayerService : IDisposable
             {
                 _pendingSoftAudioRestoreTrack = -1;
                 _softAudioRestoreRetries = 0;
-                if (!_useDirectSoundFallback)
-                {
-                    Diagnostics.Log($"音频软重置未能重连音轨，请求切换 DirectSound 兼容输出: target={targetTrack}");
-                    AudioOutputFallbackRequired?.Invoke(this, EventArgs.Empty);
-                }
+                Diagnostics.Log($"音频软重置未能重连音轨: generation={_playbackGeneration}, target={targetTrack}");
             }
         }
 
         var refreshTrackInfo = ++_snapshotReads <= 4 || _snapshotReads % 20 == 0 || audioTrack != previous.AudioTrack;
         var readTracks = refreshTrackInfo ||
-            state == VLCState.Playing && !_audioDisabledByUser && (audioTrack < 0 || audioFaultPending || volume < 0);
+            state == VLCState.Playing && !_audioDisabledByUser && (audioTrack < 0 || volume < 0);
         var audio = readTracks ? DescribeTracks(_mediaPlayer.AudioTrackDescription) : _snapshot.AudioTracks;
         var subtitles = readTracks ? DescribeTracks(_mediaPlayer.SpuDescription) : _snapshot.SubtitleTracks;
         var hasAudio = audio.Any(track => track.Id >= 0);
         var staleAudioTrackId = hasAudio && audioTrack >= 0 && !audio.Any(track => track.Id == audioTrack);
         var effectiveAudioTrack = staleAudioTrackId ? -1 : audioTrack;
 
-        if (canRecoverAudio && !_audioDisabledByUser && effectiveAudioTrack >= 0 && volume < 0)
-            _deadAudioOutputReads++;
+        if (canRecoverAudio && !_audioDisabledByUser && hasAudio && volume < 0 && _pendingSoftAudioRestoreTrack < 0)
+            _deadAudioOutputReads = Math.Min(8, _deadAudioOutputReads + 1);
         else
             _deadAudioOutputReads = 0;
 
@@ -655,17 +668,16 @@ public sealed class PlayerService : IDisposable
             _missingAudioReads = 0;
             if (audio.FirstOrDefault(track => track.Id == effectiveAudioTrack) is { } matched)
                 _lastStableAudioTrack = matched;
-            if (_lastHealthyAudioMs == 0 && volume >= 0) _lastHealthyAudioMs = nowTick;
-            else if (_lastHealthyAudioMs > 0 && nowTick - _lastHealthyAudioMs >= 60_000 && !audioFaultPending && volume >= 0)
+            if (volume < 0) _lastHealthyAudioMs = 0;
+            else if (_lastHealthyAudioMs == 0) _lastHealthyAudioMs = nowTick;
+            else if (nowTick - _lastHealthyAudioMs >= 60_000)
             {
                 _audioRecoveryAttempts = 0;
                 _softAudioResets = 0;
-                Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
                 _lastHealthyAudioMs = nowTick;
             }
             var deadAoutTriggered = ShouldTriggerDeadAudioRecovery(_audioDisabledByUser, hasAudio, effectiveAudioTrack, volume, _deadAudioOutputReads);
-            var softTrigger = canRecoverAudio && _pendingTracks is null && !_audioDisabledByUser && nowTick >= _nextSoftAudioResetMs &&
-                (Interlocked.Exchange(ref _audioOutputFaultPending, 0) != 0 || deadAoutTriggered);
+            var softTrigger = canRecoverAudio && _pendingTracks is null && nowTick >= _nextSoftAudioResetMs && deadAoutTriggered;
             if (softTrigger)
             {
                 if (_softAudioResets < 2 || (_useDirectSoundFallback && _softAudioResets < 4))
@@ -681,13 +693,11 @@ public sealed class PlayerService : IDisposable
                         _softAudioRestoreRetries = 0;
                     }
                     audioTrack = _mediaPlayer.AudioTrack;
-                    Diagnostics.Log($"检测到音频输出异常(volume={volume}, deadAout={deadAoutTriggered})，启动两阶段软重置: generation={_playbackGeneration}, target={effectiveAudioTrack}, attempt={_softAudioResets}");
+                    Diagnostics.Log($"音频输出连续不可用，启动音轨软重置: generation={_playbackGeneration}, target={effectiveAudioTrack}, attempt={_softAudioResets}, endpointFailure={endpointFailure}");
                 }
                 else if (!_useDirectSoundFallback)
                 {
-                    _deadAudioOutputReads = 0;
-                    Diagnostics.Log($"软重置次数已达上限且音频输出仍异常(volume={volume})，触发 DirectSound 回退");
-                    AudioOutputFallbackRequired?.Invoke(this, EventArgs.Empty);
+                    RequestAudioOutputFallbackCore("selected-track");
                 }
             }
         }
@@ -700,7 +710,6 @@ public sealed class PlayerService : IDisposable
                 _audioRecoveryAttempts++;
                 _missingAudioReads = 0;
                 _nextAudioRecoveryMs = nowTick + 3000;
-                Interlocked.Exchange(ref _audioOutputFaultPending, 0);
                 var preferred = SelectFallbackAudioTrack(audio, _lastStableAudioTrack);
                 if (preferred is not null && SelectAudioTrackCore(preferred.Id))
                 {
@@ -712,10 +721,10 @@ public sealed class PlayerService : IDisposable
                 }
             }
         }
-        if (canRecoverAudio && !_useDirectSoundFallback && !_audioDisabledByUser && _pendingSoftAudioRestoreTrack < 0 &&
-            _pendingTracks is null && effectiveAudioTrack < 0 && volume < 0 &&
-            Interlocked.Exchange(ref _fatalAudioOutputFault, 0) != 0)
-            AudioOutputFallbackRequired?.Invoke(this, EventArgs.Empty);
+        if (canRecoverAudio && !_useDirectSoundFallback && !_audioDisabledByUser && _pendingTracks is null &&
+            effectiveAudioTrack < 0 && audioTrack < 0 && volume < 0 && _deadAudioOutputReads >= 6 &&
+            (endpointFailure || _audioRecoveryAttempts >= 6) && nowTick >= _nextSoftAudioResetMs)
+            RequestAudioOutputFallbackCore("missing-track");
         bool hasPendingVolume;
         lock (_controlSync) hasPendingVolume = _pendingVolume >= 0;
         if (state == VLCState.Playing && !hasPendingVolume && volume >= 0)
@@ -736,7 +745,10 @@ public sealed class PlayerService : IDisposable
         _snapshot = new PlayerSnapshot(state, _mediaPlayer.IsPlaying, Math.Max(0, timeMs), Math.Max(0, _mediaPlayer.Length),
             _mediaPlayer.IsSeekable, BufferingPercent, audio, subtitles, audioTrack, _mediaPlayer.Spu, video, rate,
             captured, mediaInfo, _appliedSeekGeneration)
-        { AudioOnly = _audioOnly, Volume = volume, MediaGeneration = _playbackGeneration, PositionPending = positionPending, AudioInfo = _audioInfo };
+        {
+            AudioOnly = _audioOnly, Volume = volume, MediaGeneration = _playbackGeneration, PositionPending = positionPending,
+            AudioInfo = _audioInfo, DecoderFailureReported = Volatile.Read(ref _decoderFailureReported) != 0
+        };
         if (previous.State != state || previous.AudioTrack != audioTrack || previous.Volume != volume ||
             previous.Rate != _snapshot.Rate || previous.MediaGeneration != _playbackGeneration)
         {
@@ -745,6 +757,18 @@ public sealed class PlayerService : IDisposable
         }
         return _snapshot;
     }, token);
+
+    private void RequestAudioOutputFallbackCore(string reason)
+    {
+        _nextSoftAudioResetMs = Environment.TickCount64 + 6000;
+        Diagnostics.Log($"音频输出持续不可用，检查 DirectSound 回退: generation={_playbackGeneration}, reason={reason}");
+        AudioOutputFallbackRequired?.Invoke(this, _playbackGeneration);
+    }
+
+    internal Task<bool> IsAudioOutputFallbackStillNeededAsync(long generation, CancellationToken token) => RunNativeCoreAsync(() =>
+        generation == _playbackGeneration && !_useDirectSoundFallback && !_audioDisabledByUser &&
+        _mediaPlayer is { State: VLCState.Playing, Volume: < 0 } &&
+        !_snapshot.PositionPending && _pendingSoftAudioRestoreTrack < 0 && _deadAudioOutputReads >= 3, token);
 
     private VideoFormat? ReadVideoFormatCore(VLCState state)
     {
@@ -844,7 +868,7 @@ public sealed class PlayerService : IDisposable
         lock (_controlSync)
         {
             gen = ++_seekGeneration;
-            _pendingImmediateSeek = new(Math.Max(0, positionMs), gen);
+            _pendingImmediateSeek = new(Math.Max(0, positionMs), gen, Environment.TickCount64 + 4500);
         }
         ScheduleControlPump();
         return gen;
@@ -877,6 +901,7 @@ public sealed class PlayerService : IDisposable
         {
             while (!_disposed && !IsStopping)
             {
+                var seekDelayMs = 0L;
                 await _nativeGate.WaitAsync().ConfigureAwait(false);
                 try
                 {
@@ -891,14 +916,16 @@ public sealed class PlayerService : IDisposable
                     lock (_controlSync)
                     {
                         pauseState = _pendingPauseState;
-                        pendingSeek = _pendingImmediateSeek;
+                        if (_pendingImmediateSeek.HasValue)
+                            seekDelayMs = Math.Max(0, _nextImmediateSeekMs - Environment.TickCount64);
+                        pendingSeek = seekDelayMs == 0 ? _pendingImmediateSeek : null;
                         volume = _pendingVolume;
                         rate = _pendingRate;
                         subDelay = _pendingSubtitleDelayMs;
                         audDelay = _pendingAudioDelayMs;
                         geometry = _pendingGeometryUpdate;
                         _pendingPauseState = -1;
-                        _pendingImmediateSeek = null;
+                        if (pendingSeek.HasValue) _pendingImmediateSeek = null;
                         _pendingVolume = -1;
                         _pendingRate = -1f;
                         _pendingSubtitleDelayMs = long.MinValue;
@@ -906,7 +933,7 @@ public sealed class PlayerService : IDisposable
                         _pendingGeometryUpdate = false;
                     }
                     if (pauseState < 0 && pendingSeek is null && volume < 0 && rate <= 0f &&
-                        subDelay == long.MinValue && audDelay == long.MinValue && !geometry)
+                        subDelay == long.MinValue && audDelay == long.MinValue && !geometry && seekDelayMs == 0)
                         break;
 
                     // 1. Highest priority: deterministic play / pause (never invoke redundant Play() during Buffering/Opening!)
@@ -933,6 +960,7 @@ public sealed class PlayerService : IDisposable
                     // Keep target and generation together until the seek can be issued.
                     if (pendingSeek is { } seek && _currentMedia is not null)
                     {
+                        _pendingStartPosition = 0;
                         _pendingSeek = TryApplySeekCore(seek) || CurrentRequest?.Kind != PlaybackKind.Vod ? null : seek;
                     }
 
@@ -958,6 +986,7 @@ public sealed class PlayerService : IDisposable
                 {
                     _nativeGate.Release();
                 }
+                if (seekDelayMs > 0) await Task.Delay((int)seekDelayMs).ConfigureAwait(false);
             }
         }
         finally
@@ -1038,7 +1067,7 @@ public sealed class PlayerService : IDisposable
         var playingOrPaused = _mediaPlayer.State is VLCState.Playing or VLCState.Paused;
         if (_pendingSeek is { } seek)
         {
-            if (TryApplySeekCore(seek) || playingOrPaused && Environment.TickCount64 - _playStartedTickMs >= 2600)
+            if (TryApplySeekCore(seek) || Environment.TickCount64 >= seek.ExpiresAtMs)
             {
                 _pendingSeek = null;
                 _positionApplied = true;
@@ -1046,23 +1075,33 @@ public sealed class PlayerService : IDisposable
         }
         else if (!_positionApplied && _pendingStartPosition > 0 && playingOrPaused)
         {
-            var elapsed = Environment.TickCount64 - _playStartedTickMs;
+            var now = Environment.TickCount64;
+            if (_firstReadyTickMs == 0) _firstReadyTickMs = now;
+            var readyElapsed = now - _firstReadyTickMs;
             var audioReady = _audioDisabledByUser || _mediaPlayer.AudioTrack >= 0 ||
-                _mediaPlayer.State == VLCState.Paused || elapsed >= 1200;
+                _mediaPlayer.State == VLCState.Paused || readyElapsed >= 1200;
             if (!audioReady) return;
-            var target = Math.Min(_pendingStartPosition, Math.Max(0, _mediaPlayer.Length - 1));
-            _positionApplied = TryApplySeekCore(new(target, 0)) || elapsed >= 3600;
+            var length = _mediaPlayer.Length;
+            var safeMax = length > 0 ? Math.Max(0, length - Math.Min(1500, length / 4)) : 0;
+            var target = length > 0 ? Math.Min(_pendingStartPosition, safeMax) : _pendingStartPosition;
+            _positionApplied = TryApplySeekCore(new(target, 0)) || readyElapsed >= 5000;
         }
     }
 
     private bool TryApplySeekCore(PlaybackSeek seek)
     {
-        if (_mediaPlayer is not { Length: > 0, IsSeekable: true } player) return false;
-        var target = Math.Clamp(seek.TargetMs, 0, player.Length);
-        _positionSync.Begin(target, player.Time, Environment.TickCount64);
+        if (_mediaPlayer is not { Length: > 0 and var length, IsSeekable: true } player) return false;
+        var target = Math.Clamp(seek.TargetMs, 0, length);
+        var now = Environment.TickCount64;
+        _positionSync.Begin(target, player.Time, now);
+        _hlsClock.Reset();
         player.Time = target;
         _positionApplied = true;
-        if (seek.Generation > 0) _appliedSeekGeneration = seek.Generation;
+        if (seek.Generation > 0)
+        {
+            _appliedSeekGeneration = seek.Generation;
+            _nextImmediateSeekMs = now + NativeSeekIntervalMs;
+        }
         return true;
     }
 
@@ -1105,8 +1144,7 @@ public sealed class PlayerService : IDisposable
         if (!SelectAudioTrackCore(id)) return false;
         _pendingSoftAudioRestoreTrack = -1;
         _deadAudioOutputReads = 0;
-        Interlocked.Exchange(ref _audioOutputFaultPending, 0);
-        Interlocked.Exchange(ref _fatalAudioOutputFault, 0);
+        Interlocked.Exchange(ref _audioEndpointFailureMs, 0);
         bool seekQueued;
         lock (_controlSync) seekQueued = _pendingImmediateSeek.HasValue;
         if (changed && id >= 0 && CurrentRequest?.SeekOnAudioTrackChange == true &&

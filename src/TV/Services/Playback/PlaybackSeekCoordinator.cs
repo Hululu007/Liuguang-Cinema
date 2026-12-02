@@ -42,6 +42,7 @@ internal sealed class PlaybackSeekCoordinator
     public bool ManualPaused => _manualPaused;
     public bool HasPlayedMedia => _hasPlayedMedia;
     public long ActiveSeekTargetMs => _seekLockActive ? _seekTargetMs : -1;
+    public bool IsInSeekGracePeriod(long nowMs) => _isDragging || nowMs < _postSeekGraceUntilMs;
 
     public void Reset(long nowMs, long startPositionMs = 0, bool paused = false)
     {
@@ -67,6 +68,7 @@ internal sealed class PlaybackSeekCoordinator
     }
 
     public void BeginDrag() => _isDragging = true;
+    public void CancelDrag() => _isDragging = false;
 
     public long CommitSeek(long targetMs, long durationMs, long seekGeneration, long nowMs)
     {

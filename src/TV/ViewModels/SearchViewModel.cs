@@ -33,9 +33,44 @@ public sealed partial class SearchGroup(SourceSite site) : ObservableObject
 
 }
 
-public sealed partial class SearchViewModel(AppServices services, Action<VodCardViewModel> open) : ObservableObject
+public sealed partial class SearchViewModel(AppServices services, Action<VodCardViewModel> open) : ObservableObject, IDisposable
 {
-    private sealed record SearchRun(CancellationTokenSource Cancellation, SemaphoreSlim Requests);
+    private sealed class SearchRun(CancellationTokenSource cancellation, SemaphoreSlim requests)
+    {
+        private int _disposed;
+        private int _active;
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+        public SemaphoreSlim Requests { get; } = requests;
+
+        public bool TryEnter()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _active);
+                if (current < 0) return false;
+                if (Interlocked.CompareExchange(ref _active, current + 1, current) == current) return true;
+            }
+        }
+
+        public void Exit()
+        {
+            if (Interlocked.Decrement(ref _active) == 0 && Volatile.Read(ref _disposed) != 0)
+                DisposeCore();
+        }
+
+        public void CancelAndRelease()
+        {
+            try { Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+            if (Interlocked.Exchange(ref _disposed, 1) == 0 && Interlocked.CompareExchange(ref _active, -1, 0) == 0)
+                DisposeCore();
+        }
+
+        private void DisposeCore()
+        {
+            try { Cancellation.Dispose(); } catch (ObjectDisposedException) { }
+            try { Requests.Dispose(); } catch (ObjectDisposedException) { }
+        }
+    }
     private sealed record CachedSuggestions(string[] Titles, DateTimeOffset ExpiresAt);
     private readonly record struct WorkKey(string Name, string Year, string Type);
     private SearchRun? _run;
@@ -153,8 +188,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var run = _run;
         _run = null;
         if (run is null) return;
-        try { run.Cancellation.Cancel(); }
-        catch (ObjectDisposedException) { }
+        run.CancelAndRelease();
         foreach (var group in _groups.Where(group => group.IsPending))
         {
             group.State = SiteSearchState.Paused;
@@ -163,6 +197,16 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         }
         IsSearching = false;
         if (_groups.Count > 0) UpdateProgress();
+    }
+
+    public void Dispose()
+    {
+        if (_configSubscribed)
+        {
+            _configSubscribed = false;
+            services.Config.Changed -= OnConfigChanged;
+        }
+        CancelPending();
     }
 
     [RelayCommand(AllowConcurrentExecutions = true)]
@@ -175,69 +219,75 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     private async Task SearchSiteAsync(SearchGroup group, SearchRun run, CancellationToken token)
     {
-        var query = SubmittedQuery;
-        group.CanRetry = false;
-        group.CanVerify = false;
-        group.PendingVerification = null;
-        group.State = SiteSearchState.Queued;
-        group.Status = "等待搜索";
+        if (!run.TryEnter()) return;
         try
         {
-            await run.Requests.WaitAsync(token);
+            var query = SubmittedQuery;
+            group.CanRetry = false;
+            group.CanVerify = false;
+            group.PendingVerification = null;
+            group.State = SiteSearchState.Queued;
+            group.Status = "等待搜索";
             try
             {
-                token.ThrowIfCancellationRequested();
-                group.State = SiteSearchState.Searching;
-                group.Status = "正在搜索";
-                IsSearching = true;
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
-                var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
-                token.ThrowIfCancellationRequested();
-                var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) && !string.IsNullOrWhiteSpace(item.Name))
-                    .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80);
-                group.Hits = items.Select(item => new VodCardViewModel(item, services)
+                await run.Requests.WaitAsync(token);
+                try
                 {
-                    SearchScore = SearchScoring.Score(query, item)
-                }).ToArray();
-                HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
-                group.State = SiteSearchState.Finished;
-                UpdateGroupRows(group);
+                    token.ThrowIfCancellationRequested();
+                    group.State = SiteSearchState.Searching;
+                    group.Status = "正在搜索";
+                    IsSearching = true;
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
+                    var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
+                    token.ThrowIfCancellationRequested();
+                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) && !string.IsNullOrWhiteSpace(item.Name))
+                        .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80);
+                    group.Hits = items.Select(item => new VodCardViewModel(item, services)
+                    {
+                        SearchScore = SearchScoring.Score(query, item)
+                    }).ToArray();
+                    HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
+                    group.State = SiteSearchState.Finished;
+                    UpdateGroupRows(group);
+                }
+                finally { run.Requests.Release(); }
             }
-            finally { run.Requests.Release(); }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (SiteVerificationRequiredException ex)
-        {
-            if (token.IsCancellationRequested) return;
-            group.State = SiteSearchState.Failed;
-            group.PendingVerification = ex;
-            group.CanVerify = true;
-            group.CanRetry = false;
-            group.Status = ex.Kind == SiteVerificationKind.ImageCaptcha ? "需要验证码" : "需要安全验证";
-            Diagnostics.Log($"站点搜索需要验证 ({group.Site.Key}): {ex.Kind}");
-        }
-        catch (Exception ex)
-        {
-            if (token.IsCancellationRequested) return;
-            group.State = SiteSearchState.Failed;
-            group.Status = ex switch
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+            catch (SiteVerificationRequiredException ex)
             {
-                OperationCanceledException or TimeoutException => "搜索超时",
-                HttpRequestException { StatusCode: HttpStatusCode.NotFound } => "站点接口变更（404）",
-                HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => "站点拒绝访问（403）",
-                HttpRequestException { StatusCode: HttpStatusCode.PreconditionFailed } => "站点拒绝请求（412）",
-                HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => "站点请求过多（429）",
-                HttpRequestException { StatusCode: HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout } => "站点服务暂不可用",
-                InvalidDataException { Message: "站点搜索需要验证码。" } => "站点需要验证码",
-                InvalidDataException { Message: "站点响应为空。" } => "站点响应为空",
-                InvalidDataException { Message: "站点响应格式无法识别。" } or System.Text.Json.JsonException => "站点响应格式异常",
-                _ => "搜索失败"
-            };
-            group.CanRetry = true;
-            Diagnostics.Log($"站点搜索失败 ({group.Site.Key} / {group.Site.Api}): {ex.GetType().Name} - {ex.Message}");
+                if (token.IsCancellationRequested) return;
+                group.State = SiteSearchState.Failed;
+                group.PendingVerification = ex;
+                group.CanVerify = true;
+                group.CanRetry = false;
+                group.Status = ex.Kind == SiteVerificationKind.ImageCaptcha ? "需要验证码" : "需要安全验证";
+                Diagnostics.Log($"站点搜索需要验证 ({group.Site.Key}): {ex.Kind}");
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested) return;
+                group.State = SiteSearchState.Failed;
+                group.Status = ex switch
+                {
+                    OperationCanceledException or TimeoutException => "搜索超时",
+                    HttpRequestException { StatusCode: HttpStatusCode.NotFound } => "站点接口变更（404）",
+                    HttpRequestException { StatusCode: HttpStatusCode.Forbidden } => "站点拒绝访问（403）",
+                    HttpRequestException { StatusCode: HttpStatusCode.PreconditionFailed } => "站点拒绝请求（412）",
+                    HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => "站点请求过多（429）",
+                    HttpRequestException { StatusCode: HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout } => "站点服务暂不可用",
+                    InvalidDataException { Message: "站点搜索需要验证码。" } => "站点需要验证码",
+                    InvalidDataException { Message: "站点响应为空。" } => "站点响应为空",
+                    InvalidDataException { Message: "站点响应格式无法识别。" } or System.Text.Json.JsonException => "站点响应格式异常",
+                    _ => "搜索失败"
+                };
+                group.CanRetry = true;
+                Diagnostics.Log($"站点搜索失败 ({group.Site.Key} / {group.Site.Api}): {ex.GetType().Name} - {ex.Message}");
+            }
+            finally { if (_run == run) UpdateProgress(); }
         }
-        finally { if (_run == run) UpdateProgress(); }
+        finally { run.Exit(); }
     }
 
     private void SetScopes(ConfigDocument config)

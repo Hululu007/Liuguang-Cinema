@@ -167,8 +167,38 @@ public sealed partial class LibraryPage : Page
     {
         if (sender is not Button { Tag: HistoryEntry entry } button || HistoryGrid.SelectionMode != ListViewSelectionMode.None) return;
         if (entry.Kind == "Vod")
-            ShowMenu(button, ("打开节目详情", () => ViewModel.OpenHistoryDetail(entry)), ("删除记录", () => ViewModel.DeleteHistoryCommand.Execute(entry)));
+            ShowMenu(button, ("打开节目详情", () => ViewModel.OpenHistoryDetail(entry)),
+                ("已观看剧集", () => _ = ShowWatchedEpisodesAsync(entry)),
+                ("删除记录", () => ViewModel.DeleteHistoryCommand.Execute(entry)));
         else ShowMenu(button, ("删除记录", () => ViewModel.DeleteHistoryCommand.Execute(entry)));
+    }
+
+    private async Task ShowWatchedEpisodesAsync(HistoryEntry entry)
+    {
+        var episodes = await ViewModel.GetWatchedEpisodesAsync(entry);
+        if (!IsLoaded || XamlRoot is not { } root) return;
+        if (episodes.Count == 0)
+        {
+            var message = DialogKit.CreatePrompt(root, "已观看剧集", new TextBlock { Text = "暂无分集记录。" },
+                hint: null, primaryText: "", closeText: "关闭", theme: ActualTheme);
+            await message.ShowAsync();
+            return;
+        }
+        var list = new ListView { MaxHeight = Math.Clamp(root.Size.Height - 210, 140, 380), SelectionMode = ListViewSelectionMode.Single };
+        foreach (var episode in episodes)
+        {
+            var position = TimeSpan.FromMilliseconds(HistoryEntry.ResumePosition(episode.PositionMs, 0));
+            var name = string.IsNullOrWhiteSpace(episode.Name) ? $"第 {episode.EpisodeIndex + 1} 集" : episode.Name;
+            list.Items.Add(new ListViewItem
+            {
+                Content = new TextBlock { Text = $"{name} · {PlayerSeekBar.FormatTime(position)}", TextTrimming = TextTrimming.CharacterEllipsis },
+                Tag = episode
+            });
+        }
+        list.SelectedIndex = 0;
+        var dialog = DialogKit.CreatePrompt(root, "已观看剧集", list, hint: null, primaryText: "继续播放", theme: ActualTheme);
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: WatchedEpisode selected })
+            ViewModel.OpenWatchedEpisode(entry, selected);
     }
 
     private void OnFavoriteMenuClick(object sender, RoutedEventArgs e)

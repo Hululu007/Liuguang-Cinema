@@ -298,6 +298,8 @@ public sealed class PlaybackResolver(AppServices services)
                                 UnwrapPngHlsSegments = unwrapPngHlsSegments
                             }, selected, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
                                 preserveTimeline: PreserveHlsTimeline(request, forDownload));
+                            if (request.Kind == PlaybackKind.Vod && !forDownload)
+                                AttachProxiedHlsTimeline(request);
                             request.Headers.Clear();
                             return request;
                         }
@@ -373,9 +375,20 @@ public sealed class PlaybackResolver(AppServices services)
                 }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
                     preserveTimeline: PreserveHlsTimeline(request, forDownload));
                 request.Headers.Clear();
+                if (isHls && request.Kind == PlaybackKind.Vod && !forDownload)
+                    AttachProxiedHlsTimeline(request);
             }
+            else if (isHls && request.Kind == PlaybackKind.Vod && !forDownload && closedHls is not null &&
+                HlsVodTimeline.Read(closedHls) is { } timeline)
+                request.HlsVodTimelineProvider = () => timeline;
         }
         return request;
+    }
+
+    private void AttachProxiedHlsTimeline(PlaybackRequest request)
+    {
+        var url = request.Url;
+        request.HlsVodTimelineProvider = () => services.Cloud.GetHlsVodTimeline(url);
     }
 
     private static bool PreserveHlsTimeline(PlaybackRequest request, bool forDownload) =>

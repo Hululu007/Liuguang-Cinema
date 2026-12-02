@@ -7,7 +7,8 @@ namespace TV.Services.Playback;
 internal sealed partial class DanmakuFilter
 {
     internal const int MaxPatternTextLength = 4096;
-    private const int MaxRules = 32;
+    internal const int MaxRegexRules = 32;
+    private const int MaxRules = MaxRegexRules;
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(20);
     private static readonly TimeSpan MatchBudget = TimeSpan.FromSeconds(1);
 

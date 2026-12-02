@@ -237,7 +237,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         Volatile.Write(ref _aspectModeIndex, Math.Clamp(aspectModeIndex, 0, 4));
         Volatile.Write(ref _visibleWidth, Math.Max(0, visibleWidth));
         Volatile.Write(ref _visibleHeight, Math.Max(0, visibleHeight));
-        _restorer.Reset(masteringPeakNits, fullColorRange);
+        lock (_renderSync) _restorer.Reset(masteringPeakNits, fullColorRange ?? (color == VideoColorKind.DolbyVisionProfile5 ? true : null));
         Interlocked.Exchange(ref _presentedFrames, 0);
         Interlocked.Exchange(ref _droppedFrames, 0);
         Volatile.Write(ref _frameCostMs, 0);
@@ -411,7 +411,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                             frame.State = FrameState.LastPresented;
                         }
                     }
-                    if (Interlocked.Decrement(ref _activeRenderPasses) == 0 && !_disposed)
+                    if (Interlocked.Decrement(ref _activeRenderPasses) == 0)
                         _callbacksIdle.Set();
                 }
 
@@ -570,7 +570,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         foreach (var frame in _frames)
         {
             frame.Retired = true;
-            if (frame.State is FrameState.LockedByVlc or FrameState.Rendering)
+            if (frame.State == FrameState.Rendering || frame.State == FrameState.LockedByVlc && !frame.Unlocked)
                 _retiredFrames.Add(frame);
             else
                 DisposeFrameLocked(frame);
@@ -596,25 +596,6 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     }
                 }
 
-                // Reclaim any picture that LibVLC unlocked >250ms ago without calling Display (dropped during seek/flush).
-                if (frame is null)
-                {
-                    var now = Environment.TickCount64;
-                    for (var i = 0; i < _frames.Count; i++)
-                    {
-                        var candidate = _frames[i];
-                        if (!candidate.Retired &&
-                            candidate.Generation == _formatGeneration &&
-                            candidate.State == FrameState.LockedByVlc &&
-                            candidate.Unlocked &&
-                            now - candidate.UnlockTick >= 250)
-                        {
-                            frame = candidate;
-                            break;
-                        }
-                    }
-                }
-
                 // Trim excess transient pool frames back to InitialPoolFrames after 10s of steady playback.
                 var tickNow = Environment.TickCount64;
                 if (_frames.Count > InitialPoolFrames && tickNow - _lastPoolGrowTick > 10_000)
@@ -631,12 +612,31 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     }
                 }
 
-                // Grow pool dynamically up to _dynamicMaxPoolFrames so deep HEVC/AV1 decoder pipelines never starve.
+                // Grow pool dynamically up to _dynamicMaxPoolFrames BEFORE reclaiming unlocked pictures
+                // so future-PTS queued frames in LibVLC's FIFO are never overwritten prematurely.
                 if (frame is null && _frames.Count < _dynamicMaxPoolFrames)
                 {
                     frame = CreateFrameLocked();
                     _frames.Add(frame);
                     _lastPoolGrowTick = tickNow;
+                }
+
+                // Reclaim any picture that LibVLC unlocked >250ms ago without calling Display (dropped during seek/flush).
+                if (frame is null)
+                {
+                    for (var i = 0; i < _frames.Count; i++)
+                    {
+                        var candidate = _frames[i];
+                        if (!candidate.Retired &&
+                            candidate.Generation == _formatGeneration &&
+                            candidate.State == FrameState.LockedByVlc &&
+                            candidate.Unlocked &&
+                            tickNow - candidate.UnlockTick >= 250)
+                        {
+                            frame = candidate;
+                            break;
+                        }
+                    }
                 }
 
                 // Last resort at _dynamicMaxPoolFrames: drop oldest unrendered pending frame rather than returning 0 (which causes black frames).
@@ -674,7 +674,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 if (!_frameMap.TryGetValue(id, out var frame)) return;
                 frame.Unlocked = true;
                 frame.UnlockTick = Environment.TickCount64;
-                if (frame.Retired && frame.State == FrameState.LockedByVlc && _disposed)
+                if (frame.Retired && frame.State == FrameState.LockedByVlc)
                 {
                     _retiredFrames.Remove(frame);
                     DisposeFrameLocked(frame);
@@ -1039,14 +1039,20 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private void Initialize()
     {
         if (_disposed || XamlRoot is null) return;
-        if (_device is not null)
-        {
-            if (_swapChain is null && IsLoaded && ActualWidth > 0 && ActualHeight > 0) CreateSwapChain();
-            if (_swapChain is not null && IsLoaded && !_swapChainBound) BindSwapChain(_swapChain.NativePointer);
-            return;
-        }
         try
         {
+            if (_device is not null)
+            {
+                if (_swapChain is not null && IsLoaded && ActualWidth > 0 && ActualHeight > 0 &&
+                    _swapChainIsHdr != _outputHdrRequested)
+                {
+                    RecreateSwapChain();
+                    return;
+                }
+                if (_swapChain is null && IsLoaded && ActualWidth > 0 && ActualHeight > 0) CreateSwapChain();
+                if (_swapChain is not null && IsLoaded && !_swapChainBound) BindSwapChain(_swapChain.NativePointer);
+                return;
+            }
             _initializationStage = "device";
             _device = CreateDeviceWithFallback(out _deviceKind);
             _context = _device.ImmediateContext;
@@ -1320,27 +1326,27 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             Initialize();
             return;
         }
-        UpdateOutputSize();
-        UpdateCompositionScale();
-        var width = Volatile.Read(ref _outputWidth);
-        var height = Volatile.Read(ref _outputHeight);
-        if (_swapChain.Description1.Width == width && _swapChain.Description1.Height == height)
-        {
-            if (Volatile.Read(ref _seamlessTransition) == 0) RequestRedraw();
-            return;
-        }
         try
         {
+            var resized = false;
             lock (_renderSync)
             {
                 if (_swapChain is null) return;
-                _context?.OutputMerger.ResetTargets();
-                _renderTarget?.Dispose();
-                _renderTarget = null;
-                _swapChain.ResizeBuffers(_swapChainBufferCount, width, height, Format.Unknown, SwapChainFlags.None);
-                CreateRenderTarget();
+                UpdateOutputSize();
+                UpdateCompositionScale();
+                var width = Volatile.Read(ref _outputWidth);
+                var height = Volatile.Read(ref _outputHeight);
+                if (_swapChain.Description1.Width != width || _swapChain.Description1.Height != height)
+                {
+                    _context?.OutputMerger.ResetTargets();
+                    _renderTarget?.Dispose();
+                    _renderTarget = null;
+                    _swapChain.ResizeBuffers(_swapChainBufferCount, width, height, Format.Unknown, SwapChainFlags.None);
+                    CreateRenderTarget();
+                    resized = true;
+                }
             }
-            RequestRedraw();
+            if (resized || Volatile.Read(ref _seamlessTransition) == 0) RequestRedraw();
         }
         catch (SharpDXException ex) when (IsDeviceLost(ex.HResult))
         {

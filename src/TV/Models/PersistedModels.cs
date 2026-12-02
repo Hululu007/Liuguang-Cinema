@@ -22,6 +22,23 @@ public sealed partial class HistoryEntry
     public bool HasProgress => DurationMs > 0;
     public bool IsCompleted => PositionMs > 0 && DurationMs > 0 &&
         PositionMs >= Math.Max(DurationMs - 3000, DurationMs * 0.95);
+
+    internal PlaybackRequest? CreateResumeRequest()
+    {
+        if (ReadRequest() is not { } request) return null;
+        request.StartPositionMs = ResumePosition(PositionMs, DurationMs);
+        request.PreserveRequestedPosition = true;
+        request.RecoverMissingSource = true;
+        return request;
+    }
+
+    internal static long ResumePosition(long positionMs, long durationMs)
+    {
+        var maxTimeMs = TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerMillisecond;
+        var position = Math.Clamp(positionMs, 0, maxTimeMs);
+        return position >= durationMs && durationMs > 0 ? durationMs - Math.Min(1000, durationMs / 2) : position;
+    }
+
     public string WatchedEpisodeLabel
     {
         get

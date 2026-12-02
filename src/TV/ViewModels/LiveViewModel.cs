@@ -86,7 +86,12 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     {
         _services = services;
         _play = play;
-        _services.Config.Changed += (_, _) => _dispatcher.TryEnqueue(() =>
+        _services.Config.Changed += OnConfigChanged;
+    }
+
+    private void OnConfigChanged(object? sender, EventArgs e)
+    {
+        _dispatcher.TryEnqueue(() =>
         {
             if (AvailableSources.Count > 0 || HasChannels) _ = ReloadAsync();
         });
@@ -94,6 +99,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _services.Config.Changed -= OnConfigChanged;
         var pending = Interlocked.Exchange(ref _load, null);
         if (pending is null) return;
         try { pending.Cancel(); pending.Dispose(); } catch (ObjectDisposedException) { }
@@ -267,7 +273,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         try
         {
             var program = await _services.Epg.GetCurrentProgramAsync(channel);
-            if (version == _epgVersion && program is not null) ProgramInfo = $"{channel.Name}\n{program}";
+            if (version == _epgVersion)
+                ProgramInfo = program is not null ? $"{channel.Name}\n{program}" : $"{channel.Group} · {channel.Name}\n暂无当前节目单";
         }
         catch (Exception ex)
         {

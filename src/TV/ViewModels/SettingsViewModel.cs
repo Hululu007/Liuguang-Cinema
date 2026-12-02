@@ -38,13 +38,25 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _saveTimer.IsRepeating = false;
         _saveTimer.Tick += async (_, _) => await FlushPendingWritesAsync();
         _services.Config.Changed += OnSourceConfigChanged;
+        _services.Cloud.AccountChanged += OnCloudAccountChanged;
     }
 
     public void Dispose()
     {
         _services.Config.Changed -= OnSourceConfigChanged;
+        _services.Cloud.AccountChanged -= OnCloudAccountChanged;
         try { _saveTimer.Stop(); } catch { }
         _settingsWriteGate.Dispose();
+    }
+
+    private void OnCloudAccountChanged(object? sender, CloudProviderKind provider)
+    {
+        _dispatcher.TryEnqueue(async () =>
+        {
+            if (!_hasLoaded) return;
+            try { await RefreshCloudAccountsAsync(); }
+            catch (Exception ex) { Diagnostics.Log($"刷新网盘账号状态失败: {ex.GetType().Name}"); }
+        });
     }
 
     private void OnSourceConfigChanged(object? sender, EventArgs e)
@@ -249,7 +261,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public async Task LoadAsync()
     {
-        if (_hasLoaded) return;
+        if (_hasLoaded)
+        {
+            ActiveSource = _services.Config.ActiveUrl;
+            SyncSourceNotice();
+            await RefreshCloudAccountsAsync();
+            await UpdateSourceSummaryAsync();
+            await RefreshStorageAsync();
+            return;
+        }
         _loaded = false;
         ActiveSource = _services.Config.ActiveUrl;
         await LoadImportsAsync();
@@ -1080,7 +1100,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         IsCleaning = true;
         try
         {
-            if (selected.Contains(CleanupService.Images)) await _services.Images.ClearAsync();
+            if (selected.Contains(CleanupService.Images)) _services.Images.ClearMemory();
             if (selected.Contains(CleanupService.Metadata)) _services.Cloud.ClearShareCache();
             var result = await _services.Cleanup.CleanAsync(selected, new Progress<string>(value => StatusMessage = value), CancellationToken.None);
             StatusMessage = result.Summary;
@@ -1099,7 +1119,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         IsCleaning = true;
         try
         {
-            await _services.Images.ClearAsync();
+            _services.Images.ClearMemory();
             _services.Cloud.ClearShareCache();
             var result = await _services.Cleanup.CleanSafeCachesAsync(new Progress<string>(value => StatusMessage = value), CancellationToken.None);
             StatusMessage = "安全清理完成：" + result.Summary;
@@ -1114,114 +1134,133 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally { IsCleaning = false; }
     }
 
-    [RelayCommand]
-    private async Task ClearCachesAsync()
+    private async Task RunCleanupOperationAsync(string failurePrefix, Func<Task<string>> action)
     {
-        await _services.Images.ClearAsync();
-        await _services.Database.ClearTableAsync("metadata");
-        await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
-        _services.Cloud.ClearShareCache();
-        await _services.Cleanup.CleanAsync([CleanupService.VideoCache, CleanupService.Danmaku, CleanupService.Subtitles, CleanupService.AppTemporary], null, CancellationToken.None);
-        await _services.Database.CompactDatabaseAsync();
-        await RefreshStorageAsync();
-        StatusMessage = "视频缓存、图片、元数据、弹幕、字幕与临时缓存已全部清理";
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            StatusMessage = await action();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"{failurePrefix}: {ex.GetType().Name} {ex.Message}");
+            StatusMessage = $"{failurePrefix}：{ex.Message}";
+        }
+        finally
+        {
+            IsCleaning = false;
+        }
     }
 
     [RelayCommand]
-    private async Task ClearVideoCacheAsync()
+    private Task ClearCachesAsync() => RunCleanupOperationAsync("清理缓存失败", async () =>
+    {
+        _services.Images.ClearMemory();
+        await _services.Database.ClearTableAsync("metadata");
+        await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
+        _services.Cloud.ClearShareCache();
+        await _services.Cleanup.CleanAsync([CleanupService.Images, CleanupService.VideoCache, CleanupService.Danmaku, CleanupService.Subtitles, CleanupService.AppTemporary], null, CancellationToken.None);
+        await _services.Database.CompactDatabaseAsync();
+        await RefreshStorageAsync();
+        return "视频缓存、图片、元数据、弹幕、字幕与临时缓存已全部清理";
+    });
+
+    [RelayCommand]
+    private Task ClearVideoCacheAsync() => RunCleanupOperationAsync("清理视频缓存失败", async () =>
     {
         var result = await _services.Cleanup.CleanAsync([CleanupService.VideoCache], null, CancellationToken.None);
         await RefreshStorageAsync();
-        StatusMessage = "视频缓存已清除：" + result.Summary;
-    }
+        return "视频缓存已清除：" + result.Summary;
+    });
 
     [RelayCommand]
-    private async Task ClearImagesAsync()
+    private Task ClearImagesAsync() => RunCleanupOperationAsync("清理图片缓存失败", async () =>
     {
         await _services.Images.ClearAsync();
         await RefreshStorageAsync();
-        StatusMessage = "图片缓存已清除";
-    }
+        return "图片缓存已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearMetadataAsync()
+    private Task ClearMetadataAsync() => RunCleanupOperationAsync("清理元数据缓存失败", async () =>
     {
         await _services.Database.ClearTableAsync("metadata");
         await _services.Database.DeleteSettingsByPrefixAsync("cloud.saved.");
         _services.Cloud.ClearShareCache();
         await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "元数据与网盘转存索引缓存已清除";
-    }
+        return "元数据与网盘转存索引缓存已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearLogsAndUpdatesAsync()
+    private Task ClearLogsAndUpdatesAsync() => RunCleanupOperationAsync("清理日志与更新包失败", async () =>
     {
         var result = await _services.Cleanup.CleanAsync([CleanupService.Updates, CleanupService.Logs, CleanupService.AppTemporary], null, CancellationToken.None);
         await RefreshStorageAsync();
-        StatusMessage = "日志与更新包缓存清理完成：" + result.Summary;
-    }
+        return "日志与更新包缓存清理完成：" + result.Summary;
+    });
 
     [RelayCommand]
-    private async Task ClearHistoryAsync()
+    private Task ClearHistoryAsync() => RunCleanupOperationAsync("清除播放记录失败", async () =>
     {
         await _services.Database.ClearTableAsync("history");
         await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "播放记录已清除";
-    }
+        return "播放记录已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearFavoritesAsync()
+    private Task ClearFavoritesAsync() => RunCleanupOperationAsync("清除收藏失败", async () =>
     {
         await _services.Database.ClearTableAsync("favorites");
         await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "收藏已清除";
-    }
+        return "收藏已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearSearchHistoryAsync()
+    private Task ClearSearchHistoryAsync() => RunCleanupOperationAsync("清除搜索历史失败", async () =>
     {
         await _services.Database.DeleteSettingAsync("search.history");
         App.Window.ViewModel.Search.RecentSearches.Clear();
         App.Window.ViewModel.Search.HasHistory = false;
         await RefreshStorageAsync();
-        StatusMessage = "搜索历史已清除";
-    }
+        return "搜索历史已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearSkipTimingsAsync()
+    private Task ClearSkipTimingsAsync() => RunCleanupOperationAsync("清除分集跳过记录失败", async () =>
     {
         var count = await _services.Database.DeleteSettingsByPrefixAsync("playback.timing.");
         await RefreshStorageAsync();
-        StatusMessage = count > 0 ? $"已清除 {count} 条分集片头片尾跳过记录" : "当前没有分集跳过记录";
-    }
+        return count > 0 ? $"已清除 {count} 条分集片头片尾跳过记录" : "当前没有分集跳过记录";
+    });
 
     [RelayCommand]
-    private async Task ClearLocalLibraryIndexAsync()
+    private Task ClearLocalLibraryIndexAsync() => RunCleanupOperationAsync("清除本地媒体库索引失败", async () =>
     {
         await _services.LocalMedia.ClearIndexAsync();
         await _services.Database.CompactDatabaseAsync();
         await RefreshStorageAsync();
-        StatusMessage = "本地媒体库索引与监视列表已清除（磁盘上的原始视频文件未受影响）";
-    }
+        return "本地媒体库索引与监视列表已清除（磁盘上的原始视频文件未受影响）";
+    });
 
     [RelayCommand]
-    private async Task ClearMediaServersAsync()
+    private Task ClearMediaServersAsync() => RunCleanupOperationAsync("清除自建影视库失败", async () =>
     {
         await _services.MediaServers.ClearAllAsync();
         await RefreshStorageAsync();
-        StatusMessage = "自建影视库配置与对应加密凭据已清除";
-    }
+        return "自建影视库配置与对应加密凭据已清除";
+    });
 
     [RelayCommand]
-    private async Task ClearDownloadRecordsAsync()
+    private Task ClearDownloadRecordsAsync() => RunCleanupOperationAsync("清空下载记录失败", async () =>
     {
         await _services.Database.ClearTableAsync("downloads");
         await RefreshStorageAsync();
-        StatusMessage = "下载记录列表已清空（磁盘上已下载的视频文件已保留）";
-    }
+        return "下载记录列表已清空（磁盘上已下载的视频文件已保留）";
+    });
 
     [RelayCommand]
     private async Task CompactDatabaseAsync()
@@ -1263,6 +1302,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             await FlushAsync();
             var summary = await _services.Database.ImportUserDataBackupAsync(sourcePath);
+            await _services.Config.InvalidateImportsCacheAsync();
             await LoadImportsAsync();
             await LoadPreferencesAsync();
             MotionService.Enabled = AnimationsEnabled;

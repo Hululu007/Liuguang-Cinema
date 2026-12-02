@@ -65,6 +65,23 @@ public sealed partial class SourceConfigService : IDisposable
         finally { _loadLock.Release(); }
     }
 
+    /// <summary>
+    /// Drops the in-memory repository cache and reloads directly from SQLite settings
+    /// (e.g. immediately after importing a user data backup).
+    /// </summary>
+    public async Task InvalidateImportsCacheAsync(CancellationToken cancellationToken = default)
+    {
+        await _loadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _imports = null;
+            _activeRepositoryId = string.Empty;
+            await ReadImportsAsync(cancellationToken).ConfigureAwait(false);
+            PublishCurrent();
+        }
+        finally { _loadLock.Release(); }
+    }
+
     public async Task<IReadOnlyList<SourceRepository>> GetRepositoriesAsync(CancellationToken cancellationToken = default)
     {
         await _loadLock.WaitAsync(cancellationToken).ConfigureAwait(false);

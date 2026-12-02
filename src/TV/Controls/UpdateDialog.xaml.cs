@@ -56,8 +56,12 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
     private async void OnPrimaryClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
         args.Cancel = true;
-        if (_download is not null) return;
-        _download = new CancellationTokenSource();
+        var cts = new CancellationTokenSource();
+        if (Interlocked.CompareExchange(ref _download, cts, null) is not null)
+        {
+            cts.Dispose();
+            return;
+        }
         IsPrimaryButtonEnabled = false;
         IsSecondaryButtonEnabled = false;
         PrimaryButtonText = "正在下载";
@@ -85,7 +89,7 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
         });
         try
         {
-            var downloaded = await _updates.DownloadAsync(_release, progress, _download.Token);
+            var downloaded = await _updates.DownloadAsync(_release, progress, cts.Token);
             StatusText.Text = $"{(downloaded.Package.Incremental ? "增量补丁" : "完整安装包")}已校验，正在启动安装。";
             PrimaryButtonText = "正在安装";
             CloseButtonText = "请稍候";
@@ -103,8 +107,11 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
         }
         finally
         {
-            _download.Dispose();
-            _download = null;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _download, null, cts), cts))
+            {
+                try { cts.Dispose(); }
+                catch (ObjectDisposedException) { }
+            }
             if (!App.Window.IsClosing)
             {
                 IsPrimaryButtonEnabled = true;
@@ -123,8 +130,10 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
 
     private void CancelDownload()
     {
-        if (_download is null) return;
-        _download.Cancel();
+        var current = Volatile.Read(ref _download);
+        if (current is null) return;
+        try { current.Cancel(); }
+        catch (ObjectDisposedException) { return; }
         StatusText.Text = "正在取消下载…";
     }
 

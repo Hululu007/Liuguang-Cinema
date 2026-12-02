@@ -79,6 +79,7 @@ public sealed partial class PlayerViewModel
     {
         var now = DateTimeOffset.UtcNow;
         _usingArchiveClock = !snapshot.CanSeek && CurrentLiveChannel?.Archive is not null;
+        CanSeekTimeline = _usingArchiveClock || snapshot.CanSeek && snapshot.LengthMs is > 0 and < 1_209_600_000;
         if (snapshot.CanSeek && snapshot.LengthMs is > 0 and < 1_209_600_000)
         {
             _liveWindowStart = _request?.LiveReplayFrom ?? now.AddMilliseconds(-snapshot.LengthMs);

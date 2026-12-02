@@ -237,12 +237,20 @@ public sealed class CleanupService(DatabaseService database)
             {
                 if (!File.Exists(entry.FilePath)) continue;
                 var info = new FileInfo(entry.FilePath);
-                bytes += info.Length;
-                count++;
+                long entryBytes = info.Length;
+                var entryFiles = 1;
+                foreach (var assetDir in await CollectM3u8AssetDirectoriesAsync(entry.FilePath, token).ConfigureAwait(false))
+                {
+                    var measured = Measure(assetDir, _ => true, limit: 20_000);
+                    entryBytes += measured.Bytes;
+                    entryFiles += measured.Files;
+                }
+                bytes += entryBytes;
+                count += entryFiles;
                 if (downloadItems.Count < MaxDetailItems)
                 {
                     var label = string.IsNullOrWhiteSpace(entry.Episode) ? entry.Title : $"{entry.Title} · {entry.Episode}";
-                    downloadItems.Add(new CleanupDetailItem(label, entry.FilePath, info.Length, "已下载媒体", info.LastWriteTime));
+                    downloadItems.Add(new CleanupDetailItem(label, entry.FilePath, entryBytes, "已下载媒体", info.LastWriteTime));
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -718,9 +726,20 @@ public sealed class CleanupService(DatabaseService database)
         if (ids.Contains(RecycleBin))
         {
             progress?.Report("正在清空回收站…");
+            var hadRecycleInfo = QueryRecycleBin(out var beforeBytes, out var beforeItems);
             var result = SHEmptyRecycleBin(0, null, 1 | 2 | 4);
-            if (result != 0 && QueryRecycleBin(out _, out var remaining) && remaining > 0)
+            if (result == 0)
+            {
+                if (hadRecycleInfo)
+                {
+                    freed += Math.Max(0, beforeBytes);
+                    deleted += (int)Math.Min(int.MaxValue - deleted, Math.Max(0, beforeItems));
+                }
+            }
+            else if (QueryRecycleBin(out _, out var remaining) && remaining > 0)
+            {
                 failed += (int)Math.Min(int.MaxValue, remaining);
+            }
         }
         return new CleanupResult(freed, deleted, failed);
     }
@@ -868,13 +887,16 @@ public sealed class CleanupService(DatabaseService database)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    private static async Task DeleteDownloadAssetsAsync(string manifest, Func<IEnumerable<string>, Task> delete)
+    private static async Task<HashSet<string>> CollectM3u8AssetDirectoriesAsync(string manifest, CancellationToken token = default)
     {
-        if (!manifest.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || !File.Exists(manifest)) return;
-        var folder = Path.GetDirectoryName(manifest);
-        if (folder is null) return;
         var assets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var line in await File.ReadAllLinesAsync(manifest).ConfigureAwait(false))
+        if (!manifest.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || !File.Exists(manifest)) return assets;
+        var folder = Path.GetDirectoryName(manifest);
+        if (folder is null) return assets;
+        string[] lines;
+        try { lines = await File.ReadAllLinesAsync(manifest, token).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return assets; }
+        foreach (var line in lines)
         {
             var candidates = line.StartsWith('#') ? new[] { line } : [line.Trim()];
             foreach (var candidate in candidates)
@@ -888,6 +910,12 @@ public sealed class CleanupService(DatabaseService database)
                 if (IsUnder(path, folder) && Directory.Exists(path) && !new DirectoryInfo(path).Attributes.HasFlag(FileAttributes.ReparsePoint)) assets.Add(path);
             }
         }
+        return assets;
+    }
+
+    private static async Task DeleteDownloadAssetsAsync(string manifest, Func<IEnumerable<string>, Task> delete)
+    {
+        var assets = await CollectM3u8AssetDirectoriesAsync(manifest).ConfigureAwait(false);
         foreach (var directory in assets)
         {
             await delete(Files(directory, _ => true, limit: 20_000)).ConfigureAwait(false);
@@ -920,8 +948,10 @@ public sealed class CleanupService(DatabaseService database)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { yield break; }
         using (enumerator)
         {
-            var count = 0;
-            while (count < limit)
+            var matched = 0;
+            var visited = 0;
+            var maxVisited = Math.Max(limit * 10, 100_000);
+            while (matched < limit && visited < maxVisited)
             {
                 string path;
                 try
@@ -930,8 +960,12 @@ public sealed class CleanupService(DatabaseService database)
                     path = Path.GetFullPath(enumerator.Current);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { yield break; }
-                count++;
-                if (predicate(path)) yield return path;
+                visited++;
+                if (predicate(path))
+                {
+                    matched++;
+                    yield return path;
+                }
             }
         }
     }

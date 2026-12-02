@@ -25,6 +25,7 @@ public sealed partial class CloudMediaProxy : IDisposable
     private sealed class CleanupState
     {
         public HlsCleanupReport? Report;
+        public HlsVodTimeline? Timeline;
     }
 
     private sealed record CachedCleanup(string Original, HlsCleanupResult Result);
@@ -87,7 +88,7 @@ public sealed partial class CloudMediaProxy : IDisposable
     private const long MaxLiveHlsSegmentCacheBytes = 64L * 1024 * 1024;
     private const int MaxLiveLookaheadSegments = 2;
     private const int MaxVodLookaheadSegments = 16;
-    private const int MaxProxySessions = 4096;
+    private const int MaxProxySessions = 16384;
     private const int MaxRequestHeaderBytes = 32 * 1024;
 
     private long _dynamicMaxGlobalCacheBytes = MaxHlsSegmentCacheBytes;
@@ -133,7 +134,7 @@ public sealed partial class CloudMediaProxy : IDisposable
             UseCookies = false
         };
         if (dns is not null) handler.ConnectCallback = dns.ConnectAsync;
-        _http = new HttpClient(handler);
+        _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         _listener.Start();
         _authority = $"127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
         BaseUrl = $"http://{_authority}/";
@@ -417,7 +418,14 @@ public sealed partial class CloudMediaProxy : IDisposable
         }
         if (_sessions.Count >= MaxProxySessions)
         {
-            foreach (var pair in _sessions.OrderBy(pair => pair.Value.ExpiresAt).Take(_sessions.Count - (MaxProxySessions - 64)))
+            var activeOwner = Volatile.Read(ref _activeHlsOwner);
+            var activeCache = Volatile.Read(ref _activeBlockCache);
+            foreach (var pair in _sessions
+                .Where(pair => pair.Key != activeOwner &&
+                    pair.Value.PlaylistOwnerId != activeOwner &&
+                    !ReferenceEquals(pair.Value.BlockCache, activeCache))
+                .OrderBy(pair => pair.Value.ExpiresAt)
+                .Take(Math.Max(64, _sessions.Count - (MaxProxySessions - 256))))
                 ReleaseSession(pair.Key);
         }
         var id = Guid.NewGuid().ToString("N");
@@ -435,11 +443,17 @@ public sealed partial class CloudMediaProxy : IDisposable
     }
 
     internal HlsCleanupReport? GetCleanupReport(string address)
+        => GetHlsState(address) is { } state ? Volatile.Read(ref state.Report) : null;
+
+    internal HlsVodTimeline? GetVodTimeline(string address)
+        => GetHlsState(address) is { } state ? Volatile.Read(ref state.Timeline) : null;
+
+    private CleanupState? GetHlsState(string address)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Authority != _authority ||
             !uri.AbsolutePath.StartsWith("/media/", StringComparison.Ordinal)) return null;
         var id = uri.AbsolutePath[7..].Split('.', 2)[0];
-        return _sessions.TryGetValue(id, out var session) ? Volatile.Read(ref session.Cleanup.Report) : null;
+        return _sessions.TryGetValue(id, out var session) ? session.Cleanup : null;
     }
 
     public void ReleaseAddress(string? address)
@@ -555,10 +569,12 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var range = isPngWrappedSegment || HlsManifest.IsPlaylist(session.Result.Url, session.Result.ContentType)
                     ? null : incoming.GetValueOrDefault("Range");
                 var agent = incoming.GetValueOrDefault("User-Agent");
+                var isPreviewRequest = string.Equals(agent, SeekThumbnailService.PreviewUserAgent, StringComparison.Ordinal);
 
-                if (!head && range is null && session.PlaylistOwnerId is { } ownerId &&
+                if (!isPreviewRequest && !head && range is null && session.PlaylistOwnerId is { } ownerId &&
                     _sessions.TryGetValue(ownerId, out var playlistSession) && session.SegmentIndex >= 0)
                 {
+                    playlistSession.ExpiresAt = DateTimeOffset.UtcNow.AddHours(4);
                     Volatile.Write(ref _activeHlsOwner, ownerId);
                     CancellationToken prefetchToken = _cts.Token;
                     lock (playlistSession.Sync)
@@ -608,13 +624,13 @@ public sealed partial class CloudMediaProxy : IDisposable
                             ScheduleSegmentPrefetches(allSegments, ownerId, playlistSession, agent, isLiveSeg, prefetchToken);
                     }
                 }
-                if (!head && range is null && await TryServePrefetchedSegmentAsync(id, stream).ConfigureAwait(false)) return;
+                if (!isPreviewRequest && !head && range is null && await TryServePrefetchedSegmentAsync(id, stream).ConfigureAwait(false)) return;
 
                 // 2. Fast-path: Serve directly from already-warmed shared CloudBlockCache (zero upstream RTT on seeks & reconnects!)
                 if (!head && session.BlockCache is { } existingCache && TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange))
                 {
-                    if (!existingCache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
-                        Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true })
+                    if (!isPreviewRequest && (!existingCache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
+                        Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true }))
                     {
                         Volatile.Write(ref _activeBlockCache, existingCache);
                         Volatile.Write(ref _activeHlsOwner, null);
@@ -625,25 +641,26 @@ public sealed partial class CloudMediaProxy : IDisposable
                     var replyLen = rEnd - rStart + 1;
                     await WriteResponseHeadAsync(stream, clientHasRange ? 206 : 200, clientHasRange ? "Partial Content" : "OK",
                         existingCache.ContentType, replyLen, cacheHeaders).ConfigureAwait(false);
-                    await using var cachedStream = existingCache.OpenRangeStream(rStart, rEnd);
+                    await using var cachedStream = existingCache.OpenRangeStream(rStart, rEnd, isPreview: isPreviewRequest);
                     await CopyToClientAsync(cachedStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
                     return;
                 }
 
                 // 3. Issue upstream request (reusing cached resolved CDN URI if valid)
+                var upstreamAgent = isPreviewRequest ? null : agent;
                 var origin = new Uri(session.Result.Url);
                 var upstreamUri = session.ResolvedUri ?? origin;
                 var upstreamHeaders = session.ResolvedHeaders ?? session.Result.Headers;
-                var planned = head ? null : PlanBlockFetch(session, range);
+                var planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
                 var upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, upstreamUri, upstreamHeaders,
-                    planned?.InitialRange ?? range, agent).ConfigureAwait(false);
+                    planned?.InitialRange ?? range, upstreamAgent).ConfigureAwait(false);
 
                 if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
                 {
                     if (upstream.Response.StatusCode != HttpStatusCode.OK)
                     {
                         upstream.Response.Dispose();
-                        upstream = await SendUpstreamAsync(HttpMethod.Get, origin, upstreamUri, upstreamHeaders, range, agent).ConfigureAwait(false);
+                        upstream = await SendUpstreamAsync(HttpMethod.Get, origin, upstreamUri, upstreamHeaders, range, upstreamAgent).ConfigureAwait(false);
                     }
                     planned = null;
                 }
@@ -662,15 +679,15 @@ public sealed partial class CloudMediaProxy : IDisposable
                         session.BlockCache = null;
                     }
                     origin = new Uri(refreshed.Url);
-                    planned = head ? null : PlanBlockFetch(session, range);
+                    planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
                     upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, origin, refreshed.Headers,
-                        planned?.InitialRange ?? range, agent).ConfigureAwait(false);
+                        planned?.InitialRange ?? range, upstreamAgent).ConfigureAwait(false);
                     if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
                     {
                         if (upstream.Response.StatusCode != HttpStatusCode.OK)
                         {
                             upstream.Response.Dispose();
-                            upstream = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, range, agent).ConfigureAwait(false);
+                            upstream = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, range, upstreamAgent).ConfigureAwait(false);
                         }
                         planned = null;
                     }
@@ -771,7 +788,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                         response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
                     var resumeBaseOffset = response.Content.Headers.ContentRange?.From ?? 0L;
                     await CopyPassThroughWithResumeAsync(
-                        response, stream, session, origin, upstream.FinalUri, upstream.Headers, agent,
+                        response, stream, session, origin, upstream.FinalUri, upstream.Headers, upstreamAgent,
                         supportsResume, resumeBaseOffset, length).ConfigureAwait(false);
                     disposeResponseHere = false;
                 }
@@ -896,12 +913,25 @@ public sealed partial class CloudMediaProxy : IDisposable
                     }
                     if (!response.IsSuccessStatusCode) throw new IOException($"媒体分片返回 {(int)response.StatusCode}。");
 
+                    long skipBytes = 0;
                     if (resumeOffset > 0)
                     {
                         // Verify partial-content continuation matches exact already-buffered offset.
+                        // If a CDN ignores Range on .ts segments and returns 200 OK, skip the already-buffered prefix seamlessly.
                         var cr = response.Content.Headers.ContentRange;
-                        if (response.StatusCode != HttpStatusCode.PartialContent || cr?.From != resumeOffset)
+                        if (response.StatusCode == HttpStatusCode.PartialContent && cr?.From == resumeOffset)
+                        {
+                            skipBytes = 0;
+                        }
+                        else if (response.StatusCode == HttpStatusCode.OK &&
+                            (entry.Buffer.ContentLength <= 0 || response.Content.Headers.ContentLength == entry.Buffer.ContentLength))
+                        {
+                            skipBytes = resumeOffset;
+                        }
+                        else
+                        {
                             throw new IOException("上游不支持分片断点续传。");
+                        }
                     }
                     else
                     {
@@ -923,9 +953,18 @@ public sealed partial class CloudMediaProxy : IDisposable
                             idle.CancelAfter(TimeSpan.FromSeconds(15));
                             var read = await source.ReadAsync(buffer.AsMemory(), idle.Token).ConfigureAwait(false);
                             if (read == 0) break;
-                            if (!TryReserveSegmentBytes(entry, read)) throw new IOException("媒体预取已达到有界缓存预算。");
-                            entry.Buffer.Append(buffer.AsSpan(0, read));
-                            windowBytes += read;
+                            var offset = 0;
+                            if (skipBytes > 0)
+                            {
+                                var discard = (int)Math.Min(skipBytes, read);
+                                skipBytes -= discard;
+                                offset = discard;
+                                if (offset >= read) continue;
+                            }
+                            var payloadCount = read - offset;
+                            if (!TryReserveSegmentBytes(entry, payloadCount)) throw new IOException("媒体预取已达到有界缓存预算。");
+                            entry.Buffer.Append(buffer.AsSpan(offset, payloadCount));
+                            windowBytes += payloadCount;
                             var elapsedSec = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - windowStart) / System.Diagnostics.Stopwatch.Frequency;
                             if (windowBytes >= 256 * 1024 || elapsedSec >= 0.5)
                             {
@@ -1277,6 +1316,10 @@ public sealed partial class CloudMediaProxy : IDisposable
         var isMediaPlaylist = Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase));
         var isLive = session.IsLive || isMediaPlaylist && !Array.Exists(lines, static line => line.Trim().Equals("#EXT-X-ENDLIST", StringComparison.OrdinalIgnoreCase));
         if (isLive) session.IsLive = true;
+        if (!preserveTimeline && !isLive && isMediaPlaylist &&
+            Volatile.Read(ref session.Cleanup.Timeline) is not { DiscontinuitiesMs.Length: > 0 } &&
+            HlsVodTimeline.Read(text) is { } timeline)
+            Volatile.Write(ref session.Cleanup.Timeline, timeline);
         var hasWrappedSegments = session.Result.UnwrapPngHlsSegments && isMediaPlaylist &&
             !Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase));
         var enableLookahead = isMediaPlaylist && _smartPrefetch();
@@ -1395,8 +1438,10 @@ public sealed partial class CloudMediaProxy : IDisposable
     {
         var current = initialResponse;
         long totalSent = 0;
-        const int maxResumes = 3;
-        var resumes = 0;
+        const int maxConsecutiveResumes = 4;
+        const int maxTotalResumes = 40;
+        var consecutiveResumes = 0;
+        var totalResumes = 0;
         try
         {
             while (true)
@@ -1404,6 +1449,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var remaining = expectedLength > 0 ? expectedLength - totalSent : -1L;
                 if (expectedLength > 0 && remaining <= 0) break;
 
+                var sentBeforeAttempt = totalSent;
                 var upstreamFailed = false;
                 try
                 {
@@ -1424,15 +1470,22 @@ public sealed partial class CloudMediaProxy : IDisposable
                     upstreamFailed = true;
                 }
 
-                if (!upstreamFailed || !supportsResume || expectedLength <= 0 || resumes >= maxResumes)
+                // Replenish consecutive resume budget when the connection transferred substantial media cleanly
+                // (CDNs commonly close long-lived HTTP connections every 5-15 minutes during 1-2 hour playback).
+                if (totalSent - sentBeforeAttempt >= 512 * 1024)
+                    consecutiveResumes = 0;
+
+                if (!upstreamFailed || !supportsResume || expectedLength <= 0 ||
+                    consecutiveResumes >= maxConsecutiveResumes || totalResumes >= maxTotalResumes)
                     break;
                 if (destination is NetworkStream net && !net.Socket.Connected)
                     break;
 
-                resumes++;
+                consecutiveResumes++;
+                totalResumes++;
                 current.Dispose();
                 current = null!;
-                await Task.Delay(PrefetchRetryDelay(resumes - 1, null), _cts.Token).ConfigureAwait(false);
+                await Task.Delay(PrefetchRetryDelay(consecutiveResumes - 1, null), _cts.Token).ConfigureAwait(false);
 
                 var resumeFrom = startOffset + totalSent;
                 var resumeTo = startOffset + expectedLength - 1;
@@ -1460,7 +1513,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                     break;
                 session.ResolvedUri = currentUri;
                 session.ResolvedHeaders = currentHeaders;
-                Diagnostics.Log($"代理透传流自动断点续传成功: resume={resumes}, offset={resumeFrom}/{startOffset + expectedLength}");
+                Diagnostics.Log($"代理透传流自动断点续传成功: resume={totalResumes}, offset={resumeFrom}/{startOffset + expectedLength}");
             }
         }
         finally

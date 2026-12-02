@@ -43,6 +43,8 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
     private int _line = -1;
     private bool _updatingClock;
     private bool _dragging;
+    private uint _seekPointerId;
+    private int _seekInputVersion;
     private float _bass;
     private float _average;
     private float _beat;
@@ -88,8 +90,8 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         DataContext = player;
         Seek.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnSeekStart), true);
         Seek.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(OnSeekEnd), true);
-        Seek.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(OnSeekEnd), true);
-        Seek.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(OnSeekEnd), true);
+        Seek.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(OnSeekCaptureLost), true);
+        Seek.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(OnSeekCanceled), true);
         Lyrics.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnLyricWheel), true);
         Loaded += (_, _) => EnsureSolarField();
         Unloaded += (_, _) => ClearTrack();
@@ -127,6 +129,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
 
     internal void ClearTrack()
     {
+        CancelSeekDrag();
         _lyricWork?.Cancel();
         _lyricWork = null;
         if (_track is { } track)
@@ -142,7 +145,6 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         _lines = [];
         _line = -1;
         _resumeLyricFollowAt = 0;
-        _dragging = false;
         Lyrics.ItemsSource = null;
         ArtBrush.ImageSource = null;
         CoverFallback.Visibility = Visibility.Visible;
@@ -168,7 +170,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         _updatingClock = true;
         Seek.Maximum = Math.Max(1, snapshot.LengthMs);
         Seek.IsEnabled = snapshot.CanSeek && snapshot.LengthMs > 0;
-        if (!_dragging) Seek.Value = Math.Clamp(snapshot.TimeMs, 0, Seek.Maximum);
+        if (!_dragging) Seek.Value = Math.Clamp(_player.PositionMs, 0, Seek.Maximum);
         _updatingClock = false;
         if (TrackFormat.Text != snapshot.AudioInfo)
         {
@@ -795,21 +797,62 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
 
     private void OnSeekStart(object sender, PointerRoutedEventArgs e)
     {
+        var point = e.GetCurrentPoint(Seek);
+        if (!Seek.IsEnabled || _dragging ||
+            point.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse && !point.Properties.IsLeftButtonPressed) return;
+        _seekInputVersion++;
+        _seekPointerId = point.PointerId;
         _dragging = true;
         _player.BeginSeek();
     }
 
     private void OnSeekEnd(object sender, PointerRoutedEventArgs e)
     {
-        if (!_dragging) return;
+        if (!_dragging || e.Pointer.PointerId != _seekPointerId) return;
+        _seekInputVersion++;
         _dragging = false;
         _player.EndSeek(Seek.Value);
+    }
+
+    private void OnSeekCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_dragging && e.Pointer.PointerId == _seekPointerId) CancelSeekDrag();
+    }
+
+    private void OnSeekCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_dragging || e.Pointer.PointerId != _seekPointerId) return;
+        var version = _seekInputVersion;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_dragging && version == _seekInputVersion) CancelSeekDrag();
+        });
+    }
+
+    internal void CancelSeekDrag()
+    {
+        _seekInputVersion++;
+        if (!_dragging) return;
+        _dragging = false;
+        _player.CancelSeek();
+        _updatingClock = true;
+        Seek.Value = Math.Clamp(_player.PositionMs, 0, Seek.Maximum);
+        _updatingClock = false;
     }
 
     private void OnSeekValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_updatingClock || _track is null) return;
-        if (_dragging) _player.PreviewSeek(e.NewValue);
-        else _player.EndSeek(e.NewValue);
+        var target = e.NewValue;
+        if (_dragging)
+        {
+            _player.PreviewSeek(target);
+            return;
+        }
+        var version = ++_seekInputVersion;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (version == _seekInputVersion && _track is not null && Seek.IsEnabled) _player.EndSeek(target);
+        });
     }
 }

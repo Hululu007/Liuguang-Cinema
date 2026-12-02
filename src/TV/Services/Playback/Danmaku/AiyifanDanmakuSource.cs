@@ -177,13 +177,16 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
         {
             var text = Text(item, "contxt") is { Length: > 0 } primary ? primary : Text(item, "content");
             if (text.Length == 0) continue;
-            var seconds = double.TryParse(Text(item, "second"), out var parsed) ? parsed : 0d;
-            var position = int.TryParse(Text(item, "position"), out var pos) ? pos : 0;
+            var seconds = double.TryParse(Text(item, "second"), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed) && parsed >= 0 ? parsed : 0d;
+            var position = int.TryParse(Text(item, "position"), System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var pos) ? pos : 0;
             if (!AggregateDanmakuMatching.TryParseColor(Text(item, "color"), out var rgb)) rgb = 0xFFFFFF;
             comments.Add(new DanmakuEntry(seconds, text, rgb,
                 AggregateDanmakuMatching.ModeOf(position == 1 ? 5 : 1)));
             if (comments.Count >= 30_000) break;
         }
+        comments.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
         return [.. comments];
     }
 
@@ -198,6 +201,7 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
     }
 
     private static string Text(JsonElement element, string name) => element.ValueKind == JsonValueKind.Object &&
-        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-        ? value.GetString() ?? string.Empty : string.Empty;
+        element.TryGetProperty(name, out var value) &&
+        (value.ValueKind == JsonValueKind.String || value.ValueKind == JsonValueKind.Number)
+        ? value.ToString() ?? string.Empty : string.Empty;
 }

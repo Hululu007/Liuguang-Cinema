@@ -7,7 +7,8 @@ internal readonly record struct MediaColorInfo(
     VideoColorKind ColorKind,
     bool? FullRange = null,
     double? MasteringPeakNits = null,
-    int? DolbyProfile = null);
+    int? DolbyProfile = null,
+    int? DolbyBlCompat = null);
 
 /// <summary>
 /// Lightweight, bounded container color-space probe for MP4/MOV/MKV/WebM streams.
@@ -163,10 +164,18 @@ internal static class MediaColorProbe
             {
                 size = (ulong)(data.Length - pos);
             }
-            if (size < (ulong)hdr || pos + (long)size > data.Length) break;
+            if (size < (ulong)hdr) break;
 
-            var body = data.Slice(pos + hdr, (int)size - hdr);
             var fourcc = (uint)((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+            var availableEnd = pos + (long)size > data.Length ? data.Length : pos + (int)size;
+            var truncated = pos + (long)size > data.Length;
+            var isContainer = fourcc is 0x6D6F6F76 or 0x7472616B or 0x6D646961 or 0x6D696E66 or 0x7374626C or
+                0x73747364 or 0x64766831 or 0x64766865 or 0x64617631 or 0x64766131 or 0x64766176 or
+                0x68766331 or 0x68657631 or 0x61766331 or 0x61763031 or 0x76703039;
+            if (truncated && !isContainer) break;
+            if (availableEnd <= pos + hdr) break;
+
+            var body = data.Slice(pos + hdr, availableEnd - (pos + hdr));
             switch (fourcc)
             {
                 case 0x6D6F6F76: // moov
@@ -174,11 +183,11 @@ internal static class MediaColorProbe
                 case 0x6D646961: // mdia
                 case 0x6D696E66: // minf
                 case 0x7374626C: // stbl
-                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ParseMp4Container(body, depth + 1));
+                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body, depth + 1));
                     break;
                 case 0x73747364: // stsd (4 version/flags + 4 entry_count)
                     if (body.Length > 8)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ParseMp4Container(body[8..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[8..], depth + 1));
                     break;
                 case 0x64766831: // dvh1
                 case 0x64766865: // dvhe
@@ -187,7 +196,7 @@ internal static class MediaColorProbe
                 case 0x64766176: // dvav
                     if (color == VideoColorKind.Unknown) color = VideoColorKind.DolbyVision;
                     if (body.Length > 78)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ParseMp4Container(body[78..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[78..], depth + 1));
                     break;
                 case 0x68766331: // hvc1
                 case 0x68657631: // hev1
@@ -195,7 +204,7 @@ internal static class MediaColorProbe
                 case 0x61763031: // av01
                 case 0x76703039: // vp09
                     if (body.Length > 78)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ParseMp4Container(body[78..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[78..], depth + 1));
                     break;
                 case 0x64766343: // dvcC
                 case 0x64767643: // dvvC
@@ -232,11 +241,12 @@ internal static class MediaColorProbe
                     }
                     break;
             }
+            if (truncated) break;
             pos += (int)size;
         }
 
         var resolved = ResolveCicpAndDolby(color, dolbyProfile, dolbyBlCompat, primaries, transfer);
-        return new MediaColorInfo(resolved, fullRange, peakNits, dolbyProfile);
+        return new MediaColorInfo(resolved, fullRange, peakNits, dolbyProfile, dolbyBlCompat);
     }
 
     private static MediaColorInfo ProbeMkvSpan(ReadOnlySpan<byte> data)
@@ -292,7 +302,7 @@ internal static class MediaColorProbe
         }
 
         var color = ResolveCicpAndDolby(VideoColorKind.Unknown, dolbyProfile, dolbyBlCompat, primaries, transfer);
-        return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile);
+        return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile, dolbyBlCompat);
     }
 
     private static void ParseMkvColour(ReadOnlySpan<byte> colour, ref int primaries, ref int transfer,
@@ -362,9 +372,10 @@ internal static class MediaColorProbe
     }
 
     private static void Merge(ref VideoColorKind color, ref bool? fullRange, ref double? peakNits,
-        ref int? dolbyProfile, MediaColorInfo child)
+        ref int? dolbyProfile, ref int? dolbyBlCompat, MediaColorInfo child)
     {
         if (child.DolbyProfile.HasValue) dolbyProfile = child.DolbyProfile;
+        if (child.DolbyBlCompat.HasValue) dolbyBlCompat = child.DolbyBlCompat;
         if (child.ColorKind == VideoColorKind.DolbyVisionProfile5 ||
             child.ColorKind != VideoColorKind.Unknown && color is VideoColorKind.Unknown or VideoColorKind.Sdr)
             color = child.ColorKind;

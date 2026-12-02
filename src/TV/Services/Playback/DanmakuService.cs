@@ -186,7 +186,7 @@ public sealed class DanmakuService(SourceHttpClient http)
         if (content.StartsWith('<'))
         {
             using var input = new StringReader(content);
-            using var xml = XmlReader.Create(input, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, MaxCharactersInDocument = MaxContentBytes });
+            using var xml = XmlReader.Create(input, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, CheckCharacters = false, MaxCharactersInDocument = MaxContentBytes });
             while (!xml.EOF && comments.Count < MaxCommentCount)
             {
                 token.ThrowIfCancellationRequested();

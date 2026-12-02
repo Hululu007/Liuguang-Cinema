@@ -79,8 +79,17 @@ internal static partial class NasShareConnector
         var normCandidate = NormalizePath(candidatePath);
         var normRoot = NormalizePath(rootPath);
         if (string.IsNullOrEmpty(normCandidate) || string.IsNullOrEmpty(normRoot)) return false;
+        try
+        {
+            normCandidate = Path.GetFullPath(normCandidate).TrimEnd('\\');
+            normRoot = Path.GetFullPath(normRoot).TrimEnd('\\');
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
         if (normCandidate.Equals(normRoot, StringComparison.OrdinalIgnoreCase)) return true;
-        var prefix = normRoot.EndsWith('\\') ? normRoot : normRoot + '\\';
+        var prefix = normRoot + '\\';
         return normCandidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 

@@ -28,11 +28,9 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly NavigationRailController? _navRail;
     private bool _fullScreen;
     private bool _compact;
+    private OverlappedPresenter? _playerOverlappedPresenter;
     private OverlappedPresenterState? _overlappedState;
     private SystemBackdrop? _defaultSystemBackdrop;
-    private bool _borderlessWindowStyle;
-    private bool _restoringWindowState;
-    private nint _savedWindowStyle;
     private bool _leavingPlayer;
     private Task? _leavePlayerTask;
     private readonly WindowTray? _tray;
@@ -44,23 +42,16 @@ public sealed partial class MainWindow : Window, IDisposable
     private const int DwmWindowCornerPreference = 33;
     private const int DwmBorderColor = 34;
     private const int DwmCaptionColor = 35;
+    private const int DwmTextColor = 36;
     private const int DwmCornerDefault = 0;
     private const int DwmCornerDoNotRound = 1;
     private const int DwmColorDefault = -1;
     private const int DwmColorNone = -2;
-    private const nint WindowChromeStyleMask = 0x00CF0000;
-    private const uint SwpFrameChangedNoActivate = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
     private sealed record NavigationEntry(string Tag, VodCardViewModel? Detail = null, PlaybackRequest? Playback = null);
     private readonly Stack<NavigationEntry> _back = new();
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
-    private static extern nint GetWindowLongPtr(nint hwnd, int index);
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
-    private static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")]
     private static extern bool IsZoomed(nint hwnd);
 
@@ -199,7 +190,7 @@ public sealed partial class MainWindow : Window, IDisposable
             ShellRoot.KeyboardAccelerators.Add(refreshShortcut);
         }
         _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,
-            () => _ = ShutdownAsync(), PrepareWindowRestore, allowTrayIcon: !App.PlayerOnly);
+            () => _ = ShutdownAsync(), allowTrayIcon: !App.PlayerOnly);
         AppWindow.Closing += OnClosing;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
@@ -677,6 +668,7 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     internal bool IsPlayerFullScreen => _fullScreen;
+    internal bool IsPlayerCompact => _compact;
 
     internal void SetCastFullScreen(bool enabled)
     {
@@ -720,17 +712,18 @@ public sealed partial class MainWindow : Window, IDisposable
         var presenterKind = AppWindow.Presenter.Kind;
         _fullScreen = presenterKind == AppWindowPresenterKind.FullScreen;
         _compact = presenterKind == AppWindowPresenterKind.CompactOverlay;
-        var hideTitleBar = _fullScreen || _compact;
         var isCastFullScreen = _currentTag == "cast" && _fullScreen;
         var isPlayer = _currentTag == "player" || isCastFullScreen;
+        var showExtendedTitleBar = !isPlayer && !_fullScreen && !_compact;
+        if (ContentFrame.Content is PlayerPage player) player.SetCompactLayout(_compact);
         if (ContentFrame.Content is CastPage cast && _currentTag == "cast")
             cast.SetFullScreenLayout(isCastFullScreen);
         AppBackdrop.Visibility = isPlayer ? Visibility.Collapsed : Visibility.Visible;
         var systemBackdrop = isPlayer ? null : _defaultSystemBackdrop;
         if (!ReferenceEquals(SystemBackdrop, systemBackdrop)) SystemBackdrop = systemBackdrop;
 
-        AppTitleBar.Visibility = hideTitleBar ? Visibility.Collapsed : Visibility.Visible;
-        TitleBarRow.Height = hideTitleBar ? new GridLength(0) : new GridLength(48);
+        AppTitleBar.Visibility = showExtendedTitleBar ? Visibility.Visible : Visibility.Collapsed;
+        TitleBarRow.Height = new GridLength(showExtendedTitleBar ? 48 : 0);
 
         ContentFrame.Background = isPlayer ? PlayerBlackBrush : null;
         if (isPlayer)
@@ -743,79 +736,37 @@ public sealed partial class MainWindow : Window, IDisposable
             try
             {
                 var titleBar = AppWindow.TitleBar;
-                if (ExtendsContentIntoTitleBar == _fullScreen)
-                    ExtendsContentIntoTitleBar = !_fullScreen;
-                if (!_fullScreen)
-                    titleBar.PreferredHeightOption = _compact ? TitleBarHeightOption.Collapsed : TitleBarHeightOption.Tall;
+                if (ExtendsContentIntoTitleBar != showExtendedTitleBar)
+                    ExtendsContentIntoTitleBar = showExtendedTitleBar;
+                if (showExtendedTitleBar) titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
             }
             catch (Exception ex) { Diagnostics.Log($"标题栏模式更新跳过: {ex.GetType().Name}"); }
         }
 
         UpdateCaptionTheme();
         SyncDwmDarkMode(isPlayer || ShellRoot.ActualTheme != ElementTheme.Light);
-        // 关闭 DWM 绘制的非客户区描边、浅色标题栏细线和圆角。它们位于 XAML 黑色画布之外，
-        // 在超宽屏、最大化或分数缩放下仍可能露出一条细微亮边。
+        // The DWM owns the outer edge and the native caption buttons. Color that edge through
+        // DWM and keep the overlapped presenter's caption and resize styles intact.
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var overlappedState = (AppWindow.Presenter as OverlappedPresenter)?.State;
         _overlappedState = overlappedState;
         var isMaximized = overlappedState == OverlappedPresenterState.Maximized ||
             presenterKind == AppWindowPresenterKind.Overlapped && IsZoomed(hwnd);
-        if (overlappedState == OverlappedPresenterState.Restored && !isMaximized) _restoringWindowState = false;
-        var isBorderlessPlayer = _fullScreen || isPlayer && isMaximized;
-        if (_tray is not null) _tray.UseBlackBackground = isPlayer || _fullScreen;
+        if (_tray is not null)
+        {
+            _tray.UseBlackBackground = isPlayer || _fullScreen;
+            _tray.SetPlayerResizeEdge(isPlayer && presenterKind == AppWindowPresenterKind.Overlapped && !ThemeResources.IsHighContrast);
+        }
         var border = isPlayer || _fullScreen ? DwmColorNone : DwmColorDefault;
-        var caption = isPlayer || _fullScreen ? 0 : DwmColorDefault;
-        var corners = isBorderlessPlayer ? DwmCornerDoNotRound : DwmCornerDefault;
+        var darkPlayerCaption = isPlayer && !ThemeResources.IsHighContrast;
+        var caption = darkPlayerCaption ? 0 : DwmColorDefault;
+        var text = darkPlayerCaption ? 0x00F4F4F4 : DwmColorDefault;
+        var corners = _fullScreen || isPlayer && isMaximized ? DwmCornerDoNotRound : DwmCornerDefault;
         _ = DwmSetWindowAttribute(hwnd, DwmBorderColor, ref border, sizeof(int));
         _ = DwmSetWindowAttribute(hwnd, DwmCaptionColor, ref caption, sizeof(int));
+        _ = DwmSetWindowAttribute(hwnd, DwmTextColor, ref text, sizeof(int));
         _ = DwmSetWindowAttribute(hwnd, DwmWindowCornerPreference, ref corners, sizeof(int));
-        ApplyWindowStyle(isBorderlessPlayer);
         ScheduleTitleBarInput();
-    }
-
-    private void PrepareWindowRestore()
-    {
-        _restoringWindowState = true;
-        ApplyWindowStyle(false);
-    }
-
-    private void ApplyWindowStyle(bool borderless)
-    {
-        if (borderless && _restoringWindowState) return;
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        if (hwnd == 0) return;
-        var style = GetWindowLongPtr(hwnd, -16);
-        if (borderless)
-        {
-            if ((style & WindowChromeStyleMask) == 0 && _borderlessWindowStyle) return;
-            if (!_borderlessWindowStyle && (style & WindowChromeStyleMask) != 0)
-                _savedWindowStyle = style & WindowChromeStyleMask;
-            Marshal.SetLastPInvokeError(0);
-            if (SetWindowLongPtr(hwnd, -16, style & ~WindowChromeStyleMask) == 0 && Marshal.GetLastWin32Error() != 0)
-            {
-                Diagnostics.Log($"移除播放器窗口边框失败: Win32={Marshal.GetLastWin32Error()}");
-                return;
-            }
-            _borderlessWindowStyle = true;
-        }
-        else
-        {
-            if (!_borderlessWindowStyle)
-            {
-                if ((style & WindowChromeStyleMask) != 0) _savedWindowStyle = style & WindowChromeStyleMask;
-                return;
-            }
-            var chrome = _savedWindowStyle != 0 ? _savedWindowStyle : WindowChromeStyleMask;
-            var restored = (style & ~WindowChromeStyleMask) | chrome;
-            Marshal.SetLastPInvokeError(0);
-            if (SetWindowLongPtr(hwnd, -16, restored) == 0 && Marshal.GetLastWin32Error() != 0)
-            {
-                Diagnostics.Log($"恢复窗口边框失败: Win32={Marshal.GetLastWin32Error()}");
-                return;
-            }
-            _borderlessWindowStyle = false;
-        }
-        _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, SwpFrameChangedNoActivate);
     }
 
     private void SyncDwmDarkMode(bool dark)
@@ -853,12 +804,14 @@ public sealed partial class MainWindow : Window, IDisposable
         try
         {
             var caption = AppWindow.TitleBar;
+            var background = _currentTag == "player" || _currentTag == "cast" && _fullScreen
+                ? Colors.Black : Colors.Transparent;
             caption.ButtonForegroundColor = foreground;
             caption.ButtonInactiveForegroundColor = inactiveForeground;
-            caption.BackgroundColor = Colors.Transparent;
-            caption.InactiveBackgroundColor = Colors.Transparent;
-            caption.ButtonBackgroundColor = Colors.Transparent;
-            caption.ButtonInactiveBackgroundColor = Colors.Transparent;
+            caption.BackgroundColor = background;
+            caption.InactiveBackgroundColor = background;
+            caption.ButtonBackgroundColor = background;
+            caption.ButtonInactiveBackgroundColor = background;
         }
         catch (Exception ex) { Diagnostics.Log($"标题栏按钮配色跳过: {ex.GetType().Name}"); }
     }
@@ -897,26 +850,47 @@ public sealed partial class MainWindow : Window, IDisposable
     private void OnFullScreenRequested(object? sender, EventArgs e)
     {
         var entering = !_fullScreen;
-        SetPlayerPresenter(entering ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
-        MotionService.AnimateFullscreenTransition(ContentFrame, entering);
+        if (SetPlayerPresenter(entering ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped))
+            MotionService.AnimateFullscreenTransition(ContentFrame, entering);
     }
 
-    private void OnCompactOverlayRequested(object? sender, EventArgs e) =>
-        SetPlayerPresenter(_compact ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.CompactOverlay);
+    private void OnCompactOverlayRequested(object? sender, EventArgs e)
+    {
+        if (_currentTag != "player" || _closing) return;
+        if (!_compact && (!ViewModel.Player.HasMedia || ViewModel.Player.IsMusicMode || ViewModel.Player.IsCasting)) return;
+        if (!SetPlayerPresenter(_compact ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.CompactOverlay))
+            ViewModel.Player.QualityMessage = "Windows 暂时无法切换画中画。";
+    }
 
-    private void SetPlayerPresenter(AppWindowPresenterKind kind)
+    private bool SetPlayerPresenter(AppWindowPresenterKind kind)
     {
         try
         {
-            if (AppWindow.Presenter.Kind != kind) AppWindow.SetPresenter(kind);
+            var current = AppWindow.Presenter;
+            if (current.Kind != kind)
+            {
+                if (current is OverlappedPresenter overlapped) _playerOverlappedPresenter = overlapped;
+                if (kind == AppWindowPresenterKind.CompactOverlay)
+                {
+                    var pictureInPicture = CompactOverlayPresenter.Create();
+                    pictureInPicture.InitialSize = CompactOverlaySize.Medium;
+                    AppWindow.SetPresenter(pictureInPicture);
+                }
+                else if (kind == AppWindowPresenterKind.Overlapped && _playerOverlappedPresenter is { } previous)
+                    AppWindow.SetPresenter(previous);
+                else
+                    AppWindow.SetPresenter(kind);
+                Diagnostics.Log($"窗口呈现模式已切换: {current.Kind}->{AppWindow.Presenter.Kind}");
+            }
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"窗口呈现模式切换失败 ({kind}): {ex.GetType().Name}");
-            return;
+            return false;
         }
         UpdateWindowChrome();
         UpdatePaneLayout();
+        return true;
     }
 
     private bool _closing;

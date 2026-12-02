@@ -44,15 +44,23 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     public string CurrentAccountName => SelectedAccount?.Name ?? "我的云盘";
     public bool HasRequiredLogin => RequiredLoginProvider.HasValue;
 
+    private bool _initializing;
+
     public async Task InitializeAsync()
     {
-        if (Accounts.Count > 0) return;
-        var accounts = await ReadAccountsAsync();
-        _suppressAccount = true;
-        foreach (var account in accounts) Accounts.Add(account);
-        SelectedAccount = accounts.FirstOrDefault(account => account.State != CloudAccountState.NotLoggedIn) ?? accounts.FirstOrDefault();
-        _suppressAccount = false;
-        if (SelectedAccount is not null) await LoadFolderAsync();
+        if (Accounts.Count > 0 || _initializing) return;
+        _initializing = true;
+        try
+        {
+            var accounts = await ReadAccountsAsync();
+            if (Accounts.Count > 0) return;
+            _suppressAccount = true;
+            foreach (var account in accounts) Accounts.Add(account);
+            SelectedAccount = accounts.FirstOrDefault(account => account.State != CloudAccountState.NotLoggedIn) ?? accounts.FirstOrDefault();
+            _suppressAccount = false;
+            if (SelectedAccount is not null) await LoadFolderAsync();
+        }
+        finally { _initializing = false; }
     }
 
     private async Task<CloudAccountInfo[]> ReadAccountsAsync()
@@ -183,6 +191,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
                 _page++;
                 HasMore = listing.HasMore;
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) when (!token.IsCancellationRequested) { StatusMessage = ex.Message; }
             finally { if (!token.IsCancellationRequested) IsLoading = false; }
         }

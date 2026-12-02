@@ -125,18 +125,27 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         DetailStatus = "正在查找同名、同年份的有效线路…";
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(22));
+            using var timeout = _detailCts is { } detailCts
+                ? CancellationTokenSource.CreateLinkedTokenSource(detailCts.Token)
+                : new CancellationTokenSource();
+            timeout.CancelAfter(TimeSpan.FromSeconds(22));
             var candidates = await _services.SourceRecovery.FindAsync(current, timeout.Token);
+            if (!ReferenceEquals(SelectedCard, card)) return;
             var sources = DetailSources.Where(source => !candidates.Any(item => item.SiteKey == source.Item.SiteKey))
                 .Concat(candidates.Select(item => new VodCardViewModel(item, _services) { Poster = card.Poster, Rating = card.Rating })).ToArray();
             foreach (var source in sources) source.MatchedSources = sources;
-            if (!ReferenceEquals(SelectedCard, card)) return;
             OnPropertyChanged(nameof(DetailSources));
             OnPropertyChanged(nameof(HasAlternateSources));
             DetailStatus = candidates.Count > 0 ? $"找到 {candidates.Count} 个新来源，可在“片源”中切换。" : "暂未找到同名、同年份的其他有效来源。";
         }
-        catch (OperationCanceledException) { DetailStatus = "换源检索超时，可稍后重试。"; }
-        catch (Exception ex) { DetailStatus = "换源检索失败：" + ex.Message; }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(SelectedCard, card)) DetailStatus = "换源检索超时，可稍后重试。";
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(SelectedCard, card)) DetailStatus = "换源检索失败：" + ex.Message;
+        }
         finally { IsFindingSources = false; }
     }
 
@@ -621,6 +630,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         Detail = card.Item.Copy();
         Lines.Clear();
         Episodes.Clear();
+        EpisodeFilter = string.Empty;
         IsIntroExpanded = false;
         CurrentEpisode = null;
         PrimaryPlayText = "播放";
@@ -679,7 +689,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     {
         CurrentEpisode = Episodes.FirstOrDefault();
         var entry = await _services.Database.GetHistoryEntryAsync(DatabaseKey(detail), token);
-        if (entry is null || entry.IsCompleted) return;
+        if (entry is null) return;
         PlaybackRequest? saved;
         try { saved = JsonSerializer.Deserialize<PlaybackRequest>(entry.RequestJson, JsonUtil.Options); }
         catch (JsonException ex)
@@ -688,6 +698,13 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             return;
         }
         if (saved is null) return;
+        if (WatchedEpisode.Capture(saved, entry.PositionMs, entry.DurationMs, entry.UpdatedAt) is { } checkpoint)
+        {
+            var available = saved.Copy();
+            available.Lines = Lines.ToList();
+            if (checkpoint.CreateResumeRequest(available) is not { } matched) return;
+            saved = matched;
+        }
         if (Lines.ElementAtOrDefault(saved.LineIndex) is { } line && !ReferenceEquals(SelectedLine, line))
         {
             _suppressSelection = true;
@@ -696,8 +713,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             UpdateEpisodes();
         }
         CurrentEpisode = Episodes.ElementAtOrDefault(saved.EpisodeIndex) ?? Episodes.FirstOrDefault();
-        _resumePositionMs = Math.Max(0, entry.PositionMs);
-        PrimaryPlayText = "继续观看";
+        _resumePositionMs = HistoryEntry.ResumePosition(entry.PositionMs, entry.DurationMs);
+        if (_resumePositionMs > 0) PrimaryPlayText = "继续观看";
     }
 
     private async Task<VodItem> ReadDetailWithFallbackAsync(SourceSite site, VodCardViewModel card, CancellationToken token)

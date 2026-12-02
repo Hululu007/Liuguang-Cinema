@@ -172,7 +172,9 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
     {
         if (_player?.PlaybackSession is { CanSeek: true } session)
         {
-            session.Position = TimeSpan.FromMilliseconds(Math.Clamp(milliseconds, 0, session.NaturalDuration.TotalMilliseconds));
+            var maxMs = Math.Max(0d, session.NaturalDuration.TotalMilliseconds);
+            var targetMs = maxMs > 0 ? Math.Clamp(milliseconds, 0, maxMs) : Math.Max(0, milliseconds);
+            session.Position = TimeSpan.FromMilliseconds(targetMs);
             _ended = false;
         }
         else _pendingPosition = milliseconds;
@@ -235,6 +237,7 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
             connection.ErrorOccurred -= OnError;
             try { await connection.DisconnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)); }
             catch (Exception ex) { Diagnostics.Log($"结束 Windows 投送失败 ({ex.GetType().Name})"); }
+            finally { connection.Dispose(); }
         }
         if (_player is { } player)
         {

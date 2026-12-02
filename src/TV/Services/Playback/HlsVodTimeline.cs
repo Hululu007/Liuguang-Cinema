@@ -1,0 +1,95 @@
+using System.Globalization;
+
+namespace TV.Services.Playback;
+
+internal sealed record HlsVodTimeline(long DurationMs, long[] DiscontinuitiesMs)
+{
+    internal static HlsVodTimeline? Read(string playlist)
+    {
+        if (!HlsManifest.IsMediaPlaylist(playlist) || !HlsPlaylistCleaner.IsClosedVod(playlist)) return null;
+        var discontinuities = new List<long>();
+        var seconds = 0d;
+        var pendingDuration = 0d;
+        var startsNewPeriod = false;
+        using var lines = new StringReader(playlist);
+        while (lines.ReadLine() is { } line)
+        {
+            var tag = line.AsSpan().Trim();
+            if (tag.Equals("#EXT-X-DISCONTINUITY", StringComparison.Ordinal))
+            {
+                startsNewPeriod = true;
+            }
+            else if (tag.StartsWith("#EXTINF:", StringComparison.Ordinal))
+            {
+                var duration = tag[8..];
+                var comma = duration.IndexOf(',');
+                if (comma >= 0) duration = duration[..comma];
+                if (!double.TryParse(duration, NumberStyles.Float, CultureInfo.InvariantCulture, out pendingDuration) ||
+                    !double.IsFinite(pendingDuration) || pendingDuration <= 0 || pendingDuration > 86_400)
+                    return null;
+            }
+            else if (!tag.IsEmpty && tag[0] != '#' && pendingDuration > 0)
+            {
+                if (startsNewPeriod && seconds > 0)
+                    discontinuities.Add((long)Math.Round(seconds * 1000));
+                seconds += pendingDuration;
+                pendingDuration = 0;
+                startsNewPeriod = false;
+            }
+        }
+        return seconds > 0 ? new HlsVodTimeline((long)Math.Round(seconds * 1000), [.. discontinuities]) : null;
+    }
+}
+
+internal sealed class HlsVodClock
+{
+    private long _lastRawMs = -1;
+    private long _lastMappedMs = -1;
+    private long _periodOffsetMs;
+
+    internal void Reset()
+    {
+        _lastRawMs = _lastMappedMs = -1;
+        _periodOffsetMs = 0;
+    }
+
+    internal long Observe(HlsVodTimeline timeline, long rawMs)
+    {
+        if (rawMs < 0 || timeline.DiscontinuitiesMs.Length == 0) return rawMs;
+        const long boundaryToleranceMs = 8000;
+        if (_lastRawMs - rawMs >= 750)
+        {
+            // Some VLC 3 HLS demuxers report time from zero again at a new timestamp period.
+            var boundaries = timeline.DiscontinuitiesMs;
+            var index = Array.BinarySearch(boundaries, Math.Max(_periodOffsetMs + 1, _lastMappedMs - 1500));
+            if (index < 0) index = ~index;
+            if (index < boundaries.Length && boundaries[index] > _periodOffsetMs &&
+                rawMs <= boundaryToleranceMs && Math.Abs(boundaries[index] + rawMs - _lastMappedMs) <= boundaryToleranceMs)
+                _periodOffsetMs = boundaries[index];
+            else if (rawMs <= boundaryToleranceMs && _lastMappedMs > rawMs)
+                _periodOffsetMs = Math.Max(_periodOffsetMs, _lastMappedMs - rawMs);
+        }
+        else if (_periodOffsetMs != 0 && rawMs - _lastRawMs > boundaryToleranceMs &&
+            rawMs >= _lastMappedMs && rawMs - _lastMappedMs <= boundaryToleranceMs)
+        {
+            // A demuxer may return to absolute playlist timestamps when the representation changes.
+            _periodOffsetMs = 0;
+        }
+        var mapped = Math.Min(rawMs + _periodOffsetMs, timeline.DurationMs);
+        if (_lastMappedMs >= 0 && mapped < _lastMappedMs)
+        {
+            // Never freeze the reported clock if rawMs is advancing past an unmarked reset.
+            if (rawMs > _lastRawMs + 250 && mapped < timeline.DurationMs)
+            {
+                _periodOffsetMs = Math.Max(0, _lastMappedMs - rawMs);
+                mapped = Math.Min(rawMs + _periodOffsetMs, timeline.DurationMs);
+            }
+            else
+            {
+                return _lastMappedMs;
+            }
+        }
+        _lastRawMs = rawMs;
+        return _lastMappedMs = mapped;
+    }
+}

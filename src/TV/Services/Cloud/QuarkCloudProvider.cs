@@ -16,6 +16,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     private readonly string _home;
     private readonly CloudShareTokenCache _tokens = new();
     private readonly ConcurrentDictionary<string, string> _savedIds = new();
+    internal void ClearSavedIds() => _savedIds.Clear();
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly CloudCookieJar _jar = new();
     private readonly SemaphoreSlim _jarLock = new(1, 1);

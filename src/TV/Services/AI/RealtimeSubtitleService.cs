@@ -91,6 +91,13 @@ public sealed class RealtimeSubtitleService : IDisposable
         _capture = null;
         capture?.Dispose();
 
+        if (_runner is { } task)
+        {
+            try { await task.WaitAsync(TimeSpan.FromSeconds(1.5)).ConfigureAwait(false); }
+            catch { }
+            _runner = null;
+        }
+
         var socket = _socket;
         _socket = null;
         if (socket is not null)
@@ -103,13 +110,6 @@ public sealed class RealtimeSubtitleService : IDisposable
             }
             catch { }
             socket.Dispose();
-        }
-
-        if (_runner is { } task)
-        {
-            try { await task.WaitAsync(TimeSpan.FromSeconds(1.5)).ConfigureAwait(false); }
-            catch { }
-            _runner = null;
         }
         cts?.Dispose();
     }
@@ -181,11 +181,12 @@ public sealed class RealtimeSubtitleService : IDisposable
             }
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex)
+        catch (Exception ex) when (!token.IsCancellationRequested)
         {
             Diagnostics.Log($"Realtime ASR receive loop ended: {ex.GetType().Name} {ex.Message}");
             StatusChanged?.Invoke(this, "实时字幕连接已断开：" + ex.Message);
         }
+        catch (Exception) { }
     }
 
     private async Task HandleServerEventAsync(string json, AiSubtitleConfig config, CancellationToken token)
@@ -215,29 +216,27 @@ public sealed class RealtimeSubtitleService : IDisposable
                 var final = ReadTextField(root, "transcript", "text");
                 if (string.IsNullOrWhiteSpace(final)) return;
 
-                var endMs = Math.Max(_currentTurnStartMs + 600, _getMediaTimeMs?.Invoke() ?? (_currentTurnStartMs + 2000));
-                string? translated = null;
-                if (config.RealtimeTranslate)
-                {
-                    // Emit original immediately, then update with translated line
-                    CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, null, IsFinal: true));
-                    try { translated = await _bailian.TranslateSingleLineAsync(final, config, token).ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        Diagnostics.Log($"Realtime caption translation skipped: {ex.GetType().Name}");
-                    }
-                }
+                var startMs = _currentTurnStartMs;
+                var endMs = Math.Max(startMs + 600, _getMediaTimeMs?.Invoke() ?? (startMs + 2000));
+                _currentTurnStartMs = endMs;
 
-                CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, translated, IsFinal: true));
+                int cueIndex;
                 lock (_recordSync)
                 {
+                    cueIndex = _recorded.Count;
                     _recorded.Add(new SubtitleCue(
-                        TimeSpan.FromMilliseconds(_currentTurnStartMs),
+                        TimeSpan.FromMilliseconds(startMs),
                         TimeSpan.FromMilliseconds(endMs),
                         final,
-                        translated));
+                        null));
                 }
-                _currentTurnStartMs = endMs;
+
+                CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, null, IsFinal: true));
+                if (config.RealtimeTranslate)
+                {
+                    // Offload HTTP translation so the WebSocket receive loop never stalls or shifts turn timestamps.
+                    _ = TranslateCompletedCueAsync(cueIndex, startMs, endMs, final, config, token);
+                }
                 return;
             }
 
@@ -252,6 +251,34 @@ public sealed class RealtimeSubtitleService : IDisposable
         catch (JsonException) { }
     }
 
+    private async Task TranslateCompletedCueAsync(int cueIndex, long startMs, long endMs, string final,
+        AiSubtitleConfig config, CancellationToken token)
+    {
+        try
+        {
+            var translated = await _bailian.TranslateSingleLineAsync(final, config, token).ConfigureAwait(false);
+            if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(translated)) return;
+            lock (_recordSync)
+            {
+                if (cueIndex >= 0 && cueIndex < _recorded.Count &&
+                    string.Equals(_recorded[cueIndex].Text, final, StringComparison.Ordinal))
+                {
+                    _recorded[cueIndex] = new SubtitleCue(
+                        TimeSpan.FromMilliseconds(startMs),
+                        TimeSpan.FromMilliseconds(endMs),
+                        final,
+                        translated);
+                }
+            }
+            CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, translated, IsFinal: true));
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"Realtime caption translation skipped: {ex.GetType().Name}");
+        }
+    }
+
     private static string ReadTextField(JsonElement root, params string[] names)
     {
         var sb = new StringBuilder();
@@ -262,7 +289,7 @@ public sealed class RealtimeSubtitleService : IDisposable
                 var val = prop.GetString();
                 if (!string.IsNullOrWhiteSpace(val))
                 {
-                    if (name == "text") return val.Trim();
+                    if (name == "transcript") return val.Trim();
                     sb.Append(val.Trim());
                 }
             }
