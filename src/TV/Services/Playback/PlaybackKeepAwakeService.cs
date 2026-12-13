@@ -26,6 +26,7 @@ public sealed class PlaybackKeepAwakeService : IDisposable
     private bool _enabled = true;
     private bool _isHeld;
     private bool _usingFallback;
+    private TaskCompletionSource? _fallbackStop;
     private bool _disposed;
 
     public bool Enabled
@@ -134,16 +135,31 @@ public sealed class PlaybackKeepAwakeService : IDisposable
                 _usingFallback = true;
             }
 
-            if (SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired) != 0)
-            {
-                _isHeld = true;
-                Diagnostics.Log("KeepAwake acquired (SetThreadExecutionState fallback)");
-            }
+            // The fallback belongs to the calling OS thread. Holding it on a
+            // thread-pool worker could leave the display awake after playback.
+            var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var worker = new Thread(() => HoldOnOwnerThread(stop.Task))
+                { IsBackground = true, Name = "TV display power request" };
+            worker.Start();
+            _fallbackStop = stop;
+            _isHeld = true;
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"KeepAwake acquire failed: {ex.GetType().Name} {ex.Message}");
         }
+    }
+
+    private static void HoldOnOwnerThread(Task stop)
+    {
+        try
+        {
+            if (SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired) == 0)
+                Diagnostics.Log("防休眠备用请求失败");
+            stop.GetAwaiter().GetResult();
+            if (SetThreadExecutionState(EsContinuous) == 0) Diagnostics.Log("释放线程防休眠状态失败");
+        }
+        catch (Exception ex) { Diagnostics.Log($"防休眠备用线程异常: {ex.GetType().Name}"); }
     }
 
     private void ReleaseLocked()
@@ -164,7 +180,9 @@ public sealed class PlaybackKeepAwakeService : IDisposable
             }
             else
             {
-                if (SetThreadExecutionState(EsContinuous) == 0) Diagnostics.Log("释放线程防休眠状态失败");
+                var stop = _fallbackStop;
+                _fallbackStop = null;
+                stop?.TrySetResult();
             }
             Diagnostics.Log("KeepAwake released");
         }

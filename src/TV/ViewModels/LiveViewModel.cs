@@ -82,6 +82,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _load;
     private CancellationTokenSource? _epgLoad;
     private bool _changingSources;
+    private bool _disposed;
 
     public LiveViewModel(AppServices services, Action<PlaybackRequest> play)
     {
@@ -101,6 +102,9 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _epgVersion++;
         _services.Config.Changed -= OnConfigChanged;
         _services.RepoPacks.Changed -= OnConfigChanged;
         var pending = Interlocked.Exchange(ref _load, null);
@@ -153,6 +157,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task ReloadAsync()
     {
+        if (_disposed) return;
         _load?.Cancel();
         _load?.Dispose();
         _load = new CancellationTokenSource();
@@ -163,6 +168,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         try
         {
             var config = await _services.Config.LoadAsync(cancellationToken: token);
+            token.ThrowIfCancellationRequested();
             var selectedUrl = SelectedRepository?.Url;
             var mergedSources = new List<LiveSource>(config.Lives.Count);
             var seenLiveUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -194,8 +200,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
             Groups.Clear();
             Groups.Add("全部频道");
             foreach (var group in _groupedByCategory.Keys) Groups.Add(group);
-            SelectedGroup = Groups.FirstOrDefault();
-            ApplyFilter();
+            if (SelectedGroup == Groups[0]) ApplyFilter();
+            else SelectedGroup = Groups[0];
             HasError = false;
             StatusMessage = $"已加载 {Channels.Count} 个频道";
         }
@@ -276,6 +282,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedChannelChanged(LiveChannel? value)
     {
+        if (_disposed) return;
         ProgramInfo = string.Empty;
         var version = ++_epgVersion;
         var prevEpg = Interlocked.Exchange(ref _epgLoad, null);

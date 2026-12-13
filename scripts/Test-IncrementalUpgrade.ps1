@@ -9,7 +9,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
+$outputBase = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
+# Never recursively delete a caller-owned output directory; keep every disposable artifact in our own GUID child.
+$output = (New-Item -ItemType Directory -Path (Join-Path $outputBase ([guid]::NewGuid().ToString('N')))).FullName
 $env:TV_DATA_ROOT = Join-Path $output 'profile'
 
 $regSnapshots = @(
@@ -23,6 +25,14 @@ foreach ($snap in $regSnapshots) {
         if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $snap.File)) { $snap.Existed = $true }
     }
 }
+$videoExtensions = @('.mp4', '.m4v', '.mkv', '.webm', '.avi', '.mov', '.ts', '.m2ts', '.mts', '.flv', '.f4v', '.wmv', '.asf', '.mpg', '.mpeg', '.vob', '.3gp', '.3g2', '.rm', '.rmvb', '.ogv', '.iso', '.mp3', '.flac', '.m4a', '.wav', '.ogg', '.opus', '.aac', '.wma')
+$associationSnapshots = @(foreach ($extension in $videoExtensions) {
+    $path = "HKCU:\Software\Classes\$extension\OpenWithProgids"
+    $property = if (Test-Path -LiteralPath $path) {
+        (Get-ItemProperty -LiteralPath $path -Name 'TV.Video' -ErrorAction SilentlyContinue).PSObject.Properties['TV.Video']
+    }
+    @{ Path = $path; Existed = $null -ne $property; Value = if ($property) { $property.Value } else { $null } }
+})
 
 function Invoke-SilentInstaller($path, $directory, $log) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/MERGETASKS="!desktopicon"',
@@ -78,13 +88,26 @@ try {
 }
 finally {
     foreach ($snap in $regSnapshots) {
-        $psKey = $snap.Key -replace '^HKCU\\', 'HKCU:\'
-        if ($snap.Existed -and (Test-Path -LiteralPath $snap.File)) {
-            if (Test-Path -LiteralPath $psKey) { Remove-Item -LiteralPath $psKey -Recurse -Force -ErrorAction SilentlyContinue }
-            & reg.exe import $snap.File | Out-Null
-        } elseif (-not $snap.Existed -and (Test-Path -LiteralPath $psKey)) {
-            Remove-Item -LiteralPath $psKey -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        try {
+            $psKey = $snap.Key -replace '^HKCU\\', 'HKCU:\'
+            if ($snap.Existed -and (Test-Path -LiteralPath $snap.File)) {
+                if (Test-Path -LiteralPath $psKey) { Remove-Item -LiteralPath $psKey -Recurse -Force }
+                & reg.exe import $snap.File | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "Could not restore $($snap.Key)." }
+            } elseif (-not $snap.Existed -and (Test-Path -LiteralPath $psKey)) {
+                Remove-Item -LiteralPath $psKey -Recurse -Force
+            }
+        } catch { Write-Warning "Registry restore failed for $($snap.Key): $($_.Exception.Message)" }
+    }
+    foreach ($snap in $associationSnapshots) {
+        try {
+            if ($snap.Existed) {
+                New-Item -Path $snap.Path -Force | Out-Null
+                New-ItemProperty -LiteralPath $snap.Path -Name 'TV.Video' -PropertyType String -Value $snap.Value -Force | Out-Null
+            } elseif (Test-Path -LiteralPath $snap.Path) {
+                Remove-ItemProperty -LiteralPath $snap.Path -Name 'TV.Video' -Force -ErrorAction SilentlyContinue
+            }
+        } catch { Write-Warning "Registry restore failed for $($snap.Path): $($_.Exception.Message)" }
     }
     if ($passed -and (-not $KeepArtifacts) -and (Test-Path -LiteralPath $output)) {
         Remove-Item -LiteralPath $output -Recurse -Force -ErrorAction SilentlyContinue

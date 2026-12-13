@@ -11,7 +11,8 @@ public sealed partial class MediaServerDialog : ContentDialog
     private readonly MediaServerService _service;
     private readonly MediaServerConfig? _editing;
     private MediaServerTestResult? _lastPassedTest;
-    private bool _testing;
+    // Each handler owns its token source. Edits and close only signal cancellation.
+    private Action? _cancelOperation;
 
     public MediaServerConfig? SavedServer { get; private set; }
 
@@ -36,10 +37,17 @@ public sealed partial class MediaServerDialog : ContentDialog
                 SecretBox.PlaceholderText = "已加密保存，留空保持不变";
         }
         UpdateFieldsForKind();
-        AddressBox.TextChanged += (_, _) => _lastPassedTest = null;
-        RootPathBox.TextChanged += (_, _) => _lastPassedTest = null;
-        UsernameBox.TextChanged += (_, _) => _lastPassedTest = null;
-        SecretBox.PasswordChanged += (_, _) => _lastPassedTest = null;
+        AddressBox.TextChanged += (_, _) => InvalidateTest();
+        RootPathBox.TextChanged += (_, _) => InvalidateTest();
+        UsernameBox.TextChanged += (_, _) => InvalidateTest();
+        SecretBox.PasswordChanged += (_, _) => InvalidateTest();
+        Closed += (_, _) => InvalidateTest();
+    }
+
+    private void InvalidateTest()
+    {
+        _lastPassedTest = null;
+        _cancelOperation?.Invoke();
     }
 
     private MediaServerKind SelectedKind => (MediaServerKind)Math.Clamp(KindBox.SelectedIndex, 0, 3);
@@ -47,14 +55,14 @@ public sealed partial class MediaServerDialog : ContentDialog
     private void OnKindChanged(object sender, SelectionChangedEventArgs e)
     {
         if (AddressLabel is null) return;
-        _lastPassedTest = null;
+        InvalidateTest();
         UpdateFieldsForKind();
     }
 
     private void OnAuthModeToggled(object sender, RoutedEventArgs e)
     {
         if (SecretLabel is null) return;
-        _lastPassedTest = null;
+        InvalidateTest();
         UpdateFieldsForKind();
     }
 
@@ -150,31 +158,37 @@ public sealed partial class MediaServerDialog : ContentDialog
 
     private async void OnTestClick(object sender, RoutedEventArgs e)
     {
-        if (_testing) return;
-        _testing = true;
+        if (_cancelOperation is not null) return;
+        using var operation = new CancellationTokenSource();
+        _cancelOperation = operation.Cancel;
         SetBusy(true);
         try
         {
             var draft = BuildDraft(out var plainSecret);
-            var res = await _service.TestConnectionAsync(draft, plainSecret);
+            var res = await _service.TestConnectionAsync(draft, plainSecret, operation.Token);
+            operation.Token.ThrowIfCancellationRequested();
             _lastPassedTest = res.Ok ? res : null;
             TestLatencyText.Text = res.LatencyMs > 0 ? string.Create(CultureInfo.InvariantCulture, $"{res.LatencyMs} ms") : string.Empty;
             ShowStatus(res.Ok ? InfoBarSeverity.Success : InfoBarSeverity.Error, res.Message);
         }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
         catch (Exception ex)
         {
             _lastPassedTest = null;
-            ShowStatus(InfoBarSeverity.Error, ex.Message);
+            if (!operation.IsCancellationRequested) ShowStatus(InfoBarSeverity.Error, ex.Message);
         }
         finally
         {
-            _testing = false;
+            _cancelOperation = null;
             SetBusy(false);
         }
     }
 
     private async void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
+        if (_cancelOperation is not null) { args.Cancel = true; return; }
+        using var operation = new CancellationTokenSource();
+        _cancelOperation = operation.Cancel;
         var deferral = args.GetDeferral();
         SetBusy(true);
         try
@@ -183,7 +197,8 @@ public sealed partial class MediaServerDialog : ContentDialog
             var test = _lastPassedTest;
             if (test is null)
             {
-                test = await _service.TestConnectionAsync(draft, plainSecret);
+                test = await _service.TestConnectionAsync(draft, plainSecret, operation.Token);
+                operation.Token.ThrowIfCancellationRequested();
                 TestLatencyText.Text = test.LatencyMs > 0 ? string.Create(CultureInfo.InvariantCulture, $"{test.LatencyMs} ms") : string.Empty;
             }
             if (!test.Ok)
@@ -196,15 +211,20 @@ public sealed partial class MediaServerDialog : ContentDialog
             if (!string.IsNullOrWhiteSpace(test.ServerName)) draft.ServerName = test.ServerName;
             if (!string.IsNullOrWhiteSpace(test.ServerVersion)) draft.ServerVersion = test.ServerVersion;
             if (!string.IsNullOrWhiteSpace(test.UserId)) draft.UserId = test.UserId;
-            SavedServer = await _service.SaveServerAsync(draft, plainSecret, test.AccessToken);
+            SavedServer = await _service.SaveServerAsync(draft, plainSecret, test.AccessToken, operation.Token);
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested)
+        {
+            args.Cancel = true;
         }
         catch (Exception ex)
         {
             args.Cancel = true;
-            ShowStatus(InfoBarSeverity.Error, ex.Message);
+            if (!operation.IsCancellationRequested) ShowStatus(InfoBarSeverity.Error, ex.Message);
         }
         finally
         {
+            _cancelOperation = null;
             SetBusy(false);
             deferral.Complete();
         }

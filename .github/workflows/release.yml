@@ -66,6 +66,10 @@ jobs:
       - name: Restore NuGet packages (locked mode)
         run: dotnet restore src/TV/TV.csproj --locked-mode
 
+      - name: Verify core documentation and local links
+        shell: pwsh
+        run: ./scripts/check-docs.ps1
+
       - name: Prepare optional Authenticode certificate
         id: cert
         shell: pwsh
@@ -107,7 +111,7 @@ jobs:
           "version=$baseVersion" >> $env:GITHUB_OUTPUT
           "zip=$(Join-Path $directory "TV-$baseVersion-win-x64-portable.zip")" >> $env:GITHUB_OUTPUT
           "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
-          $notesFile = "docs/releases/release-$version.md"
+          $notesFile = "docs/releases/release-$releaseVersion.md"
           $notesForceFull = (Test-Path -LiteralPath $notesFile) -and ((Get-Content -LiteralPath $notesFile -Raw) -match '(?i)\[FORCE-FULL-UPDATE\]')
           $forceFull = ($env:DRAFT_FORCE_FULL -eq 'true') -or $notesForceFull -or ![string]::IsNullOrWhiteSpace($suffix)
           "force_full=$($forceFull.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -138,6 +142,29 @@ jobs:
           $packageArgs = @()
           if ($env:FORCE_FULL_UPDATE -eq 'true') { $packageArgs += '-ForceFullUpdate' }
           pwsh -NoProfile -File ./scripts/build-installer.ps1 -NoRestore -IncrementalBaseZip $env:BASE_PORTABLE_ZIP @packageArgs
+
+      - name: Verify bundled repository packs and real archive limits
+        shell: pwsh
+        run: |
+          python ./scripts/validate-repo-packs.py --assets-dir ./src/TV/Assets/RepoPacks --verify-sha
+          if ($LASTEXITCODE -ne 0) { throw 'Repository pack validation failed' }
+
+      - name: Run Java engine regressions
+        shell: pwsh
+        env:
+          TV_REPO_REFERENCE_ROOT: ${{ vars.TV_REPO_REFERENCE_ROOT }}
+          TV_AOWU_RESOURCE: ${{ vars.TV_AOWU_RESOURCE }}
+        run: |
+          ./scripts/run-catvod-regressions.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'catvod-regressions') -JavaHome $env:JAVA_HOME
+          if ($LASTEXITCODE -ne 0) { throw 'Java engine regression checks failed' }
+
+      - name: Verify relay adapters and generated ESA standalone source
+        shell: pwsh
+        run: |
+          node ./scripts/build-relay-standalone.mjs --check
+          if ($LASTEXITCODE -ne 0) { throw 'ESA standalone relay is stale' }
+          node --test ./server/dandanplay-relay/worker.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'DanDanPlay relay regression checks failed' }
 
       - name: Verify full upgrade from the previous release
         shell: pwsh
@@ -202,9 +229,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
           pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang page smoke')
           if ($LASTEXITCODE -ne 0) { throw 'Page navigation smoke regression failed' }
-          node --test server/dandanplay-relay/worker.test.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'DanDanPlay relay regression checks failed' }
-
           # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
           $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
           Expand-Archive -LiteralPath $env:BASE_PORTABLE_ZIP -DestinationPath $portableDir
@@ -223,9 +247,11 @@ jobs:
       - name: Clean temporary signing certificate
         if: always() && steps.cert.outputs.has_cert == 'true'
         shell: pwsh
+        env:
+          CERT_PFX_PATH: ${{ steps.cert.outputs.pfx_path }}
         run: |
-          if (Test-Path "${{ steps.cert.outputs.pfx_path }}") {
-            Remove-Item -LiteralPath "${{ steps.cert.outputs.pfx_path }}" -Force
+          if ($env:CERT_PFX_PATH -and (Test-Path -LiteralPath $env:CERT_PFX_PATH)) {
+            Remove-Item -LiteralPath $env:CERT_PFX_PATH -Force
           }
 
       - name: Generate GitHub Build Provenance Attestation (full-only release)

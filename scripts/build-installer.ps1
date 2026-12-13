@@ -13,9 +13,8 @@ param(
     [string]$ReleaseDirectory,
     [string]$CertThumbprint = $env:TV_SIGN_THUMBPRINT,
     [string]$PfxPath = $env:TV_SIGN_PFX,
-    [string]$PfxPassword = $env:TV_SIGN_PASSWORD,
     [string]$SignToolPath = $env:TV_SIGNTOOL_PATH,
-    [string]$TimestampUrl = "http://timestamp.digicert.com"
+    [string]$TimestampUrl = "https://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +24,14 @@ $defaultRelease = Join-Path $artifacts 'installers'
 $release = if ($ReleaseDirectory) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReleaseDirectory)
 } else { $defaultRelease }
+$release = [IO.Path]::GetFullPath($release).TrimEnd('\')
+$artifactsRoot = [IO.Path]::GetFullPath($artifacts).TrimEnd('\') + '\'
+if (-not ($release + '\').StartsWith($artifactsRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "ReleaseDirectory must be a child of $artifacts; refusing to write or clean an arbitrary output directory."
+}
+if ((Test-Path -LiteralPath $release) -and ((Get-Item -LiteralPath $release).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "ReleaseDirectory must not be a reparse point: $release"
+}
 $release = (New-Item -ItemType Directory -Force -Path $release).FullName
 if (-not ('TV.InstallerBuild.InstallerOutputIntegrity' -as [type])) {
     Add-Type -Path (Join-Path $root 'installer/InstallerOutputIntegrity.cs')
@@ -150,7 +157,7 @@ if ((Get-FileHash -LiteralPath $pythonZip -Algorithm SHA256).Hash -ne $pythonDig
 
 $webViewBootstrapper = Get-RuntimePrerequisite 'MicrosoftEdgeWebView2Setup.exe' 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
 $webViewSignature = Get-AuthenticodeSignature -LiteralPath $webViewBootstrapper
-if ($webViewSignature.Status -ne 'Valid' -or $webViewSignature.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN=Microsoft Corporation(?:,|$)') {
+if ($webViewSignature.Status -ne 'Valid' -or $webViewSignature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
     throw "The WebView2 bootstrapper does not have a valid Microsoft signature: $webViewBootstrapper"
 }
 Copy-Item -LiteralPath $webViewBootstrapper -Destination (Join-Path $runtime 'MicrosoftEdgeWebView2Setup.exe') -Force
@@ -176,9 +183,11 @@ Get-ChildItem -LiteralPath $javaBinDst -Recurse -File -Include *.exe,*.dll | For
     $srcFile = Join-Path $javaBinSrc $rel
     if (Test-Path -LiteralPath $srcFile) {
         $sig = Get-AuthenticodeSignature -LiteralPath $srcFile
-        if ($sig.Status -eq 'Valid') {
+        if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
             Copy-Item -LiteralPath $srcFile -Destination $_.FullName -Force
             $restoredSignedJava++
+        } elseif ($sig.Status -eq 'Valid') {
+            throw "Java runtime binary has an unexpected Authenticode signer: $srcFile ($($sig.SignerCertificate.Subject))"
         }
     }
 }
@@ -196,8 +205,8 @@ foreach ($crt in $crtDlls) {
         throw "Required Microsoft VC++ Runtime DLL missing on build host: $src"
     }
     $sig = Get-AuthenticodeSignature -LiteralPath $src
-    if ($sig.Status -ne 'Valid') {
-        throw "VC++ Runtime DLL failed Authenticode verification: $src ($($sig.Status))"
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+        throw "VC++ Runtime DLL failed Microsoft Authenticode verification: $src ($($sig.Status); $($sig.SignerCertificate.Subject))"
     }
     Copy-Item -LiteralPath $src -Destination (Join-Path $publish $crt) -Force
     $copiedCrt++
@@ -300,34 +309,55 @@ if (-not (Test-Path -LiteralPath $publishedIco)) {
 }
 if ((Get-FileHash -LiteralPath $sourceIco).Hash -ne (Get-FileHash -LiteralPath $publishedIco).Hash) { throw "Published Assets/App.ico is stale; clean rebuild required." }
 
-# Optional Dual-Layer Authenticode Signing (signs all unsigned inner EXEs/DLLs + Inno uninstaller + final Setup EXE)
-$shouldSign = -not [string]::IsNullOrWhiteSpace($CertThumbprint) -or -not [string]::IsNullOrWhiteSpace($PfxPath)
-$resolvedSignTool = $null
-$isccSignArgs = @()
-if ($shouldSign) {
-    $resolvedSignTool = Resolve-SignTool $SignToolPath
-    if (-not $resolvedSignTool) { throw "Code signing requested, but signtool.exe was not found. Install Windows SDK Signing Tools or pass -SignToolPath." }
-    $baseSignArgs = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
-    if (-not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
-        $baseSignArgs += @("/sha1", $CertThumbprint)
-    } else {
-        if (-not (Test-Path -LiteralPath $PfxPath)) { throw "Signing PFX file not found: $PfxPath" }
-        $baseSignArgs += @("/f", (Resolve-Path -LiteralPath $PfxPath).Path)
-        if (-not [string]::IsNullOrWhiteSpace($PfxPassword)) { $baseSignArgs += @("/p", $PfxPassword) }
-    }
-
-    $unsignedInner = @(Get-ChildItem -LiteralPath $publish -Recurse -File -Include *.exe,*.dll |
-        Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne 'Valid' })
-    if ($unsignedInner.Count -gt 0) {
-        Write-Host "Signing $($unsignedInner.Count) unsigned payload binaries..." -ForegroundColor Cyan
-        foreach ($bin in $unsignedInner) {
-            & $resolvedSignTool @baseSignArgs $bin.FullName
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $($bin.FullName) with exit code $LASTEXITCODE" }
+# Optional Dual-Layer Authenticode Signing (signs all unsigned inner EXEs/DLLs + Inno uninstaller + final Setup EXE).
+# PFX passwords stay inside this PowerShell process; signtool and ISCC receive only a certificate thumbprint.
+$importedCertPath = $null
+$securePfxPassword = $null
+try {
+    $shouldSign = -not [string]::IsNullOrWhiteSpace($CertThumbprint) -or -not [string]::IsNullOrWhiteSpace($PfxPath)
+    $resolvedSignTool = $null
+    $isccSignArgs = @()
+    if ($shouldSign) {
+        $resolvedSignTool = Resolve-SignTool $SignToolPath
+        if (-not $resolvedSignTool) { throw "Code signing requested, but signtool.exe was not found. Install Windows SDK Signing Tools or pass -SignToolPath." }
+        $effectiveThumbprint = $CertThumbprint
+        if ([string]::IsNullOrWhiteSpace($effectiveThumbprint)) {
+            if (-not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { throw "Signing PFX file not found: $PfxPath" }
+            $resolvedPfx = (Resolve-Path -LiteralPath $PfxPath).Path
+            $publicCertificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($resolvedPfx)
+            try { $effectiveThumbprint = $publicCertificate.Thumbprint } finally { $publicCertificate.Dispose() }
+            $candidateCertPath = "Cert:\CurrentUser\My\$effectiveThumbprint"
+            if (Test-Path -LiteralPath $candidateCertPath) {
+                throw "Certificate $effectiveThumbprint already exists in CurrentUser\My; use -CertThumbprint instead of replacing an existing certificate."
+            }
+            $importedCertPath = $candidateCertPath
+            $importArgs = @{ FilePath = $resolvedPfx; CertStoreLocation = 'Cert:\CurrentUser\My' }
+            if (-not [string]::IsNullOrWhiteSpace($env:TV_SIGN_PASSWORD)) {
+                $securePfxPassword = ConvertTo-SecureString $env:TV_SIGN_PASSWORD -AsPlainText -Force
+                $importArgs.Password = $securePfxPassword
+            }
+            [void](Import-PfxCertificate @importArgs)
         }
+        if ($effectiveThumbprint -notmatch '^[0-9A-Fa-f]{40,64}$') { throw 'A valid signing certificate thumbprint is required.' }
+        $baseSignArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/sha1', $effectiveThumbprint)
+
+        $unsignedInner = @(Get-ChildItem -LiteralPath $publish -Recurse -File -Include *.exe,*.dll |
+            Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne 'Valid' })
+        if ($unsignedInner.Count -gt 0) {
+            Write-Host "Signing $($unsignedInner.Count) unsigned payload binaries in bounded batches..." -ForegroundColor Cyan
+            for ($offset = 0; $offset -lt $unsignedInner.Count; $offset += 16) {
+                $last = [Math]::Min($offset + 15, $unsignedInner.Count - 1)
+                $paths = @($unsignedInner[$offset..$last] | ForEach-Object FullName)
+                & $resolvedSignTool @baseSignArgs @paths
+                if ($LASTEXITCODE -ne 0) { throw "signtool batch failed with exit code $LASTEXITCODE" }
+            }
+        }
+        $signCmdParts = @("`"$resolvedSignTool`"") + ($baseSignArgs | ForEach-Object {
+            $escaped = $_.Replace('$', '$$').Replace('"', '\"')
+            if ($escaped -match '\s') { "`"$escaped`"" } else { $escaped }
+        }) + @('$f')
+        $isccSignArgs = @('/DEnableSignTool=1', "/Ssigntool=$($signCmdParts -join ' ')")
     }
-    $signCmdParts = @("`"$resolvedSignTool`"") + ($baseSignArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) + @('$f')
-    $isccSignArgs = @("/DEnableSignTool=1", "/Ssigntool=$($signCmdParts -join ' ')")
-}
 
 $isccCandidates = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -441,13 +471,19 @@ if ($ForceFullUpdate) {
         if (-not $IncrementalBaseZip) {
             $baseDirectories = @($release, (Join-Path $root 'artifacts/prerequisites/update-base'))
             $IncrementalBaseZip = Get-ChildItem -LiteralPath $baseDirectories -Filter 'TV-*-win-x64-portable.zip' -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -ne "$portableName.zip" } |
+                Where-Object {
+                    $candidate = [regex]::Match($_.Name, '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
+                    $candidate -and ([version]$candidate -lt [version]$version)
+                } |
                 Sort-Object { [regex]::Match($_.Name, '(?<=^TV-)\d+\.\d+\.\d+(?=-win-x64)').Value -as [version] } -Descending |
                 Select-Object -First 1 -ExpandProperty FullName
         }
         if ($IncrementalBaseZip -and (Test-Path -LiteralPath $IncrementalBaseZip)) {
             $IncrementalBaseVersion = [regex]::Match((Split-Path -Leaf $IncrementalBaseZip), '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
             if (-not $IncrementalBaseVersion) { throw "Cannot infer incremental base version from $IncrementalBaseZip" }
+            if ([version]$IncrementalBaseVersion -ge [version]$version) {
+                throw "Incremental base $IncrementalBaseVersion must be older than target $version."
+            }
             $tempBaseExtract = Join-Path $root "artifacts/update-base-$publishId"
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $IncrementalBaseZip).Path, $tempBaseExtract)
@@ -459,8 +495,13 @@ if ($ForceFullUpdate) {
         if ($IncrementalBaseVersion -notmatch '^\d+\.\d+\.\d+$') {
             throw "IncrementalBaseVersion must be a valid semver (e.g. 2.0.1) when IncrementalBaseDir is specified."
         }
+        if ([version]$IncrementalBaseVersion -ge [version]$version) {
+            throw "Incremental base $IncrementalBaseVersion must be older than target $version."
+        }
         $baseExtract = (Resolve-Path -LiteralPath $IncrementalBaseDir).Path
         $patchPublish = Join-Path $root "artifacts/update-patch-$publishId"
+        $patchStage = Join-Path $root "artifacts/update-installer-$publishId"
+        New-Item -ItemType Directory -Path $patchStage | Out-Null
         $deleteInclude = Join-Path $root "artifacts/update-delete-$publishId.inc"
         try {
             $changedFiles = 0
@@ -502,11 +543,11 @@ if ($ForceFullUpdate) {
                 $lines = [Collections.Generic.List[string]]::new()
                 $lines.Add('[InstallDelete]')
                 foreach ($rel in ($removedFiles | Sort-Object)) {
-                    $safe = $rel.Replace('"', '""')
+                    $safe = $rel.Replace('{', '{{').Replace('"', '""')
                     $lines.Add("Type: files; Name: `"{app}\$safe`"")
                 }
                 foreach ($dirRel in ($removedDirs | Sort-Object -Property Length -Descending)) {
-                    $safeDir = $dirRel.Replace('"', '""')
+                    $safeDir = $dirRel.Replace('{', '{{').Replace('"', '""')
                     $lines.Add("Type: dirifempty; Name: `"{app}\$safeDir`"")
                 }
                 $lines | Set-Content -LiteralPath $deleteInclude -Encoding utf8
@@ -515,10 +556,13 @@ if ($ForceFullUpdate) {
             $previousVersion = $IncrementalBaseVersion
             $patchName = "TV-Update-$version-from-$previousVersion-x64"
             $patchInstaller = Join-Path $release "$patchName.exe"
+            $patchOutput = Join-Path $patchStage "$patchName.exe"
             $updateIss = Join-Path $root 'installer/TV-Update.iss'
-            $patchIsccArgs = @("/DMyAppVersion=$version", "/DMyBaseVersion=$previousVersion", "/DPublishRoot=$patchPublish", "/O$release", "/F$patchName") + $deleteArgs + $isccSignArgs + @($updateIss)
+            $patchIsccArgs = @("/DMyAppVersion=$version", "/DMyBaseVersion=$previousVersion", "/DPublishRoot=$patchPublish", "/O$patchStage", "/F$patchName") + $deleteArgs + $isccSignArgs + @($updateIss)
             & $iscc @patchIsccArgs
             if ($LASTEXITCODE -ne 0) { throw "Incremental Inno Setup failed with exit code $LASTEXITCODE" }
+            Assert-ReleaseIntegrity $patchOutput
+            Move-Item -LiteralPath $patchOutput -Destination $patchInstaller -Force
             Assert-ReleaseIntegrity $patchInstaller
             if ($shouldSign -and (Get-AuthenticodeSignature -LiteralPath $patchInstaller).Status -ne 'Valid') {
                 throw "Incremental installer Authenticode verification failed."
@@ -528,7 +572,7 @@ if ($ForceFullUpdate) {
             $patchSize = (Get-Item -LiteralPath $patchInstaller).Length
             Write-Host ("Incremental installer: {0}; {1} changed files, {2} removed files, {3:N2} MB payload, {4:N2} MB package" -f $patchInstaller, $changedFiles, $removedFiles.Count, ($changedBytes / 1MB), ($patchSize / 1MB)) -ForegroundColor Green
         } finally {
-            foreach ($temporary in $tempBaseExtract, $patchPublish, $deleteInclude) {
+            foreach ($temporary in $tempBaseExtract, $patchPublish, $patchStage, $deleteInclude) {
                 if ($temporary -and (Test-Path -LiteralPath $temporary) -and (Get-Item -LiteralPath $temporary).FullName.StartsWith((Join-Path $root 'artifacts') + '\', [StringComparison]::OrdinalIgnoreCase)) {
                     Remove-Item -LiteralPath $temporary -Recurse -Force
                 }
@@ -544,4 +588,10 @@ if ($KeepPublish) {
 } else {
     if (Test-Path -LiteralPath $publish) { Remove-Item -LiteralPath $publish -Recurse -Force -ErrorAction SilentlyContinue }
     Write-Host "Cleaned temporary publish staging directory." -ForegroundColor DarkGray
+}
+} finally {
+    if ($securePfxPassword) { $securePfxPassword.Dispose() }
+    if ($importedCertPath -and (Test-Path -LiteralPath $importedCertPath)) {
+        Remove-Item -LiteralPath $importedCertPath -Force -ErrorAction SilentlyContinue
+    }
 }

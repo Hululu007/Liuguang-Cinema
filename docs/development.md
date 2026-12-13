@@ -21,3 +21,5 @@ $env:TV_DATA_ROOT = Join-Path $PWD ('artifacts/dev-' + [guid]::NewGuid())
 | 账户、存储与网络 | DatabaseService、SecretStore、SourceHttpClient、CloudMediaProxy | 会话隔离，备份和诊断脱敏，跳转后重新检查目标与请求头 |
 
 验证交互耗时时分别记录点击、首批可见内容、首帧和后续补全时间，区分冷缓存与命中。详见 [性能经验](项目经验/加载与续播.md)、[环境和模块清单](项目经验/专题/development.md)、[编码规范](项目经验/专题/coding-standards.md)。
+
+直播换源、云盘账户刷新和媒体服务器测连均需在异步返回时确认窗口、账户或请求仍然有效。防休眠优先使用电源请求句柄，降级时必须在同一个线程设置和清除线程状态。

@@ -17,8 +17,9 @@ $app = if ($AppPath) { (Get-Item -LiteralPath $AppPath).FullName } else {
         Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (-not $app) { throw '请先构建 Release x64，或通过 -AppPath 指定 TV.exe。' }
-$env:TMP = (Get-Item -LiteralPath 'artifacts/tmp').FullName
-$env:TEMP = $env:TMP
+$temp = (New-Item -ItemType Directory -Force -Path 'artifacts/tmp').FullName
+$env:TMP = $temp
+$env:TEMP = $temp
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $report = New-Item -ItemType Directory -Path $OutputDirectory

@@ -1,6 +1,6 @@
 #define MyAppName "流光影院"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.8.0"
+  #define MyAppVersion "2.2.2"
 #endif
 #ifndef MyAppId
   #define MyAppId "{{C5F4C5D7-89F2-4D33-A0FC-34DC04A7A60D}"
@@ -32,6 +32,7 @@ DefaultGroupName={#MyAppName}
 UsePreviousAppDir=yes
 AllowNoIcons=yes
 PrivilegesRequired=lowest
+SetupMutex=LiuguangCinema.Setup.C5F4C5D7-89F2-4D33-A0FC-34DC04A7A60D
 Uninstallable=not IsPortableSilentUpdate
 CreateUninstallRegKey={#UninstallRegKey}
 OutputBaseFilename=TV-Setup-x64
@@ -130,134 +131,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: no
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
-const
-  GenericWrite = $40000000;
-  DeleteAccess = $00010000;
-  CreateNew = 1;
-  OpenExisting = 3;
-  DeleteOnClose = $04000000;
-  AccessDenied = 5;
-  SHCNE_UPDATEITEM = $00002000;
-  SHCNE_ASSOCCHANGED = $08000000;
-  SHCNF_IDLIST = $0000;
-  SHCNF_PATHW = $0005;
-  SHCNF_FLUSH = $1000;
-
-function CreateFileW(const FileName: String; DesiredAccess, ShareMode: Cardinal;
-  SecurityAttributes: THandle; CreationDisposition, FlagsAndAttributes: Cardinal;
-  TemplateFile: THandle): THandle;
-  external 'CreateFileW@kernel32.dll stdcall';
-
-function CloseHandle(Handle: THandle): Boolean;
-  external 'CloseHandle@kernel32.dll stdcall';
-
-procedure SHChangeNotify(EventId: LongInt; Flags: LongWord; Item1, Item2: LongWord);
-  external 'SHChangeNotify@shell32.dll stdcall';
-
-procedure SHChangeNotifyPath(EventId: LongInt; Flags: LongWord; const Item1: String; Item2: LongWord);
-  external 'SHChangeNotify@shell32.dll stdcall';
-
-procedure RefreshShellIcons;
-var
-  ExePath, IcoPath, GroupLink, DesktopLink, TaskbarLink: String;
-begin
-  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
-  IcoPath := ExpandConstant('{app}\Assets\App.ico');
-  GroupLink := ExpandConstant('{group}\{#MyAppName}.lnk');
-  DesktopLink := ExpandConstant('{autodesktop}\{#MyAppName}.lnk');
-  TaskbarLink := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\{#MyAppName}.lnk');
-
-  if FileExists(ExePath) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, ExePath, 0);
-  if FileExists(IcoPath) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, IcoPath, 0);
-  if FileExists(GroupLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, GroupLink, 0);
-  if FileExists(DesktopLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, DesktopLink, 0);
-  if FileExists(TaskbarLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, TaskbarLink, 0);
-
-  SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
-end;
+#include "Common.iss"
 
 var
   PreviousManifestFiles: TStringList;
   PortableModeCached: Boolean;
   PortableModeResolved: Boolean;
-
-function HasCommandLineSwitch(const SwitchName: String): Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-  begin
-    if CompareText(ParamStr(I), SwitchName) = 0 then
-    begin
-      Result := True;
-      exit;
-    end;
-  end;
-end;
-
-function HasDirCommandLineSwitch: Boolean;
-var
-  I: Integer;
-  Arg: String;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-  begin
-    Arg := Uppercase(Trim(ParamStr(I)));
-    if Pos('/DIR=', Arg) = 1 then
-    begin
-      Result := True;
-      exit;
-    end;
-  end;
-end;
-
-function IsPollutedOrTempInstallDir(const Dir: String): Boolean;
-var
-  Lower: String;
-begin
-  Lower := Lowercase(AddBackslash(Trim(Dir)));
-  Result :=
-    (Pos('\artifacts\qa-', Lower) > 0) or
-    (Pos('\artifacts\publish-', Lower) > 0) or
-    (Pos('\artifacts\installer-', Lower) > 0) or
-    (Pos('\artifacts\tmp\', Lower) > 0) or
-    (Pos('\appdata\local\temp\', Lower) > 0) or
-    (Pos('\windows\temp\', Lower) > 0) or
-    (Pos('\qa-211-installer-results', Lower) > 0);
-end;
-
-function TryResolveInstallDirFromShortcut(const LinkPath: String; var FoundDir: String): Boolean;
-var
-  ShellObj, ShortcutObj: Variant;
-  TargetExe, CandidateDir: String;
-begin
-  Result := False;
-  if not FileExists(LinkPath) then exit;
-  try
-    ShellObj := CreateOleObject('WScript.Shell');
-    ShortcutObj := ShellObj.CreateShortcut(LinkPath);
-    TargetExe := Trim(String(ShortcutObj.TargetPath));
-    if (TargetExe <> '') and FileExists(TargetExe) and
-       (CompareText(ExtractFileName(TargetExe), '{#MyAppExeName}') = 0) then
-    begin
-      CandidateDir := RemoveBackslash(ExtractFileDir(TargetExe));
-      if (CandidateDir <> '') and (not IsPollutedOrTempInstallDir(CandidateDir)) then
-      begin
-        FoundDir := CandidateDir;
-        Result := True;
-      end;
-    end;
-  except
-    Result := False;
-  end;
-end;
 
 procedure InitializeWizard;
 var
@@ -279,19 +158,17 @@ begin
   end;
 end;
 
-function RegisteredInstallTarget: Boolean;
-var
-  InstalledPath: String;
-begin
-  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppIdRaw}_is1',
-    'InstallLocation', InstalledPath) and
-    (CompareText(AddBackslash(InstalledPath), AddBackslash(ExpandConstant('{app}'))) = 0);
-end;
-
 function IsPortableSilentUpdate: Boolean;
 var
   AppDir: String;
 begin
+  if HasCommandLineSwitch('/PORTABLE') then
+  begin
+    Result := True;
+    PortableModeCached := True;
+    PortableModeResolved := True;
+    exit;
+  end;
   if not WizardSilent then
   begin
     Result := False;
@@ -303,10 +180,7 @@ begin
     exit;
   end;
   AppDir := AddBackslash(ExpandConstant('{app}'));
-  if HasCommandLineSwitch('/PORTABLE') then
-    PortableModeCached := True
-  else
-    PortableModeCached := FileExists(AppDir + 'TV.dll') and (not FileExists(AppDir + 'unins000.exe')) and (not RegisteredInstallTarget);
+  PortableModeCached := FileExists(AppDir + 'TV.dll') and (not FileExists(AppDir + 'unins000.exe')) and (not RegisteredInstallTarget);
   PortableModeResolved := True;
   Result := PortableModeCached;
 end;
@@ -323,7 +197,7 @@ begin
     Result := False;
     exit;
   end;
-  Result := HasCommandLineSwitch('/RELAUNCH') or (not HasCommandLineSwitch('/VERYSILENT'));
+  Result := HasCommandLineSwitch('/RELAUNCH');
 end;
 
 function LoadManifestFileList(const ManifestPath: String): TStringList;
@@ -397,72 +271,13 @@ begin
   end;
 end;
 
-function CheckFileUnlocked(const FilePath: String; out ErrorCode: Integer): Boolean;
-var
-  Handle: THandle;
-begin
-  Result := True;
-  ErrorCode := 0;
-  if not FileExists(FilePath) then exit;
-  Handle := CreateFileW(FilePath, GenericWrite or DeleteAccess, 0, 0, OpenExisting, 0, 0);
-  if Handle = THandle(-1) then
-  begin
-    ErrorCode := DLLGetLastError;
-    Result := False;
-    exit;
-  end;
-  CloseHandle(Handle);
-end;
-
-function WaitForAppExecutableUnlock: String;
-var
-  Files: TArrayOfString;
-  AppDir, LockedPath: String;
-  Attempt, I, ErrorCode, LockedError: Integer;
-begin
-  Result := '';
-  AppDir := AddBackslash(ExpandConstant('{app}'));
-  SetArrayLength(Files, 11);
-  Files[0] := '{#MyAppExeName}';
-  Files[1] := 'TV.dll';
-  Files[2] := 'clrjit.dll';
-  Files[3] := 'coreclr.dll';
-  Files[4] := 'hostfxr.dll';
-  Files[5] := 'hostpolicy.dll';
-  Files[6] := 'runtime\catvod-engine.jar';
-  Files[7] := 'runtime\java\bin\java.exe';
-  Files[8] := 'runtime\python\python.exe';
-  Files[9] := 'libvlc\win-x64\libvlc.dll';
-  Files[10] := 'libvlc\win-x64\libvlccore.dll';
-
-  for Attempt := 1 to 40 do
-  begin
-    LockedPath := '';
-    LockedError := 0;
-    for I := 0 to GetArrayLength(Files) - 1 do
-    begin
-      if (LockedPath = '') and not CheckFileUnlocked(AppDir + Files[I], ErrorCode) then
-      begin
-        LockedPath := Files[I];
-        LockedError := ErrorCode;
-      end;
-    end;
-    if LockedPath = '' then exit;
-    if Attempt < 40 then Sleep(160);
-  end;
-
-  Result := '无法替换仍被占用或不可写的文件：' + AppDir + LockedPath + #13#10 +
-    'Windows 错误 ' + IntToStr(LockedError) + '（' + SysErrorMessage(LockedError) + '）。' + #13#10 +
-    '请关闭占用该文件的程序后重试。';
-  Log(Result);
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   LockError: String;
 begin
   if CurStep = ssInstall then
   begin
+    { Restart Manager can return while a child Java/Python process still owns a payload handle. }
     if HasCommandLineSwitch('/NOCLOSEAPPLICATIONS') then
     begin
       LockError := WaitForAppExecutableUnlock;
@@ -573,7 +388,8 @@ begin
   Budget := 5000;
   PersonalBytes :=
     GetDirectorySizeBytes(DataDirectory + '\config', Budget) +
-    GetDirectorySizeBytes(DataDirectory + '\packs', Budget);
+    GetDirectorySizeBytes(DataDirectory + '\packs', Budget) +
+    GetDirectorySizeBytes(DataDirectory + '\repositories', Budget);
   if FileSize64(DataDirectory + '\tv.db', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
   if FileSize64(DataDirectory + '\tv.db-wal', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
   if FileSize64(DataDirectory + '\tv.db-shm', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
@@ -733,6 +549,80 @@ begin
     AnyFailed := True;
 end;
 
+function IsSameOrParentPath(const Candidate, ProtectedPath: String): Boolean;
+var
+  CandidatePrefix, ProtectedPrefix: String;
+begin
+  CandidatePrefix := Lowercase(AddBackslash(RemoveBackslash(Trim(Candidate))));
+  ProtectedPrefix := Lowercase(AddBackslash(RemoveBackslash(Trim(ProtectedPath))));
+  Result := (CandidatePrefix <> '') and (Pos(CandidatePrefix, ProtectedPrefix) = 1);
+end;
+
+function IsSafeUninstallDataRoot(const DataDirectory: String): Boolean;
+var
+  ProtectedPaths: TArrayOfString;
+  Normalized, DefaultDirectory, DriveRoot: String;
+  I: Integer;
+begin
+  Result := False;
+  Normalized := RemoveBackslash(Trim(DataDirectory));
+  if (Pos('\..\', AddBackslash(Normalized)) > 0) or (Pos('\.\', AddBackslash(Normalized)) > 0) then
+  begin
+    Log('Refused TV_DATA_ROOT containing dot traversal during uninstall.');
+    exit;
+  end;
+  if (Normalized = '') or (ExtractFileDrive(Normalized) = '') then
+  begin
+    Log('Refused relative/empty TV_DATA_ROOT during uninstall.');
+    exit;
+  end;
+  DriveRoot := AddBackslash(ExtractFileDrive(Normalized));
+  if CompareText(AddBackslash(Normalized), DriveRoot) = 0 then
+  begin
+    Log('Refused drive/share root TV_DATA_ROOT during uninstall: ' + Normalized);
+    exit;
+  end;
+
+  SetArrayLength(ProtectedPaths, 11);
+  ProtectedPaths[0] := ExpandConstant('{win}');
+  ProtectedPaths[1] := ExpandConstant('{sys}');
+  ProtectedPaths[2] := ExpandConstant('{pf}');
+  ProtectedPaths[3] := ExpandConstant('{pf32}');
+  ProtectedPaths[4] := ExpandConstant('{commonappdata}');
+  ProtectedPaths[5] := ExpandConstant('{userprofile}');
+  ProtectedPaths[6] := ExpandConstant('{localappdata}');
+  ProtectedPaths[7] := ExpandConstant('{userappdata}');
+  ProtectedPaths[8] := ExpandConstant('{userdesktop}');
+  ProtectedPaths[9] := ExpandConstant('{userdocs}');
+  ProtectedPaths[10] := ExpandConstant('{app}');
+  for I := 0 to GetArrayLength(ProtectedPaths) - 1 do
+  begin
+    if (ProtectedPaths[I] <> '') and IsSameOrParentPath(Normalized, ProtectedPaths[I]) then
+    begin
+      Log('Refused protected TV_DATA_ROOT during uninstall: ' + Normalized);
+      exit;
+    end;
+  end;
+
+  DefaultDirectory := RemoveBackslash(ExpandConstant('{localappdata}\TV'));
+  if CompareText(Normalized, DefaultDirectory) = 0 then
+  begin
+    Result := True;
+    exit;
+  end;
+
+  { A custom root must already contain an application-owned marker; never trust an arbitrary existing directory. }
+  Result := FileExists(AddBackslash(Normalized) + 'tv.db') or
+    FileExists(AddBackslash(Normalized) + 'diagnostic.log') or
+    DirExists(AddBackslash(Normalized) + 'config') or
+    DirExists(AddBackslash(Normalized) + 'cache') or
+    DirExists(AddBackslash(Normalized) + 'webview2') or
+    DirExists(AddBackslash(Normalized) + 'spider') or
+    DirExists(AddBackslash(Normalized) + 'packs') or
+    DirExists(AddBackslash(Normalized) + 'repositories');
+  if not Result then Log('Refused unmarked custom TV_DATA_ROOT during uninstall: ' + Normalized);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDirectory: String;
@@ -748,7 +638,12 @@ begin
     DeletePersonal := False;
     AnyFailed := False;
 
-    if DirExists(DataDirectory) then
+    if not IsSafeUninstallDataRoot(DataDirectory) then
+    begin
+      if not UninstallSilent then
+        MsgBox('出于数据安全考虑，已跳过危险或无应用标记的 TV_DATA_ROOT：' + #13#10 + DataDirectory, mbInformation, MB_OK);
+    end
+    else if DirExists(DataDirectory) then
     begin
       if UninstallSilent then
       begin
@@ -770,37 +665,31 @@ begin
         ShowUninstallDataDialog(DataDirectory, DeleteCache, DeleteLogs, DeletePersonal);
       end;
 
-      if DeleteCache and DeleteLogs and DeletePersonal then
+      { Never recursively delete the root itself: it may also contain downloads or user-created files. }
+      if DeleteCache then
       begin
-        DeleteDirIfPresent(DataDirectory, AnyFailed);
-      end
-      else
-      begin
-        if DeleteCache then
-        begin
-          DeleteDirIfPresent(DataDirectory + '\cache', AnyFailed);
-          DeleteDirIfPresent(DataDirectory + '\webview2', AnyFailed);
-          DeleteDirIfPresent(DataDirectory + '\spider', AnyFailed);
-        end;
-        if DeleteLogs then
-        begin
-          DeleteFileIfPresent(DataDirectory + '\diagnostic.log', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\diagnostic.log.1', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\last-error.log', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\update-install.log', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\window.json', AnyFailed);
-        end;
-        if DeletePersonal then
-        begin
-          DeleteFileIfPresent(DataDirectory + '\tv.db', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\tv.db-wal', AnyFailed);
-          DeleteFileIfPresent(DataDirectory + '\tv.db-shm', AnyFailed);
-          DeleteDirIfPresent(DataDirectory + '\config', AnyFailed);
-          DeleteDirIfPresent(DataDirectory + '\packs', AnyFailed);
-          DeleteDirIfPresent(DataDirectory + '\repositories', AnyFailed);
-        end;
-        RemoveDir(DataDirectory);
+        DeleteDirIfPresent(DataDirectory + '\cache', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\webview2', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\spider', AnyFailed);
       end;
+      if DeleteLogs then
+      begin
+        DeleteFileIfPresent(DataDirectory + '\diagnostic.log', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\diagnostic.log.1', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\last-error.log', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\update-install.log', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\window.json', AnyFailed);
+      end;
+      if DeletePersonal then
+      begin
+        DeleteFileIfPresent(DataDirectory + '\tv.db', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\tv.db-wal', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\tv.db-shm', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\config', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\packs', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\repositories', AnyFailed);
+      end;
+      RemoveDir(DataDirectory);
 
       if AnyFailed and (not UninstallSilent) then
         MsgBox('部分应用数据仍被占用，未能完全删除。请关闭相关程序后手动清理：' + #13#10 + DataDirectory, mbInformation, MB_OK);

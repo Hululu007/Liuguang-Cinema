@@ -34,11 +34,19 @@ foreach ($snap in $regSnapshots) {
         if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $snap.File)) { $snap.Existed = $true }
     }
 }
+$videoExtensions = @('.mp4', '.m4v', '.mkv', '.webm', '.avi', '.mov', '.ts', '.m2ts', '.mts', '.flv', '.f4v', '.wmv', '.asf', '.mpg', '.mpeg', '.vob', '.3gp', '.3g2', '.rm', '.rmvb', '.ogv', '.iso', '.mp3', '.flac', '.m4a', '.wav', '.ogg', '.opus', '.aac', '.wma')
+$associationSnapshots = @(foreach ($extension in $videoExtensions) {
+    $path = "HKCU:\Software\Classes\$extension\OpenWithProgids"
+    $property = if (Test-Path -LiteralPath $path) {
+        (Get-ItemProperty -LiteralPath $path -Name 'TV.Video' -ErrorAction SilentlyContinue).PSObject.Properties['TV.Video']
+    }
+    @{ Path = $path; Existed = $null -ne $property; Value = if ($property) { $property.Value } else { $null } }
+})
 
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
 function Invoke-Setup([string]$Path, [string]$Destination, [string]$Name, [string[]]$Extra = @()) {
     $log = Join-Path $root "$Name.log"
-    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/MERGETASKS="!desktopicon"', '/LOGCLOSEAPPLICATIONS',
+    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/MERGETASKS="!desktopicon"', '/CLOSEAPPLICATIONS', '/LOGCLOSEAPPLICATIONS',
         "/DIR=`"$Destination`"", "/LOG=`"$log`"") + $Extra
     $process = Start-Process -FilePath $Path -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(180000)) {
@@ -170,17 +178,32 @@ try {
 }
 finally {
     foreach ($process in $processes) {
-        try { if (-not $process.HasExited) { $process.Kill($true); [void]$process.WaitForExit(5000) } }
+        try {
+            if (-not $process.HasExited) { $process.Kill($true); [void]$process.WaitForExit(5000) }
+        } catch { Write-Warning "Could not stop a test process: $($_.Exception.Message)" }
         finally { $process.Dispose() }
     }
     foreach ($snap in $regSnapshots) {
-        $psKey = $snap.Key -replace '^HKCU\\', 'HKCU:\'
-        if ($snap.Existed -and (Test-Path -LiteralPath $snap.File)) {
-            if (Test-Path -LiteralPath $psKey) { Remove-Item -LiteralPath $psKey -Recurse -Force -ErrorAction SilentlyContinue }
-            & reg.exe import $snap.File | Out-Null
-        } elseif (-not $snap.Existed -and (Test-Path -LiteralPath $psKey)) {
-            Remove-Item -LiteralPath $psKey -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        try {
+            $psKey = $snap.Key -replace '^HKCU\\', 'HKCU:\'
+            if ($snap.Existed -and (Test-Path -LiteralPath $snap.File)) {
+                if (Test-Path -LiteralPath $psKey) { Remove-Item -LiteralPath $psKey -Recurse -Force }
+                & reg.exe import $snap.File | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "Could not restore $($snap.Key)." }
+            } elseif (-not $snap.Existed -and (Test-Path -LiteralPath $psKey)) {
+                Remove-Item -LiteralPath $psKey -Recurse -Force
+            }
+        } catch { Write-Warning "Registry restore failed for $($snap.Key): $($_.Exception.Message)" }
+    }
+    foreach ($snap in $associationSnapshots) {
+        try {
+            if ($snap.Existed) {
+                New-Item -Path $snap.Path -Force | Out-Null
+                New-ItemProperty -LiteralPath $snap.Path -Name 'TV.Video' -PropertyType String -Value $snap.Value -Force | Out-Null
+            } elseif (Test-Path -LiteralPath $snap.Path) {
+                Remove-ItemProperty -LiteralPath $snap.Path -Name 'TV.Video' -Force -ErrorAction SilentlyContinue
+            }
+        } catch { Write-Warning "Registry restore failed for $($snap.Path): $($_.Exception.Message)" }
     }
     if ($passed -and (-not $KeepArtifacts) -and (Test-Path -LiteralPath $root)) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

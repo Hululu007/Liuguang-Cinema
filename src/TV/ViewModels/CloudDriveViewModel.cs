@@ -15,6 +15,8 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     private CancellationTokenSource _load = new();
     private int _page;
     private bool _suppressAccount;
+    private bool _disposed;
+    private int _accountsGeneration;
     private bool _searchResults;
     private string _loadedQuery = string.Empty;
 
@@ -26,6 +28,9 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _accountsGeneration++;
         try { _load.Cancel(); } catch (ObjectDisposedException) { }
         try { _load.Dispose(); } catch (ObjectDisposedException) { }
     }
@@ -48,12 +53,13 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        if (Accounts.Count > 0 || _initializing) return;
+        if (_disposed || Accounts.Count > 0 || _initializing) return;
+        var generation = ++_accountsGeneration;
         _initializing = true;
         try
         {
             var accounts = await ReadAccountsAsync();
-            if (Accounts.Count > 0) return;
+            if (generation != _accountsGeneration || Accounts.Count > 0) return;
             _suppressAccount = true;
             foreach (var account in accounts) Accounts.Add(account);
             SelectedAccount = accounts.FirstOrDefault(account => account.State != CloudAccountState.NotLoggedIn) ?? accounts.FirstOrDefault();
@@ -72,18 +78,36 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
 
     public async Task RefreshAccountsAsync()
     {
-        var selected = SelectedAccount?.Provider;
+        if (_disposed) return;
+        var generation = ++_accountsGeneration;
         var accounts = await ReadAccountsAsync();
+        if (generation != _accountsGeneration) return;
+        var selected = SelectedAccount?.Provider;
         _suppressAccount = true;
         Accounts.Clear();
         foreach (var account in accounts) Accounts.Add(account);
         SelectedAccount = Accounts.FirstOrDefault(account => account.Provider == selected) ?? Accounts.FirstOrDefault();
         _suppressAccount = false;
+        if (SelectedAccount is null) ClearFolder();
+        else if (SelectedAccount.Provider != selected || _folders.Count == 0) await LoadFolderAsync();
     }
 
     partial void OnSelectedAccountChanged(CloudAccountInfo? value)
     {
-        if (!_suppressAccount && value is not null) _ = LoadFolderAsync();
+        if (_disposed || _suppressAccount) return;
+        if (value is null) ClearFolder();
+        else _ = LoadFolderAsync();
+    }
+
+    private void ClearFolder()
+    {
+        _load.Cancel();
+        _folders.Clear();
+        Entries.Clear();
+        _searchResults = false;
+        IsLoading = HasMore = false;
+        RequiredLoginProvider = null;
+        UpdateBreadcrumbs();
     }
 
     private CancellationToken BeginLoad()
@@ -97,7 +121,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadFolderAsync()
     {
-        if (SelectedAccount is not { } account) return;
+        if (_disposed || SelectedAccount is not { } account) return;
         var token = BeginLoad();
         _searchResults = false;
         _page = 1;
@@ -107,6 +131,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
 
     private async Task ReadFolderAsync(CloudProviderKind provider, int page, bool append, CancellationToken token)
     {
+        if (_disposed || token.IsCancellationRequested || _folders.Count == 0 || SelectedAccount?.Provider != provider) return;
         IsLoading = true;
         if (!append) Entries.Clear();
         EmptyText = string.Empty;
@@ -147,7 +172,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     private async Task SearchAsync()
     {
         var query = Query.Trim();
-        if (SelectedAccount is not { } account || query.Length == 0) return;
+        if (_disposed || SelectedAccount is not { } account || query.Length == 0) return;
         var token = BeginLoad();
         IsLoading = true;
         Entries.Clear();
@@ -190,7 +215,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadMoreAsync()
     {
-        if (IsLoading || !HasMore || SelectedAccount is not { } account) return;
+        if (_disposed || IsLoading || !HasMore || SelectedAccount is not { } account) return;
         var token = _load.Token;
         if (_searchResults)
         {
@@ -213,7 +238,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task OpenEntryAsync(CloudDriveItem? entry)
     {
-        if (entry is null) return;
+        if (_disposed || entry is null || SelectedAccount?.Provider != entry.Provider) return;
         if (entry.IsFolder)
         {
             if (_searchResults)
@@ -255,33 +280,34 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task GoUpAsync()
     {
+        if (_disposed || SelectedAccount is not { } account || _folders.Count == 0) return;
         if (_searchResults)
         {
             Query = string.Empty;
             _searchResults = false;
             UpdateBreadcrumbs();
-            await ReadFolderAsync(SelectedAccount!.Provider, 1, false, BeginLoad());
+            await ReadFolderAsync(account.Provider, 1, false, BeginLoad());
             return;
         }
         if (_folders.Count > 1)
         {
             _folders.RemoveAt(_folders.Count - 1);
             UpdateBreadcrumbs();
-            await ReadFolderAsync(SelectedAccount!.Provider, 1, false, BeginLoad());
+            await ReadFolderAsync(account.Provider, 1, false, BeginLoad());
         }
     }
 
     [RelayCommand]
     private async Task OpenBreadcrumbAsync(CloudDriveFolder? folder)
     {
-        if (folder is null) return;
+        if (_disposed || folder is null || SelectedAccount is not { } account) return;
         var index = _folders.IndexOf(folder);
         if (index < 0) return;
         _folders.RemoveRange(index + 1, _folders.Count - index - 1);
         _searchResults = false;
         Query = string.Empty;
         UpdateBreadcrumbs();
-        await ReadFolderAsync(SelectedAccount!.Provider, 1, false, BeginLoad());
+        await ReadFolderAsync(account.Provider, 1, false, BeginLoad());
     }
 
     private void ResetFolders(CloudProviderKind provider)
