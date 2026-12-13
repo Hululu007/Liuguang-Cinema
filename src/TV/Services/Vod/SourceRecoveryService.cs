@@ -7,16 +7,33 @@ namespace TV.Services.Vod;
 
 public sealed class SourceRecoveryService(AppServices services)
 {
-    private readonly ConcurrentDictionary<string, byte> _unsupportedNativeSites = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _unsupportedNativeSites = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan UnsupportedRetryDelay = TimeSpan.FromMinutes(10);
+    private const int UnsupportedSiteLimit = 512;
 
     private static string SiteHealthKey(SourceSite site) =>
         $"{site.RepositoryFingerprint}|{site.Key}|{site.Api}";
 
-    internal void MarkUnsupportedNativeSite(SourceSite site) =>
-        _unsupportedNativeSites[SiteHealthKey(site)] = 1;
+    internal void MarkUnsupportedNativeSite(SourceSite site, DateTimeOffset? observedAt = null)
+    {
+        _unsupportedNativeSites[SiteHealthKey(site)] = (observedAt ?? DateTimeOffset.UtcNow) + UnsupportedRetryDelay;
+        // A newly installed adapter may support a previously rejected native site.
+        // Keep recovery suppression temporary and bounded even across many repositories.
+        var excess = _unsupportedNativeSites.Count - UnsupportedSiteLimit;
+        if (excess > 0)
+            foreach (var entry in _unsupportedNativeSites.OrderBy(pair => pair.Value).Take(excess))
+                _unsupportedNativeSites.TryRemove(entry.Key, out _);
+    }
 
-    internal bool IsUnsupportedNativeSite(SourceSite site) =>
-        _unsupportedNativeSites.ContainsKey(SiteHealthKey(site));
+    internal bool IsUnsupportedNativeSite(SourceSite site)
+    {
+        var key = SiteHealthKey(site);
+        if (!_unsupportedNativeSites.TryGetValue(key, out var retryAt)) return false;
+        if (retryAt > DateTimeOffset.UtcNow) return true;
+        // Remove only the observed expired entry, preserving a simultaneous new failure.
+        ((ICollection<KeyValuePair<string, DateTimeOffset>>)_unsupportedNativeSites).Remove(new(key, retryAt));
+        return false;
+    }
 
     internal static int ComputeSitePriority(SourceSite site)
     {
@@ -32,6 +49,7 @@ public sealed class SourceRecoveryService(AppServices services)
             Native.ShortDramaVodProvider.Supports(site) ||
             Native.HtmlVodProvider.Supports(site) ||
             Native.BilibiliVodProvider.Supports(site) ||
+            Native.AndroidAppVodProvider.Supports(site) ||
             Native.UniversalProtocolVodProvider.Supports(site))
             return 0;
         if (Spider.JsSpiderClient.Supports(site) || Spider.PySpiderClient.Supports(site))
@@ -106,7 +124,8 @@ public sealed class SourceRecoveryService(AppServices services)
                         }
                     }
                     catch (OperationCanceledException) when (earlyStop.IsCancellationRequested) { }
-                    catch (NotSupportedException) when (!cancellationToken.IsCancellationRequested)
+                    catch (SiteUnavailableException ex) when (!cancellationToken.IsCancellationRequested &&
+                        ex.Reason is "android-native-library" or "native-crypto-unverified")
                     {
                         MarkUnsupportedNativeSite(site);
                         Diagnostics.Log($"换源跳过需原生库站点 ({site.Key})");

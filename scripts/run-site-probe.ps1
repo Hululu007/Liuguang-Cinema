@@ -14,6 +14,7 @@ param(
     [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
     [string]$VodId,
+    [ValidateRange(0, 10000)][int]$EpisodeIndex = 0,
     [switch]$DecodeSample,
     [switch]$AllLines,
     [switch]$DecodeAllLines
@@ -60,6 +61,7 @@ try {
     $hostArguments += "--request-timeout=$RequestTimeoutSeconds"
     if ($LiveChannel) { $hostArguments += "--live-channel=$LiveChannel" }
     if ($VodId) { $hostArguments += "--vod-id=$VodId" }
+    $hostArguments += "--episode-index=$EpisodeIndex"
     if ($DecodeSample) { $hostArguments += '--decode-sample' }
     if ($AllLines) { $hostArguments += '--all-lines' }
     if ($DecodeAllLines) { $hostArguments += '--decode-all-lines' }

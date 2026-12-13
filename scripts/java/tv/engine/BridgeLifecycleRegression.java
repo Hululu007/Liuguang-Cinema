@@ -31,7 +31,7 @@ public final class BridgeLifecycleRegression {
     private static void run(Path root,Path fixture,boolean loadAdapter,boolean oneShot)throws Exception {
         Path java=Path.of(System.getProperty("java.home"),"bin","java.exe");if(!Files.exists(java))java=java.resolveSibling("java");
         Path engine=Path.of(Bridge.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-        var builder=new ProcessBuilder(java.toString(),"-Xmx128m","-jar",engine.toString()).redirectError(root.resolve("engine.stderr").toFile());
+        var builder=new ProcessBuilder(java.toString(),"-Xmx128m","-Dtv.engine.allowLocalJars=true","-jar",engine.toString()).redirectError(root.resolve("engine.stderr").toFile());
         builder.environment().put("TV_SPIDER_DATA_DIR",root.resolve("profile").toString());var process=builder.start();
         try {
             if(loadAdapter) {

@@ -206,9 +206,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         var paramPtr = Marshal.AllocCoTaskMem(paramSize);
         var pvPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<PropVariantBlob>());
         IActivateAudioInterfaceAsyncOperation? operation = null;
-        try
-        {
-            Marshal.StructureToPtr(loopbackParams, paramPtr, false);
+        Marshal.StructureToPtr(loopbackParams, paramPtr, false);
             var pv = new PropVariantBlob
             {
                 vt = 65, // VT_BLOB
@@ -236,16 +234,6 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                 if (operation is not null && Marshal.IsComObject(operation))
                     Marshal.ReleaseComObject(operation);
             }
-        }
-        catch
-        {
-            if (operation is null)
-            {
-                Marshal.FreeCoTaskMem(pvPtr);
-                Marshal.FreeCoTaskMem(paramPtr);
-            }
-            throw;
-        }
     }
 
     private static IAudioClient? ActivateDefaultRenderLoopback()
@@ -438,9 +426,8 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                 catch (ObjectDisposedException) { }
                 if (Volatile.Read(ref _callerReleased) != 0)
                 {
-                    if (_result is { } lateClient)
+                    if (Interlocked.Exchange(ref _result, null) is { } lateClient)
                     {
-                        _result = null;
                         try { Marshal.ReleaseComObject(lateClient); } catch { }
                     }
                     FreeNativeBuffersNow();
@@ -453,7 +440,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         public IAudioClient? WaitResult(TimeSpan timeout)
         {
             _done.Wait(timeout);
-            return Volatile.Read(ref _completed) != 0 ? _result : null;
+            return Volatile.Read(ref _completed) != 0 ? Interlocked.Exchange(ref _result, null) : null;
         }
 
         public void ReleaseCallerOwnership()

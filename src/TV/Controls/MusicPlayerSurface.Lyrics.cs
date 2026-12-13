@@ -78,7 +78,7 @@ public sealed partial class MusicPlayerSurface
                 DefaultButton = ContentDialogButton.Close
             }, root, ActualTheme, maxWidth: 460);
             using var closeOnCancel = token.Register(() => DispatcherQueue.TryEnqueue(() => dialog.Hide()));
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary || token.IsCancellationRequested) return;
+            if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary || token.IsCancellationRequested) return;
 
             var progress = new Progress<AiSubtitleProgress>(state =>
             {
@@ -116,7 +116,8 @@ public sealed partial class MusicPlayerSurface
                 var translated = await bailian.TranslateCuesAsync(cues, config with { TargetLanguage = choice.ApiName }, progress, token);
                 if (_presentation is not { } current || current.Lyrics != original || token.IsCancellationRequested) return;
                 var lyrics = MusicMetadataService.FormatLyrics(lines.Select((line, index) =>
-                    new LyricLine(line.TimeMs, translated[index].TranslatedText ?? line.Text)));
+                    new LyricLine(line.TimeMs, index < translated.Count && !string.IsNullOrWhiteSpace(translated[index].TranslatedText)
+                        ? translated[index].TranslatedText ?? line.Text : line.Text)));
                 await ApplyPresentationAsync(current with { TranslatedLyrics = lyrics }, token);
                 await PersistLyricsAsync(media, token);
                 SetMetadataStatus($"已翻译为 {choice.DisplayName}。");
@@ -151,12 +152,16 @@ public sealed partial class MusicPlayerSurface
             };
             item.Click += async (_, _) =>
             {
-                if (_track is not { } track) return;
-                var token = track.Token;
-                await _player.SelectAudioQualityAsync(option);
-                if (token.IsCancellationRequested) return;
-                AudioQualityButton.Content = _player.SelectedQuality.Name;
-                if (!string.IsNullOrWhiteSpace(_player.QualityMessage)) SetMetadataStatus(_player.QualityMessage);
+                try
+                {
+                    if (_track is not { } track) return;
+                    var token = track.Token;
+                    await _player.SelectAudioQualityAsync(option);
+                    if (token.IsCancellationRequested) return;
+                    AudioQualityButton.Content = _player.SelectedQuality.Name;
+                    if (!string.IsNullOrWhiteSpace(_player.QualityMessage)) SetMetadataStatus(_player.QualityMessage);
+                }
+                catch (Exception ex) { SetMetadataStatus("音质切换失败：" + ex.Message); }
             };
             AudioQualityFlyout.Items.Add(item);
         }

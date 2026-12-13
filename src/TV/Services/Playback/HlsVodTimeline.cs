@@ -123,6 +123,11 @@ internal sealed class HlsVodClock
                 return _lastMappedMs;
             }
         }
+        if (_lastRawMs < 0 && rawMs > boundaryToleranceMs && _lastMappedMs >= 0 && mapped < _lastMappedMs)
+        {
+            _periodOffsetMs = 0;
+            mapped = Math.Min(rawMs, timeline.DurationMs);
+        }
         _lastRawMs = rawMs;
         return _lastMappedMs = mapped;
     }

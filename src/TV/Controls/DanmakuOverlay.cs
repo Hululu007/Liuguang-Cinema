@@ -677,6 +677,12 @@ public sealed class DanmakuOverlay : Canvas
         // trigger another layout pass for an element that will be reused shortly.
         node.Root.Opacity = 0;
         if (_pool.Count < 180) _pool.Push(node);
+        else
+        {
+            node.Animation?.Dispose();
+            node.Animation = null;
+            Children.Remove(node.Root);
+        }
     }
 
     private void Reposition() => _next = DanmakuTimeline.LowerBound(_comments, 0,

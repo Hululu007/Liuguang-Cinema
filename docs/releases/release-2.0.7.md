@@ -11,7 +11,7 @@
 
 ## 投屏兼容性
 
-安卓和苹果手机均可扫码发送音视频文件、直播直链或磁力链接。视频发送使用 Windows 的 DLNA / Miracast 设备选择器，蓝牙用于音乐；Apple 原生 AirDrop 和 AirPlay 镜像尚未接入。视频平台的可发现设备与可投内容仍取决于平台及具体电视端。回看需要直播源提供可回看的播放地址或时移窗口。[投屏与直播回看说明](https://github.com/binchen6/Liuguang-Cinema/blob/v2.0.7/docs/casting.md)
+安卓和苹果手机均可扫码发送音视频文件、直播直链或磁力链接。视频发送使用 Windows 的 DLNA / Miracast 设备选择器，蓝牙用于音乐；Apple 原生 AirDrop 和 AirPlay 镜像尚未接入。视频平台的可发现设备与可投内容仍取决于平台及具体电视端。回看需要直播源提供可回看的播放地址或时移窗口。[投屏与直播回看说明](https://github.com/binchen6/Liuguang-Cinema/blob/v2.0.7/docs/项目经验/专题/casting.md)
 
 ## Windows x64 下载
 

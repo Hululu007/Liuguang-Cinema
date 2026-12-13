@@ -25,9 +25,14 @@ public class PanTa extends Spider {
         return Result.string(new ArrayList<>());
     }
 
+    private static int page(String value) {
+        try { return Math.max(1, Integer.parseInt(value)); }
+        catch (RuntimeException invalid) { return 1; }
+    }
+
     @Override
     public String searchContent(String key, boolean quick, String pg) {
-        String url = HOST + "/search?exact=false&format=video&page=" + pg + "&q=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&share_time=&type=&user=";
+        String url = HOST + "/search?exact=false&format=video&page=" + page(pg) + "&q=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&share_time=&type=&user=";
         Document doc = Jsoup.parse(OkHttp.string(url, HEADERS), url);
         List<Vod> result = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
@@ -42,9 +47,10 @@ public class PanTa extends Spider {
     }
 
     @Override
-    public String detailContent(List<String> ids) {
+    public String detailContent(List<String> ids) throws Exception {
         String url = ids.get(0);
-        Document doc = Jsoup.parse(OkHttp.string(url, HEADERS), url);
+        tv.engine.PublicHttp.requirePublicUrl(url, false);
+        Document doc = Jsoup.parse(tv.engine.PublicHttp.string(url, HEADERS), url);
         String share = "";
         for (Element link : doc.select("a[href]")) {
             String href = link.absUrl("href");

@@ -36,7 +36,7 @@
               <exclude name="com/github/catvod/crawler/Spider.java"/>
               <include name="com/github/catvod/utils/**/*.java"/><include name="com/github/catvod/api/AliYun.java"/>
               <exclude name="**/JSDemo.java"/><exclude name="**/WebDAV.java"/><exclude name="**/Market.java"/>
-              <exclude name="**/Notice.java"/><exclude name="**/Proxy.java"/><exclude name="**/FileProvider.java"/><exclude name="**/bean/webdav/**/*.java"/>
+              <exclude name="**/Notice.java"/><exclude name="**/Proxy.java"/><exclude name="**/Init.java"/><exclude name="**/SSLCompat.java"/><exclude name="**/FileProvider.java"/><exclude name="**/bean/webdav/**/*.java"/>
             </fileset>
           </copy>
           <copy todir="${project.build.directory}/catvod-src" overwrite="true">
@@ -45,7 +45,8 @@
               <include name="com/github/catvod/spider/Cloud.java"/><include name="com/github/catvod/spider/Libvio.java"/><include name="com/github/catvod/spider/ChangZhang.java"/><include name="com/github/catvod/bean/quark/**/*.java"/>
               <include name="com/github/catvod/utils/Util.java"/><include name="com/github/catvod/utils/ProxyVideo.java"/><include name="com/github/catvod/utils/AESEncryption.java"/>
               <include name="com/github/catvod/utils/Json.java"/><include name="com/github/catvod/net/OkHttp.java"/>
-              <include name="com/github/catvod/net/OkRequest.java"/><include name="com/github/catvod/net/OkResult.java"/><include name="com/github/catvod/net/SSLCompat.java"/>
+              <include name="com/github/catvod/net/OkRequest.java"/><include name="com/github/catvod/net/OkResult.java"/>
+              <exclude name="com/github/catvod/net/SSLCompat.java"/>
             </fileset>
           </copy></target></configuration>
         </execution></executions>

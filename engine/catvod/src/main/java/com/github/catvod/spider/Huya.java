@@ -30,15 +30,21 @@ public class Huya extends Spider {
         return Result.string(classes(), rooms(category("8", "1"))).toString();
     }
 
+    private static int page(String value) {
+        try { return Math.max(1, Integer.parseInt(value)); }
+        catch (RuntimeException invalid) { return 1; }
+    }
+
     @Override
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
         String game = extend == null ? null : extend.get("cateId");
         if (game == null || game.isEmpty()) game = DEFAULT_GAMES.getOrDefault(tid, tid);
-        return Result.get().vod(rooms(category(game, pg))).page(Integer.parseInt(pg), Integer.parseInt(pg) + 1, 20, Integer.parseInt(pg) * 20).string();
+        int page = page(pg);
+        return Result.get().vod(rooms(category(game, String.valueOf(page)))).page(page, page + 1, 20, page * 20).string();
     }
 
     private String category(String game, String page) {
-        return OkHttp.string("https://www.huya.com/cache.php?m=LiveList&do=getLiveListByPage&gameId=" + game + "&tagAll=0&page=" + page, HEADERS);
+        return OkHttp.string("https://www.huya.com/cache.php?m=LiveList&do=getLiveListByPage&gameId=" + URLEncoder.encode(game, StandardCharsets.UTF_8) + "&tagAll=0&page=" + page, HEADERS);
     }
 
     private List<Vod> rooms(String json) {
@@ -69,7 +75,8 @@ public class Huya extends Spider {
 
     @Override
     public String searchContent(String key, boolean quick, String pg) {
-        String url = "https://search.cdn.huya.com/?m=Search&do=getSearchContent&q=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&uid=0&v=4&typ=-5&livestate=0&rows=40&start=0";
+        int start = (page(pg) - 1) * 40;
+        String url = "https://search.cdn.huya.com/?m=Search&do=getSearchContent&q=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&uid=0&v=4&typ=-5&livestate=0&rows=40&start=" + start;
         JSONObject response = new JSONObject(OkHttp.string(url, HEADERS)).optJSONObject("response");
         JSONObject room = response == null ? null : response.optJSONObject("3");
         JSONArray docs = room == null ? null : room.optJSONArray("docs");

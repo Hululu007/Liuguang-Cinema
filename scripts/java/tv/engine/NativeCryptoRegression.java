@@ -23,12 +23,20 @@ public final class NativeCryptoRegression {
         Path file=Files.createTempFile(root,"native-crypto-",".jar");
         try(var zip=new ZipOutputStream(Files.newOutputStream(file))) {
             zip.putNextEntry(new ZipEntry("com/github/catvod/spider/MyCrypto.class"));zip.write(writer.toByteArray());zip.closeEntry();
+            var host=new ClassWriter(0);host.visit(Opcodes.V17,Opcodes.ACC_PUBLIC,"com/github/catvod/spider/AwInit",null,"java/lang/Object",null);
+            var context=host.visitMethod(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"context","()Landroid/app/Application;",null,null);
+            context.visitCode();context.visitInsn(Opcodes.ACONST_NULL);context.visitInsn(Opcodes.ARETURN);context.visitMaxs(1,0);context.visitEnd();
+            var init=host.visitMethod(Opcodes.ACC_PUBLIC|Opcodes.ACC_STATIC,"init","(Landroid/content/Context;)V",null,null);
+            init.visitCode();init.visitTypeInsn(Opcodes.NEW,"java/lang/AssertionError");init.visitInsn(Opcodes.DUP);
+            init.visitMethodInsn(Opcodes.INVOKESPECIAL,"java/lang/AssertionError","<init>","()V",false);init.visitInsn(Opcodes.ATHROW);init.visitMaxs(2,1);init.visitEnd();host.visitEnd();
+            zip.putNextEntry(new ZipEntry("com/github/catvod/spider/AwInit.class"));zip.write(host.toByteArray());zip.closeEntry();
             if(library!=null) {zip.putNextEntry(new ZipEntry("assets/awenc-v8.so"));zip.write(library);zip.closeEntry();}
         }
         return file;
     }
     public static void main(String[] args)throws Exception {
-        var fixture=JsonParser.parseString(Files.readString(Path.of(args[0]))).getAsJsonObject();
+        byte[] reference=args.length>2?NativeOracleFixture.library(args[2]):null;
+        var fixture=NativeOracleFixture.load(args[0],reference);
         var cases=fixture.getAsJsonArray("cases");
         for(int i=0;i<cases.size();i++) {
             var sample=cases.get(i).getAsJsonObject();
@@ -41,12 +49,12 @@ public final class NativeCryptoRegression {
         check(bounded,"Oversized source configurations fail before allocating an output buffer");
         Path root=Path.of(args[1]);Files.createDirectories(root);
         if(args.length>2) {
-            byte[] library;
-            try(var zip=new ZipFile(args[2])) {library=PortableDexUnpacker.unpackPayload(zip).resources().get("assets/awenc-v8.so");}
+            byte[] library=reference;
             check(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(library)).equals(fixture.get("referenceLibrarySha256").getAsString()),
                     "The supplied library is the exact reference used by the native oracle");
             Path known=archive(root,library,"(Ljava/lang/String;)[B");
             check(PortableNativeCryptoRewriter.rewrite(known.toFile()),"A recognized reference ABI receives the portable method bridge");
+            var host=new DesktopApplication();
             try(var loader=new URLClassLoader(new URL[]{known.toUri().toURL()},NativeCryptoRegression.class.getClassLoader())) {
                 Class<?> type=Class.forName("com.github.catvod.spider.MyCrypto",true,loader);
                 var sample=cases.get(6).getAsJsonObject();
@@ -55,6 +63,9 @@ public final class NativeCryptoRegression {
                         "Rewritten JVM bytecode executes the original native result without loading the library");
                 check(java.lang.reflect.Modifier.isNative(type.getMethod("get",byte[].class).getModifiers()),
                         "Unverified native operations remain untouched and cannot report fake success");
+                var context=Class.forName("com.github.catvod.spider.AwInit",true,loader).getMethod("context").invoke(null);
+                check(NativeOracleFixture.current(library)?context==host:context==null,
+                        "Only the observed SDK binds its context accessor to the actual owning host without executing init helpers");
             }
             byte[] unknown=library.clone();unknown[unknown.length-1]^=1;
             Path changed=archive(root,unknown,"(Ljava/lang/String;)[B");byte[] before=Files.readAllBytes(changed);

@@ -224,6 +224,9 @@ public sealed partial class MainWindow : Window, IDisposable
             else Navigate("vod");
             _ = LoadPreferencesAsync();
             if (!App.PlayerOnly) _ = RunDeferredStartupTasksAsync();
+#if WINUI_PLAYBACK_QA
+            if (!App.PlayerOnly) _ = ExerciseWindowPlaybackAsync();
+#endif
         });
     }
 
@@ -649,7 +652,7 @@ public sealed partial class MainWindow : Window, IDisposable
             theme: ShellRoot.ActualTheme,
             primaryEnabled: false);
         input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = MagnetPlayback.TryParse(input.Text.Trim(), out _);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary &&
+        if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary &&
             MagnetPlayback.TryParse(input.Text.Trim(), out var magnet))
         {
             ViewModel.Play(new PlaybackRequest
@@ -672,7 +675,7 @@ public sealed partial class MainWindow : Window, IDisposable
             eyebrow: "MAGNET · 连接确认",
             theme: ShellRoot.ActualTheme);
         using var cancel = token.Register(() => DispatcherQueue.TryEnqueue(() => dialog.Hide()));
-        return await dialog.ShowAsync() == ContentDialogResult.Primary && !token.IsCancellationRequested;
+        return await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && !token.IsCancellationRequested;
     }
 
     internal void OpenSearch()
@@ -954,7 +957,7 @@ public sealed partial class MainWindow : Window, IDisposable
         using var dialog = new UpdateDialog(release, App.Services.Updates);
         DialogKit.Configure(dialog, root, ShellRoot.ActualTheme, maxWidth: 560);
         _updateDialog = dialog;
-        try { await dialog.ShowAsync(); }
+        try { await DialogKit.ShowAsync(dialog); }
         catch (Exception ex)
         {
             _pendingUpdate = release;
@@ -1153,22 +1156,22 @@ public sealed partial class MainWindow : Window, IDisposable
     // stop that exceeds this bound ends the process here, after settings were already written.
     private async Task StopPlaybackForExitAsync()
     {
-        var leave = _leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync();
+        var leave = _leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync(forExit: true);
         try
         {
             await leave.WaitAsync(TimeSpan.FromSeconds(StopPlaybackSeconds))
                 .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
         }
-        catch (TimeoutException) { ForceExit(_shutdownStep); }
+        catch (TimeoutException) { ForceExit(_shutdownStep, StopPlaybackSeconds); }
     }
 
     // Runs on a timer thread: the UI thread itself may be the one that is stuck.
-    private static void ForceExit(string? step)
+    private static void ForceExit(string? step, int timeoutSeconds = ShutdownWatchdogSeconds)
     {
         try
         {
             var stalled = AppServices.DisposalStep is { } service ? $"{step ?? "未知阶段"} / {service}" : step ?? "未知阶段";
-            Diagnostics.Log($"Shutdown watchdog: “{stalled}”超过 {ShutdownWatchdogSeconds} 秒未完成，强制结束进程");
+            Diagnostics.Log($"Shutdown watchdog: “{stalled}”超过 {timeoutSeconds} 秒未完成，强制结束进程");
             Program.ReleaseActivationKey();
             Diagnostics.Shutdown();
         }

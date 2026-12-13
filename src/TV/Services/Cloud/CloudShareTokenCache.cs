@@ -12,8 +12,12 @@ internal sealed class CloudShareTokenCache
         var key = (shareId, passcode);
         var now = DateTimeOffset.UtcNow;
         if (_entries.Count >= 512)
+        {
             foreach (var pair in _entries)
                 if (pair.Value.ExpiresAt <= now) _entries.TryRemove(pair);
+            if (_entries.Count >= 512)
+                foreach (var pair in _entries.OrderBy(pair => pair.Value.ExpiresAt).Take(64)) _entries.TryRemove(pair);
+        }
 
         var replacement = new Entry(new Lazy<Task<string>>(fetch), now.AddMinutes(10));
         var entry = _entries.AddOrUpdate(key, replacement, (_, current) => current.ExpiresAt > now ? current : replacement);

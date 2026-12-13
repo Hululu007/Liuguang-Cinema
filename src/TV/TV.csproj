@@ -1,4 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup Condition="'$(WinUIPlaybackQA)' == 'true'">
+    <DefineConstants>$(DefineConstants);WINUI_PLAYBACK_QA</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(WinUIPlaybackQA)' == 'true'">
+    <Compile Include="..\..\scripts\winui-playback-regressions.cs" Link="QA\WinUIPlayback.cs" />
+  </ItemGroup>
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -29,6 +35,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Content Include="Assets\App.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Keep a previously bundled runtime from shadowing the freshly built engine. -->
+    <Content Include="..\..\engine\catvod\target\catvod-engine-1.0.0.jar"
+             Condition="Exists('..\..\engine\catvod\target\catvod-engine-1.0.0.jar')"
+             Link="runtime\catvod-engine.jar" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Assets\RepoPacks\manifest.json" LogicalName="TV.RepoPacks.Manifest" />
     <EmbeddedResource Include="Assets\Shaders\EnhancedVideo.hlsl" LogicalName="TV.Assets.Shaders.EnhancedVideo.hlsl" />
     <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.feimao-desktop" />

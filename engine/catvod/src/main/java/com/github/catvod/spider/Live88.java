@@ -38,12 +38,17 @@ public class Live88 extends Spider {
         return Result.string(classes, items(doc));
     }
 
+    private static int page(String value) {
+        try { return Math.max(1, Integer.parseInt(value)); }
+        catch (RuntimeException invalid) { return 1; }
+    }
+
     @Override
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
-        int page = Integer.parseInt(pg);
+        int page = page(pg);
         // The public match page lists the whole category in one response.
         List<Vod> matches = page == 1
-                ? items(Jsoup.parse(OkHttp.string(HOST + "/match/" + tid + "/live", HEADERS), HOST))
+                ? items(Jsoup.parse(OkHttp.string(HOST + "/match/" + java.net.URLEncoder.encode(tid, StandardCharsets.UTF_8) + "/live", HEADERS), HOST))
                 : List.of();
         return Result.get().vod(matches).page(page, 1, matches.size(), matches.size()).string();
     }
@@ -62,13 +67,14 @@ public class Live88 extends Spider {
     }
 
     @Override
-    public String detailContent(List<String> ids) {
+    public String detailContent(List<String> ids) throws Exception {
         String id = ids.get(0);
-        Document doc = Jsoup.parse(OkHttp.string(id, HEADERS), id);
+        tv.engine.PublicHttp.requirePublicUrl(id, false);
+        Document doc = Jsoup.parse(tv.engine.PublicHttp.string(id, HEADERS), id);
         Vod vod = new Vod(id, doc.select(".game-info-container").text(), doc.select("img").attr("src"));
         vod.setVodContent(doc.select("div.game-time").text());
         List<String> episodes = new ArrayList<>();
-        String json = OkHttp.string(id.replace("play", "play-url"), HEADERS);
+        String json = tv.engine.PublicHttp.string(id.replace("play", "play-url"), HEADERS);
         String encoded = new JSONObject(json).optString("data");
         if (encoded.length() > 8) {
             String decoded = new String(Base64.getDecoder().decode(encoded.substring(6, encoded.length() - 2)), StandardCharsets.UTF_8);

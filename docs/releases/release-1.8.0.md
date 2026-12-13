@@ -24,7 +24,7 @@
 
 ### 4. Windows 智能应用控制（SAC）治理与通用兼容增强
 - **恢复 67 个 Microsoft 签名的 Java 运行时二进制**：`build-installer.ps1` 在 `jlink` 后自动从 Microsoft Build of OpenJDK 还原全部 Microsoft 官方签名 PE 文件并清理无用 CLI 工具，使发布包内已签名二进制占比提升至 **726 / 738（98.4%）**，显著缩小 SAC 拦截面。
-- **补全 PE 发布者元数据与 `asInvoker` 清单**，内置双层 Authenticode 签名参数（`-CertThumbprint` / `-PfxPath` + `SignedUninstaller=yes`）与 GitHub Actions 发布流水线（含 Build Provenance Attestation）；详见 [Windows 智能应用控制说明](../smart-app-control.md)。
+- **补全 PE 发布者元数据与 `asInvoker` 清单**，内置双层 Authenticode 签名参数（`-CertThumbprint` / `-PfxPath` + `SignedUninstaller=yes`）与 GitHub Actions 发布流水线（含 Build Provenance Attestation）；详见 [Windows 智能应用控制说明](../项目经验/专题/smart-app-control.md)。
 - **跨电脑通用兼容加固**：
   - 随应用内置 6 个 Microsoft 签名应用本地 VC++ x64 CRT DLL（~1.5 MB），无需管理员权限即可在纯净 Windows 10/11 环境及便携版 ZIP 中直接运行；
   - 修复多显示器窗口位置恢复的坐标双重叠加 Bug；

@@ -2,7 +2,6 @@ package com.github.catvod.utils;
 
 import android.os.SystemClock;
 import android.text.TextUtils;
-import android.util.Base64;
 
 import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
@@ -11,8 +10,12 @@ import com.google.gson.Gson;
 
 import org.json.JSONObject;
 
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URLEncoder;
-import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -24,7 +27,10 @@ public class ProxyVideo {
     private static final String GO_SERVER = "http://127.0.0.1:7777/";
 
     public static String buildCommonProxyUrl(String url, Map<String, String> headers) {
-        return Proxy.getUrl() + "?do=proxy&url=" + Util.base64Encode(url.getBytes(Charset.defaultCharset())) + "&header=" + Util.base64Encode((new Gson().toJson(headers)).getBytes(Charset.defaultCharset()));
+        String encodedUrl = Base64.getUrlEncoder().withoutPadding().encodeToString(url.getBytes(StandardCharsets.UTF_8));
+        String encodedHeaders = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            new Gson().toJson(headers == null ? Map.of() : headers).getBytes(StandardCharsets.UTF_8));
+        return Proxy.getUrl() + "?do=proxy&url=" + encodedUrl + "&header=" + encodedHeaders;
     }
 
     public static void go() {
@@ -49,24 +55,27 @@ public class ProxyVideo {
     }
 
     public static Object[] proxy(String url, Map<String, String> headers) throws Exception {
-        SpiderDebug.log(" ++start proxy:");
-        SpiderDebug.log(" ++proxy url:" + url);
-
         Response response = OkHttp.newCall(url, headers);
-        SpiderDebug.log(" ++end proxy:");
-        SpiderDebug.log(" ++proxy res code:" + response.code());
-        SpiderDebug.log(" ++proxy res header:" + Json.toJson(headers));
-    //    SpiderDebug.log(" ++proxy res data:" + Json.toJson(response.body()));
-        String contentType = response.headers().get("Content-Type");
-        String contentDisposition = response.headers().get("Content-Disposition");
-        if (contentDisposition != null) contentType = getMimeType(contentDisposition);
-        Map<String, String> respHeaders = new HashMap<>();
-        for (String key : response.headers().names())
-            respHeaders.put(key, response.headers().get(key));
-        SpiderDebug.log("++proxy res contentType:" + contentType);
-     //   SpiderDebug.log("++proxy res body:" + response.body());
-        SpiderDebug.log("++proxy res respHeaders:" + Json.toJson(respHeaders));
-        return new Object[]{206, contentType, response.body().byteStream(), respHeaders};
+        try {
+            if (response.body() == null) throw new IOException("Proxy upstream returned no body");
+            SpiderDebug.log("Proxy upstream status: " + response.code());
+            String contentType = response.headers().get("Content-Type");
+            String contentDisposition = response.headers().get("Content-Disposition");
+            if (contentDisposition != null) contentType = getMimeType(contentDisposition);
+            Map<String, String> respHeaders = new HashMap<>();
+            for (String key : response.headers().names()) respHeaders.put(key, response.headers().get(key));
+            InputStream body = new FilterInputStream(response.body().byteStream()) {
+                @Override public void close() throws IOException {
+                    try { super.close(); } finally { response.close(); }
+                }
+            };
+            return new Object[]{206, contentType, body, respHeaders};
+        } catch (Throwable failure) {
+            response.close();
+            if (failure instanceof Exception exception) throw exception;
+            if (failure instanceof Error error) throw error;
+            throw new IOException(failure);
+        }
     }
 
     private static String getMimeType(String contentDisposition) {

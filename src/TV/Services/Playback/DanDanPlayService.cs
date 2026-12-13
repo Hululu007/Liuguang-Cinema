@@ -1121,7 +1121,7 @@ public sealed partial class DanDanPlayService
         try
         {
             Func<Uri, bool>? allowCommentDelivery = !fromRelay && uri.AbsolutePath.StartsWith("/api/v2/comment/", StringComparison.Ordinal)
-                ? target => target.Scheme == "https" && target.IsDefaultPort && target.IdnHost == "cas2.dandanplay.net" &&
+                ? target => target.Scheme == "https" && target.IsDefaultPort && target.IdnHost.Equals("cas2.dandanplay.net", StringComparison.OrdinalIgnoreCase) &&
                     target.AbsolutePath == "/api" + uri.AbsolutePath["/api/v2".Length..] &&
                     target.Query.Length <= 4096 && target.Fragment.Length == 0
                 : null;

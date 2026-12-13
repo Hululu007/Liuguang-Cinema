@@ -110,6 +110,9 @@ $process = [Diagnostics.Process]::Start($launch)
 try {
     Wait-ForLog $process 'NavigateCore tag=vod prev='
     $root = Wait-ForMainWindow $process
+    $null = Find-UiaByName $root '导入仓库'
+    $null = Find-UiaByName $root '播放本地视频'
+    Write-Output 'PASS Empty-shell VOD page exposes repository import and local playback actions'
 
     foreach ($nav in @(
         @{ Name = '直播'; Tag = 'live' },

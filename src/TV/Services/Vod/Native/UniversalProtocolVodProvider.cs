@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -139,23 +140,52 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         return baseClean + "/api.php/app" + suffix;
     }
 
+    private async Task<JsonDocument> FetchAppJsonAsync(SourceSite site, string url, Dictionary<string, string> headers, CancellationToken token)
+    {
+        var exchange = await http.GetExchangeAsync(url, headers, cancellationToken: token).ConfigureAwait(false);
+        var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+        if (NativeSiteToolkit.IsBrowserChallenge(exchange, text))
+            throw new SiteVerificationRequiredException(
+                site.Key,
+                site.Name,
+                exchange.Payload.FinalUri,
+                SiteVerificationKind.BrowserChallenge,
+                "站点启用了安全验证，请先完成浏览器验证。");
+        if ((int)exchange.StatusCode is < 200 or >= 300)
+        {
+            if (site.Type == 3 && site.EffectiveJar.Length > 0 &&
+                exchange.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.Forbidden)
+                throw new SiteAdapterMismatchException($"App 接口协议不匹配（HTTP {(int)exchange.StatusCode}）。");
+            throw new HttpRequestException($"App 接口返回 HTTP {(int)exchange.StatusCode}。", null, exchange.StatusCode);
+        }
+        var trimmed = text.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            if (site.Type == 3 && site.EffectiveJar.Length > 0)
+                throw new SiteAdapterMismatchException("App 接口返回非 JSON 响应。");
+            throw new InvalidDataException("站点响应格式无法识别。");
+        }
+        return JsonDocument.Parse(trimmed);
+    }
+
     private async Task<CmsResponse> AppHomeAsync(SourceSite site, CancellationToken token)
     {
         var endpoint = ResolveAppEndpoint(site) ?? throw new InvalidDataException("App 接口地址无效。");
         var headers = NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders());
         var navUrl = IsXgAppEndpoint(endpoint) ? AppUrl(endpoint, "/nav?token=") : AppUrl(endpoint, "/nav?token=");
-        var raw = await http.GetStringAsync(navUrl, headers, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(raw);
+        using var doc = await FetchAppJsonAsync(site, navUrl, headers, token).ConfigureAwait(false);
         var root = doc.RootElement;
         var categories = new List<VodCategory>();
-        var list = root.TryGetProperty("list", out var arr) && arr.ValueKind == JsonValueKind.Array ? arr
-            : root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array ? data
+        var list = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("list", out var arr) && arr.ValueKind == JsonValueKind.Array ? arr
+            : root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array ? data
+            : root.ValueKind == JsonValueKind.Array ? root
             : default;
 
         if (list.ValueKind == JsonValueKind.Array)
         {
             foreach (var entry in list.EnumerateArray())
             {
+                if (entry.ValueKind != JsonValueKind.Object) continue;
                 var id = NativeSiteToolkit.ReadJsonStringAny(entry, "type_id", "id");
                 var name = NativeSiteToolkit.ReadJsonStringAny(entry, "type_name", "name");
                 if (id.Length > 0 && name.Length > 0 && !name.Contains("伦理", StringComparison.Ordinal))
@@ -166,8 +196,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         List<VodItem> items = [];
         try
         {
-            var indexRaw = await http.GetStringAsync(AppUrl(endpoint, "/index_video?token="), headers, token).ConfigureAwait(false);
-            using var indexDoc = JsonDocument.Parse(indexRaw);
+            using var indexDoc = await FetchAppJsonAsync(site, AppUrl(endpoint, "/index_video?token="), headers, token).ConfigureAwait(false);
             items = ExtractAppVodList(indexDoc.RootElement, site);
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { }
@@ -194,10 +223,11 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var headers = NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders());
         page = Math.Max(1, page);
         var url = AppUrl(endpoint, $"/video?tid={Uri.EscapeDataString(categoryId)}&pg={page.ToString(CultureInfo.InvariantCulture)}&token=");
-        var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(raw);
+        using var doc = await FetchAppJsonAsync(site, url, headers, token).ConfigureAwait(false);
         var items = ExtractAppVodList(doc.RootElement, site);
-        var pageCount = NativeSiteToolkit.ReadJsonInt(doc.RootElement, "pagecount", items.Count > 0 ? page + 1 : page);
+        var pageCount = doc.RootElement.ValueKind == JsonValueKind.Object
+            ? NativeSiteToolkit.ReadJsonInt(doc.RootElement, "pagecount", items.Count > 0 ? page + 1 : page)
+            : (items.Count > 0 ? page + 1 : page);
         return new CmsResponse { List = items, Page = page, PageCount = Math.Max(page, pageCount), Total = items.Count };
     }
 
@@ -207,8 +237,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var headers = NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders());
         page = Math.Max(1, page);
         var url = AppUrl(endpoint, $"/search?text={Uri.EscapeDataString(keyword)}&pg={page.ToString(CultureInfo.InvariantCulture)}");
-        var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(raw);
+        using var doc = await FetchAppJsonAsync(site, url, headers, token).ConfigureAwait(false);
         var items = ExtractAppVodList(doc.RootElement, site);
         return new CmsResponse { List = items, Page = page, PageCount = items.Count > 0 ? page + 1 : page, Total = items.Count };
     }
@@ -218,13 +247,12 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var endpoint = ResolveAppEndpoint(site) ?? throw new InvalidDataException("App 接口地址无效。");
         var headers = NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders());
         var url = AppUrl(endpoint, $"/video_detail?id={Uri.EscapeDataString(id)}&token=");
-        var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(raw);
-        var data = doc.RootElement.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object ? d : doc.RootElement;
-        if (data.TryGetProperty("vod_info", out var vodInfo) && vodInfo.ValueKind == JsonValueKind.Object) data = vodInfo;
+        using var doc = await FetchAppJsonAsync(site, url, headers, token).ConfigureAwait(false);
+        var data = doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object ? d : doc.RootElement;
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("vod_info", out var vodInfo) && vodInfo.ValueKind == JsonValueKind.Object) data = vodInfo;
 
         var item = ParseAppVod(data, site) ?? new VodItem { Id = id, SiteKey = site.Key, SiteName = site.Name, Name = id };
-        if (data.TryGetProperty("vod_url_with_player", out var players) && players.ValueKind == JsonValueKind.Array)
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("vod_url_with_player", out var players) && players.ValueKind == JsonValueKind.Array)
         {
             var fromList = new List<string>();
             var urlList = new List<string>();
@@ -237,7 +265,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                 var parseApi = NativeSiteToolkit.ReadJsonString(p, "parse_api");
                 var epRaw = NativeSiteToolkit.ReadJsonString(p, "url");
                 if (epRaw.Length == 0) continue;
-                if (parseApi.Length > 0 && Uri.TryCreate(parseApi, UriKind.Absolute, out _))
+                if (parseApi.Length > 0 && Uri.TryCreate(parseApi, UriKind.Absolute, out var parseUri) && SourceHttpClient.IsPublicHttpAddress(parseUri))
                 {
                     var rewritten = string.Join('#', epRaw.Split('#', StringSplitOptions.RemoveEmptyEntries).Select(seg =>
                     {
@@ -267,6 +295,8 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
             var parts = id.Split("@@@", 2);
             var parseApi = parts[0].Trim();
             var mediaId = parts[1].Trim();
+            if (!Uri.TryCreate(parseApi, UriKind.Absolute, out var parseUri) || !SourceHttpClient.IsPublicHttpAddress(parseUri))
+                throw new InvalidDataException("解析接口地址未通过公网安全校验。");
             if (PlayUrlResolver.IsDirectMediaUrl(mediaId))
                 return new SpiderPlayResult(mediaId, headers, 0, 0);
             try
@@ -301,7 +331,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
             if (arr.ValueKind != JsonValueKind.Array) return;
             foreach (var el in arr.EnumerateArray())
             {
-                if (el.TryGetProperty("vlist", out var vlist) && vlist.ValueKind == JsonValueKind.Array)
+                if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("vlist", out var vlist) && vlist.ValueKind == JsonValueKind.Array)
                 {
                     AddArray(vlist);
                     continue;
@@ -310,6 +340,13 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                 if (item is not null && seen.Add(item.Id)) items.Add(item);
             }
         }
+
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            AddArray(root);
+            return items;
+        }
+        if (root.ValueKind != JsonValueKind.Object) return items;
 
         if (root.TryGetProperty("list", out var list)) AddArray(list);
         if (items.Count == 0 && root.TryGetProperty("data", out var data))
@@ -738,13 +775,15 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         using var doc = JsonDocument.Parse(raw);
         var items = new List<VodItem>();
         var total = 0;
-        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+            doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
         {
             total = NativeSiteToolkit.ReadJsonInt(data, "total");
             if (data.TryGetProperty("movies", out var movies) && movies.ValueKind == JsonValueKind.Array)
             {
                 foreach (var m in movies.EnumerateArray())
                 {
+                    if (m.ValueKind != JsonValueKind.Object) continue;
                     var id = NativeSiteToolkit.ReadJsonString(m, "id");
                     var title = NativeSiteToolkit.ReadJsonString(m, "title");
                     if (id.Length == 0 || title.Length == 0) continue;
@@ -782,12 +821,14 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(raw);
         var items = new List<VodItem>();
-        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
+        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+            doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
             data.TryGetProperty("longData", out var longData) && longData.ValueKind == JsonValueKind.Object &&
             longData.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
         {
             foreach (var row in rows.EnumerateArray())
             {
+                if (row.ValueKind != JsonValueKind.Object) continue;
                 var catId = NativeSiteToolkit.ReadJsonString(row, "cat_id");
                 var enId = NativeSiteToolkit.ReadJsonString(row, "en_id");
                 var title = PlaybackParsing.StripHtml(NativeSiteToolkit.ReadJsonString(row, "titleTxt"));
@@ -819,7 +860,8 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var headers = NativeSiteToolkit.CreateBrowserHeaders(new Uri("https://www.360kan.com/"), site.GetHeaders());
         var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(raw);
-        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+        if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+            !doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("360影视未返回详情数据。");
 
         var title = NativeSiteToolkit.ReadJsonString(data, "title");

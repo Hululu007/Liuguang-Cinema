@@ -78,7 +78,9 @@ internal static class NativeShaderCompiler
         return Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(table, slot * nint.Size));
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate nint GetBufferPointer(nint instance);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate nuint GetBufferSize(nint instance);
 
     [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]

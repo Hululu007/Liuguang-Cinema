@@ -101,9 +101,14 @@ internal static class VideoColorMath
 
         var luma = Math.Max(1e-6, 0.2126 * r709 + 0.7152 * g709 + 0.0722 * b709);
         var minC = Math.Min(r709, Math.Min(g709, b709));
-        if (minC < 0)
+        const double gamutKnee = 0.92;
+        var dGamut = (luma - minC) / luma;
+        if (dGamut > gamutKnee)
         {
-            var scale = luma / Math.Max(1e-6, luma - minC);
+            var ex = dGamut - gamutKnee;
+            var span = 1.0 - gamutKnee;
+            var dMapped = gamutKnee + span * (ex / (ex + span));
+            var scale = dMapped / Math.Max(1e-6, dGamut);
             r709 = luma + (r709 - luma) * scale;
             g709 = luma + (g709 - luma) * scale;
             b709 = luma + (b709 - luma) * scale;
@@ -120,10 +125,16 @@ internal static class VideoColorMath
         var mb = b709 * gain;
 
         var maxC = Math.Max(mr, Math.Max(mg, mb));
-        if (maxC > 1)
+        var mL = Math.Clamp(0.2126 * mr + 0.7152 * mg + 0.0722 * mb, 0, 1);
+        var headroom = Math.Max(1e-5, 1.0 - mL);
+        var dHi = (maxC - mL) / headroom;
+        const double hiKnee = 0.92;
+        if (dHi > hiKnee)
         {
-            var mL = Math.Clamp(0.2126 * mr + 0.7152 * mg + 0.0722 * mb, 0, 1);
-            var desat = (1 - mL) / Math.Max(1e-6, maxC - mL);
+            var ex = dHi - hiKnee;
+            var span = 1.0 - hiKnee;
+            var dMapped = hiKnee + span * (ex / (ex + span));
+            var desat = dMapped / Math.Max(1e-6, dHi);
             mr = mL + (mr - mL) * desat;
             mg = mL + (mg - mL) * desat;
             mb = mL + (mb - mL) * desat;
@@ -195,7 +206,7 @@ internal sealed class VideoColorRestorer
         VideoColorKind color, double enhancementScale, long nowMs,
         bool? knownFullRange = null, double? masteringPeakNits = null)
     {
-        if (pixels == 0 || pitchBytes <= 0 || width <= 0 || height <= 0 || nowMs - _lastSampleMs < 150)
+        if (pixels == 0 || width <= 0 || pitchBytes / 2 < width || height <= 0 || nowMs - _lastSampleMs < 150)
             return Current with { EnhancementScale = enhancementScale };
         _lastSampleMs = nowMs;
 
@@ -210,10 +221,37 @@ internal sealed class VideoColorRestorer
         var useFullRange = effectiveKnownFullRange ?? _detectedFullRange;
         var logScale = (Bins - 1) / Math.Log2(10_001);
 
+        var blackCeiling = useFullRange ? 8 : 68;
         unsafe
         {
             var basePtr = (byte*)pixels;
+            // Detect top/bottom cinemascope letterbox bars (entire row at/below black level)
+            // so 2.39:1 black bars never depress average luminance or skew 99.5th-percentile peaks.
+            Span<bool> rowIsBlack = stackalloc bool[rows];
+            var activeStart = 0;
+            var activeEnd = rows - 1;
             for (var row = 0; row < rows; row++)
+            {
+                var y = (row + 1) * height / (rows + 1);
+                var rowPtr = (ushort*)(basePtr + (nint)y * pitchBytes);
+                var allBlack = true;
+                for (var column = 0; column < columns; column++)
+                {
+                    var x = (column + 1) * width / (columns + 1);
+                    if ((rowPtr[x] >> 6) > blackCeiling)
+                    {
+                        allBlack = false;
+                        break;
+                    }
+                }
+                rowIsBlack[row] = allBlack;
+            }
+            while (activeStart < rows && rowIsBlack[activeStart]) activeStart++;
+            while (activeEnd > activeStart && rowIsBlack[activeEnd]) activeEnd--;
+            // Black leaders and fades carry no useful range or peak information.
+            if (activeStart > activeEnd) return Current with { EnhancementScale = enhancementScale };
+
+            for (var row = activeStart; row <= activeEnd; row++)
             {
                 var y = (row + 1) * height / (rows + 1);
                 var rowPtr = (ushort*)(basePtr + (nint)y * pitchBytes);
@@ -245,12 +283,20 @@ internal sealed class VideoColorRestorer
             // Confirm full-range only on repeated evidence (>1.5% of samples outside limited [44..964]) so single noise pixels never flip range.
             if (outOfLimitedCount * 1000 >= total * 15) _fullRangeVotes = Math.Min(6, _fullRangeVotes + 1);
             else if (_fullRangeVotes > 0) _fullRangeVotes--;
-            _detectedFullRange = _fullRangeVotes >= 3;
-            useFullRange = _detectedFullRange;
+            // A midtone-only scene provides no evidence that an established full-range
+            // stream became limited. Keep it until a stream reset or explicit metadata.
+            if (!_detectedFullRange && _fullRangeVotes >= 3)
+            {
+                _detectedFullRange = true;
+                _hasPreviousHistogram = false;
+                // This histogram was normalized using the previous range.
+                Current = Current with { FullRange = true, EnhancementScale = enhancementScale };
+                return Current;
+            }
         }
 
         // Compute 99.5th percentile highlight peak + L1 histogram scene-cut distance
-        var threshold = (int)(total * 0.995);
+        var threshold = (int)Math.Ceiling(total * 0.995);
         var cumulative = 0;
         var percentileBin = Bins - 1;
         var histDiff = 0d;
@@ -270,15 +316,16 @@ internal sealed class VideoColorRestorer
         _hasPreviousHistogram = true;
 
         var rawPeak = Math.Pow(2, (percentileBin + 1) / logScale) - 1;
-        var floorPeak = isHlg ? 1000d : Math.Clamp(masteringPeakNits ?? 500d, 400d, 1000d);
+        var floorPeak = isHlg ? 1000d : masteringPeakNits is >= 400 and <= 10_000 ? Math.Min(masteringPeakNits.Value, 1000d) : 500d;
         var ceilingPeak = masteringPeakNits is >= 400 and <= 10_000 ? Math.Max(floorPeak, masteringPeakNits.Value) : 10_000d;
         var measuredPeak = Math.Clamp(Math.Max(rawPeak, floorPeak), floorPeak, ceilingPeak);
         var measuredAverage = Math.Clamp(Math.Pow(2, sumLog * invTotal) - 1, 1, 10_000);
 
         var sceneChange = histDiff > 0.55 || measuredPeak > _peakNits * 1.9 || measuredPeak < _peakNits * 0.5;
-        var blend = sceneChange ? 0.62 : 0.14;
-        _peakNits += (measuredPeak - _peakNits) * blend;
-        _averageNits += (measuredAverage - _averageNits) * blend;
+        // Protect new highlights quickly, but release slowly after a flash or cut.
+        var peakBlend = measuredPeak > _peakNits ? (sceneChange ? 0.62 : 0.22) : (sceneChange ? 0.18 : 0.06);
+        _peakNits += (measuredPeak - _peakNits) * peakBlend;
+        _averageNits += (measuredAverage - _averageNits) * (sceneChange ? 0.42 : 0.14);
 
         // Keep SDR reference diffuse white rock-steady at ~203 nits (ITU-R BT.2408);
         // only gently nudge up to 220 nits for very bright HDR scenes to preserve highlight sparkle without darkening midtones.

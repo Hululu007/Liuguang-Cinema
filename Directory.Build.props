@@ -6,8 +6,8 @@
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <Version>2.2.2</Version>
-    <VersionSuffix>beta.5</VersionSuffix>
-    <InformationalVersion>2.2.2-beta.5</InformationalVersion>
+    <VersionSuffix>beta.6</VersionSuffix>
+    <InformationalVersion>2.2.2-beta.6</InformationalVersion>
     <AssemblyVersion>2.2.2.0</AssemblyVersion>
     <FileVersion>2.2.2.0</FileVersion>
     <Product>流光影院 (Liuguang Cinema)</Product>

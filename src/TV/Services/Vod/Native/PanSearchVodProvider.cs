@@ -26,10 +26,10 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
     private readonly SemaphoreSlim _buildIdGate = new(1, 1);
     private readonly SemaphoreSlim _paceGate = new(1, 1);
     private readonly ConcurrentDictionary<string, CachedRawSearch> _rawCache = new(StringComparer.Ordinal);
-    private string? _buildId;
-    private DateTimeOffset _buildIdExpiresAt;
-    private DateTimeOffset _nextPanSearchAllowedAt;
-    private DateTimeOffset _panSearchCooldownUntil;
+    private sealed record BuildIdState(string Id, DateTimeOffset ExpiresAt);
+    private sealed record PaceState(DateTimeOffset NextAllowedAt, DateTimeOffset CooldownUntil);
+    private volatile BuildIdState? _buildId;
+    private volatile PaceState _pace = new(DateTimeOffset.MinValue, DateTimeOffset.MinValue);
 
     public void Dispose()
     {
@@ -129,7 +129,7 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
         if (_rawCache.TryGetValue(key, out var cached) && cached.ExpiresAt > now)
             return cached;
 
-        if (now < _panSearchCooldownUntil)
+        if (now < _pace.CooldownUntil)
             return null;
 
         await _paceGate.WaitAsync(token).ConfigureAwait(false);
@@ -138,13 +138,13 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
             now = DateTimeOffset.UtcNow;
             if (_rawCache.TryGetValue(key, out cached) && cached.ExpiresAt > now)
                 return cached;
-            if (now < _panSearchCooldownUntil)
+            if (now < _pace.CooldownUntil)
                 return null;
 
-            var delay = _nextPanSearchAllowedAt - now;
+            var delay = _pace.NextAllowedAt - now;
             if (delay > TimeSpan.Zero)
                 await Task.Delay(delay, token).ConfigureAwait(false);
-            _nextPanSearchAllowedAt = DateTimeOffset.UtcNow.AddMilliseconds(450);
+            _pace = _pace with { NextAllowedAt = DateTimeOffset.UtcNow.AddMilliseconds(450) };
 
             var buildId = await GetBuildIdAsync(forceRefresh: false, token).ConfigureAwait(false);
             var (payload, status) = await FetchSearchJsonAsync(buildId, keyword, (page - 1) * 10, token).ConfigureAwait(false);
@@ -156,20 +156,22 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
 
             if (status == System.Net.HttpStatusCode.TooManyRequests || (int)status >= 500 || payload is null)
             {
-                _panSearchCooldownUntil = DateTimeOffset.UtcNow.AddSeconds(45);
+                _pace = _pace with { CooldownUntil = DateTimeOffset.UtcNow.AddSeconds(45) };
                 return null;
             }
 
             using var doc = JsonDocument.Parse(payload);
             var hits = ParseRawHits(doc.RootElement, out var total);
             var entry = new CachedRawSearch(hits, total, DateTimeOffset.UtcNow.AddMinutes(3));
+            if (_rawCache.Count >= 256)
+                foreach (var expired in _rawCache.OrderBy(pair => pair.Value.ExpiresAt).Take(64)) _rawCache.TryRemove(expired.Key, out _);
             _rawCache[key] = entry;
             return entry;
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {
             if (ex is OperationCanceledException or TimeoutException)
-                _panSearchCooldownUntil = DateTimeOffset.UtcNow.AddSeconds(45);
+                _pace = _pace with { CooldownUntil = DateTimeOffset.UtcNow.AddSeconds(45) };
             return null;
         }
         finally
@@ -183,7 +185,7 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
         var url = $"{FallbackOrigin}/search?exact=false&format=video&page={page}&q={Uri.EscapeDataString(keyword)}&share_time=&type=&user=";
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["User-Agent"] = BrowserUa };
         var payload = await http.GetBytesAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
-        var doc = await new HtmlParser().ParseDocumentAsync(Encoding.UTF8.GetString(payload.Content), token).ConfigureAwait(false);
+        using var doc = await new HtmlParser().ParseDocumentAsync(Encoding.UTF8.GetString(payload.Content), token).ConfigureAwait(false);
         var response = new CmsResponse { Page = page, PageCount = page };
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var anchor in doc.QuerySelectorAll("a[href*='/doc/']"))
@@ -208,23 +210,22 @@ public sealed partial class PanSearchVodProvider(SourceHttpClient http, CloudDri
 
     private async Task<string> GetBuildIdAsync(bool forceRefresh, CancellationToken token)
     {
-        if (!forceRefresh && !string.IsNullOrWhiteSpace(_buildId) && DateTimeOffset.UtcNow < _buildIdExpiresAt)
-            return _buildId!;
+        if (!forceRefresh && _buildId is { } cached && DateTimeOffset.UtcNow < cached.ExpiresAt)
+            return cached.Id;
 
         await _buildIdGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (!forceRefresh && !string.IsNullOrWhiteSpace(_buildId) && DateTimeOffset.UtcNow < _buildIdExpiresAt)
-                return _buildId!;
+            if (!forceRefresh && _buildId is { } current && DateTimeOffset.UtcNow < current.ExpiresAt)
+                return current.Id;
 
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["User-Agent"] = BrowserUa };
             var page = await http.GetBytesAsync(BaseUrl + "/", headers, maxBytes: 2 * 1024 * 1024, cancellationToken: token, requestTimeout: TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             var html = Encoding.UTF8.GetString(page.Content);
             var match = BuildIdRegex().Match(html);
             if (!match.Success) throw new InvalidDataException("网盘搜索索引暂时不可用。");
-            _buildId = match.Groups[1].Value;
-            _buildIdExpiresAt = DateTimeOffset.UtcNow.AddHours(2);
-            return _buildId;
+            _buildId = new BuildIdState(match.Groups[1].Value, DateTimeOffset.UtcNow.AddHours(2));
+            return _buildId.Id;
         }
         finally
         {

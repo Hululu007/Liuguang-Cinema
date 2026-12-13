@@ -4,6 +4,7 @@ param(
     [string]$OutputDirectory = 'artifacts/qa-release',
     [switch]$VerifyDefaultService,
     [switch]$RepositoryAdaptationOnly,
+    [switch]$ShaderOnly,
     [switch]$VerifyPython,
     [switch]$VerifyBundledRuntimes,
     [string]$PlaybackStressMedia,
@@ -22,20 +23,31 @@ $sdk = & $dotnet --version
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $dotnetHome = Split-Path -Parent $dotnet
 $ref = Get-ChildItem -LiteralPath (Join-Path $dotnetHome 'packs/Microsoft.NETCore.App.Ref') -Directory |
-    Where-Object { $_.Name -like '10.*' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    Where-Object { $_.Name -match '^10\.\d+\.\d+(?:[-+].*)?$' } |
+    Sort-Object { [version][regex]::Match($_.Name, '^\d+\.\d+\.\d+').Value } -Descending |
+    Select-Object -First 1
+if (-not $ref) { throw 'No .NET 10 reference pack was found.' }
 $references = Get-ChildItem -LiteralPath (Join-Path $ref.FullName 'ref/net10.0') -Filter '*.dll' |
     ForEach-Object { '/reference:"{0}"' -f $_.FullName }
 $torrentReferences = Get-ChildItem -LiteralPath $app -Filter 'MonoTorrent*.dll' -File |
     ForEach-Object { '/reference:"{0}"' -f $_.FullName }
-$testBuild = Join-Path $profile 'TV.ReleaseRegression.dll'
-$assembly = Join-Path $app 'TV.ReleaseRegression.dll'
+$shaderReferences = Get-ChildItem -LiteralPath $app -Filter 'SharpDX*.dll' -File |
+    ForEach-Object { '/reference:"{0}"' -f $_.FullName }
+$assemblyName = 'TV.ReleaseRegression.dll'
+$testBuild = Join-Path $profile $assemblyName
+# Keep the assembly identity required by InternalsVisibleTo while using a unique copied filename.
+$assembly = Join-Path $app ('TV.ReleaseRegression.' + [Guid]::NewGuid().ToString('N') + '.dll')
 $responseFile = Join-Path $profile 'compile.rsp'
+$regressionExitCode = 1
 @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
     ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app),
     ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app)) +
-    $references + $torrentReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
+    $references + $torrentReferences + $shaderReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
-    ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) |
+    ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/debug-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/amns-native-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/shader-regressions.cs"' -f $PSScriptRoot) |
     Set-Content -LiteralPath $responseFile -Encoding utf8
 & $dotnet (Join-Path $dotnetHome "sdk/$sdk/Roslyn/bincore/csc.dll") /noconfig "@$responseFile"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -45,6 +57,7 @@ try {
         '--depsfile', (Join-Path $app 'TV.deps.json'), $assembly, $profile)
     if ($VerifyDefaultService) { $launchArgs += '--verify-default-service' }
     if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
+    if ($ShaderOnly) { $launchArgs += '--shader-only' }
     if ($VerifyPython) { $launchArgs += '--verify-python' }
     if ($VerifyBundledRuntimes) { $launchArgs += '--verify-bundled-runtimes' }
     if ($PlaybackStressMedia) {
@@ -58,5 +71,5 @@ try {
     & $dotnet @launchArgs
     $regressionExitCode = $LASTEXITCODE
 }
-finally { Remove-Item -LiteralPath $assembly }
+finally { Remove-Item -LiteralPath $assembly -Force -ErrorAction SilentlyContinue }
 exit $regressionExitCode

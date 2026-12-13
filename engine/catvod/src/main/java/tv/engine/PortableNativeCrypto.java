@@ -9,6 +9,15 @@ public final class PortableNativeCrypto {
 
     /** Identified source integer-vector transform, including native signed overflow and output digits. */
     public static byte[] czlc(byte[] input) {
+        return challenge(input, false);
+    }
+
+    /** Current ARM64 ABI has a paired loop with a wide first-lane index addition. */
+    public static byte[] czlcCurrent(byte[] input) {
+        return challenge(input, true);
+    }
+
+    private static byte[] challenge(byte[] input, boolean pairedWideIndex) {
         if(input==null)return null;
         bounded(input);
         if(input.length==0 || (input.length&3)!=0)return new byte[0];
@@ -26,7 +35,9 @@ public final class PortableNativeCrypto {
         for(int index=0;index<count;index++) {
             int value=words.getInt();
             long cube=(long)value*value*value;
-            state=(state+cube)^(long)(value+index)^index;
+            long indexed = pairedWideIndex && (index & 1) == 0 && index + 1 < count
+                    ? (long)value + index : (long)(value + index);
+            state=(state+cube)^indexed^index;
         }
         byte[] digits=new byte[11];int start=digits.length;
         while(state!=0){digits[--start]=(byte)(state&63);state>>>=6;}
@@ -54,6 +65,28 @@ public final class PortableNativeCrypto {
     }
     public static byte[] hmacSha1(byte[] input,byte[] key) {return hmac("HmacSHA1",input,key);}
     public static byte[] hmacSha256(byte[] input,byte[] key) {return hmac("HmacSHA256",input,key);}
+    public static byte[] aesCbcEncrypt(byte[] input, byte[] key, byte[] iv) { return cipher(input,key,java.util.Objects.requireNonNull(iv),true); }
+    public static byte[] aesCbcDecrypt(byte[] input, byte[] key, byte[] iv) { return cipher(input,key,java.util.Objects.requireNonNull(iv),false); }
+    public static byte[] aesEcbEncrypt(byte[] input, byte[] key) { return cipher(input,key,null,true); }
+    public static byte[] aesEcbDecrypt(byte[] input, byte[] key) { return cipher(input,key,null,false); }
+    private static byte[] cipher(byte[] input, byte[] key, byte[] iv, boolean encrypt) {
+        bounded(input); bounded(key);
+        if (iv != null) bounded(iv);
+        if (key.length != 16 && key.length != 24 && key.length != 32 || iv != null && iv.length != 16)
+            throw new IllegalArgumentException("Invalid AES key or IV length");
+        if (!encrypt && (input.length == 0 || input.length % 16 != 0)) return null;
+        try {
+            var cipher = javax.crypto.Cipher.getInstance(iv == null ? "AES/ECB/PKCS5Padding" : "AES/CBC/PKCS5Padding");
+            var keySpec = new javax.crypto.spec.SecretKeySpec(key, "AES");
+            if (iv == null) cipher.init(encrypt ? javax.crypto.Cipher.ENCRYPT_MODE : javax.crypto.Cipher.DECRYPT_MODE, keySpec);
+            else cipher.init(encrypt ? javax.crypto.Cipher.ENCRYPT_MODE : javax.crypto.Cipher.DECRYPT_MODE, keySpec, new javax.crypto.spec.IvParameterSpec(iv));
+            return cipher.doFinal(input);
+        } catch (javax.crypto.BadPaddingException | javax.crypto.IllegalBlockSizeException invalidPayload) {
+            return null;
+        } catch (java.security.GeneralSecurityException unavailable) {
+            throw new IllegalStateException("Required AES implementation is unavailable", unavailable);
+        }
+    }
     private static byte[] hmac(String algorithm,byte[] input,byte[] key) {
         bounded(input);bounded(key);
         try {

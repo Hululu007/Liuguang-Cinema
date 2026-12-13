@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -101,7 +102,8 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
     {
         if (!TryProfile(site, out var profile)) throw new InvalidDataException("缺少 App 协议参数。");
         var endpoint = await AddressAsync(profile, token).ConfigureAwait(false);
-        var path = profile.Qi ? "/api.php/qijiappapi.index/" : "/api.php/getappapi.index/";
+        var primaryPath = profile.Qi ? "/api.php/qijiappapi.index/" : "/api.php/getappapi.index/";
+        var fallbackPath = profile.Qi ? "/api.php/getappapi.index/" : "/api.php/qijiappapi.index/";
         var headers = new Dictionary<string, string>(site.GetHeaders(), StringComparer.OrdinalIgnoreCase);
         headers.TryAdd("User-Agent", profile.UserAgent);
         headers["app-user-device-id"] = _device;
@@ -111,18 +113,48 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
         if (action == "vodParse") headers["app-api-verify-sign"] = Encrypt(headers["app-api-verify-time"], profile.Key, profile.Iv);
         if (profile.Token.Length > 0) headers["app-user-token"] = profile.Token;
         var jsonBody = JsonSerializer.SerializeToElement(body);
-        var fields = jsonBody.EnumerateObject().Select(p => KeyValuePair.Create(p.Name, p.Value.ToString()));
-        var response = await http.PostFormAsync(endpoint + path + action, fields, headers,
+        var fields = jsonBody.EnumerateObject().Select(p => KeyValuePair.Create(p.Name, p.Value.ToString())).ToArray();
+        var response = await http.PostFormAsync(endpoint + primaryPath + action, fields, headers,
             cancellationToken: token).ConfigureAwait(false);
-        if ((int)response.StatusCode is < 200 or >= 300 || response.HasCloudflareChallenge)
-            throw new HttpRequestException("App 接口请求失败：" + (int)response.StatusCode);
-        using var wrapper = JsonDocument.Parse(response.Payload.Content);
+        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            var alternate = await http.PostFormAsync(endpoint + fallbackPath + action, fields, headers,
+                cancellationToken: token).ConfigureAwait(false);
+            if (alternate.StatusCode is not (HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed))
+                response = alternate;
+        }
+        var rawText = SourceHttpClient.DecodeText(response.Payload.Content);
+        if (NativeSiteToolkit.IsBrowserChallenge(response, rawText))
+            throw new SiteVerificationRequiredException(
+                site.Key,
+                site.Name,
+                response.Payload.FinalUri,
+                SiteVerificationKind.BrowserChallenge,
+                "站点启用了安全验证，请先完成浏览器验证。");
+        if ((int)response.StatusCode is < 200 or >= 300)
+        {
+            if (site.Type == 3 && site.EffectiveJar.Length > 0 &&
+                response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.Forbidden)
+                throw new SiteAdapterMismatchException($"App 接口协议不匹配（HTTP {(int)response.StatusCode}）。");
+            throw new HttpRequestException("App 接口请求失败：" + (int)response.StatusCode, null, response.StatusCode);
+        }
+        var trimmed = rawText.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            if (site.Type == 3 && site.EffectiveJar.Length > 0)
+                throw new SiteAdapterMismatchException("App 接口返回非 JSON 响应。");
+            throw new InvalidDataException("站点响应格式无法识别。");
+        }
+        using var wrapper = JsonDocument.Parse(trimmed);
         var data = wrapper.RootElement;
-        if (data.TryGetProperty("data", out var value))
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("data", out var value))
         {
             if (value.ValueKind == JsonValueKind.String)
             {
-                using var decoded = JsonDocument.Parse(Decrypt(value.GetString()!, profile.Key, profile.Iv));
+                var cipher = value.GetString();
+                if (string.IsNullOrWhiteSpace(cipher))
+                    return JsonSerializer.SerializeToElement(new { });
+                using var decoded = JsonDocument.Parse(Decrypt(cipher, profile.Key, profile.Iv));
                 return decoded.RootElement.Clone();
             }
             if (value.ValueKind is JsonValueKind.Object or JsonValueKind.Array) return value.Clone();

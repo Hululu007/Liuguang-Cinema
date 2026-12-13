@@ -5,7 +5,7 @@
 ## 核心更新
 
 ### 1. 全新品牌设计语言：「白 · 隙 · 镜」（SHIRO · MA · GLASS）
-- 参考**原研哉（Kenya Hara）的「白与余白」哲学**，融合**国际现代平面设计排版秩序**与**建筑级磨砂玻璃（WinUI `AcrylicBrush` + `1px` 高光描边）**，建立全新的完整品牌规范与动效规范文档（`docs/brand-design-system.md`、`docs/motion-spec.md`、`docs/design-guide.md`）。
+- 参考**原研哉（Kenya Hara）的「白与余白」哲学**，融合**国际现代平面设计排版秩序**与**建筑级磨砂玻璃（WinUI `AcrylicBrush` + `1px` 高光描边）**，建立全新的完整品牌规范与动效规范文档（`docs/项目经验/专题/brand-design-system.md`、`docs/项目经验/专题/motion-spec.md`、`docs/项目经验/专题/design-guide.md`）。
 - **暗室素墨（默认深色）与素白画廊（浅色）双主题体系**：全面告别旧版深蓝灰与暖黄配色，以温润素墨黑（`#0B0B0D`）与宣纸白（`#F6F5F0`）作为静谧银幕画布，主操作采用克制的**墨白高反差**，并以单一**朱砂落款红（Vermilion `#E8503E` / `#CE3A2B`）**点缀品牌光点、滑轨指示条、进度光束与 `ON AIR` 广播状态；完整支持 Windows 高对比度无障碍模式。
 
 ### 2. 「光隙 · Aperture」品牌图标与全站几何图标翻新

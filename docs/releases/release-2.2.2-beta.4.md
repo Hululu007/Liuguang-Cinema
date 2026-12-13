@@ -29,7 +29,7 @@
 - **Java 桌面引擎标准 JCA 兼容**：`engine/catvod` 注册标准 `BouncyCastleProvider` 解决 OpenJDK 17 下 `AES/CBC/PKCS7Padding` 缺失导致的 `csp_AppDrama` 等站点崩溃，并修复 `DesktopApplication.getExternalFilesDir` 返回真实目录。
 - **桌面优先搜索与跨仓换源**：`SourceRecoveryService` 与 `SearchViewModel` 按桌面原生/XBPQ/CMS > JS/Py > 通用 Java 排序调度，自动会话级跳过需 Android `.so` 原生库的站点，并在当前仓可用桌面原生源不足时自动跨已导入仓库兜底换源（修复跨仓 `SiteKey` 同名遮蔽风险）。
 - **七仓 `v1.0.3` 随包适配包**：重建全部 7 仓 `v1.0.3` 适配包（原生覆盖提升至 166 站点）并同步 SHA-256 清单。
-- **仓库作者实战指南**：新增 [Windows 端仓库接口制作与安卓源移植指南](../repo-author-guide.md)，提供 30 秒选型表、6 类开箱即用原生/XBPQ/JS/工具站模板、安卓源 5 步移植对照表、RepoPack 打包与一键命令行验收脚本。
+- **仓库作者实战指南**：新增 [Windows 端仓库接口制作与安卓源移植指南](../项目经验/专题/repo-author-guide.md)，提供 30 秒选型表、6 类开箱即用原生/XBPQ/JS/工具站模板、安卓源 5 步移植对照表、RepoPack 打包与一键命令行验收脚本。
 
 ## 验证记录
 

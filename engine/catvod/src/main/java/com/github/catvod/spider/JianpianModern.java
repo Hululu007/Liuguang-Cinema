@@ -6,13 +6,10 @@ import com.github.catvod.bean.Class;
 import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.crawler.Spider;
-import com.github.catvod.net.OkHttp;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -22,25 +19,33 @@ import java.util.List;
 import java.util.Map;
 
 public class JianpianModern extends Spider {
-    private static final Map<String, String> HEADERS = new HashMap<>();
-    static {
-        HEADERS.put("User-Agent", "Mozilla/5.0 (Linux; Android 7.1.2; V2049A Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/81.0.4044.117 Mobile Safari/537.36;webank/h5face;webank/1.0;netType:NETWORK_WIFI;appVersion:422;packageName:com.jp3.xg3");
-    }
+    private static final Map<String, String> HEADERS = Map.of("User-Agent", "Mozilla/5.0 (Linux; Android 7.1.2; V2049A Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/81.0.4044.117 Mobile Safari/537.36;webank/h5face;webank/1.0;netType:NETWORK_WIFI;appVersion:422;packageName:com.jp3.xg3");
 
     private final List<String> sites = new ArrayList<>();
     private volatile String selectedSite = "";
 
     @Override
-    public void init(Context context, String ext) {
+    public synchronized void init(Context context, String ext) {
         sites.clear();
         selectedSite = "";
         if (ext == null || ext.isBlank()) return;
-        JSONObject config = new JSONObject(ext);
-        Object value = config.opt("site");
-        if (value instanceof JSONArray array) {
-            for (int i = 0; i < array.length(); i++) addSite(array.optString(i));
-        } else if (value != null) {
-            addSite(value.toString());
+        String trimmed = ext.trim();
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            for (String part : trimmed.split("[,\\r\\n]+")) addSite(part);
+            return;
+        }
+        try {
+            JSONObject config = new JSONObject(trimmed);
+            for (String key : new String[]{"site", "url", "siteUrl", "host"}) {
+                Object value = config.opt(key);
+                if (value instanceof JSONArray array) {
+                    for (int i = 0; i < array.length(); i++) addSite(array.optString(i));
+                } else if (value != null && value != JSONObject.NULL) {
+                    addSite(value.toString());
+                }
+            }
+        } catch (Exception invalidConfig) {
+            System.err.println("[JianpianModern] Ignored malformed site configuration");
         }
     }
 
@@ -48,21 +53,21 @@ public class JianpianModern extends Spider {
         if (value == null) return;
         String site = value.trim().replaceAll("/+$", "");
         try {
-            URI uri = URI.create(site);
-            if ((uri.getScheme().equals("http") || uri.getScheme().equals("https")) && uri.getHost() != null && uri.getUserInfo() == null && !sites.contains(site))
-                sites.add(site);
-        } catch (Exception ignored) {
+            tv.engine.PublicHttp.requirePublicUrl(site, false);
+            if (!sites.contains(site)) sites.add(site);
+        } catch (Exception invalidSite) {
+            System.err.println("[JianpianModern] Ignored invalid or non-public site endpoint");
         }
     }
 
     private JSONObject get(String path) throws Exception {
         LinkedHashSet<String> candidates = new LinkedHashSet<>();
         if (!selectedSite.isEmpty()) candidates.add(selectedSite);
-        candidates.addAll(sites);
+        synchronized (this) { candidates.addAll(sites); }
         Exception failure = null;
         for (String site : candidates) {
             try {
-                String body = OkHttp.string(site + path, HEADERS);
+                String body = tv.engine.PublicHttp.string(site + path, HEADERS);
                 if (body == null || body.isBlank()) throw new IOException("Empty Jianpian response");
                 JSONObject result = new JSONObject(body);
                 selectedSite = site;
@@ -149,21 +154,31 @@ public class JianpianModern extends Spider {
         return Result.string(cards(get("/api/dyTag/list?category_id=88"), "2"));
     }
 
+    private static int page(String value) {
+        try { return Math.max(1, Integer.parseInt(value)); }
+        catch (RuntimeException invalid) { return 1; }
+    }
+
+    private static String query(String value) {
+        return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
+    }
+
     @Override
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) throws Exception {
         Map<String, String> extra = extend == null ? Map.of() : extend;
+        int page = page(pg);
         String path = tid.equals("67")
-                ? "/api/crumb/shortList?fcate_pid=67&sort=update&page=" + pg + "&category_id=" + extra.getOrDefault("category_id", "")
-                : "/api/crumb/list?fcate_pid=" + tid + "&category_id=" + extra.getOrDefault("category_id", "") +
-                  "&area=" + extra.getOrDefault("area", "") + "&year=" + extra.getOrDefault("year", "") +
-                  "&type=" + extra.getOrDefault("type", "") + "&sort=" + extra.getOrDefault("sort", "hot") + "&page=" + pg;
+                ? "/api/crumb/shortList?fcate_pid=67&sort=update&page=" + page + "&category_id=" + query(extra.getOrDefault("category_id", ""))
+                : "/api/crumb/list?fcate_pid=" + query(tid) + "&category_id=" + query(extra.getOrDefault("category_id", "")) +
+                  "&area=" + query(extra.getOrDefault("area", "")) + "&year=" + query(extra.getOrDefault("year", "")) +
+                  "&type=" + query(extra.getOrDefault("type", "")) + "&sort=" + query(extra.getOrDefault("sort", "hot")) + "&page=" + page;
         List<Vod> list = cards(get(path), tid);
-        return Result.get().vod(list).page(Integer.parseInt(pg), list.size() < 24 ? Integer.parseInt(pg) : Integer.MAX_VALUE, 24, list.size()).string();
+        return Result.get().vod(list).page(page, list.size() < 24 ? page : Integer.MAX_VALUE, 24, list.size()).string();
     }
 
     @Override
     public String searchContent(String key, boolean quick, String pg) throws Exception {
-        String path = "/api/v2/search/videoV2?key=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&category_id=88&page=" + pg + "&pageSize=20";
+        String path = "/api/v2/search/videoV2?key=" + query(key) + "&category_id=88&page=" + page(pg) + "&pageSize=20";
         return Result.string(cards(get(path), "0"));
     }
 

@@ -49,7 +49,12 @@ public sealed class PlaybackResolver(AppServices services)
             request.HasFixedVideoTrack = !request.IsMusic;
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(input.LocalPath);
             if (!request.IsMusic && !forDownload && !request.IsDiscImage)
-                await ApplyProbedColorAsync(request, MediaColorProbe.ProbeFile(input.LocalPath), getHdrOutput, token);
+            {
+                var path = input.LocalPath;
+                var color = await Task.Run(() => MediaColorProbe.ProbeFile(path), token);
+                token.ThrowIfCancellationRequested();
+                await ApplyProbedColorAsync(request, color, getHdrOutput, token);
+            }
             return request;
         }
         if (request.IsIncomingCast && input?.Scheme is "http" or "https") return request;
@@ -125,6 +130,11 @@ public sealed class PlaybackResolver(AppServices services)
             bool? nativeHdr = getHdrOutput is not null && nativeAdvanced && !forDownload && !request.IsMusic && isBilibili
                 ? await getHdrOutput(token) : null;
             var result = await services.Vod.ResolvePlayAsync(site, flag, request.Url, quality, request.Item?.CloudProvider, forDownload, nativeHdr, colorRestoration, token);
+            if (Uri.TryCreate(result.Url, UriKind.Absolute, out var localProxy) && localProxy.IsLoopback &&
+                !services.Cloud.OwnsMediaAddress(localProxy) && !AndroidHostMedia.TryGetHlsTarget(result.Url, out _))
+                throw new SiteUnavailableException("此播放地址需要外部适配器的媒体代理。", "external-media-proxy");
+            foreach (var address in (result.Subtitles ?? []).Concat(result.AudioTracks ?? []).Concat(result.AudioVariants.Select(v => v.Url)))
+                EnsureNativeProxy(address);
             request.Notice ??= result.PlaybackNotice;
             request.ColorKind = result.ColorKind;
             request.NativeHdrOutput = nativeHdr == true;
@@ -202,9 +212,8 @@ public sealed class PlaybackResolver(AppServices services)
             }
             if (variant is null && (result.Parse == 1 || result.Jx == 1) && !directMedia)
             {
-                var userAgent = result.BrowserFailureMessage is null ? request.Headers.GetValueOrDefault("User-Agent") : null;
-                var sniffed = result.Jx == 1 ? null : await services.Sniffer.SniffAsync(request.Url, userAgent,
-                    result.BrowserMediaFilter, result.BrowserAudioPlayback || request.IsMusic, token);
+                var sniffed = result.Jx == 1 ? null : await CSharpPagePlayback.ResolveAsync(services.Http, request.Url, request.Headers,
+                    request.SiteKey, site.Name, result.BrowserMediaFilter, result.BrowserAudioPlayback || request.IsMusic, token);
                 if (sniffed is not null)
                 {
                     if (Uri.TryCreate(result.Url, UriKind.Absolute, out var page))
@@ -231,7 +240,7 @@ public sealed class PlaybackResolver(AppServices services)
                             contentType = HlsManifest.RecognizeResponse(request.Url,
                                 await services.Http.ProbeMediaTypeAsync(resolved, request.Headers, token));
                         if (contentType is null)
-                            throw new InvalidDataException((result.Jx == 1 ? null : services.Sniffer.RuntimeIssue) ?? "没有解析到可播放的媒体，请切换线路。");
+                            throw new SiteUnavailableException("此播放页没有返回 C# 可识别的媒体数据，请切换线路或更新适配。", "csharp-page-playback-unavailable");
                     }
                     request.Headers.TryAdd("Referer", result.Url);
                 }
@@ -244,6 +253,8 @@ public sealed class PlaybackResolver(AppServices services)
         if (MagnetPlayback.IsMagnet(request.Url)) return ResolveMagnet(request);
         if (!IsRemoteMediaAddress(request.Url))
             throw new InvalidDataException("站点未提供支持的播放地址。");
+        if (site?.Type is 3 or 4 && Uri.TryCreate(request.Url, UriKind.Absolute, out var resolvedMedia))
+            EnsureNativeProxy(resolvedMedia);
 
         if (!request.UsesProviderVideoHeights)
         {
@@ -287,10 +298,17 @@ public sealed class PlaybackResolver(AppServices services)
                             hdrOutput == false && colorRestoration && VideoColorCompatibility.IsEnhancedColor(request.ColorKind);
                         request.PromptForColorRestoration = hdrOutput == false && !colorRestoration &&
                             selection.EnhancedColorAvailable && request.ColorKind != VideoColorKind.DolbyVisionProfile5;
-                        if (selection.Heights.Count > 0) request.AvailableVideoHeights = selection.Heights;
+                        if (selection.Heights.Count > 0)
+                        {
+                            request.AvailableVideoHeights = selection.Heights;
+                            request.MainVideoHeight = Math.Max(request.MainVideoHeight,
+                                selection.SelectedQuality?.Height is > 0 and var selectedH ? selectedH : selection.Heights.Max());
+                        }
                         if (selection.QualityOptions.Count > 0 && (!request.IsMusic || selection.AudioOnly && !usesDeclaredAudioVariant))
                             request.AvailableQualities = selection.QualityOptions;
                         request.ResolvedQuality ??= selection.SelectedQuality;
+                        if (request.ResolvedQuality?.Height is > 0 and var resolvedHeight)
+                            request.MainVideoHeight = Math.Max(request.MainVideoHeight, resolvedHeight);
                         request.CurrentStreamBandwidthBps = selection.SelectedBandwidthBps;
                         request.SameResolutionBitratesBps = selection.SameResolutionBitratesBps;
                         request.UsesNativeAdaptiveBitrate = !selection.AudioOnly && variantQuality.Height == 0 && !variantQuality.RequestsOriginal &&
@@ -299,8 +317,9 @@ public sealed class PlaybackResolver(AppServices services)
                             throw new NotSupportedException($"该线路未提供 {quality.Name}。");
                         if (hdrOutput.HasValue)
                             Diagnostics.Log($"HLS selected: {quality.Name}, {selection.Range}, {selection.VariantCount} variants, HDR output={hdrOutput.Value}");
-                        if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod &&
-                            request.ColorKind == VideoColorKind.Unknown && (colorRestoration || nativeAdvanced || clarityEnhancement))
+                        var needsHlsProbe = request.ColorKind == VideoColorKind.Unknown &&
+                            (colorRestoration || nativeAdvanced || (clarityEnhancement && request.MainVideoHeight <= 0));
+                        if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod && needsHlsProbe)
                         {
                             await TryProbeHlsMediaInfoAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
                         }
@@ -412,13 +431,17 @@ public sealed class PlaybackResolver(AppServices services)
             var cleanHls = isHls && !forDownload && !string.Equals(
                 await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
             var needsAudioType = AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
-            if (useHttpProxy || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
+            var prefetchVideo = !forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
+                !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
+                IsSingleVideoFile(mediaUri, contentType) && SourceHttpClient.IsPublicHttpAddress(mediaUri) &&
+                await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
+            if (useHttpProxy || prefetchVideo || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
                 cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null))
             {
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
                     UnwrapPngHlsSegments = unwrapPngHlsSegments,
-                    UseBoundedRanges = AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
+                    UseBoundedRanges = prefetchVideo || AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
                 }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
                     preserveTimeline: PreserveHlsTimeline(request, forDownload));
                 request.Headers.Clear();
@@ -454,21 +477,24 @@ public sealed class PlaybackResolver(AppServices services)
     internal static async Task<MediaColorInfo> ProbeRemoteMediaInfoAsync(SourceHttpClient http, Uri mediaUri,
         IReadOnlyDictionary<string, string> headers, CancellationToken token)
     {
-        const int probeBytes = 512 * 1024;
-        const int maxMoovBytes = 2 * 1024 * 1024;
-        var timeout = TimeSpan.FromMilliseconds(1500);
+        // Keep remote startup probes tiny and bounded (64 KB initial head + at most 1 MB tail moov within 800 ms total)
+        // so normal 720p/1080p VOD playback never stalls waiting for multi-megabyte pre-probes.
+        const int probeBytes = 64 * 1024;
+        const int maxMoovBytes = 1024 * 1024;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(800));
         var head = await http.ReadMediaRangeAsync(mediaUri, 0, probeBytes - 1, headers,
-            probeBytes, timeout, token);
+            probeBytes, TimeSpan.FromMilliseconds(600), budget.Token);
         if (head is null || head.Content.Length < 12) return default;
         var info = MediaColorProbe.ProbeBytes(head.Content);
-        if (info.Height <= 0 && head.TotalLength is > 0 &&
+        if (info.Height <= 0 && head.TotalLength is > 0 && !budget.IsCancellationRequested &&
             MediaColorProbe.TryFindMp4MoovRange(head.Content, head.TotalLength.Value, maxMoovBytes, out var offset, out var length) &&
             offset + length > head.Content.Length)
         {
             var target = head.FinalUri;
             var rangeHeaders = MediaRequestHeaders.ForTarget(headers, mediaUri, target);
             var moov = await http.ReadMediaRangeAsync(target, offset, offset + length - 1, rangeHeaders,
-                maxMoovBytes, timeout, token);
+                maxMoovBytes, TimeSpan.FromMilliseconds(600), budget.Token);
             if (moov is not null && moov.Content.Length == length)
                 info = MediaColorProbe.ProbeMp4Metadata(moov.Content);
         }
@@ -522,23 +548,25 @@ public sealed class PlaybackResolver(AppServices services)
             var mediaUri = playlistUri;
             var origin = Uri.TryCreate(request.Url, UriKind.Absolute, out var orig) ? orig : playlistUri;
 
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(TimeSpan.FromMilliseconds(850));
+
             // If this is a master playlist missing VIDEO-RANGE tags, follow its first variant down to the media playlist.
             if (mediaText.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
             {
                 var variantRef = ExtractFirstHlsUri(mediaText, afterTag: "#EXT-X-STREAM-INF:");
                 if (string.IsNullOrWhiteSpace(variantRef) || !Uri.TryCreate(mediaUri, variantRef, out var variantUri) ||
                     variantUri.Scheme is not ("http" or "https")) return;
-                using var vCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                vCts.CancelAfter(TimeSpan.FromMilliseconds(1000));
                 var vPayload = await services.Http.GetBytesAsync(variantUri.AbsoluteUri,
                     MediaRequestHeaders.ForTarget(request.Headers, origin, variantUri),
-                    maxBytes: 512 * 1024, cancellationToken: vCts.Token, scopeRedirectHeaders: true);
+                    maxBytes: 256 * 1024, cancellationToken: budget.Token, scopeRedirectHeaders: true,
+                    requestTimeout: TimeSpan.FromMilliseconds(550));
                 mediaText = Encoding.UTF8.GetString(vPayload.Content);
                 mediaUri = vPayload.FinalUri;
                 if (!HlsManifest.IsMediaPlaylist(mediaText)) return;
             }
 
-            // Prefer #EXT-X-MAP (fMP4 init segment with colr/dvcC), otherwise probe first MPEG-TS/M4S segment head (<= 128 KB).
+            // Prefer #EXT-X-MAP (fMP4 init segment with colr/dvcC), otherwise probe first MPEG-TS/M4S segment head (<= 64 KB).
             var sampleRef = ExtractHlsMapUri(mediaText) ?? ExtractFirstHlsUri(mediaText, afterTag: "#EXTINF:");
             if (string.IsNullOrWhiteSpace(sampleRef) || !Uri.TryCreate(mediaUri, sampleRef, out var sampleUri) ||
                 sampleUri.Scheme is not ("http" or "https")) return;
@@ -546,9 +574,9 @@ public sealed class PlaybackResolver(AppServices services)
             var headBytes = await services.Http.ReadHeadBytesAsync(
                 sampleUri,
                 MediaRequestHeaders.ForTarget(request.Headers, origin, sampleUri),
-                maxBytes: 128 * 1024,
-                requestTimeout: TimeSpan.FromMilliseconds(1200),
-                cancellationToken: token);
+                maxBytes: 64 * 1024,
+                requestTimeout: TimeSpan.FromMilliseconds(600),
+                cancellationToken: budget.Token);
             if (headBytes is not { Length: >= 16 }) return;
 
             var info = MediaColorProbe.ProbeBytes(headBytes);
@@ -636,6 +664,12 @@ public sealed class PlaybackResolver(AppServices services)
         Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() is ".mp4" or ".m4v" or ".webm" or ".mkv" or ".mov" or ".avi" or ".flv" or ".iso";
 
     private static bool IsLoopback(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsLoopback;
+
+    private void EnsureNativeProxy(Uri address)
+    {
+        if (address.IsLoopback && !services.Cloud.OwnsMediaAddress(address))
+            throw new SiteUnavailableException("此媒体地址依赖外部适配器的本机代理。", "external-media-proxy");
+    }
 
     private void ProxyTracks(PlaybackRequest request, Uri mediaUri)
     {

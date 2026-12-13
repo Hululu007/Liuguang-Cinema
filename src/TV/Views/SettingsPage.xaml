@@ -351,7 +351,7 @@
                                         </Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
                                             <TextBlock Text="允许外部 Java 和 Python 适配器" Style="{StaticResource LabelText}" TextWrapping="Wrap" />
-                                            <TextBlock Text="仅对信任的仓库启用。外部适配器会以当前 Windows 用户的权限运行。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                            <TextBlock Text="仅对信任的仓库启用目录兼容。外部适配器会以当前 Windows 用户的权限运行；播放解析、解密和代理始终使用 C#。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding AllowExternalExecutables, Mode=TwoWay}"
                                                       AutomationProperties.Name="允许外部 Java 和 Python 适配器"

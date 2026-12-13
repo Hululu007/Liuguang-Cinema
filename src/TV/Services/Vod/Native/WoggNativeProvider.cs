@@ -340,7 +340,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                         _forbiddenUntil[originKey] = DateTimeOffset.UtcNow.AddMinutes(10);
                         if (_http.Sessions is not null)
                             await _http.Sessions.ClearAsync(root, cancellationToken).ConfigureAwait(false);
-                        challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
+                        if (isChallenge)
+                            challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
                         accessError = new HttpRequestException($"玩偶入口 {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
                         Diagnostics.Log($"玩偶入口 {root.IdnHost}：{(int)statusCode} (challenge={isChallenge})");
                         break;
@@ -366,7 +367,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                         if (statusCode == HttpStatusCode.Forbidden || isChallenge)
                         {
                             document.Dispose();
-                            challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
+                            if (isChallenge)
+                                challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
                             accessError = new HttpRequestException($"玩偶入口 {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
                             break;
                         }

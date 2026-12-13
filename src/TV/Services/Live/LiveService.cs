@@ -87,7 +87,7 @@ public sealed partial class LiveService
 
     private static List<LiveChannel> Parse(string text, LiveSource source, Dictionary<string, string> headers, Uri origin)
     {
-        var trimmed = text.Trim().Trim('\uFEFF');
+        var trimmed = text.Trim().Trim('\uFEFF').Trim();
         if (trimmed.StartsWith("#EXTM3U", StringComparison.OrdinalIgnoreCase)) return ParseM3U(trimmed, source, headers, origin);
         if (trimmed.StartsWith('{') || trimmed.StartsWith('[')) return ParseJson(trimmed, source, headers);
         return ParseText(trimmed, source, headers);

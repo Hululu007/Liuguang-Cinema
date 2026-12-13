@@ -12,9 +12,21 @@ public sealed partial class DatabaseService
         await InitializeAsync(token).ConfigureAwait(false);
         await using var connection = await OpenAsync(token).ConfigureAwait(false);
         var id = GetRequestId(request);
-        var episodes = await ReadEpisodeHistoryAsync(connection, id, token).ConfigureAwait(false);
-        if (episodes.Count > 0)
-            return episodes.Find(episode => string.Equals(episode.Key, key, StringComparison.Ordinal));
+        // The composite primary key serves a single resume without sorting
+        // and materializing the full watched-episode list.
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = """
+                SELECT name,line_index,episode_index,position,duration,updated
+                FROM episode_history WHERE history_id=$id AND episode_key=$key
+                """;
+            command.Parameters.AddWithValue("$id", id);
+            command.Parameters.AddWithValue("$key", key);
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (await reader.ReadAsync(token).ConfigureAwait(false))
+                return new WatchedEpisode(key, reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2),
+                    reader.GetInt64(3), reader.GetInt64(4), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)));
+        }
         var legacy = await ReadLegacyEpisodeAsync(connection, id, transaction: null, token).ConfigureAwait(false);
         return legacy?.Key == key ? legacy : null;
     }

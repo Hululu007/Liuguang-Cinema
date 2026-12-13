@@ -2,6 +2,37 @@ using TV.Models;
 
 namespace TV.Services.Playback;
 
+// Once per second, measure only this process. Leave the decoder and selected
+// rendition alone. Background previews and optional sharpening yield first.
+internal sealed class PlaybackCpuBudget
+{
+    private long _at = -1;
+    private double _previousCpuMs;
+    private int _busySamples;
+    private int _coolSamples;
+    internal bool Busy { get; private set; }
+
+    internal void Observe(long now, double cpuMs, int processors, bool playing)
+    {
+        var elapsed = now - _at;
+        var usage = (cpuMs - _previousCpuMs) / Math.Max(1, elapsed) / Math.Max(1, processors);
+        if (_at < 0 || elapsed is < 500 or > 3000 || !playing || !double.IsFinite(usage) || usage < 0)
+        {
+            _busySamples = _coolSamples = 0;
+            Busy = false;
+        }
+        else
+        {
+            _busySamples = usage >= 0.75 ? Math.Min(2, _busySamples + 1) : 0;
+            _coolSamples = usage < 0.55 ? Math.Min(4, _coolSamples + 1) : 0;
+            if (_busySamples >= 2) Busy = true;
+            else if (_coolSamples >= 4) Busy = false;
+        }
+        _at = now;
+        _previousCpuMs = cpuMs;
+    }
+}
+
 internal enum AdaptiveNoticeKind
 {
     BitrateLowered,
@@ -11,6 +42,21 @@ internal enum AdaptiveNoticeKind
 
 internal static class AdaptiveQualityLadder
 {
+    // Network budget is per wall second. The manifest describes bits per media second.
+    internal static long? LowerBitrate(IReadOnlyList<long>? rates, long current, double budgetBytes = 0)
+    {
+        if (rates is not { Count: > 1 } || current <= 0) return null;
+        var limit = double.IsFinite(budgetBytes) && budgetBytes > 0 ? budgetBytes * 8 : double.MaxValue;
+        long best = 0, lowest = long.MaxValue;
+        foreach (var rate in rates)
+        {
+            if (rate <= 0 || rate >= current * 0.90) continue;
+            lowest = Math.Min(lowest, rate);
+            if (rate <= limit) best = Math.Max(best, rate);
+        }
+        return best > 0 ? best : lowest < long.MaxValue ? lowest : null;
+    }
+
     internal static IReadOnlyList<QualityOption> Order(IEnumerable<QualityOption> options) =>
         options.Where(option => option.IsSpecific && option.Height > 0 && option.IsAvailable)
             .Distinct()
@@ -48,7 +94,19 @@ internal static class AdaptiveQualityLadder
                 }
             }
         }
-        if (currentIndex < 0) currentIndex = 0;
+        if (currentIndex < 0)
+        {
+            var lowerIndex = -1;
+            for (var i = 0; i < ladder.Count; i++)
+            {
+                if (ladder[i].Height >= fallbackHeight) continue;
+                lowerIndex = i;
+                break;
+            }
+            if (lowerIndex < 0) return default;
+            var lower = ladder[lowerIndex];
+            return (lower, lowerIndex > 0 && lower.Height == ladder[lowerIndex - 1].Height);
+        }
         if (currentIndex + 1 >= ladder.Count) return default;
         var next = ladder[currentIndex + 1];
         return (next, next.Height == ladder[currentIndex].Height);
@@ -136,16 +194,16 @@ internal sealed class NetworkThroughputMeter
                 return;
             }
 
-            // Asymmetric winsorized EWMA: react immediately to genuine bandwidth drops (0.28),
-            // while bounding single-sample upward spikes (<= 3x current estimate, alpha 0.16)
-            // so a 10ms local/CDN cache hit cannot fabricate false multi-MB/s bandwidth.
-            var alpha = sample < _ewmaBytesPerSecond ? 0.28 : 0.16;
+            // Byte-weighted asymmetric winsorized EWMA: full weight for media chunks (>= 256 KB),
+            // damped for tiny API/manifest probes so small transfers or cache bursts cannot distort EWMA or stability.
+            var sizeFactor = Math.Clamp(bytes / (256.0 * 1024.0), 0.15, 1.0);
+            var alpha = (sample < _ewmaBytesPerSecond ? 0.28 : 0.16) * sizeFactor;
             var boundedSample = sample > _ewmaBytesPerSecond ? Math.Min(sample, _ewmaBytesPerSecond * 3.0) : sample;
             var difference = boundedSample - _ewmaBytesPerSecond;
             _ewmaBytesPerSecond = Math.Max(1, _ewmaBytesPerSecond + difference * alpha);
 
-            var relative = Math.Clamp((sample - _ewmaBytesPerSecond) / Math.Max(1, _ewmaBytesPerSecond), -3.0, 3.0);
-            _variance += (relative * relative - _variance) * 0.18;
+            var relative = Math.Clamp((boundedSample - _ewmaBytesPerSecond) / Math.Max(1, _ewmaBytesPerSecond), -3.0, 3.0);
+            _variance += (relative * relative - _variance) * (0.18 * sizeFactor);
         }
     }
 
@@ -243,7 +301,9 @@ internal readonly record struct AdaptivePlaybackSample(
     double NextHigherBitrateBytesPerSec = 0,
     bool HasSameResolutionLowerBitrate = false,
     int StallEventsInWindow = 0,
-    double AverageRttMs = 0);
+    double AverageRttMs = 0,
+    double PlaybackRate = 1,
+    bool ThroughputStale = false);
 
 internal readonly record struct AdaptivePlaybackDecision(
     double TargetBytesPerSecond,
@@ -284,6 +344,19 @@ internal sealed class AdaptivePlaybackController
 
     internal int OscillationPenaltyLevel => _oscillationPenaltyLevel;
     internal bool IsWeakNetworkActive { get; private set; }
+    internal PlaybackCpuBudget CpuBudget { get; } = new();
+
+    internal double UpdateEnhancement(double cost, double budget, bool audioPressure)
+    {
+        if (audioPressure) return _enhancementScale = 0;
+        if (CpuBudget.Busy) _enhancementScale = Math.Min(0.60, _enhancementScale);
+        if (!double.IsFinite(cost) || !double.IsFinite(budget) || cost <= 0 || budget <= 0) return _enhancementScale;
+        var ratio = cost / budget;
+        if (ratio > 1.35) _enhancementScale = 0;
+        else if (ratio > 1.02) _enhancementScale = Math.Min(_enhancementScale, 0.60);
+        else if (ratio < 0.75) _enhancementScale = Math.Min(CpuBudget.Busy ? 0.60 : 1, _enhancementScale + 0.04);
+        return _enhancementScale;
+    }
 
     internal AdaptivePlaybackDecision Evaluate(in AdaptivePlaybackSample sample)
     {
@@ -293,6 +366,12 @@ internal sealed class AdaptivePlaybackController
         var streamRate = sample.StreamBitrateBytesPerSec > 0 && double.IsFinite(sample.StreamBitrateBytesPerSec)
             ? sample.StreamBitrateBytesPerSec : 0;
         var rttMs = double.IsFinite(sample.AverageRttMs) ? Math.Max(0, sample.AverageRttMs) : 0;
+        var speed = double.IsFinite(sample.PlaybackRate) && sample.PlaybackRate > 0
+            ? Math.Clamp(sample.PlaybackRate, 0.25, 4) : 1;
+        streamRate *= speed;
+        buffered /= speed;
+        // Idle prefetch is not evidence of congestion or of capacity for an upgrade.
+        if (sample.ThroughputStale) throughput = 0;
         // Direct playback often has no proxy samples. Missing measurements cannot establish a weak network.
         if (stability == 0 && throughput == 0 && buffered == 0 && rttMs == 0) stability = 0.85;
 
@@ -313,10 +392,12 @@ internal sealed class AdaptivePlaybackController
         var pressureBonus = sample.IsBuffering ? 5.0 : (_bufferDrainVelocity < -0.25 ? 3.5 : 0.0);
         var targetBuffer = Math.Clamp(8.0 + jitterBonus + rttBonus + pressureBonus - bufferHealth * 2.0, 8.0, 34.0);
 
-        // 2. Stepless target bitrate budget (BOLA-lite safety factor modulated by buffer health & network stability).
-        var safetyFactor = 0.66 + bufferHealth * 0.20 + stability * 0.06;
+        // 2. Stepless target bitrate budget (BOLA-lite safety factor modulated by buffer health, stability, drain velocity & RTT).
+        var drainPenalty = _bufferDrainVelocity < -0.15 ? Math.Clamp(-_bufferDrainVelocity * 0.08, 0, 0.14) : 0;
+        var rttPenalty = rttMs > 250 ? Math.Clamp((rttMs - 250) / 3000.0, 0, 0.08) : 0;
+        var safetyFactor = 0.66 + bufferHealth * 0.20 + stability * 0.06 - drainPenalty - rttPenalty;
         if (sample.IsBuffering) safetyFactor *= 0.85;
-        var targetBytes = throughput > 0 ? throughput * Math.Clamp(safetyFactor, 0.55, 0.92) : 0;
+        var targetBytes = throughput > 0 ? throughput * Math.Clamp(safetyFactor, 0.50, 0.92) / speed : 0;
 
         // 3. Recommended proxy prefetch concurrency:
         //    - Weak / jittery / draining network: 1 lane (strict sequential priority so N+1 gets 100% of link!)
@@ -334,13 +415,7 @@ internal sealed class AdaptivePlaybackController
             concurrency = 3;
 
         // 4. Local GPU/renderer enhancement budget scaling (continuous, decoupled from network stalls).
-        if (sample.FrameCostMs > 0 && sample.FrameBudgetMs > 0)
-        {
-            var ratio = sample.FrameCostMs / sample.FrameBudgetMs;
-            var delta = ratio > 1.02 ? -Math.Clamp((ratio - 0.98) * 0.14, 0.02, 0.10)
-                : ratio < 0.75 ? 0.015 : 0;
-            _enhancementScale = Math.Clamp(_enhancementScale + delta, 0.35, 1.0);
-        }
+        UpdateEnhancement(sample.FrameCostMs, sample.FrameBudgetMs, false);
 
         // 5. Unified Quality & Stepless Bitrate State Machine
         var action = AdaptiveAction.Maintain;
@@ -386,10 +461,17 @@ internal sealed class AdaptivePlaybackController
                 _deficitSinceMs = -1;
             }
 
+            // A ten-second dwell cannot protect a buffer that will empty in two seconds.
+            // Require several fresh, consecutive observations and a measured downward slope.
+            var imminent = !sample.IsBuffering && sustainedDeficit && _bufferDrainVelocity < -0.30 &&
+                buffered <= -_bufferDrainVelocity * 3.0;
             var shouldStepDown =
                 (_bufferingSinceMs >= 0 && sample.NowMs - _bufferingSinceMs >= 8_000) ||
                 microStallBurst ||
-                (_deficitSinceMs >= 0 && sample.NowMs - _deficitSinceMs >= 10_000);
+                (_deficitSinceMs >= 0 && sample.NowMs - _deficitSinceMs >= (imminent ? 3_000 : 10_000));
+
+            if (sample.NowMs < _downgradeCooldownUntilMs)
+                _lastProcessedStallCount = Math.Max(_lastProcessedStallCount, sample.StallEventsInWindow);
 
             if (shouldStepDown && hasAnyLower && sample.NowMs >= _downgradeCooldownUntilMs)
             {
@@ -410,10 +492,10 @@ internal sealed class AdaptivePlaybackController
             else if (severeBuffering || sustainedDeficit || buffered < targetBuffer * 0.45)
             {
                 // Shield quality first via expanded buffer & sequential priority before touching resolution/bitrate.
+                _stableSinceMs = -1;
                 if (sample.IsBuffering || sustainedDeficit || concurrency == 1)
                 {
                     action = AdaptiveAction.ProtectBuffer;
-                    _stableSinceMs = -1;
                 }
             }
             else
@@ -422,9 +504,9 @@ internal sealed class AdaptivePlaybackController
                 var requiredHeadroom = 1.35 + _oscillationPenaltyLevel * 0.20; // 1.35x -> 1.55x -> 1.75x -> 1.95x
                 var requiredStableMs = BaseUpgradeStableWindowMs * (1 + _oscillationPenaltyLevel); // 60s -> 120s -> 180s -> 240s
                 var bitrateReady = sample.NextHigherBitrateBytesPerSec <= 0 ||
-                    throughput >= sample.NextHigherBitrateBytesPerSec * requiredHeadroom;
+                    throughput >= sample.NextHigherBitrateBytesPerSec * speed * requiredHeadroom;
 
-                if (sample.HasHigherQuality && throughput > 0 &&
+                if (!sample.IsBuffering && sample.HasHigherQuality && throughput > 0 &&
                     buffered >= targetBuffer * 0.75 &&
                     stability >= 0.65 &&
                     bitrateReady &&
@@ -467,7 +549,7 @@ internal sealed class AdaptivePlaybackController
             (throughputRatio > 0 && throughputRatio < 0.85 && buffered < 4.5) ||
             (rttMs > 600 && buffered < 4.5));
 
-        return new(targetBytes, targetBuffer, _enhancementScale, lower, raise, action, concurrency, preferSameResLowerBitrate);
+        return new(targetBytes, Math.Clamp(targetBuffer * speed, 8, 36), _enhancementScale, lower, raise, action, concurrency, preferSameResLowerBitrate);
     }
 
     internal void NotifyManualQualityChange(long nowMs)

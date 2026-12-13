@@ -207,6 +207,7 @@ public sealed class AppServices : IDisposable
     public AggregateDanmakuService AggregateDanmaku => _aggregateDanmaku.Value;
     public BailianSubtitleService BailianSubtitle => _bailianSubtitle.Value;
     public RealtimeSubtitleService RealtimeSubtitle => _realtimeSubtitle.Value;
+    internal bool HasRealtimeSubtitle => _realtimeSubtitle.IsValueCreated;
     public BilibiliVodProvider Bilibili => _bilibili.Value;
     public OnlineMediaService OnlineMedia => _onlineMedia.Value;
     public LocalMediaService LocalMedia => _localMedia.Value;
@@ -243,10 +244,13 @@ public sealed class AppServices : IDisposable
     }
 
     /// <summary>Service being disposed right now; lets the shutdown watchdog name the one that hangs.</summary>
-    internal static string? DisposalStep { get; private set; }
+    private static volatile string? _disposalStep;
+    private int _disposed;
+    internal static string? DisposalStep { get => _disposalStep; private set => _disposalStep = value; }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         DisposeStep("KeepAwake", KeepAwake.Dispose);
         if (_realtimeSubtitle.IsValueCreated) DisposeStep("realtimeSubtitle", _realtimeSubtitle.Value.Dispose);
         if (_bailianSubtitle.IsValueCreated) DisposeStep("bailianSubtitle", _bailianSubtitle.Value.Dispose);
@@ -263,6 +267,7 @@ public sealed class AppServices : IDisposable
         if (_config.IsValueCreated) DisposeStep("config", _config.Value.Dispose);
         if (_repoPacks.IsValueCreated) DisposeStep("repoPacks", _repoPacks.Value.Dispose);
         if (_nativeVod.IsValueCreated) DisposeStep("nativeVod", _nativeVod.Value.Dispose);
+        if (_vod.IsValueCreated) DisposeStep("vod", _vod.Value.Dispose);
         if (_spiderRuntime.IsValueCreated) DisposeStep("spiderRuntime", _spiderRuntime.Value.Dispose);
         if (_epg.IsValueCreated) DisposeStep("epg", _epg.Value.Dispose);
         if (_douban.IsValueCreated) DisposeStep("douban", _douban.Value.Dispose);

@@ -352,7 +352,10 @@ public sealed partial class SearchPage : Page
         {
             var dialog = new Controls.SiteVerificationDialog(App.Services, challenge, XamlRoot);
             if (await dialog.ShowAsync() && IsLoaded)
+            {
+                App.Services.Vod.InvalidateSiteCache(group.Site);
                 ViewModel.RetryCommand.Execute(group);
+            }
         }
         catch (Exception ex) { Diagnostics.Log($"站点验证对话框失败: {ex.Message}"); }
     }

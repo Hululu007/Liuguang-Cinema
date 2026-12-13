@@ -53,19 +53,23 @@ public sealed partial class AppUpdateService : IDisposable
     {
         _http = http;
         _database = database;
+#if DEBUG
         _allowLoopback = Uri.TryCreate(Environment.GetEnvironmentVariable("TV_UPDATE_API_URL"), UriKind.Absolute, out var endpoint) &&
             endpoint.IsLoopback && MediaRequestHeaders.IsHttpAddress(endpoint);
         _endpoint = _allowLoopback ? endpoint! : new Uri(LatestApi);
+#else
+        _allowLoopback = false;
+        _endpoint = new Uri(LatestApi);
+#endif
         var handler = new SocketsHttpHandler
         {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 6,
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             ConnectTimeout = TimeSpan.FromSeconds(8),
             MaxConnectionsPerServer = 12,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             UseCookies = false,
-            ConnectCallback = dns.ConnectAsync
+            ConnectCallback = SourceHttpClient.ConnectPublicAsync
         };
         _downloads = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         var assembly = typeof(AppUpdateService).Assembly.GetName().Version;
@@ -661,7 +665,7 @@ public sealed partial class AppUpdateService : IDisposable
             req.Headers.TryAddWithoutValidation("User-Agent", "Liuguang-Cinema/" + CurrentVersion);
             var probeEnd = sizeApproximate ? ProbeBytes - 1 : Math.Min(ProbeBytes - 1, expectedSize - 1);
             req.Headers.Range = new RangeHeaderValue(0, probeEnd);
-            using var resp = await _downloads.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            using var resp = await SendDownloadAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             if (resp.StatusCode == HttpStatusCode.PartialContent)
             {
                 var total = resp.Content.Headers.ContentRange?.Length ?? 0;
@@ -781,7 +785,7 @@ public sealed partial class AppUpdateService : IDisposable
                         req.Headers.Range = new RangeHeaderValue(start, end);
                         using var reqTimeout = CancellationTokenSource.CreateLinkedTokenSource(failCts.Token);
                         reqTimeout.CancelAfter(ReadStallTimeout);
-                        using var resp = await _downloads.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, reqTimeout.Token).ConfigureAwait(false);
+                        using var resp = await SendDownloadAsync(req, HttpCompletionOption.ResponseHeadersRead, reqTimeout.Token).ConfigureAwait(false);
                         if (resp.StatusCode != HttpStatusCode.PartialContent ||
                             resp.Content.Headers.ContentRange?.From != start ||
                             resp.Content.Headers.ContentRange?.To != end)
@@ -871,6 +875,43 @@ public sealed partial class AppUpdateService : IDisposable
         catch { }
     }
 
+    private static bool IsAllowedDownloadUri(Uri? uri) =>
+        uri is not null && string.IsNullOrEmpty(uri.UserInfo) && uri.Scheme == Uri.UriSchemeHttps && SourceHttpClient.IsPublicHttpAddress(uri)
+#if DEBUG
+        || uri is not null && uri.IsLoopback && MediaRequestHeaders.IsHttpAddress(uri)
+#endif
+        ;
+
+    private async Task<HttpResponseMessage> SendDownloadAsync(HttpRequestMessage request, HttpCompletionOption completionOption, CancellationToken token)
+    {
+        var current = request;
+        try
+        {
+            for (var hop = 0; hop <= 6; hop++)
+            {
+                if (!IsAllowedDownloadUri(current.RequestUri)) throw new HttpRequestException("更新下载地址未通过 HTTPS 公网安全校验。");
+                var response = await _downloads.SendAsync(current, completionOption, token).ConfigureAwait(false);
+                if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location && hop < 6 &&
+                    Uri.TryCreate(current.RequestUri, location, out var next) && IsAllowedDownloadUri(next))
+                {
+                    var redirected = new HttpRequestMessage(current.Method, next);
+                    redirected.Headers.TryAddWithoutValidation("User-Agent", "Liuguang-Cinema/" + CurrentVersion);
+                    if (current.Headers.Range is { } range) redirected.Headers.TryAddWithoutValidation("Range", range.ToString());
+                    response.Dispose();
+                    if (!ReferenceEquals(current, request)) current.Dispose();
+                    current = redirected;
+                    continue;
+                }
+                return response;
+            }
+            throw new HttpRequestException("更新下载重定向次数过多或目标不安全。");
+        }
+        finally
+        {
+            if (!ReferenceEquals(current, request)) current.Dispose();
+        }
+    }
+
     private async Task DownloadWithResumeAsync(AppUpdateAsset asset, string url, string routeLabel, string partial,
         IProgress<UpdateDownloadProgress>? progress, CancellationToken token)
     {
@@ -881,7 +922,7 @@ public sealed partial class AppUpdateService : IDisposable
         if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
         using var headTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         headTimeout.CancelAfter(ReadStallTimeout);
-        using var response = await _downloads.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headTimeout.Token).ConfigureAwait(false);
+        using var response = await SendDownloadAsync(request, HttpCompletionOption.ResponseHeadersRead, headTimeout.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var append = offset > 0 && response.StatusCode == HttpStatusCode.PartialContent && response.Content.Headers.ContentRange?.From == offset;
         if (!append) offset = 0;

@@ -78,6 +78,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private Task? _readHistory;
     private readonly List<SearchGroup> _groups = [];
     private readonly Dictionary<WorkKey, List<List<VodCardViewModel>>> _visibleWorks = [];
+    private readonly Dictionary<VodCardViewModel, WorkKey?> _workKeys = [];
+    private readonly Dictionary<SearchGroup, ILookup<string, VodCardViewModel>> _byTitle = [];
     private readonly Dictionary<string, CachedSuggestions> _suggestCache = new(StringComparer.CurrentCultureIgnoreCase);
     private readonly List<string> _sessionTitles = [];
     private readonly HashSet<string> _sessionTitleSet = new(StringComparer.CurrentCultureIgnoreCase);
@@ -148,6 +150,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var run = new SearchRun(cancellation, new SemaphoreSlim(_maximumRequests, _maximumRequests));
         _run = run;
         _groups.Clear();
+        _workKeys.Clear();
+        _byTitle.Clear();
         ClearRows();
         SubmittedQuery = keyword;
         ShowsHistory = false;
@@ -162,7 +166,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             var explicitScope = Scope?.Site;
             var candidateChoices = Scopes.Where(choice => choice.Site is not null)
                 .Where(choice => explicitScope is not null || !services.SourceRecovery.IsUnsupportedNativeSite(choice.Site!))
-                .OrderBy(choice => Services.Vod.SourceRecoveryService.ComputeSitePriority(choice.Site!));
+                .OrderByDescending(choice => explicitScope is not null && choice.Site == explicitScope)
+                .ThenBy(choice => Services.Vod.SourceRecoveryService.ComputeSitePriority(choice.Site!));
             _groups.AddRange(candidateChoices.Select(choice => new SearchGroup(choice.Site!)));
             if (_groups.Count == 0)
             {
@@ -245,12 +250,17 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
                     var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
                     token.ThrowIfCancellationRequested();
-                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) && !string.IsNullOrWhiteSpace(item.Name))
+                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
+                            !string.IsNullOrWhiteSpace(item.Name) &&
+                            !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
                         .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80);
+                    foreach (var previous in group.Hits) _workKeys.Remove(previous);
                     group.Hits = items.Select(item => new VodCardViewModel(item, services)
                     {
                         SearchScore = SearchScoring.Score(query, item)
                     }).ToArray();
+                    foreach (var hit in group.Hits) _workKeys[hit] = GetWorkKey(hit.Item);
+                    _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
                     HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
                     group.State = SiteSearchState.Finished;
                     UpdateGroupRows(group);
@@ -323,9 +333,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private void OpenResult(VodCardViewModel card)
     {
         var sources = new List<VodCardViewModel> { card };
+        var selectedKey = KeyFor(card);
         foreach (var group in _groups.Where(group => group.Site.Key != card.Item.SiteKey))
         {
-            var matches = group.Hits.Where(hit => SameWork(card.Item, hit.Item)).Take(2).ToArray();
+            if (selectedKey is not { } key || !_byTitle.TryGetValue(group, out var index)) continue;
+            var matches = index[key.Name].Where(hit => SameWork(card.Item, hit.Item, key, KeyFor(hit))).Take(2).ToArray();
             if (matches.Length == 1) sources.Add(matches[0]);
         }
         var details = sources.Select(source => new VodCardViewModel(source.Item.Copy(), services)
@@ -337,9 +349,15 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         open(details[0]);
     }
 
-    internal static bool SameWork(VodItem left, VodItem right)
+    private WorkKey? KeyFor(VodCardViewModel card) =>
+        _workKeys.TryGetValue(card, out var key) ? key : GetWorkKey(card.Item);
+
+    internal static bool SameWork(VodItem left, VodItem right) =>
+        SameWork(left, right, GetWorkKey(left), GetWorkKey(right));
+
+    private static bool SameWork(VodItem left, VodItem right, WorkKey? leftWork, WorkKey? rightWork)
     {
-        if (GetWorkKey(left) is not { } leftKey || GetWorkKey(right) is not { } rightKey) return false;
+        if (leftWork is not { } leftKey || rightWork is not { } rightKey) return false;
         if (leftKey.Name != rightKey.Name) return false;
         if (leftKey.Type.Length > 0 && rightKey.Type.Length > 0 && leftKey.Type != rightKey.Type) return false;
         if (leftKey.Year.Length == 4 && rightKey.Year.Length == 4 && leftKey.Year != rightKey.Year) return false;
@@ -374,11 +392,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var visible = hits.ToArray();
         group.Status = visible.Length > 0 ? $"{visible.Length} 条结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
         if (Scope?.Site is not null && Scope.Site != group.Site) return;
-        var ambiguous = group.Hits.Select(card => GetWorkKey(card.Item)).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
+        var ambiguous = group.Hits.Select(KeyFor).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
             .GroupBy(key => key).Where(items => items.Skip(1).Any()).Select(items => items.Key).ToHashSet();
         foreach (var card in visible)
         {
-            if (Scope?.Site is null && GetWorkKey(card.Item) is { } key && !ambiguous.Contains(key) &&
+            if (Scope?.Site is null && KeyFor(card) is { } key && !ambiguous.Contains(key) &&
                 TryMergeVisibleWork(key, card)) continue;
             var low = 0;
             var high = Rows.Count;
@@ -404,7 +422,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         if (!_visibleWorks.TryGetValue(bucketKey, out var works))
             _visibleWorks[bucketKey] = works = [];
         var matches = works.Where(sources => sources.All(source =>
-            source.Item.SiteKey != card.Item.SiteKey && SameWork(source.Item, card.Item))).Take(2).ToArray();
+            source.Item.SiteKey != card.Item.SiteKey && SameWork(source.Item, card.Item, KeyFor(source), key))).Take(2).ToArray();
         if (matches.Length != 1)
         {
             works.Add([card]);

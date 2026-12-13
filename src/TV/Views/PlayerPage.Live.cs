@@ -103,7 +103,7 @@ public sealed partial class PlayerPage
         }
 
         var loading = FillAsync(channel, cancellation.Token);
-        try { await dialog.ShowAsync(); }
+        try { await DialogKit.ShowAsync(dialog); }
         catch (Exception ex) { Diagnostics.Log($"节目单暂时无法打开 ({ex.GetType().Name})"); }
         finally
         {

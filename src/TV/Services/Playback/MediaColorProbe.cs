@@ -215,8 +215,8 @@ internal static class MediaColorProbe
             if (size < (ulong)hdr) break;
 
             var fourcc = (uint)((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
-            var availableEnd = pos + (long)size > data.Length ? data.Length : pos + (int)size;
-            var truncated = pos + (long)size > data.Length;
+            var truncated = size > (ulong)(data.Length - pos);
+            var availableEnd = truncated ? data.Length : pos + (int)size;
             var isContainer = fourcc is 0x6D6F6F76 or 0x7472616B or 0x6D646961 or 0x6D696E66 or 0x7374626C or
                 0x73747364 or 0x64766831 or 0x64766865 or 0x64617631 or 0x64766131 or 0x64766176 or
                 0x68766331 or 0x68657631 or 0x61766331 or 0x61763031 or 0x76703039;
@@ -808,7 +808,8 @@ internal static class MediaColorProbe
         }
         if (!r.CanRead(1)) return false;
         if (r.ReadBits(1) != 0 && !r.SkipBits(1)) return false; // overscan_info_present_flag
-        if (!r.CanRead(1) || r.ReadBits(1) == 0) return false; // video_signal_type_present_flag
+        if (!r.CanRead(1)) return false;
+        if (r.ReadBits(1) == 0) return true; // video_signal_type_present_flag
         if (!r.CanRead(5)) return false;
         _ = r.ReadBits(3); // video_format
         fullRange = r.ReadBits(1) != 0;
@@ -958,7 +959,8 @@ internal static class MediaColorProbe
         }
         if (!r.CanRead(1)) return false;
         if (r.ReadBits(1) != 0 && !r.SkipBits(1)) return false;
-        if (!r.CanRead(1) || r.ReadBits(1) == 0) return false;
+        if (!r.CanRead(1)) return false;
+        if (r.ReadBits(1) == 0) return true;
         if (!r.CanRead(5)) return false;
         _ = r.ReadBits(3);
         fullRange = r.ReadBits(1) != 0;

@@ -149,7 +149,6 @@ public sealed partial class CloudLoginCoordinator : ObservableObject, IDisposabl
         if (lifetime is not null)
         {
             lifetime.Cancel();
-            lifetime.Dispose();
         }
         if (_session is not null) _cloud.Login.Cancel(_session.Id);
         _session = null;

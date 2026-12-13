@@ -32,9 +32,10 @@ public sealed partial class BailianSubtitleService : IDisposable
             ConnectTimeout = TimeSpan.FromSeconds(15),
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-            MaxConnectionsPerServer = 8
+            MaxConnectionsPerServer = 8,
+            AllowAutoRedirect = false
         };
-        if (dns is not null) handler.ConnectCallback = dns.ConnectAsync;
+        handler.ConnectCallback = SourceHttpClient.ConnectPublicAsync;
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
         _ownsHttp = true;
     }
@@ -291,7 +292,7 @@ public sealed partial class BailianSubtitleService : IDisposable
                 var err = await ReadErrorMessageAsync(resp, token).ConfigureAwait(false);
                 throw new HttpRequestException($"百炼翻译失败（HTTP {(int)resp.StatusCode}）：{err}", null, resp.StatusCode);
             }
-            var body = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var body = await ReadBoundedStringAsync(resp.Content, token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
             {
@@ -350,12 +351,13 @@ public sealed partial class BailianSubtitleService : IDisposable
             throw new HttpRequestException($"获取百炼临时上传凭证失败（HTTP {(int)policyResp.StatusCode}）：{err}", null, policyResp.StatusCode);
         }
 
-        var policyBody = await policyResp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+        var policyBody = await ReadBoundedStringAsync(policyResp.Content, token).ConfigureAwait(false);
         using var policyDoc = JsonDocument.Parse(policyBody);
         if (!policyDoc.RootElement.TryGetProperty("data", out var data))
             throw new InvalidDataException("百炼上传凭证响应格式异常。");
 
         var uploadHost = data.GetProperty("upload_host").GetString() ?? throw new InvalidDataException("缺少 upload_host。");
+        if (!IsAliyunHttpsUrl(uploadHost)) throw new InvalidDataException("百炼上传地址未通过阿里云 HTTPS 校验。");
         var uploadDir = data.GetProperty("upload_dir").GetString() ?? throw new InvalidDataException("缺少 upload_dir。");
         var ossAccessKeyId = data.GetProperty("oss_access_key_id").GetString() ?? string.Empty;
         var policy = data.GetProperty("policy").GetString() ?? string.Empty;
@@ -448,7 +450,7 @@ public sealed partial class BailianSubtitleService : IDisposable
             throw new HttpRequestException($"提交语音转写任务失败（HTTP {(int)resp.StatusCode}）：{err}", null, resp.StatusCode);
         }
 
-        var responseText = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+        var responseText = await ReadBoundedStringAsync(resp.Content, token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(responseText);
         if (doc.RootElement.TryGetProperty("output", out var output) &&
             output.TryGetProperty("task_id", out var taskIdProp) &&
@@ -480,7 +482,7 @@ public sealed partial class BailianSubtitleService : IDisposable
                 throw new HttpRequestException($"查询转写进度失败（HTTP {(int)resp.StatusCode}）：{err}", null, resp.StatusCode);
             }
 
-            var text = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var text = await ReadBoundedStringAsync(resp.Content, token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(text);
             if (!doc.RootElement.TryGetProperty("output", out var output)) continue;
 
@@ -538,9 +540,10 @@ public sealed partial class BailianSubtitleService : IDisposable
 
     private async Task<List<SubtitleCue>> DownloadAndParseTranscriptionAsync(string transcriptionUrl, CancellationToken token)
     {
+        if (!IsAliyunHttpsUrl(transcriptionUrl)) throw new InvalidDataException("转写结果地址未通过阿里云 HTTPS 校验。");
         using var resp = await _http.GetAsync(transcriptionUrl, token).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        var json = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+        var json = await ReadBoundedStringAsync(resp.Content, token).ConfigureAwait(false);
         return ParseTranscriptionJson(json);
     }
 
@@ -595,11 +598,31 @@ public sealed partial class BailianSubtitleService : IDisposable
         return 0;
     }
 
+    internal static bool IsAliyunHttpsUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && string.IsNullOrEmpty(uri.UserInfo) &&
+        (uri.Host.Equals("aliyuncs.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".aliyuncs.com", StringComparison.OrdinalIgnoreCase));
+
+    private static async Task<string> ReadBoundedStringAsync(HttpContent content, CancellationToken token)
+    {
+        if (content.Headers.ContentLength > 16 * 1024 * 1024) throw new InvalidDataException("百炼响应超过 16 MB 安全上限。");
+        await using var stream = await content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        using var memory = new MemoryStream();
+        var buffer = new byte[32 * 1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, token).ConfigureAwait(false);
+            if (read == 0) break;
+            if (memory.Length + read > 16 * 1024 * 1024) throw new InvalidDataException("百炼响应超过 16 MB 安全上限。");
+            memory.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(memory.GetBuffer(), 0, (int)memory.Length);
+    }
+
     private static async Task<string> ReadErrorMessageAsync(HttpResponseMessage response, CancellationToken token)
     {
         try
         {
-            var body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var body = await ReadBoundedStringAsync(response.Content, token).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(body)) return response.ReasonPhrase ?? "未知错误";
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.TryGetProperty("message", out var msg) && msg.GetString() is { Length: > 0 } m) return m;

@@ -22,7 +22,7 @@ public final class HostInstallationIdentity {
             try(var channel=FileChannel.open(directory.resolve(scope+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE)) {
                 long deadline=System.nanoTime()+2_000_000_000L;FileLock held=null;
                 while(held==null) {
-                    try{held=channel.tryLock();}catch(OverlappingFileLockException busy){}
+                    try{held=channel.tryLock();}catch(OverlappingFileLockException busy){/* Retry until the bounded lock deadline. */}
                     if(held==null) {
                         if(System.nanoTime()>=deadline)throw new IOException("Host identity is in use");
                         try{Thread.sleep(10);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new InterruptedIOException("Host identity read was cancelled");}

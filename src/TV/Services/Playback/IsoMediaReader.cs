@@ -434,11 +434,15 @@ internal static class IsoMediaReader
 
         var icbFlags = BinaryPrimitives.ReadUInt16LittleEndian(fe.Slice(16 + 18, 2));
         var adType = icbFlags & 0x07; // 0 = short_ad (8B), 1 = long_ad (16B), 2 = ext_ad (20B), 3 = inline
-        infoLength = (long)BinaryPrimitives.ReadUInt64LittleEndian(fe.Slice(56, 8));
-        var eaLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(fe.Slice(isExtended ? 208 : 168, 4));
-        var adLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(fe.Slice(isExtended ? 212 : 172, 4));
-        var adStart = headerLen + eaLen;
-        if (adStart < 0 || adLen <= 0 || adStart + adLen > fe.Length) return [];
+        var rawInfoLength = BinaryPrimitives.ReadUInt64LittleEndian(fe.Slice(56, 8));
+        if (rawInfoLength > long.MaxValue) return [];
+        infoLength = (long)rawInfoLength;
+        var eaLength = BinaryPrimitives.ReadUInt32LittleEndian(fe.Slice(isExtended ? 208 : 168, 4));
+        var adLength = BinaryPrimitives.ReadUInt32LittleEndian(fe.Slice(isExtended ? 212 : 172, 4));
+        if (eaLength > (uint)(fe.Length - headerLen)) return [];
+        var adStart = headerLen + (int)eaLength;
+        if (adLength == 0 || adLength > (uint)(fe.Length - adStart)) return [];
+        var adLen = (int)adLength;
 
         var adSpan = fe.Slice(adStart, adLen);
         if (adType == 3)
@@ -504,7 +508,7 @@ internal static class IsoMediaReader
                 if (!ctx.ReadLogicalBlock(stream, block, part, aedBuf)) break;
                 if (ReadUdfTagId(aedBuf) != 258) break;
                 var aedLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(aedBuf.AsSpan(20, 4));
-                if (aedLen <= 0 || 24 + aedLen > aedBuf.Length) break;
+                if (aedLen <= 0 || aedLen > aedBuf.Length - 24) break;
                 AppendUdfAllocationDescriptors(stream, ctx, aedBuf.AsSpan(24, aedLen), adType, icbPart, extents, maxContinuationHops - 1);
                 break;
             }
@@ -652,8 +656,8 @@ internal sealed class IsoExtentMediaInput : MediaInput
     {
         lock (_sync)
         {
-            if (_disposed) return false;
-            _position = Math.Clamp((long)offset, 0, _totalLength);
+            if (_disposed || offset > (ulong)_totalLength) return false;
+            _position = (long)offset;
             return true;
         }
     }
@@ -707,7 +711,7 @@ internal sealed class HttpRangeIsoStream : Stream
 
     internal static async Task<HttpRangeIsoStream?> TryOpenAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token)
     {
-        if (uri.Scheme is not ("http" or "https")) return null;
+        if (uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0) return null;
         var http = new HttpClient(new SocketsHttpHandler
         {
             AutomaticDecompression = System.Net.DecompressionMethods.None,
@@ -727,7 +731,8 @@ internal sealed class HttpRangeIsoStream : Stream
                 using var req = CreateRequest(currentUri, currentHeaders, 0, 1);
                 res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
                 if ((int)res.StatusCode is 301 or 302 or 303 or 307 or 308 && res.Headers.Location is { } loc &&
-                    Uri.TryCreate(currentUri, loc, out var next) && next.Scheme is "http" or "https" && next.UserInfo.Length == 0)
+                    Uri.TryCreate(currentUri, loc, out var next) && next.Scheme is "http" or "https" && next.UserInfo.Length == 0 &&
+                    !(currentUri.Scheme == "https" && next.Scheme == "http"))
                 {
                     res.Dispose();
                     res = null;
@@ -781,11 +786,10 @@ internal sealed class HttpRangeIsoStream : Stream
         if (_cacheStart < 0 || _position < _cacheStart || _position >= _cacheStart + _cacheLength)
         {
             var fetchStart = _position;
-            var fetchEnd = Math.Min(_length - 1, fetchStart + Math.Max(ChunkSize, buffer.Length) - 1);
+            var fetchEnd = fetchStart + Math.Min(_length - fetchStart, Math.Max(ChunkSize, buffer.Length)) - 1;
             try
             {
-                using var req = CreateRequest(_uri, _headers, fetchStart, fetchEnd);
-                using var res = _http.Send(req, HttpCompletionOption.ResponseHeadersRead, _lifetime.Token);
+                using var res = OpenRange(fetchStart, fetchEnd);
                 if (res.StatusCode != System.Net.HttpStatusCode.PartialContent ||
                     res.Content.Headers.ContentRange is not { Unit: "bytes", From: var from } || from != fetchStart)
                     throw new IOException($"HTTP ISO 分段响应无效 ({(int)res.StatusCode})。");
@@ -822,15 +826,36 @@ internal sealed class HttpRangeIsoStream : Stream
 
     public override long Seek(long offset, SeekOrigin origin)
     {
-        var target = origin switch
+        var basePosition = origin switch
         {
-            SeekOrigin.Begin => offset,
-            SeekOrigin.Current => _position + offset,
-            SeekOrigin.End => _length + offset,
-            _ => _position
+            SeekOrigin.Begin => 0,
+            SeekOrigin.Current => _position,
+            SeekOrigin.End => _length,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
         };
+        long target;
+        try { target = checked(basePosition + offset); }
+        catch (OverflowException) { target = offset > 0 ? _length : 0; }
         _position = Math.Clamp(target, 0, _length);
         return _position;
+    }
+
+    private HttpResponseMessage OpenRange(long from, long to)
+    {
+        var target = _uri;
+        for (var hop = 0; ; hop++)
+        {
+            using var request = CreateRequest(target, TV.Services.Http.MediaRequestHeaders.ForTarget(_headers, _uri, target), from, to);
+            var response = _http.Send(request, HttpCompletionOption.ResponseHeadersRead, _lifetime.Token);
+            if (!TV.Services.Http.MediaRequestHeaders.IsRedirect(response.StatusCode)) return response;
+            using (response)
+            {
+                if (hop >= 5 || response.Headers.Location is not { } location || !Uri.TryCreate(target, location, out var next) ||
+                    next.Scheme is not ("http" or "https") || next.UserInfo.Length > 0 || target.Scheme == "https" && next.Scheme == "http")
+                    throw new IOException("HTTP ISO 重定向无效或超过限制。");
+                target = next;
+            }
+        }
     }
 
     public override void Flush() { }

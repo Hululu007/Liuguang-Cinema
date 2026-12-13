@@ -12,7 +12,7 @@ internal sealed record EpgProgram(string ChannelId, string Title, string Descrip
 
 public sealed class EpgService : IDisposable
 {
-    private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs, Dictionary<string, List<string>> NameToChannelIds);
+    private sealed record Cache(DateTimeOffset LoadedAt, Dictionary<string, EpgProgram[]> ProgramsByChannel, Dictionary<string, List<string>> NameToChannelIds);
     private readonly SourceHttpClient _http;
     private readonly Dictionary<string, Cache> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<Cache>>> _pending = new(StringComparer.Ordinal);
@@ -79,8 +79,9 @@ public sealed class EpgService : IDisposable
         }
         foreach (var id in candidateIds)
         {
-            var schedule = cache.Programs.Where(program => program.ChannelId.Equals(id, StringComparison.OrdinalIgnoreCase) &&
-                program.End > earliest && program.Start < now.AddDays(2)).OrderBy(program => program.Start).ToArray();
+            var schedule = cache.ProgramsByChannel.TryGetValue(id, out var programs)
+                ? programs.Where(program => program.End > earliest && program.Start < now.AddDays(2)).ToArray()
+                : [];
             if (schedule.Length > 0) return schedule;
         }
         return [];
@@ -88,10 +89,11 @@ public sealed class EpgService : IDisposable
 
     private async Task<Cache> LoadCacheAsync(string url)
     {
-        var payload = await _http.GetBytesAsync(url, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
+        var payload = await _http.GetBytesAsync(url, maxBytes: 32 * 1024 * 1024, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
         var loadedAt = DateTimeOffset.UtcNow;
         var (programs, nameMap) = Parse(payload.Content, loadedAt);
-        var cache = new Cache(loadedAt, programs, nameMap);
+        var cache = new Cache(loadedAt, programs.GroupBy(program => program.ChannelId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.OrderBy(program => program.Start).ToArray(), StringComparer.OrdinalIgnoreCase), nameMap);
         await _lock.WaitAsync(_lifetimeToken).ConfigureAwait(false);
         try
         {
@@ -111,7 +113,7 @@ public sealed class EpgService : IDisposable
         {
             DtdProcessing = DtdProcessing.Ignore,
             XmlResolver = null,
-            MaxCharactersInDocument = 32 * 1024 * 1024
+            MaxCharactersInDocument = 128 * 1024 * 1024
         });
         var result = new List<EpgProgram>();
         var nameMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -158,9 +160,11 @@ public sealed class EpgService : IDisposable
     {
         if (string.IsNullOrWhiteSpace(value)) return default;
         var text = value.Trim();
+        if (text.EndsWith("UTC", StringComparison.OrdinalIgnoreCase)) text = text[..^3].TrimEnd() + " +00:00";
+        else if (text.EndsWith('Z')) text = text[..^1].TrimEnd() + " +00:00";
         if (text.Length >= 17 && text[^5] is '+' or '-' && text.AsSpan(text.Length - 4).IndexOfAnyExceptInRange('0', '9') < 0)
             text = text.Insert(text.Length - 2, ":");
-        return DateTimeOffset.TryParseExact(text, ["yyyyMMddHHmmss zzz", "yyyyMMddHHmmsszzz", "yyyyMMddHHmm zzz", "yyyyMMddHHmmss", "yyyyMMddHHmm"],
+        return DateTimeOffset.TryParseExact(text, ["yyyyMMddHHmmss zzz", "yyyyMMddHHmmsszzz", "yyyyMMddHHmm zzz", "yyyyMMddHHmmzzz", "yyyyMMddHHmmss", "yyyyMMddHHmm"],
             CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result) ? result : default;
     }
 }

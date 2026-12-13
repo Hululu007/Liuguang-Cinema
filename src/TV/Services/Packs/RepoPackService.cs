@@ -113,14 +113,13 @@ public sealed class RepoPackService : IDisposable
 
         HttpMessageHandler handler = downloadHandler ?? new SocketsHttpHandler
         {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 6,
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ConnectTimeout = TimeSpan.FromSeconds(8),
             MaxConnectionsPerServer = 8,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             UseCookies = false,
-            ConnectCallback = dns.ConnectAsync
+            ConnectCallback = SourceHttpClient.ConnectPublicAsync
         };
         _downloads = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         ReloadInstalledPacks();
@@ -888,7 +887,14 @@ public sealed class RepoPackService : IDisposable
         long totalUncompressed = 0;
         foreach (var entry in archive.Entries)
         {
-            var destPath = Path.GetFullPath(Path.Combine(fullDest, entry.FullName));
+            var entryName = entry.FullName;
+            var segments = entryName.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+            var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
+            if (entryName.Contains('\0') || entryName.Contains('\\') || entryName.StartsWith('/') ||
+                segments.Any(segment => segment is ".." or "." || segment.EndsWith(' ') || segment.EndsWith('.')) ||
+                (unixMode & 0xF000) == 0xA000)
+                throw new InvalidDataException("资源包包含非法路径或符号链接。");
+            var destPath = Path.GetFullPath(Path.Combine(fullDest, entryName));
             if (!destPath.StartsWith(fullDest, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"资源包包含非法路径（已阻止 Zip-Slip）：{entry.FullName}");
             if (entry.FullName.Contains(':') || !seen.Add(Path.TrimEndingDirectorySeparator(destPath)))
@@ -899,8 +905,17 @@ public sealed class RepoPackService : IDisposable
                 Directory.CreateDirectory(destPath);
                 continue;
             }
-            if (Path.GetExtension(entry.Name).ToLowerInvariant() is not (".json" or ".js" or ".md" or ".txt" or ""))
+            if (Path.GetExtension(entry.Name).ToLowerInvariant() is not (".json" or ".js" or ".md" or ".txt") ||
+                Path.GetFileNameWithoutExtension(entry.Name).Split('.')[0].ToUpperInvariant() is "CON" or "PRN" or "AUX" or "NUL" ||
+                Path.GetFileNameWithoutExtension(entry.Name).Split('.')[0].ToUpperInvariant() is "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9" ||
+                Path.GetFileNameWithoutExtension(entry.Name).Split('.')[0].ToUpperInvariant() is "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9")
                 throw new InvalidDataException("资源包只允许规则、JavaScript 和说明文本。");
+            for (var parent = Path.GetDirectoryName(destPath); parent is not null && parent.Length >= fullDest.TrimEnd(Path.DirectorySeparatorChar).Length; parent = Path.GetDirectoryName(parent))
+            {
+                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("资源包目标目录包含重解析点。");
+                if (string.Equals(Path.TrimEndingDirectorySeparator(parent), Path.TrimEndingDirectorySeparator(fullDest), StringComparison.OrdinalIgnoreCase)) break;
+            }
 
             const long maxUncompressedBytes = 64L * 1024 * 1024;
             if (entry.Length > maxUncompressedBytes - totalUncompressed)
@@ -938,8 +953,7 @@ public sealed class RepoPackService : IDisposable
             if (entry is null || !IsValidPackId(entry.Id) || !seen.Add(entry.Id) ||
                 !Version.TryParse(entry.Version?.TrimStart('v', 'V'), out _) ||
                 !GitHubMirrorService.IsSha256Hex(entry.Sha256) ||
-                !Uri.TryCreate(entry.DownloadUrl, UriKind.Absolute, out var url) || !MediaRequestHeaders.IsHttpAddress(url) ||
-                (url.Scheme != Uri.UriSchemeHttps && !url.IsLoopback))
+                !Uri.TryCreate(entry.DownloadUrl, UriKind.Absolute, out var url) || !SourceHttpClient.IsPublicHttpAddress(url))
                 throw new InvalidDataException("资源包清单包含无效或重复的包。");
             if (string.IsNullOrWhiteSpace(entry.Name)) entry.Name = entry.Id;
             entry.MatchHosts ??= [];

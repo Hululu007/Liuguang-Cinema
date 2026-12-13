@@ -27,7 +27,7 @@ public final class BridgePreparationRegression {
         Path engine=Path.of(Bridge.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         try(var zip=new ZipFile(engine.toFile())){String manifest=new String(zip.getInputStream(zip.getEntry("META-INF/MANIFEST.MF")).readAllBytes(),StandardCharsets.UTF_8);check(manifest.contains("TV-Bridge-Preparation: 1"),"The actual engine declares its preparation protocol capability");}
         Path java=Path.of(System.getProperty("java.home"),"bin","java.exe");if(!Files.exists(java))java=java.resolveSibling("java");
-        var builder=new ProcessBuilder(java.toString(),"-Xmx128m","-jar",engine.toString()).redirectError(root.resolve("engine.stderr").toFile());builder.environment().put("TV_SPIDER_DATA_DIR",root.resolve("profile").toString());var process=builder.start();
+        var builder=new ProcessBuilder(java.toString(),"-Xmx128m","-Dtv.engine.allowLocalJars=true","-jar",engine.toString()).redirectError(root.resolve("engine.stderr").toFile());builder.environment().put("TV_SPIDER_DATA_DIR",root.resolve("profile").toString());var process=builder.start();
         try {
             var writer=process.outputWriter(StandardCharsets.UTF_8);var reader=process.inputReader(StandardCharsets.UTF_8);
             for(int id=1;id<=4;id++) {

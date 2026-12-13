@@ -12,9 +12,12 @@ namespace TV.Services.Packs;
 /// <summary>Bounded, declarative HTTP/JSON recipes. All cryptographic material is explicitly supplied by the pack or site.</summary>
 internal sealed class RepoPackProtocolProvider(SourceHttpClient http)
 {
+    private static readonly SourceHttpClient PublicHttp = new(null, null, false, publicOnly: true);
+
     internal async Task<JsonElement> RequestAsync(SourceSite site, RepoPackSiteRule rule, string action,
         IReadOnlyDictionary<string, string> values, CancellationToken token)
     {
+        var client = http.HasCustomHandler ? http : PublicHttp;
         var recipe = rule.Protocol;
         if (!recipe.TryGetProperty("requests", out var requests) || !requests.TryGetProperty(action, out var request))
             throw new NotSupportedException("此适配规则未声明该操作。");
@@ -25,7 +28,7 @@ internal sealed class RepoPackProtocolProvider(SourceHttpClient http)
             return escape ? Uri.EscapeDataString(value) : value;
         }, System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
         var address = Expand(NativeSiteToolkit.ReadJsonString(request, "url"), true);
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || !MediaRequestHeaders.IsHttpAddress(uri) || uri.UserInfo.Length != 0)
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || !SourceHttpClient.IsPublicHttpAddress(uri))
             throw new InvalidDataException("声明式接口地址无效。");
         var headers = new Dictionary<string, string>(site.GetHeaders(), StringComparer.OrdinalIgnoreCase);
         foreach (var pair in HeaderValueParser.Parse(rule.Headers)) headers[pair.Key] = Expand(pair.Value, false);
@@ -36,12 +39,12 @@ internal sealed class RepoPackProtocolProvider(SourceHttpClient http)
             var fields = request.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.Object
                 ? body.EnumerateObject().ToDictionary(p => p.Name, p => Expand(p.Value.ToString(), false)) : [];
             var exchange = method == "FORM"
-                ? await http.PostFormAsync(address, fields, headers, cancellationToken: token).ConfigureAwait(false)
-                : await http.PostJsonAsync(address, JsonSerializer.Serialize(fields), headers, cancellationToken: token).ConfigureAwait(false);
+                ? await client.PostFormAsync(address, fields, headers, cancellationToken: token).ConfigureAwait(false)
+                : await client.PostJsonAsync(address, JsonSerializer.Serialize(fields), headers, cancellationToken: token).ConfigureAwait(false);
             if ((int)exchange.StatusCode is < 200 or >= 300 || exchange.HasCloudflareChallenge) throw new HttpRequestException("声明式接口请求失败。");
             payload = exchange.Payload;
         }
-        else if (method is "" or "GET") payload = await http.GetBytesAsync(address, headers, 4 * 1024 * 1024, token, scopeRedirectHeaders: true).ConfigureAwait(false);
+        else if (method is "" or "GET") payload = await client.GetBytesAsync(address, headers, 4 * 1024 * 1024, token, scopeRedirectHeaders: true).ConfigureAwait(false);
         else throw new InvalidDataException("不支持的声明式请求方法。");
         var text = SourceHttpClient.DecodeText(payload.Content);
         if (recipe.TryGetProperty("decode", out var steps))

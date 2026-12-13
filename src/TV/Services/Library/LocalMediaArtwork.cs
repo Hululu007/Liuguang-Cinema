@@ -65,7 +65,7 @@ internal sealed class LocalMediaArtwork(DoubanService metadata)
                 Summary = CleanLocalText(tag.Comment, 2400)
             };
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TagLib.UnsupportedFormatException or TagLib.CorruptFileException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TagLib.UnsupportedFormatException or TagLib.CorruptFileException or ArgumentOutOfRangeException or NullReferenceException) { }
         token.ThrowIfCancellationRequested();
         try
         {

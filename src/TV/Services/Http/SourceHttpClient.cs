@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using TV.Models;
 using TV.Services.Playback;
@@ -21,28 +22,33 @@ public sealed class SourceHttpClient : IDisposable
     private readonly DnsResolverService _dns;
     private readonly bool _ownsDns;
     private readonly SiteSessionStore? _sessions;
+    private readonly bool _publicOnly;
+    private readonly bool _hasCustomHandler;
 
     public SourceHttpClient(DnsResolverService? dns = null, SiteSessionStore? sessions = null) : this(dns, sessions, false) { }
 
-    internal SourceHttpClient(DnsResolverService? dns, SiteSessionStore? sessions, bool useSystemDns)
+    internal SourceHttpClient(DnsResolverService? dns, SiteSessionStore? sessions, bool useSystemDns, bool publicOnly = false)
     {
-        _dns = dns ?? new DnsResolverService(new Persistence.DatabaseService());
+        _dns = dns ?? new DnsResolverService(new Persistence.DatabaseService(), ownsDatabase: true);
         _ownsDns = dns is null;
-        _sessions = sessions;
+        _sessions = publicOnly ? null : sessions;
+        _publicOnly = publicOnly;
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         _client = CreateClient(useSystemDns);
     }
 
     internal SourceHttpClient(HttpMessageHandler handler, SiteSessionStore? sessions = null)
     {
-        _dns = new DnsResolverService(new Persistence.DatabaseService());
+        _dns = new DnsResolverService(new Persistence.DatabaseService(), ownsDatabase: true);
         _ownsDns = true;
+        _hasCustomHandler = true;
         _sessions = sessions;
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         _client = new HttpClient(handler);
     }
 
     public SiteSessionStore? Sessions => _sessions;
+    internal bool HasCustomHandler => _hasCustomHandler;
 
     private HttpClient CreateClient(bool useSystemDns) => new(new SocketsHttpHandler
         {
@@ -53,7 +59,7 @@ public sealed class SourceHttpClient : IDisposable
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             MaxConnectionsPerServer = 10,
             EnableMultipleHttp2Connections = true,
-            ConnectCallback = useSystemDns ? null : _dns.ConnectAsync,
+            ConnectCallback = _publicOnly ? ConnectPublicAsync : useSystemDns ? null : _dns.ConnectAsync,
             UseCookies = false
         });
 
@@ -65,7 +71,7 @@ public sealed class SourceHttpClient : IDisposable
         bool scopeRedirectHeaders = false,
         TimeSpan? requestTimeout = null)
     {
-        if (Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
+        if (!_publicOnly && Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
             return new HttpPayload(await Configuration.LocalRepositoryStorage.ReadAsync(local, maxBytes, cancellationToken).ConfigureAwait(false),
                 "application/octet-stream", local);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
@@ -334,6 +340,101 @@ public sealed class SourceHttpClient : IDisposable
         return new HttpExchangeResult(payload, response.StatusCode, [], false);
     }
 
+    internal static bool IsPublicHttpAddress(Uri uri) =>
+        MediaRequestHeaders.IsHttpAddress(uri) && string.IsNullOrEmpty(uri.UserInfo) &&
+        (!IPAddress.TryParse(uri.Host, out var literal) || IsPublicAddress(literal));
+
+    internal static bool IsPublicAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) ||
+            address.Equals(IPAddress.None) || address.Equals(IPAddress.Broadcast) || address.IsIPv6LinkLocal ||
+            address.IsIPv6SiteLocal || address.IsIPv6Multicast) return false;
+        var bytes = address.GetAddressBytes();
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            return bytes[0] is not (0 or 10 or 127 or >= 224) &&
+                !(bytes[0] == 100 && bytes[1] is >= 64 and <= 127) &&
+                !(bytes[0] == 169 && bytes[1] == 254) &&
+                !(bytes[0] == 172 && bytes[1] is >= 16 and <= 31) &&
+                !(bytes[0] == 192 && bytes[1] == 168) &&
+                !(bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0) &&
+                !(bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2) &&
+                !(bytes[0] == 198 && bytes[1] is 18 or 19) &&
+                !(bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100) &&
+                !(bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113);
+        }
+        if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
+        return (bytes[0] & 0xFE) != 0xFC &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8);
+    }
+
+    internal static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken token)
+    {
+        var host = context.DnsEndPoint.Host;
+        if (DnsResolverService.IsLocalOrLanHost(host) && !IPAddress.TryParse(host, out _)) throw new HttpRequestException("禁止访问本地网络地址。");
+        var addresses = IPAddress.TryParse(host, out var literal)
+            ? [literal]
+            : await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
+        if (NeedsPublicDnsFallback(host, addresses))
+            addresses = await ResolvePublicDnsAsync(host, token).ConfigureAwait(false);
+        if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
+            throw new HttpRequestException("目标地址未通过公网安全校验。");
+        Exception? last = null;
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), token).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(8), token).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                last = ex;
+                socket.Dispose();
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+        throw new HttpRequestException("无法连接公网目标。", last);
+    }
+
+    private static readonly HttpClient PublicDnsHttp = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(2),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    }) { Timeout = TimeSpan.FromSeconds(3) };
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Expires, IPAddress[] Addresses)> PublicDnsCache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool NeedsPublicDnsFallback(string host, IPAddress[] addresses) => !IPAddress.TryParse(host, out _) &&
+        !DnsResolverService.IsLocalOrLanHost(host) && addresses.Any(IsFakeDnsAddress) && addresses.All(address => IsPublicAddress(address) || IsFakeDnsAddress(address));
+
+    private static bool IsFakeDnsAddress(IPAddress address)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 198 && bytes[1] is 18 or 19;
+    }
+
+    private static async Task<IPAddress[]> ResolvePublicDnsAsync(string host, CancellationToken token)
+    {
+        if (PublicDnsCache.TryGetValue(host, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Addresses;
+        // A VPN's synthetic DNS address is never connected to. Resolve the hostname through
+        // the fixed HTTPS resolver, validate every result, then pin the actual socket to that IP.
+        var addresses = await DnsResolverService.QueryDohAsync(PublicDnsHttp, host, 1, token).ConfigureAwait(false);
+        if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
+            throw new HttpRequestException("加密 DNS 未返回可验证的公网地址。");
+        if (PublicDnsCache.Count >= 128)
+            foreach (var entry in PublicDnsCache.OrderBy(item => item.Value.Expires).Take(32)) PublicDnsCache.TryRemove(entry.Key, out _);
+        PublicDnsCache[host] = (DateTimeOffset.UtcNow.AddMinutes(1), addresses);
+        return addresses;
+    }
+
     private async Task<HttpResponseMessage> SendFollowingAsync(HttpMethod method, Uri origin,
         IReadOnlyDictionary<string, string>? headers, HttpContent? content, bool scopeReferer, CancellationToken token,
         Func<Uri, bool>? allowDestination = null, RangeHeaderValue? range = null)
@@ -342,12 +443,13 @@ public sealed class SourceHttpClient : IDisposable
         var target = origin;
         for (var count = 0; ; count++)
         {
+            if (_publicOnly && !IsPublicHttpAddress(target)) throw new HttpRequestException("目标地址未通过公网安全校验。");
             if (allowDestination is not null && !allowDestination(target))
                 throw new HttpRequestException("HTTP 请求跳转到了未受信任的地址。");
             var sameOrigin = MediaRequestHeaders.SameOrigin(origin, target);
             var scoped = headers is null ? null : MediaRequestHeaders.ForTarget(headers, origin, target);
             var response = await SendWithSessionAsync(_client, method, target, scoped, content, token,
-                addDefaultReferer: !scopeReferer || sameOrigin, allowSession: sameOrigin && allowDestination is null, range: range).ConfigureAwait(false);
+                addDefaultReferer: !scopeReferer || sameOrigin, allowSession: allowDestination is null, range: range).ConfigureAwait(false);
             if (!MediaRequestHeaders.IsRedirect(response.StatusCode) || response.Headers.Location is not { } location)
                 return response;
             using (response)
@@ -371,20 +473,19 @@ public sealed class SourceHttpClient : IDisposable
         var effectiveHeaders = headers;
         if (allowSession && _sessions is not null)
         {
-            var hasExplicitCookie = headers is not null && headers.Keys.Any(k => k.Equals("Cookie", StringComparison.OrdinalIgnoreCase));
-            if (!hasExplicitCookie)
+            var session = await _sessions.GetAsync(uri, token).ConfigureAwait(false);
+            if (session is not null)
             {
-                var session = await _sessions.GetAsync(uri, token).ConfigureAwait(false);
-                if (session is not null)
-                {
-                    var merged = headers is null
-                        ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                        : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
-                    merged["Cookie"] = session.CookieHeader;
-                    if (!string.IsNullOrWhiteSpace(session.UserAgent))
-                        merged["User-Agent"] = session.UserAgent;
-                    effectiveHeaders = merged;
-                }
+                var merged = headers is null
+                    ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+                merged.TryGetValue("Cookie", out var existingCookie);
+                merged["Cookie"] = string.IsNullOrWhiteSpace(existingCookie)
+                    ? session.CookieHeader
+                    : SiteSessionStore.MergeCookies(existingCookie, session.CookieHeader.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                if (!string.IsNullOrWhiteSpace(session.UserAgent))
+                    merged["User-Agent"] = session.UserAgent;
+                effectiveHeaders = merged;
             }
         }
         return await SendAsync(client, method, uri, effectiveHeaders, content, token, addDefaultReferer, range).ConfigureAwait(false);

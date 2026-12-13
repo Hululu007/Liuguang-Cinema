@@ -24,6 +24,7 @@ internal static class RepositoryAdaptationRegressions
 {
     internal static async Task RunAsync(string directory, Action<bool, string> check)
     {
+        await AmnsNativeRegressions.RunAsync(check);
         using (var services = new TV.Services.AppServices())
             check(services.NativeVod is not null && services.Vod is not null && services.Playback is not null,
                 "Actual provider graph initializes without requiring a WinUI dispatcher for HTTP and Java adapters");
@@ -73,25 +74,30 @@ internal static class RepositoryAdaptationRegressions
                 "Huazi search preserves CAPTCHA state, legitimate empty results, numeric IDs and the verified same-origin session");
         }
         using (var jianpianFixture = new ModernJianpianFixture())
-        using (var jianpianRuntime = new SpiderRuntime(database))
+        using (var jianpianHttp = new SourceHttpClient())
         {
-            var jianpianClient = new SpiderVodClient(jianpianRuntime, http);
+            var jianpianClient = new JianpianVodProvider(jianpianHttp);
             var jianpianSite = new SourceSite { Key = "jianpian-modern", Api = "csp_JianPian", Type = 3,
                 Ext = JsonSerializer.SerializeToElement(new { site = new[] { jianpianFixture.Url + "offline/", jianpianFixture.Url + "modern/" } }) };
             var jianpianHome = await jianpianClient.GetHomeAsync(jianpianSite);
             var jianpianPage1 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 1);
             var jianpianPage2 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 2);
-            var jianpianSearch = await jianpianClient.SearchAsync(jianpianSite, "测试", 1);
+            var jianpianSearch = await jianpianClient.SearchAsync(jianpianSite, "测试 & ?", 1);
             var jianpianDetail = await jianpianClient.GetDetailAsync(jianpianSite, jianpianSearch.List[0].Id);
-            var episode = jianpianDetail.PlayUrl.Split('$', 2)[1];
-            var jianpianPlay = await jianpianClient.ResolvePlayAsync(jianpianSite, jianpianDetail.PlayFrom, episode);
+            var episode = PlaybackParsing.ParseLines(jianpianDetail).First().Episodes.First().Url;
+            var jianpianPlay = await jianpianClient.ResolvePlayAsync(jianpianSite, jianpianDetail.PlayFrom, episode, default);
             check(jianpianHome.Categories.Count == 5 && jianpianHome.List.Single().Name == "首页影片" &&
                   jianpianPage1.List[0].Id != jianpianPage2.List[0].Id && jianpianPage2.PageCount == 2 &&
                   jianpianSearch.List.Single().Id.StartsWith("556545$$$", StringComparison.Ordinal) &&
-                  jianpianDetail.PlayFrom == "主线" && jianpianDetail.Actor == "演员甲,演员乙" &&
+                  jianpianDetail.PlayFrom == "主线$$$备用线" && jianpianDetail.Actor == "演员甲,演员乙" &&
                   jianpianPlay.Url == "https://media.example.invalid/video.m3u8" && jianpianPlay.Parse == 0 &&
                   jianpianPlay.Jx == 0 && jianpianPlay.Headers.Count == 0 && jianpianFixture.SawModernUserAgent && jianpianFixture.SawEncodedSearch,
-                "Jianpian site-list protocol runs home, paged categories, search, details and direct playback without external code");
+                "Jianpian site-list protocol runs home, pagination, search, metadata, lines and playback entirely in C#");
+            var shortPage = await jianpianClient.GetCategoryAsync(jianpianSite, "67", 1);
+            var shortDetail = await jianpianClient.GetDetailAsync(jianpianSite, shortPage.List.Single().Id);
+            check(shortDetail.PlayFrom == "常规线路" && PlaybackParsing.ParseLines(shortDetail).Single().Episodes.Single().Name == "短剧01" &&
+                (await jianpianClient.ResolvePlayAsync(jianpianSite, "常规线路", PlaybackParsing.ParseLines(shortDetail).Single().Episodes.Single().Url, default)).Url.EndsWith("short.mp4", StringComparison.Ordinal),
+                "C# Jianpian mapping preserves the distinct short-drama category, detail and playlist schema");
         }
         using var config = new SourceConfigService(http, database);
         var zip = Path.Combine(directory, "local-repository.zip");
@@ -207,6 +213,27 @@ internal static class RepositoryAdaptationRegressions
             check(detail.PlayFrom == "主线" && detail.PlayUrl.Contains("lgapp:"), api + " preserves encrypted-protocol episodes and line names");
             var episode = detail.PlayUrl.Split('$', 2)[1];
             check((await provider.ResolvePlayAsync(app, "主线", episode, CancellationToken.None)).Url == "https://media.example.invalid/test.m3u8", api + " resolves a returned episode to playable media");
+            using var nativeRuntime = new SpiderRuntime(database);
+            using var nativeRouter = new VodClientRouter(new CmsClient(http), new SpiderVodClient(nativeRuntime, http), new NativeVodProviderRouter([provider]));
+            check((await nativeRouter.ResolvePlayAsync(app, "主线", episode)).Url == "https://media.example.invalid/test.m3u8",
+                api + " resolves encrypted episodes through the production C# playback route without Java");
+        }
+        using (var unusedRuntime = new SpiderRuntime(database))
+        using (var nativeOnly = new VodClientRouter(new CmsClient(http), new SpiderVodClient(unusedRuntime, http), new NativeVodProviderRouter([])))
+        {
+            var external = new SourceSite { Key = "external-play", Type = 3, Api = "csp_UnmappedFixture", Jar = "https://example.invalid/never-download.jar" };
+            check((await nativeOnly.ResolvePlayAsync(external, "原线", "https://media.example.invalid/test.m3u8?token=a%2Bb")).Url.EndsWith("token=a%2Bb", StringComparison.Ordinal),
+                "Already resolved media uses C# directly even when its catalog came from an Android adapter");
+            check(await ThrowsAsync<SiteUnavailableException>(() => nativeOnly.ResolvePlayAsync(external, "原线", "encrypted-episode")) &&
+                await ThrowsAsync<SiteUnavailableException>(() => unusedRuntime.SendAsync(external, "play", [])) &&
+                await ThrowsAsync<SiteUnavailableException>(() => unusedRuntime.SendAsync(external, "proxy", [])),
+                "Unmapped playback and low-level Java play/proxy calls fail before any external bridge can start");
+            check(await ThrowsAsync<SiteUnavailableException>(() => nativeOnly.ResolvePlayAsync(external, "原线", "http://127.0.0.1:9978/proxy/media.m3u8")) &&
+                await ThrowsAsync<SiteUnavailableException>(() => nativeOnly.ResolvePlayAsync(external, "原线", "https://user:secret@example.invalid/media.mp4")),
+                "C# direct playback does not accept external loopback proxies or embedded credentials");
+            var wrapper = "http://127.0.0.1:9997/m3u8?url=" + Uri.EscapeDataString("https://media.example.invalid/index.m3u8");
+            check((await nativeOnly.ResolvePlayAsync(external, "原线", wrapper)).Url == "https://media.example.invalid/index.m3u8",
+                "The exact Android host HLS wrapper is mapped to its public target in C# without contacting that host");
         }
         check(await ThrowsAsync<InvalidDataException>(() => Task.FromResult(AndroidAppVodProvider.Decrypt("invalid", AppFixture.Key, AppFixture.Key))), "AES decoder rejects malformed ciphertext");
         var jsonText = "{\"list\":[{\"vod_id\":\"v1\"}]}";
@@ -461,12 +488,14 @@ internal static class RepositoryAdaptationRegressions
                     while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
                         SawModernUserAgent |= header.StartsWith("User-Agent: ", StringComparison.OrdinalIgnoreCase) && header.Contains("appVersion:422", StringComparison.Ordinal);
                     var path = request.Split(' ').ElementAtOrDefault(1) ?? string.Empty;
-                    SawEncodedSearch |= path.Contains("key=%E6%B5%8B%E8%AF%95", StringComparison.OrdinalIgnoreCase);
+                    SawEncodedSearch |= path.Contains("key=%E6%B5%8B%E8%AF%95", StringComparison.OrdinalIgnoreCase) && path.Contains("%26", StringComparison.OrdinalIgnoreCase);
                     var page = path.Contains("page=2", StringComparison.Ordinal) ? 2 : 1;
                     var body = path.Contains("/api/dyTag/") ? """{"data":[{"dataList":[{"id":1,"title":"首页影片","path":"/poster/1.jpg","mask":"更新"}]}]}""" :
                         path.Contains("/api/v2/search/") ? """{"data":{"list":[{"id":556545,"title":"测试影片","thumbnail":"/poster/556545.jpg","mask":"全40集","top_category":{"id":2}}]}}""" :
+                        path.Contains("/api/crumb/shortList") ? """{"data":[{"id":67,"title":"短剧","cover_image":"/poster/67.jpg"}]}""" :
+                        path.Contains("/api/detail?") ? """{"data":{"playlist":[{"title":"短剧01","url":"https://media.example.invalid/short.mp4"}]}}""" :
                         path.Contains("/api/crumb/list") ? JsonSerializer.Serialize(new { data = new[] { new { id = 100 + page, title = "第" + page + "页", path = "/poster/" + page + ".jpg", mask = "更新" } } }) :
-                        path.Contains("/api/video/detailv2") ? """{"data":{"description":"详情","year":2023,"area":"中国大陆","actors":[{"name":"演员甲"},{"name":"演员乙"}],"source_list_source":[{"name":"主线","source_list":[{"source_name":"第01集","url":"https://media.example.invalid/video.m3u8"}]}]}}""" : null;
+                        path.Contains("/api/video/detailv2") ? """{"data":{"description":"详情","year":2023,"area":"中国大陆","actors":[{"name":"演员甲"},{"name":"演员乙"}],"source_list_source":[{"name":"主线","source_list":[{"source_name":"第01集","url":"https://media.example.invalid/video.m3u8"}]},{"name":"备用线","source_list":"备用01$https://media.example.invalid/backup.mp4"}]}}""" : null;
                     var bytes = body is null ? [] : Encoding.UTF8.GetBytes(body);
                     var head = $"HTTP/1.1 {(body is null ? "503 Service Unavailable" : "200 OK")}\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(head), token);

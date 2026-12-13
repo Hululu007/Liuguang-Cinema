@@ -55,6 +55,7 @@ const string LiveChannelOption = "--live-channel=";
 const string VodIdOption = "--vod-id=";
 var searchTerm = args.FirstOrDefault(a => a.StartsWith("--search-term=", StringComparison.Ordinal))?[14..];
 var requestSeconds = int.TryParse(args.FirstOrDefault(a => a.StartsWith("--request-timeout=", StringComparison.Ordinal))?[18..], out var requestLimit) ? Math.Clamp(requestLimit, 2, 60) : 15;
+var episodeIndex = int.TryParse(args.FirstOrDefault(a => a.StartsWith("--episode-index=", StringComparison.Ordinal))?[16..], out var episodeNumber) ? Math.Clamp(episodeNumber, 0, 10000) : 0;
 var searchTerms = string.IsNullOrWhiteSpace(searchTerm) ? new[] { "山海", "庆余年", "三体", "繁花", "流浪地球" } : new[] { searchTerm };
 foreach (var local in args.Where(a => a.StartsWith("--local=", StringComparison.Ordinal)))
 {
@@ -158,6 +159,11 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         Sample($"{home!.Categories.Count} 个分类，{home.List.Count} 条推荐",
             new { Fields = Fields(home.List), Categories = home.Categories.Select(c => c.Name), Filters = FilterCount(home),
                 Cards = home.List.Take(3).Select(item => new { item.Id, item.Name, item.Remarks, item.Rating, item.Year }) });
+    if (homeError?.Status == "UNSUPPORTED")
+    {
+        row.Category = row.Search = row.Detail = row.Play = homeError;
+        return row;
+    }
     var candidate = FirstItem(home);
     if (home is { List.Count: 0, Categories.Count: 0 }) row.Home = row.Home with { Status = "EMPTY" };
     if (home?.List.Any(item => item.Id.StartsWith("pack-info:", StringComparison.Ordinal)) == true)
@@ -214,7 +220,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     }
     var lines = PlaybackParsing.ParseLines(detail);
     row.Detail = new(lines.Any(l => l.Episodes.Count > 0) ? "SAMPLE" : "INCOMPLETE", $"{detail.Name}，{lines.Count} 条线路，{lines.Sum(line => line.Episodes.Count)} 集",
-        new { ItemId = sampleId, Fields = Fields([detail]),
+        new { ItemId = sampleId, SampledEpisodeIndex = episodeIndex, Fields = Fields([detail]),
             Metadata = new { detail.Year, detail.Area, detail.TypeName, detail.Remarks, detail.Rating, detail.Actor, detail.Director },
             Lines = lines.Select(line => new { line.Name, Count = line.Episodes.Count, Names = line.Episodes.Take(3).Select(episode => episode.Name) }) });
     var resolved = new List<Evidence>();
@@ -223,7 +229,8 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     var sampledLines = lines.Where(line => line.Episodes.Count > 0).Take(allLines ? int.MaxValue : 3).ToArray();
     foreach (var line in sampledLines)
     {
-        var address = line.Episodes[0].Url;
+        if (episodeIndex >= line.Episodes.Count) { resolved.Add(new("PENDING", $"{line.Name} 没有所选第 {episodeIndex + 1} 集")); continue; }
+        var address = line.Episodes[episodeIndex].Url;
         if (IsCloudAddress(address))
         {
             resolved.Add(new("BLOCKED", $"{line.Name} 需网盘会话"));
@@ -235,13 +242,13 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
             {
                 Kind = PlaybackKind.Vod, Title = detail.Name, Url = address,
                 SiteKey = site.Key, VodId = sampleId, Item = detail, Lines = lines.ToList(),
-                LineIndex = lines.ToList().IndexOf(line), EpisodeIndex = 0,
+                LineIndex = lines.ToList().IndexOf(line), EpisodeIndex = episodeIndex,
                 Headers = site.GetHeaders().ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
             };
             var (media, mediaError) = await TryAsync(ct => services.Playback.ResolveAsync(request, new QualityOption("自动", 0), ct));
             var proof = mediaError ?? await DecodeAsync(decoder, media!.Url, media.Headers,
                 audioTracks: media.AudioTracks, audioOnly: media.IsMusic);
-            if (media is not null && proof.Status != "SAMPLE" && Uri.TryCreate(media.Url, UriKind.Absolute, out var failedMedia))
+            if (media is not null && proof.Status != "SAMPLE" && Uri.TryCreate(media.Url, UriKind.Absolute, out var failedMedia) && failedMedia.Scheme is "http" or "https")
             {
                 var head = await http.ReadHeadBytesAsync(failedMedia, media.Headers, maxBytes: 4096,
                     requestTimeout: TimeSpan.FromSeconds(5));
@@ -376,8 +383,9 @@ async Task<Row> ProbeLiveAsync(LiveSource source, string key)
 static async Task<Evidence> DecodeAsync(LibVLC decoder, string address, IReadOnlyDictionary<string, string> headers,
     bool live = false, IReadOnlyList<Uri>? audioTracks = null, bool audioOnly = false)
 {
-    if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
-        return Unavailable("后台解码抽样仅支持 HTTP(S) 媒体");
+    if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https" or "rtmp" or "rtmps"))
+        return Unavailable("后台解码抽样仅支持 HTTP(S)/RTMP(S) 媒体");
+    live |= uri.Scheme is "rtmp" or "rtmps";
     using var player = new MediaPlayer(decoder);
     using var media = new Media(decoder, uri);
     media.AddOption(":avcodec-hw=none");
@@ -463,20 +471,26 @@ async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operati
     try { return (await operation(deadline.Token), null); }
     catch (Exception ex)
     {
-        var status = Regex.Match(ex.Message, @"\b[45]\d{2}\b");
+        var status = Regex.Match(ex.Message, @"(?i)(?:\bHTTP\b|status(?:\s+code)?|状态)[\s:：=(]{0,4}(?<code>[45]\d{2})\b");
         var label = ex switch
         {
+            SiteUnavailableException unavailable => unavailable.Message,
             OperationCanceledException or TimeoutException => "超时",
             HttpRequestException { StatusCode: { } code } => $"HTTP {(int)code}",
             HttpRequestException { InnerException: SocketException socket } => $"网络 {socket.SocketErrorCode}",
             _ when ex.Message.Contains("验证码", StringComparison.Ordinal) => "需要验证码",
             _ when ex.Message.Contains("登录", StringComparison.Ordinal) => "需要登录",
-            _ when status.Success => $"上游状态 {status.Value}",
+            HttpRequestException requestError => "网络/传输 " + requestError.HttpRequestError,
+            InvalidDataException when ex.Message.StartsWith("百度详情接口未返回 collNum/items", StringComparison.Ordinal) => "百度详情未提供剧集数据（cmd=451）",
+            _ when status.Success => $"上游状态 {status.Groups["code"].Value}",
             _ => ex.GetType().Name
         };
-        return (null, new("BLOCKED", label, new
+        return (null, new(ex is SiteUnavailableException ? "UNSUPPORTED" : "BLOCKED", label, new
         {
             ExceptionType = ex.GetType().Name,
+            HttpStatus = ex is HttpRequestException requestFailure ? (int?)requestFailure.StatusCode : null,
+            HttpFailureKind = ex is HttpRequestException httpFailure ? httpFailure.HttpRequestError.ToString() : null,
+            UnavailableReason = (ex as SiteUnavailableException)?.Reason,
             AdapterErrorType = ex.Data["adapterErrorType"] as string,
             AdapterPhase = ex.Data["adapterPhase"] as string,
             AdapterErrorSymbol = ex.Data["adapterErrorSymbol"] as string,

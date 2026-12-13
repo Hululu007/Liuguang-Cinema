@@ -25,7 +25,7 @@ namespace TV.Services.Spider;
 /// 1. drpy2 declarative rule scripts (`var rule = { title, host, url, 推荐, 一级, 二级, 搜索, ... }`)
 /// 2. CatVod-JS / T3 module spiders (`export function home/category/detail/search/play` or `__JS_SPIDER__`)
 /// </summary>
-public sealed partial class JsSpiderClient
+public sealed partial class JsSpiderClient : IDisposable
 {
     private sealed record CachedScript(string Source, string Hash, DateTimeOffset CachedAt);
     private sealed record DrpyRule(
@@ -53,12 +53,17 @@ public sealed partial class JsSpiderClient
     private static readonly TimeSpan ScriptCacheTtl = TimeSpan.FromHours(6);
 
     private readonly SourceHttpClient _http;
+    private readonly SourceHttpClient _sandboxHttp;
     private readonly ConcurrentDictionary<string, CachedScript> _scriptCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _localStorage = new(StringComparer.Ordinal);
     private readonly object _localSync = new();
     private bool _localLoaded;
 
-    public JsSpiderClient(SourceHttpClient http) => _http = http;
+    public JsSpiderClient(SourceHttpClient http)
+    {
+        _http = http;
+        _sandboxHttp = new SourceHttpClient(null, null, false, publicOnly: true);
+    }
 
     public static bool Supports(SourceSite site)
     {
@@ -235,7 +240,7 @@ public sealed partial class JsSpiderClient
             {
                 try
                 {
-                    text = await DownloadScriptWithMirrorsAsync(uri.AbsoluteUri, token).ConfigureAwait(false);
+                    text = await DownloadScriptDirectAsync(uri.AbsoluteUri, token).ConfigureAwait(false);
                     text = TryDecompressDrpyScript(text);
                     ValidateScript(text, target);
                     Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
@@ -300,11 +305,13 @@ public sealed partial class JsSpiderClient
         }
     }
 
-    private async Task<string> DownloadScriptWithMirrorsAsync(string url, CancellationToken token)
+    private async Task<string> DownloadScriptDirectAsync(string url, CancellationToken token)
     {
+        var origin = new Uri(url, UriKind.Absolute);
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["User-Agent"] = "okhttp/4.12.0" };
-        var (content, _) = await GitHubMirrorService.GetTextWithMirrorsAsync(_http, url, headers, cancellationToken: token).ConfigureAwait(false);
-        return content;
+        var payload = await _http.GetTrustedBytesAsync(origin, headers, 4 * 1024 * 1024,
+            destination => SourceHttpClient.IsPublicHttpAddress(destination) && MediaRequestHeaders.SameOrigin(origin, destination), token).ConfigureAwait(false);
+        return SourceHttpClient.DecodeText(payload.Content);
     }
 
     private static void ValidateScript(string raw, string source)
@@ -411,18 +418,25 @@ public sealed partial class JsSpiderClient
             var cp = rule.ClassParse.Split(';');
             if (cp.Length >= 3)
             {
-                var doc = await new HtmlParser().ParseDocumentAsync(html, token).ConfigureAwait(false);
+                using var doc = await new HtmlParser().ParseDocumentAsync(html, token).ConfigureAwait(false);
                 var nodes = QueryDrpyList(doc, cp[0]);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var regexPattern = cp.Length >= 4 && !string.IsNullOrWhiteSpace(cp[3]) ? cp[3] : null;
+                Regex? classRegex = null;
+                try { if (regexPattern is not null) classRegex = new Regex(regexPattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)); }
+                catch (ArgumentException ex) { throw new InvalidDataException("class_parse 正则无效。", ex); }
                 foreach (var node in nodes)
                 {
                     var name = QueryDrpyText(node, cp[1], pageUri, isUrl: false);
                     var id = QueryDrpyText(node, cp[2], pageUri, isUrl: false);
-                    if (regexPattern is not null)
+                    if (classRegex is not null)
                     {
-                        var m = Regex.Match(id, regexPattern);
-                        if (m.Success) id = m.Groups.Count > 1 ? m.Groups[1].Value : m.Value;
+                        try
+                        {
+                            var m = classRegex.Match(id);
+                            if (m.Success) id = m.Groups.Count > 1 ? m.Groups[1].Value : m.Value;
+                        }
+                        catch (RegexMatchTimeoutException) { continue; }
                     }
                     if (name.Length > 0 && id.Length > 0 && seen.Add(id))
                         categories.Add(new VodCategory { Id = id, Name = name });
@@ -1014,7 +1028,7 @@ public sealed partial class JsSpiderClient
                     var res = fn.apply(mod, parsedArgs);
                     if (res === null || res === undefined) return '';
                     if (typeof res === 'string') return res;
-                    return JSON.stringify(res);
+                    return res;
                 })();
                 """;
             var val = engine.Evaluate(runner).UnwrapIfPromise();
@@ -1173,8 +1187,18 @@ public sealed partial class JsSpiderClient
         engine.SetValue("sha256", new Func<string, string>(s => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s ?? ""))).ToLowerInvariant()));
 
         // Synchronous HTTP bridge matching CatVod-JS `req(url, options)` / drpy `request(url, options)`
+        var requestCount = 0;
+        var requestDeadline = DateTime.UtcNow.AddSeconds(12);
         Func<string, JsValue?, object> reqBridge = (url, optVal) =>
         {
+            if (++requestCount > 64 || !Uri.TryCreate(url, UriKind.Absolute, out var requestUri) ||
+                !SourceHttpClient.IsPublicHttpAddress(requestUri))
+                return new { code = 403, content = "", headers = new Dictionary<string, object>(), error = "请求超出沙箱安全边界" };
+            using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var remaining = requestDeadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero) return new { code = 408, content = "", headers = new Dictionary<string, object>(), error = "请求超时" };
+            requestTimeout.CancelAfter(remaining);
+            var requestToken = requestTimeout.Token;
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent };
             var method = "GET";
             string? body = null;
@@ -1213,16 +1237,16 @@ public sealed partial class JsSpiderClient
                                 ? new KeyValuePair<string, string>(Uri.UnescapeDataString(kv[..idx]), Uri.UnescapeDataString(kv[(idx + 1)..]))
                                 : new KeyValuePair<string, string>(Uri.UnescapeDataString(kv), "");
                         });
-                        ex = _http.PostFormAsync(url, pairs, headers, cancellationToken: token).GetAwaiter().GetResult();
+                        ex = _sandboxHttp.PostFormAsync(url, pairs, headers, cancellationToken: requestToken).GetAwaiter().GetResult();
                     }
                     else
                     {
-                        ex = _http.PostJsonAsync(url, body ?? "{}", headers, cancellationToken: token).GetAwaiter().GetResult();
+                        ex = _sandboxHttp.PostJsonAsync(url, body ?? "{}", headers, cancellationToken: requestToken).GetAwaiter().GetResult();
                     }
                 }
                 else
                 {
-                    ex = _http.GetExchangeAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: token).GetAwaiter().GetResult();
+                    ex = _sandboxHttp.GetExchangeAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: requestToken).GetAwaiter().GetResult();
                 }
                 var content = SourceHttpClient.DecodeText(ex.Payload.Content);
                 var respHeaders = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -1257,17 +1281,17 @@ public sealed partial class JsSpiderClient
         // drpy2 DOM selector helpers exposed to JS scripts
         engine.SetValue("pdfh", new Func<string, string, string>((html, expr) =>
         {
-            var doc = new HtmlParser().ParseDocument(html ?? "");
+            using var doc = new HtmlParser().ParseDocument(html ?? "");
             return QueryDrpyText(doc, expr, null, false);
         }));
         engine.SetValue("pdfa", new Func<string, string, string[]>((html, expr) =>
         {
-            var doc = new HtmlParser().ParseDocument(html ?? "");
+            using var doc = new HtmlParser().ParseDocument(html ?? "");
             return QueryDrpyList(doc, expr).Select(e => e.OuterHtml).ToArray();
         }));
         engine.SetValue("pd", new Func<string, string, string, string>((html, expr, baseUrl) =>
         {
-            var doc = new HtmlParser().ParseDocument(html ?? "");
+            using var doc = new HtmlParser().ParseDocument(html ?? "");
             Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri);
             return QueryDrpyText(doc, expr, uri, true);
         }));
@@ -1276,15 +1300,19 @@ public sealed partial class JsSpiderClient
         // Persistent local storage matching CatVod-JS `local.get/set/delete`
         engine.SetValue("local", new
         {
-            get = new Func<string, string, string>((rkey, key) => _localStorage.GetValueOrDefault($"{rkey}:{key}", "")),
+            get = new Func<string, string, string>((rkey, key) => _localStorage.GetValueOrDefault($"{site.Key}:{rkey}:{key}", "")),
             set = new Action<string, string, string>((rkey, key, val) =>
             {
-                _localStorage[$"{rkey}:{key}"] = val ?? "";
+                if (key.Length > 256 || (val?.Length ?? 0) > 65_536) throw new InvalidDataException("本地存储键值超过上限");
+                var storageKey = $"{site.Key}:{rkey}:{key}";
+                if (!_localStorage.ContainsKey(storageKey) && _localStorage.Keys.Count(k => k.StartsWith(site.Key + ":", StringComparison.Ordinal)) >= 256)
+                    throw new InvalidDataException("单站本地存储键数量超过上限");
+                _localStorage[storageKey] = val ?? "";
                 SaveLocalStorage();
             }),
             delete = new Action<string, string>((rkey, key) =>
             {
-                _localStorage.TryRemove($"{rkey}:{key}", out _);
+                _localStorage.TryRemove($"{site.Key}:{rkey}:{key}", out _);
                 SaveLocalStorage();
             })
         });
@@ -1297,7 +1325,8 @@ public sealed partial class JsSpiderClient
             aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
             if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
             var bytes = Encoding.UTF8.GetBytes(plain ?? string.Empty);
-            var cipher = aes.CreateEncryptor().TransformFinalBlock(bytes, 0, bytes.Length);
+            using var encryptor = aes.CreateEncryptor();
+            var cipher = encryptor.TransformFinalBlock(bytes, 0, bytes.Length);
             return Convert.ToBase64String(cipher);
         }));
         engine.SetValue("__aesDecrypt", new Func<string, string, string, string, string, string>((cipherText, keyStr, ivStr, mode, pad) =>
@@ -1308,7 +1337,8 @@ public sealed partial class JsSpiderClient
             aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
             if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
             var raw = DecodeCipherBytes(cipherText ?? string.Empty);
-            var plain = aes.CreateDecryptor().TransformFinalBlock(raw, 0, raw.Length);
+            using var decryptor = aes.CreateDecryptor();
+            var plain = decryptor.TransformFinalBlock(raw, 0, raw.Length);
             return Encoding.UTF8.GetString(plain).TrimEnd('\0');
         }));
         engine.SetValue("__hexEncode", new Func<string, string>(s => Convert.ToHexString(Encoding.UTF8.GetBytes(s ?? "")).ToLowerInvariant()));
@@ -1399,8 +1429,8 @@ public sealed partial class JsSpiderClient
     {
         var text = EsImportRegex().Replace(source, "");
         text = EsExportDefaultRegex().Replace(text, "module.exports = ");
+        text = EsExportAsyncFuncRegex().Replace(text, "exports.$1 = async function $1");
         text = EsExportFuncRegex().Replace(text, "exports.$1 = function $1");
-        text = EsExportAsyncFuncRegex().Replace(text, "exports.$1 = function $1");
         text = EsExportVarRegex().Replace(text, "var ");
         return text;
     }
@@ -1435,9 +1465,11 @@ public sealed partial class JsSpiderClient
                 var dir = Path.Combine(AppPaths.Root, "spider");
                 Directory.CreateDirectory(dir);
                 var path = Path.Combine(dir, "js-local.json");
-                File.WriteAllText(path, JsonSerializer.Serialize(_localStorage), Encoding.UTF8);
+                var temp = path + ".tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(_localStorage), Encoding.UTF8);
+                File.Move(temp, path, true);
             }
-            catch { }
+            catch (Exception ex) { Diagnostics.Log("JS 本地存储保存失败: " + ex.GetType().Name); }
         }
     }
 
@@ -1486,6 +1518,8 @@ public sealed partial class JsSpiderClient
 
     [GeneratedRegex(@"\bexport\s+(?:const|let|var)\s+", RegexOptions.CultureInvariant)]
     private static partial Regex EsExportVarRegex();
+
+    public void Dispose() => _sandboxHttp.Dispose();
 
     #endregion
 }

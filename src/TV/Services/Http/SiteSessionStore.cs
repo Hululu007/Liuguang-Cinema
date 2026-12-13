@@ -111,7 +111,6 @@ public sealed class SiteSessionStore
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Diagnostics.Log($"读取站点验证会话失败 ({origin}): {ex.GetType().Name}");
-            CacheValue(origin, null);
             return null;
         }
     }
@@ -162,8 +161,12 @@ public sealed class SiteSessionStore
                 var name = first[..eq].Trim();
                 var value = first[(eq + 1)..].Trim();
                 if (name.Length == 0) continue;
-                if (value.Length == 0 || value.Equals("deleted", StringComparison.OrdinalIgnoreCase) ||
-                    header.Contains("max-age=0", StringComparison.OrdinalIgnoreCase))
+                var attributes = header.Split(';', StringSplitOptions.TrimEntries).Skip(1)
+                    .Select(attribute => attribute.Split('=', 2, StringSplitOptions.TrimEntries)).ToArray();
+                var maxAge = attributes.FirstOrDefault(attribute => attribute.Length == 2 && attribute[0].Equals("max-age", StringComparison.OrdinalIgnoreCase));
+                var expired = maxAge is not null && long.TryParse(maxAge[1], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var seconds) && seconds <= 0;
+                if (value.Length == 0 || value.Equals("deleted", StringComparison.OrdinalIgnoreCase) || expired)
                     map.Remove(name);
                 else
                     map[name] = value;

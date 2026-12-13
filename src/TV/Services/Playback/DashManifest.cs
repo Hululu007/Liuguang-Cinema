@@ -58,7 +58,7 @@ internal static class DashManifest
             : options.FirstOrDefault(option => !maxBandwidthBps.HasValue || option.BandwidthBps <= maxBandwidthBps.Value) ?? options.LastOrDefault();
         if (selected is null) return new DashSelection(options, null, null, detectedColor, PreviewManifest: previewManifest);
 
-        var baseUrls = root.Elements(ns + "BaseURL").ToArray();
+        var baseUrls = root.Descendants(ns + "BaseURL").ToArray();
         if (baseUrls.Length == 0)
         {
             var baseUri = new Uri(address, ".");
@@ -90,7 +90,7 @@ internal static class DashManifest
     private static string? BuildLightweightPreviewManifest(XElement originalRoot, XNamespace ns, Uri address)
     {
         var clone = new XElement(originalRoot);
-        var baseUrls = clone.Elements(ns + "BaseURL").ToArray();
+        var baseUrls = clone.Descendants(ns + "BaseURL").ToArray();
         if (baseUrls.Length == 0)
         {
             var baseUri = new Uri(address, ".");

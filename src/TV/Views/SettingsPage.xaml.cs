@@ -159,7 +159,7 @@ public sealed partial class SettingsPage : Page
             "保存",
             eyebrow: "SOURCE · 备用线路",
             theme: ActualTheme);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary)
             await ViewModel.SetBackupUrlAsync(repository, string.IsNullOrWhiteSpace(input.Text) ? null : input.Text.Trim());
     }
 
@@ -182,7 +182,7 @@ public sealed partial class SettingsPage : Page
             "保存",
             eyebrow: "SOURCE · 仓库名称",
             theme: ActualTheme);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
+        if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
             await ViewModel.RenameSourceAsync(repository, input.Text);
     }
 
@@ -266,7 +266,7 @@ public sealed partial class SettingsPage : Page
     {
         if (XamlRoot is null) return false;
         var dialog = DialogKit.CreateConfirm(XamlRoot, title, message, action, eyebrow: "CONFIRM · 确认操作", theme: ActualTheme);
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        return await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary;
     }
 
     private async void OnCleanSelectedClick(object sender, RoutedEventArgs e)
@@ -489,7 +489,7 @@ public sealed partial class SettingsPage : Page
                 DefaultButton = ContentDialogButton.Close
             };
             DialogKit.Configure(dialog, root, ActualTheme, maxWidth: 660);
-            await dialog.ShowAsync();
+            await DialogKit.ShowAsync(dialog);
         }
         catch (Exception ex)
         {

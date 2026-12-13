@@ -72,7 +72,11 @@ internal static class DanmakuCache
             foreach (var file in new DirectoryInfo(DirectoryPath).EnumerateFiles("*.json").OrderByDescending(item => item.LastWriteTimeUtc))
             {
                 remaining -= file.Length;
-                if (++count > MaxEntries || remaining < 0) file.Delete();
+                if (++count > MaxEntries || remaining < 0)
+                {
+                    try { file.Delete(); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Diagnostics.Log("弹幕缓存淘汰: " + ex.GetType().Name); }
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -370,7 +370,7 @@ internal sealed partial class MusicMetadataService(SourceHttpClient http)
         return left - 1;
     }
 
-    [GeneratedRegex(@"\[(\d{1,4}):([0-5]\d)(?:[.:](\d{1,3}))?\]", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\[([0-9]{1,4}):([0-5][0-9])(?:[.:]([0-9]{1,3}))?\]", RegexOptions.CultureInvariant)]
     private static partial Regex TimePattern();
     [GeneratedRegex(@"\[offset:([+-]?\d+)\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OffsetPattern();

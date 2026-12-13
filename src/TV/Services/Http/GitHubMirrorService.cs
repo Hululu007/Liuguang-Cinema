@@ -102,6 +102,9 @@ public static class GitHubMirrorService
         var routes = BuildCandidateRoutes(url, preferMirrorsFirst: true);
         var attemptTimeout = perAttemptTimeout ?? TimeSpan.FromSeconds(8);
         Exception? lastError = null;
+        var mirrorHeaders = headers?.Where(pair => pair.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+                pair.Key.Equals("Accept", StringComparison.OrdinalIgnoreCase) || pair.Key.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
 
         foreach (var route in routes)
         {
@@ -110,7 +113,7 @@ public static class GitHubMirrorService
             var sw = Stopwatch.StartNew();
             try
             {
-                var exchange = await http.GetExchangeAsync(route.Url, headers, maxBytes: maxBytes,
+                var exchange = await http.GetExchangeAsync(route.Url, route.IsMirror ? mirrorHeaders : headers, maxBytes: maxBytes,
                     cancellationToken: attemptCts.Token, scopeRedirectHeaders: true).ConfigureAwait(false);
                 if ((int)exchange.StatusCode is >= 200 and < 300 && exchange.Payload.Content.Length > 0)
                 {
@@ -147,7 +150,9 @@ public static class GitHubMirrorService
         if (!string.IsNullOrWhiteSpace(expectedSha256) && !IsSha256Hex(expectedSha256))
             throw new InvalidDataException("资源包 SHA-256 校验值格式无效。");
 
-        var routes = BuildCandidateRoutes(url, preferMirrorsFirst: true);
+        var routes = IsSha256Hex(expectedSha256)
+            ? BuildCandidateRoutes(url, preferMirrorsFirst: true)
+            : [new GitHubRoute("GitHub 直连", url, IsMirror: false, MirrorPrefix: string.Empty)];
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
         var partial = destinationPath + "." + Guid.NewGuid().ToString("N")[..8] + ".partial";
         Exception? lastError = null;
@@ -208,52 +213,67 @@ public static class GitHubMirrorService
         IProgress<GitHubDownloadProgress>? progress,
         CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, route.Url);
-        request.Headers.TryAddWithoutValidation("User-Agent", "Liuguang-Cinema/RepoPack");
-        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        connectCts.CancelAfter(TimeSpan.FromSeconds(12));
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, connectCts.Token).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"HTTP {(int)response.StatusCode}", null, response.StatusCode);
-
-        var total = response.Content.Headers.ContentLength ?? 0;
-        if (total > maxBytes)
-            throw new InvalidDataException($"文件体积超过允许上限（{maxBytes / (1024 * 1024)} MB）。");
-
-        await using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        await using var target = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-        var buffer = new byte[65536];
-        long downloaded = 0;
-        var sw = Stopwatch.StartNew();
-        var lastReport = 0L;
-
-        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        while (true)
+        var requestUri = new Uri(route.Url, UriKind.Absolute);
+        for (var hop = 0; hop <= 6; hop++)
         {
-            readCts.CancelAfter(TimeSpan.FromSeconds(15));
-            var read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), readCts.Token).ConfigureAwait(false);
-            readCts.CancelAfter(Timeout.InfiniteTimeSpan);
-            if (read == 0) break;
-            downloaded += read;
-            if (downloaded > maxBytes)
-                throw new InvalidDataException($"下载内容超过允许上限（{maxBytes / (1024 * 1024)} MB）。");
-            await target.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-
-            var elapsedMs = sw.ElapsedMilliseconds;
-            if (elapsedMs - lastReport >= 120)
+            if (requestUri.Scheme != Uri.UriSchemeHttps || !SourceHttpClient.IsPublicHttpAddress(requestUri))
+                throw new InvalidDataException("下载地址未通过公网 HTTPS 校验。");
+            using var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+            request.Headers.TryAddWithoutValidation("User-Agent", "Liuguang-Cinema/RepoPack");
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(12));
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, connectCts.Token).ConfigureAwait(false);
+            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location && hop < 6)
             {
-                lastReport = elapsedMs;
-                var speed = elapsedMs > 0 ? downloaded * 1000.0 / elapsedMs : 0;
-                var pct = total > 0 ? Math.Clamp(downloaded * 100.0 / total, 0, 99.9) : 0;
-                progress?.Report(new GitHubDownloadProgress(pct, downloaded, total, speed, route.Label));
+                if (!Uri.TryCreate(requestUri, location, out var next) || next.Scheme != Uri.UriSchemeHttps || !SourceHttpClient.IsPublicHttpAddress(next))
+                    throw new InvalidDataException("下载重定向地址不安全。");
+                requestUri = next;
+                continue;
             }
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException($"HTTP {(int)response.StatusCode}", null, response.StatusCode);
+
+            var total = response.Content.Headers.ContentLength ?? 0;
+            if (total > maxBytes)
+                throw new InvalidDataException($"文件体积超过允许上限（{maxBytes / (1024 * 1024)} MB）。");
+
+            await using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            await using var target = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            var buffer = new byte[65536];
+            long downloaded = 0;
+            var sw = Stopwatch.StartNew();
+            var lastReport = 0L;
+
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            while (true)
+            {
+                readCts.CancelAfter(TimeSpan.FromSeconds(15));
+                var read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), readCts.Token).ConfigureAwait(false);
+                readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                if (read == 0) break;
+                downloaded += read;
+                if (downloaded > maxBytes)
+                    throw new InvalidDataException($"下载内容超过允许上限（{maxBytes / (1024 * 1024)} MB）。");
+                await target.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+
+                var elapsedMs = sw.ElapsedMilliseconds;
+                if (elapsedMs - lastReport >= 120)
+                {
+                    lastReport = elapsedMs;
+                    var speed = elapsedMs > 0 ? downloaded * 1000.0 / elapsedMs : 0;
+                    var pct = total > 0 ? Math.Clamp(downloaded * 100.0 / total, 0, 99.9) : 0;
+                    progress?.Report(new GitHubDownloadProgress(pct, downloaded, total, speed, route.Label));
+                }
+            }
+
+            if (downloaded == 0) throw new InvalidDataException("服务器返回了空文件。");
+            if (total > 0 && downloaded != total) throw new InvalidDataException("下载内容不完整，请重试。");
+
+            var finalSpeed = sw.ElapsedMilliseconds > 0 ? downloaded * 1000.0 / sw.ElapsedMilliseconds : 0;
+            progress?.Report(new GitHubDownloadProgress(100, downloaded, Math.Max(total, downloaded), finalSpeed, route.Label));
+            return;
         }
-
-        if (downloaded == 0)
-            throw new InvalidDataException("服务器返回了空文件。");
-
-        var finalSpeed = sw.ElapsedMilliseconds > 0 ? downloaded * 1000.0 / sw.ElapsedMilliseconds : 0;
-        progress?.Report(new GitHubDownloadProgress(100, downloaded, Math.Max(total, downloaded), finalSpeed, route.Label));
+        throw new InvalidDataException("下载重定向次数过多。");
     }
 
     public static async Task<string> ComputeFileSha256Async(string filePath, CancellationToken token = default)

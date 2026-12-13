@@ -290,7 +290,7 @@ public sealed class MediaServerService : IDisposable
             SiteKey = $"mediaserver:{config.Id}",
             SiteName = config.DisplayName,
             Name = series.Title,
-            Picture = series.Picture,
+            Picture = StripApiKeyFromUrl(series.Picture),
             Year = series.Year?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
             Remarks = playUrl.Count > 0 ? $"共 {seasons.Values.Sum(l => l.Count)} 集" : series.CardSubtitle,
             Content = series.Overview,
@@ -528,8 +528,19 @@ public sealed class MediaServerService : IDisposable
         {
             if (allowRetryOn401 && !config.UseApiKey && !string.IsNullOrWhiteSpace(config.Username))
             {
-                var (freshToken, _) = await EnsureEmbySessionAsync(config, forceReauth: true, token).ConfigureAwait(false);
-                return await SendEmbyJsonAsync(config, method, url, freshToken, null, token, allowRetryOn401: false).ConfigureAwait(false);
+                var (freshToken, freshUserId) = await EnsureEmbySessionAsync(config, forceReauth: true, token).ConfigureAwait(false);
+                var retryUrl = url;
+                const string usersMarker = "/Users/";
+                var userStart = url.IndexOf(usersMarker, StringComparison.OrdinalIgnoreCase);
+                if (userStart >= 0)
+                {
+                    var idStart = userStart + usersMarker.Length;
+                    var idEnd = url.IndexOf('/', idStart);
+                    if (idEnd > idStart) retryUrl = url[..idStart] + Uri.EscapeDataString(freshUserId) + url[idEnd..];
+                }
+                using var retryContent = bodyBytes is null ? null : new ByteArrayContent(bodyBytes);
+                if (retryContent is not null && !string.IsNullOrWhiteSpace(mediaType)) retryContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mediaType);
+                return await SendEmbyJsonAsync(config, method, retryUrl, freshToken, retryContent, token, allowRetryOn401: false).ConfigureAwait(false);
             }
             throw new MediaServerAuthException(config.Id, $"{config.DisplayName} 认证已过期（{(int)resp.StatusCode}），请重新登录或更新 API Key。");
         }
@@ -722,6 +733,11 @@ public sealed class MediaServerService : IDisposable
                 if (Uri.TryCreate(current, loc, out var next) && next.Scheme is "http" or "https" &&
                     !(current.Scheme == "https" && next.Scheme == "http"))
                 {
+                    if (!MediaRequestHeaders.SameOrigin(origin, next) && req.Content is not null)
+                    {
+                        resp.Dispose();
+                        throw new HttpRequestException("拒绝将含请求体的认证请求重定向到其他源。");
+                    }
                     resp.Dispose();
                     current = next;
                     continue;
@@ -867,7 +883,8 @@ public sealed class MediaServerService : IDisposable
         {
             var href = response.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("href", StringComparison.OrdinalIgnoreCase))?.Value?.Trim();
             if (string.IsNullOrEmpty(href)) continue;
-            if (!Uri.TryCreate(directoryUri, href, out var fullUri)) continue;
+            if (!Uri.TryCreate(directoryUri, href, out var fullUri) || fullUri.Scheme is not ("http" or "https") ||
+                !string.IsNullOrEmpty(fullUri.UserInfo) || !MediaRequestHeaders.SameOrigin(directoryUri, fullUri)) continue;
             var decodedPath = NormalizeDecodedPath(fullUri.AbsolutePath);
             if (string.Equals(decodedPath, dirNormPath, StringComparison.OrdinalIgnoreCase)) continue; // Skip self directory
 

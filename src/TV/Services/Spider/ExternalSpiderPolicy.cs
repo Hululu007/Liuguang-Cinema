@@ -13,7 +13,7 @@ internal sealed class ExternalSpiderPolicy(DatabaseService database)
     {
         if (Uri.TryCreate(value, UriKind.Absolute, out var parsed) && parsed.UserInfo.Length == 0 && parsed.Fragment.Length == 0 &&
             (parsed.Scheme == Uri.UriSchemeHttps || parsed.Scheme == Uri.UriSchemeHttp && parsed.IsLoopback ||
-                parsed.IsFile && parsed.Host.Length == 0 && Path.IsPathFullyQualified(parsed.LocalPath)))
+                parsed.IsFile && Configuration.LocalRepositoryStorage.IsManagedFile(parsed)))
         {
             uri = parsed;
             return true;

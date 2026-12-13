@@ -430,7 +430,7 @@
             <SolidColorBrush x:Key="ListViewItemForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
             <SolidColorBrush x:Key="ListViewItemForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
             <SolidColorBrush x:Key="ListViewItemForegroundSelected" Color="{ThemeResource SystemColorHighlightTextColor}" />
-            <Color x:Key="ListViewItemSelectionIndicatorColor">{ThemeResource SystemColorHighlightColor}</Color>
+            <StaticResource x:Key="ListViewItemSelectionIndicatorColor" ResourceKey="SystemColorHighlightColor" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
 

@@ -1,12 +1,14 @@
 # 流光影院 · Liuguang Cinema
 
+[开发与 Agent 规则](AGENTS.md) · [六份主文档](docs/README.md) · [项目经验](docs/项目经验/README.md)
+
 基于 **C#、WinUI 3（Windows App SDK 1.8）、.NET 10 与 LibVLC** 的 Windows x64 原生桌面影音客户端。以光学液态玻璃美学、三层全源自适应生态与原生硬解播放为核心，在一扇窗口内整合点播、直播、四大个人网盘、自适应本地媒体库与投屏接收。
 
 ![流光影院主界面](./docs/assets/promo/01-hero-cinema.png)
 
 > **项目定位与边界**：本项目是原生 Windows 桌面应用，不是 Android TVBox 模拟器，也不是 FongMi/TV 官方分支。界面、播控与核心站点适配器由 C# 原生实现，部分 CatVod 站点通过随包分发的独立 Java 17 进程运行。应用本身不托管或提供任何影视资源，所有片源、直播、网盘、字幕与弹幕均来自用户配置或第三方公开服务。
 >
-> 图文功能导览见 [项目功能介绍](docs/showcase.md)。
+> 图文功能导览见 [项目功能介绍](docs/项目经验/专题/showcase.md)。
 
 ---
 
@@ -38,7 +40,7 @@
 | **直播、投屏与清理** | M3U/TXT 直播聚合、EPG 节目单、多线路和源支持的回看；DLNA / 扫码接收、全屏与下载，Windows 设备投送；分类扫描与确认清理 |
 | **安装与增量更新** | Inno Setup 秒开安装器与免安装便携 ZIP；5 条国内 GitHub 镜像测速回退、多路 Range 断点下载、文件级双向差异增量补丁与强制 SHA-256 校验 |
 
-> **站点可用性说明**：受上游反爬、验证码、域名变动或闭源 Android ARM `.so` / 加密参数限制，极少数站点无法在桌面端直接运行，应用会在列表或说明卡中如实提示而不破解闭源 DRM，详见 [站点适配与验收](docs/site-verification.md)。仓库作者可参考 [Windows 端仓库接口制作与安卓源移植指南](docs/repo-author-guide.md) 快速构建原生接口或移植安卓源。
+> **站点可用性说明**：受上游反爬、验证码、域名变动或闭源 Android ARM `.so` / 加密参数限制，极少数站点无法在桌面端直接运行，应用会在列表或说明卡中如实提示而不破解闭源 DRM，详见 [站点适配与验收](docs/项目经验/专题/site-verification.md)。仓库作者可参考 [Windows 端仓库接口制作与安卓源移植指南](docs/项目经验/专题/repo-author-guide.md) 快速构建原生接口或移植安卓源。
 
 ---
 
@@ -54,7 +56,7 @@
 - `TV-Setup-<version>-x64.exe` — Windows x64 标准安装器（免提权、支持静默覆盖升级）
 - `TV-<version>-win-x64-portable.zip` — 解压即用便携包（支持应用内纯净原地自动更新）
 
-> 社区开源发行版未附带商业 Authenticode 代码签名证书，在开启 Windows 11 **智能应用控制（SAC）** 或 SmartScreen 的设备上可能出现拦截，详见 [智能应用控制与签名说明](docs/smart-app-control.md)。下载后建议校验官方 SHA-256：
+> 社区开源发行版未附带商业 Authenticode 代码签名证书，在开启 Windows 11 **智能应用控制（SAC）** 或 SmartScreen 的设备上可能出现拦截，详见 [智能应用控制与签名说明](docs/项目经验/专题/smart-app-control.md)。下载后建议校验官方 SHA-256：
 
 ```powershell
 Get-FileHash .\TV-Setup-2.2.2-x64.exe -Algorithm SHA256
@@ -68,7 +70,7 @@ Get-Content .\TV-Setup-2.2.2-x64.exe.sha256
 - 在 **设置 → 片源** 导入仓库，在 **仓库资源包** 刷新清单、下载、更新、卸载或导入本地 ZIP。
 - **媒体库 → 本地媒体** 按视频和音乐筛选。打开音乐后，可在播放器中读取内嵌或同名封面和歌词文件、导入文件，或按曲名和歌手在线匹配。
 - **磁力播放**入口位于媒体库的「本地媒体」菜单和视频播放器的「更多播放选项」。确认连接后，播放器选择链接中体积最大的可播放音视频。停止播放会断开节点并清理本次缓存。
-- **投屏**。在投屏页开启接收，从手机视频应用选择设备，或扫码发送相册视频、音乐文件、直播直链和磁力链接。电脑确认后可播放和保存媒体。点播及音乐播放器也可打开 Windows 设备选择器投送。[投屏与直播回看](docs/casting.md)
+- **投屏**。在投屏页开启接收，从手机视频应用选择设备，或扫码发送相册视频、音乐文件、直播直链和磁力链接。电脑确认后可播放和保存媒体。点播及音乐播放器也可打开 Windows 设备选择器投送。[投屏与直播回看](docs/项目经验/专题/casting.md)
 - **弹幕屏蔽**。右键点播放器里的弹幕开关，输入普通屏蔽词或正则表达式，再点「应用并关闭」。正则每行一条，`^跳过[0-9]{2,4}$` 会屏蔽「跳过120」。基础规则只筛选明确的整条招揽广告，可独立关闭。
 - **沉浸播控**：无操作 3 秒且鼠标未悬停控件时自动收起顶/底栏并隐藏鼠标；播放期防息屏/防休眠默认开启，可在 **设置 → 播放** 或播放器菜单切换。
 
@@ -93,7 +95,7 @@ Get-Content .\TV-Setup-2.2.2-x64.exe.sha256
 
 ## 从源码构建
 
-新增片源仓库、站点或单独适配包时，见 [仓库与站点适配规范](docs/repository-site-adaptation.md)。
+新增片源仓库、站点或单独适配包时，见 [仓库与站点适配规范](docs/项目经验/专题/repository-site-adaptation.md)。
 
 全新安装从空片库开始，可以在「设置 → 片源」导入点播仓库或直播列表。旧版饭太硬的已保存配置会迁移到「已导入仓库」，并在后台启用可选的饭太硬适配包。
 
@@ -143,7 +145,7 @@ installer/ & scripts/    Inno Setup 安装/更新脚本、构建打包、协议�
 docs/                    功能介绍、视觉与光学玻璃规范、设计契约、动效规范与站点验收
 ```
 
-文档索引见 [文档中心](docs/README.md)：[功能介绍](docs/showcase.md) · [视觉与材质规范](docs/brand-design-system.md) · [设计契约](docs/design-guide.md) · [动效规范](docs/motion-spec.md) · [开发指南](docs/development.md) · [站点验收](docs/site-verification.md) · [智能应用控制说明](docs/smart-app-control.md)。
+文档索引见 [文档中心](docs/README.md)：[功能介绍](docs/项目经验/专题/showcase.md) · [视觉与材质规范](docs/项目经验/专题/brand-design-system.md) · [设计契约](docs/项目经验/专题/design-guide.md) · [动效规范](docs/项目经验/专题/motion-spec.md) · [开发指南](docs/项目经验/专题/development.md) · [站点验收](docs/项目经验/专题/site-verification.md) · [智能应用控制说明](docs/项目经验/专题/smart-app-control.md)。
 
 ---
 

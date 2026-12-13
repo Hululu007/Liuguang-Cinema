@@ -56,7 +56,7 @@ final class DexConstructorNormalizer {
                                 if (codeNode == null) return;
                                 DexStmtNode previous = null;
                                 for (var statement : codeNode.stmts) {
-                                    if (statement.op == null) continue;
+                                    if (statement.op == null) { previous = null; continue; }
                                     if (inlinedPair(previous, statement)) {
                                         var allocation = (TypeStmtNode)previous;
                                         var call = (MethodStmtNode)statement;
@@ -116,7 +116,7 @@ final class DexConstructorNormalizer {
                                             DexStmtNode previous = null;
                                             for (int index = 0; index < codeNode.stmts.size(); index++) {
                                                 var statement = codeNode.stmts.get(index);
-                                                if (statement.op == null) continue;
+                                                if (statement.op == null) { previous = null; continue; }
                                                 if (inlinedPair(previous, statement)) {
                                                     var call = (MethodStmtNode)statement;
                                                     var allocation = (TypeStmtNode)previous;

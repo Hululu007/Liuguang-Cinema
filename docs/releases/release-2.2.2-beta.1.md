@@ -10,4 +10,4 @@
 - 摸鱼目录合并为一个活动条目。在线包可比较版本并更新；本地导入不检查升级，也不被自动安装覆盖。
 - 新增安卓 GetApp/QiJi 原生协议及已识别的可移植 AES DEX 解包；修复 Windows 转换混淆类名大小写冲突与说明卡遮挡本地 JAR。
 
-验证记录见 [四仓适配与 beta.1 验证](../repository-adaptation-beta-verification.md)。此 beta 不承诺四仓全部站点可用：实测仍有搜索 404、摸鱼接口超时、部分小虎斑线路无音视频输出；FishGuard 运行时依赖尚未通用实现，188 个条目仍是状态说明。配置关闭搜索的站点遵守原配置。后续修订见 [2.2.2-beta.2](release-2.2.2-beta.2.md)。
+验证记录见 [四仓适配与 beta.1 验证](../项目经验/复验/repository-adaptation-beta-verification.md)。此 beta 不承诺四仓全部站点可用：实测仍有搜索 404、摸鱼接口超时、部分小虎斑线路无音视频输出；FishGuard 运行时依赖尚未通用实现，188 个条目仍是状态说明。配置关闭搜索的站点遵守原配置。后续修订见 [2.2.2-beta.2](release-2.2.2-beta.2.md)。

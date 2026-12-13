@@ -34,32 +34,68 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 public final class Bridge {
-    private record SpiderKey(String site, String api, String jar) { }
+    private record SpiderKey(String site, String api, String jar, boolean externalBlocked) { }
 
     private static final class SpiderEntry {
         final Object spider;
-        final Object initLock = new Object();
+        final ReentrantLock invocationLock = new ReentrantLock();
         volatile boolean initialized;
         volatile String initializedExt;
         volatile long lastAccessNanos;
+        private int active;
+        private boolean retired;
+        private boolean destroyed;
 
         SpiderEntry(Object spider) {
             this.spider = spider;
             this.lastAccessNanos = System.nanoTime();
         }
 
-        void touch() {
-            this.lastAccessNanos = System.nanoTime();
+        void touch() { this.lastAccessNanos = System.nanoTime(); }
+        synchronized boolean acquire() {
+            if (retired || destroyed) return false;
+            active++;
+            return true;
+        }
+        void release() {
+            boolean destroy;
+            synchronized (this) {
+                if (active > 0) active--;
+                destroy = retired && active == 0 && !destroyed;
+                if (destroy) destroyed = true;
+            }
+            if (destroy) destroyQuietly(spider);
+        }
+        void retire() {
+            boolean destroy;
+            synchronized (this) {
+                retired = true;
+                destroy = active == 0 && !destroyed;
+                if (destroy) destroyed = true;
+            }
+            if (destroy) destroyQuietly(spider);
         }
     }
 
     private static final int MAX_SPIDERS = 64;
+    private static final int REQUEST_TIMEOUT_SECONDS = 90;
     private static final ConcurrentHashMap<SpiderKey, CompletableFuture<SpiderEntry>> SPIDERS = new ConcurrentHashMap<>();
+    private static final Semaphore[] SITE_SLOTS = new Semaphore[32];
+    static {
+        for (int i = 0; i < SITE_SLOTS.length; i++) SITE_SLOTS[i] = new Semaphore(4);
+    }
 
     static {
         registerStandardJcaProviders();
@@ -70,7 +106,8 @@ public final class Bridge {
             if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
                 Security.addProvider(new BouncyCastleProvider());
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            System.err.println("[Bridge] BouncyCastle provider unavailable: " + error.getClass().getSimpleName());
         }
     }
 
@@ -81,31 +118,56 @@ public final class Bridge {
         DesktopApplication app = new DesktopApplication();
         Init.init(app);
         ExternalJarLoader jarLoader = new ExternalJarLoader(app);
-        ExecutorService workers = Executors.newFixedThreadPool(8, runnable -> {
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(8, 8, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(256), runnable -> {
             Thread thread = new Thread(runnable, "catvod-request");
             thread.setDaemon(true);
             return thread;
         });
+        ScheduledExecutorService timeouts = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "catvod-timeouts");
+            thread.setDaemon(true);
+            return thread;
+        });
         BufferedReader input = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(FileDescriptor.in), StandardCharsets.UTF_8));
-        int exitCode=0;
+        int exitCode = 0;
         try {
             String line;
             while ((line = input.readLine()) != null) {
+                Semaphore siteSlots = null;
                 try {
                     JsonObject request = JsonParser.parseString(line).getAsJsonObject();
-                    workers.submit(() -> handle(app, jarLoader, request, ipc));
+                    siteSlots = SITE_SLOTS[(text(request, "key").hashCode() & Integer.MAX_VALUE) % SITE_SLOTS.length];
+                    if (!siteSlots.tryAcquire()) throw new RejectedExecutionException("Site request queue is full");
+                    Semaphore acquired = siteSlots;
+                    FutureTask<Void> task = new FutureTask<>(() -> { handle(app, jarLoader, request, ipc); return null; });
+                    ScheduledFuture<?> timeout = timeouts.schedule(() -> task.cancel(true), REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                    try {
+                        workers.execute(() -> {
+                            try { task.run(); }
+                            finally { timeout.cancel(false); acquired.release(); }
+                        });
+                    } catch (RejectedExecutionException rejected) {
+                        timeout.cancel(false);
+                        acquired.release();
+                        throw rejected;
+                    }
                 } catch (Throwable error) {
                     writeError(ipc, "", error);
                 }
             }
-        } catch(java.io.IOException error) {
-            exitCode=1;System.err.println("[Bridge] IPC input closed with "+error.getClass().getSimpleName());
+        } catch (java.io.IOException error) {
+            exitCode = 1;
+            System.err.println("[Bridge] IPC input closed with " + error.getClass().getSimpleName());
         } finally {
-            // This JVM is owned by the IPC connection. Source SDKs may create their
-            // own non-daemon pools, which must not keep orphaned proxy ports alive.
+            timeouts.shutdownNow();
             workers.shutdown();
-            try{if(!workers.awaitTermination(1,TimeUnit.MINUTES)){workers.shutdownNow();exitCode=1;}}
-            catch(InterruptedException interrupted){workers.shutdownNow();Thread.currentThread().interrupt();exitCode=1;}
+            try {
+                if (!workers.awaitTermination(4, TimeUnit.SECONDS)) workers.shutdownNow();
+            } catch (InterruptedException interrupted) {
+                workers.shutdownNow();
+                Thread.currentThread().interrupt();
+                exitCode = 1;
+            }
             ipc.flush();
             System.exit(exitCode);
         }
@@ -113,26 +175,38 @@ public final class Bridge {
 
     private static void handle(DesktopApplication app, ExternalJarLoader jarLoader, JsonObject request, PrintWriter ipc) {
         String requestId = text(request, "requestId");
+        SpiderEntry entry = null;
         try {
             String api = request.get("api").getAsString();
             String ext = request.has("ext") && !request.get("ext").isJsonNull() ? request.get("ext").getAsString() : "";
             String jar = text(request, "jar");
             String site = text(request, "key");
             boolean externalBlocked = request.has("externalBlocked") && request.get("externalBlocked").getAsBoolean();
-            SpiderKey spiderKey = new SpiderKey(site, api, jar);
-            SpiderEntry entry = getOrCreateSpider(spiderKey, jarLoader, api, ext, jar, externalBlocked);
+            SpiderKey spiderKey = new SpiderKey(site, api, jar, externalBlocked);
+            entry = getOrCreateSpider(spiderKey, jarLoader, api, ext, jar, externalBlocked);
             String raw;
             try {
                 raw = invokeSpider(app, entry, ext, request, ipc);
             } catch (Throwable ex) {
                 if (entry.spider instanceof ExternalJarLoader.ReflectiveSpider && isNativeLibraryFailure(ex)) {
                     Spider builtinFallback = tryCreateBuiltin(api, ext);
-                    if (builtinFallback != null) {
-                        SpiderEntry fallbackEntry = new SpiderEntry(builtinFallback);
-                        SPIDERS.put(spiderKey, CompletableFuture.completedFuture(fallbackEntry));
+                    if (builtinFallback == null) throw new NativeLibraryRequired(ex);
+                    SpiderEntry fallbackEntry = new SpiderEntry(builtinFallback);
+                    fallbackEntry.acquire();
+                    boolean[] replaced = {false};
+                    SpiderEntry replacedEntry = entry;
+                    try {
+                        SPIDERS.computeIfPresent(spiderKey, (key, current) -> {
+                            SpiderEntry cached = current.isDone() && !current.isCompletedExceptionally() ? current.getNow(null) : null;
+                            if (cached != replacedEntry) return current;
+                            replaced[0] = true;
+                            return CompletableFuture.completedFuture(fallbackEntry);
+                        });
+                        if (replaced[0]) entry.retire();
                         raw = invokeSpider(app, fallbackEntry, ext, request, ipc);
-                    } else {
-                        throw new NativeLibraryRequired(ex);
+                    } finally {
+                        if (!replaced[0]) fallbackEntry.retire();
+                        fallbackEntry.release();
                     }
                 } else {
                     throw ex;
@@ -142,10 +216,13 @@ public final class Bridge {
             synchronized (ipc) {
                 ipc.println(serialized);
                 ipc.flush();
+                if (ipc.checkError()) throw new IOException("IPC output is closed");
             }
         } catch (Throwable error) {
             writeError(ipc, requestId, error);
             System.err.println("[Bridge] Adapter failed: " + error.getClass().getSimpleName());
+        } finally {
+            if (entry != null) entry.release();
         }
     }
 
@@ -156,31 +233,37 @@ public final class Bridge {
             String ext,
             String jar,
             boolean externalBlocked) {
-        CompletableFuture<SpiderEntry> existing = SPIDERS.get(spiderKey);
-        if (existing == null) {
-            CompletableFuture<SpiderEntry> pending = new CompletableFuture<>();
-            existing = SPIDERS.putIfAbsent(spiderKey, pending);
+        while (true) {
+            CompletableFuture<SpiderEntry> existing = SPIDERS.get(spiderKey);
             if (existing == null) {
-                try {
-                    Object created = create(jarLoader, api, ext, jar, externalBlocked);
-                    SpiderEntry entry = new SpiderEntry(created);
-                    pending.complete(entry);
-                    evictSpidersIfNeeded(spiderKey);
-                    return entry;
-                } catch (Throwable error) {
-                    SPIDERS.remove(spiderKey, pending);
-                    pending.completeExceptionally(error);
-                    rethrowUnchecked(error);
+                CompletableFuture<SpiderEntry> pending = new CompletableFuture<>();
+                existing = SPIDERS.putIfAbsent(spiderKey, pending);
+                if (existing == null) {
+                    try {
+                        Object created = create(jarLoader, api, ext, jar, externalBlocked);
+                        SpiderEntry entry = new SpiderEntry(created);
+                        entry.acquire();
+                        pending.complete(entry);
+                        evictSpidersIfNeeded(spiderKey);
+                        return entry;
+                    } catch (Throwable error) {
+                        SPIDERS.remove(spiderKey, pending);
+                        pending.completeExceptionally(error);
+                        rethrowUnchecked(error);
+                    }
                 }
             }
-        }
-        try {
-            SpiderEntry entry = existing.join();
-            entry.touch();
-            return entry;
-        } catch (CompletionException ce) {
-            rethrowUnchecked(ce.getCause() != null ? ce.getCause() : ce);
-            throw ce;
+            try {
+                SpiderEntry entry = existing.join();
+                if (entry.acquire()) {
+                    entry.touch();
+                    return entry;
+                }
+                SPIDERS.remove(spiderKey, existing);
+            } catch (CompletionException ce) {
+                rethrowUnchecked(ce.getCause() != null ? ce.getCause() : ce);
+                throw ce;
+            }
         }
     }
 
@@ -199,11 +282,14 @@ public final class Bridge {
         int toRemove = SPIDERS.size() - MAX_SPIDERS;
         for (int i = 0; i < candidates.size() && i < toRemove; i++) {
             Map.Entry<SpiderKey, SpiderEntry> victim = candidates.get(i);
-            CompletableFuture<SpiderEntry> removed = SPIDERS.remove(victim.getKey());
-            if (removed != null && removed.isDone() && !removed.isCompletedExceptionally()) {
-                SpiderEntry entry = removed.getNow(null);
-                if (entry != null) destroyQuietly(entry.spider);
-            }
+            boolean[] removed = {false};
+            SPIDERS.computeIfPresent(victim.getKey(), (key, current) -> {
+                SpiderEntry cached = current.isDone() && !current.isCompletedExceptionally() ? current.getNow(null) : null;
+                if (cached != victim.getValue()) return current;
+                removed[0] = true;
+                return null;
+            });
+            if (removed[0]) victim.getValue().retire();
         }
     }
 
@@ -214,7 +300,9 @@ public final class Bridge {
             } else if (spider instanceof Spider builtin) {
                 builtin.destroy();
             }
-        } catch (Throwable ignored) { }
+        } catch (Throwable error) {
+            System.err.println("[Bridge] Spider destroy failed: " + error.getClass().getSimpleName());
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -268,34 +356,31 @@ public final class Bridge {
     }
 
     private static String invokeSpider(DesktopApplication app, SpiderEntry entry, String ext, JsonObject request, PrintWriter ipc) throws Exception {
-        Object spider = entry.spider;
-        if (!entry.initialized || !Objects.equals(entry.initializedExt, ext)) {
-            synchronized (entry.initLock) {
-                if (!entry.initialized || !Objects.equals(entry.initializedExt, ext)) {
-                    if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
-                        external.init(app, ext);
-                    } else if (spider instanceof Spider builtin) {
-                        builtin.init(app, ext);
-                    }
-                    entry.initializedExt = ext;
-                    entry.initialized = true;
+        entry.invocationLock.lockInterruptibly();
+        try {
+            Object spider = entry.spider;
+            if (!entry.initialized || !Objects.equals(entry.initializedExt, ext)) {
+                if (spider instanceof ExternalJarLoader.ReflectiveSpider external) external.init(app, ext);
+                else if (spider instanceof Spider builtin) builtin.init(app, ext);
+                entry.initializedExt = ext;
+                entry.initialized = true;
+            }
+            if (request.has("reportPreparation") && request.get("reportPreparation").getAsBoolean()) {
+                var prepared = new JsonObject();
+                prepared.addProperty("requestId", text(request, "requestId"));
+                prepared.addProperty("event", "prepared");
+                synchronized (ipc) {
+                    ipc.println(prepared);
+                    ipc.flush();
+                    if (ipc.checkError()) throw new IOException("IPC output is closed");
                 }
             }
+            String action = request.get("action").getAsString();
+            if (spider instanceof ExternalJarLoader.ReflectiveSpider external) return dispatchExternal(external, action, request);
+            return dispatchBuiltin((Spider) spider, action, request);
+        } finally {
+            entry.invocationLock.unlock();
         }
-        if (request.has("reportPreparation") && request.get("reportPreparation").getAsBoolean()) {
-            var prepared = new JsonObject();
-            prepared.addProperty("requestId", text(request, "requestId"));
-            prepared.addProperty("event", "prepared");
-            synchronized (ipc) {
-                ipc.println(prepared);
-                ipc.flush();
-            }
-        }
-        String action = request.get("action").getAsString();
-        if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
-            return dispatchExternal(external, action, request);
-        }
-        return dispatchBuiltin((Spider) spider, action, request);
     }
 
     private static boolean isNativeLibraryFailure(Throwable error) {
@@ -351,6 +436,7 @@ public final class Bridge {
         synchronized (ipc) {
             ipc.println(response);
             ipc.flush();
+            if (ipc.checkError()) System.err.println("[Bridge] IPC output is closed");
         }
     }
 
@@ -358,7 +444,11 @@ public final class Bridge {
         JsonObject response = new JsonObject();
         response.addProperty("requestId", id);
         response.addProperty("success", false);
-        response.addProperty("errorCode", isNativeLibraryFailure(error) ? "android-native-library" :
+        boolean executionBlocked=false;
+        Throwable blockedCandidate=error;
+        for(int depth=0;blockedCandidate!=null && depth<16;depth++,blockedCandidate=blockedCandidate.getCause())
+            if(blockedCandidate instanceof AdapterExecutionPolicy.Blocked){executionBlocked=true;break;}
+        response.addProperty("errorCode", executionBlocked ? "external-operation-blocked" : isNativeLibraryFailure(error) ? (isUnportedCryptoFailure(error) ? "native-crypto-unverified" : "android-native-library") :
                 error instanceof ExternalCodeDisabled ? "external-code-disabled" : "adapter-error");
         Throwable cause = error;
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -390,6 +480,16 @@ public final class Bridge {
             }
         }
         return response;
+    }
+
+    private static boolean isUnportedCryptoFailure(Throwable error) {
+        var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
+        for (Throwable current = error; current != null && seen.add(current); current = current.getCause()) {
+            for (StackTraceElement frame : current.getStackTrace())
+                if (frame.getClassName().equals("com.github.catvod.spider.MyCrypto")) return true;
+            if (current instanceof UnsatisfiedLinkError && current.getMessage() != null && current.getMessage().contains("com.github.catvod.spider.MyCrypto.")) return true;
+        }
+        return false;
     }
 
     private static String homeBuiltin(Spider spider) throws Exception {
@@ -438,13 +538,19 @@ public final class Bridge {
 
     private static boolean hasConfiguredSite(String ext) {
         if (ext == null || ext.isBlank()) return false;
+        String trimmed = ext.trim();
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
         try {
-            JsonElement root = JsonParser.parseString(ext);
+            JsonElement root = JsonParser.parseString(trimmed);
             if (!root.isJsonObject()) return false;
-            JsonElement site = root.getAsJsonObject().get("site");
-            if (site == null || site.isJsonNull()) return false;
-            if (site.isJsonArray()) return site.getAsJsonArray().size() > 0;
-            return site.isJsonPrimitive() && !site.getAsString().isBlank();
+            JsonObject obj = root.getAsJsonObject();
+            for (String key : new String[]{"site", "url", "siteUrl", "host"}) {
+                JsonElement site = obj.get(key);
+                if (site == null || site.isJsonNull()) continue;
+                if (site.isJsonArray() && site.getAsJsonArray().size() > 0) return true;
+                if (site.isJsonPrimitive() && !site.getAsString().isBlank()) return true;
+            }
+            return false;
         } catch (Exception ignored) {
             return false;
         }
@@ -454,7 +560,8 @@ public final class Bridge {
         try {
             if (api.startsWith("http")) {
                 String script = ext;
-                try { script = URLDecoder.decode(ext, StandardCharsets.UTF_8); } catch (Exception ignored) { }
+                try { script = URLDecoder.decode(ext, StandardCharsets.UTF_8); }
+                catch (IllegalArgumentException malformedEscape) { /* Match built-in names against the undecoded script identifier. */ }
                 if (script.contains("虎牙.js")) return new com.github.catvod.spider.Huya();
                 if (script.contains("斗鱼直播.js")) return new com.github.catvod.spider.Douyu();
                 if (script.contains("兔小贝.js")) return new com.github.catvod.spider.Tuxiaobei();

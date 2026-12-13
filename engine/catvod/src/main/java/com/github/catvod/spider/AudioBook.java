@@ -35,10 +35,16 @@ public class AudioBook extends Spider {
         return Result.string(classes(), items(HOST + "/downlist/r52_1.html"));
     }
 
+    private static int page(String value) {
+        try { return Math.max(1, Integer.parseInt(value)); }
+        catch (RuntimeException invalid) { return 1; }
+    }
+
     @Override
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
-        List<Vod> list = items(HOST + "/downlist/" + tid + "_" + pg + ".html");
-        return Result.get().vod(list).page(Integer.parseInt(pg), Integer.parseInt(pg) + (list.isEmpty() ? 0 : 1), 20, Integer.parseInt(pg) * 20).string();
+        int page = page(pg);
+        List<Vod> list = items(HOST + "/downlist/" + URLEncoder.encode(tid, StandardCharsets.UTF_8) + "_" + page + ".html");
+        return Result.get().vod(list).page(page, page + (list.isEmpty() ? 0 : 1), 20, page * 20).string();
     }
 
     private List<Vod> items(String url) {
@@ -54,9 +60,10 @@ public class AudioBook extends Spider {
     }
 
     @Override
-    public String detailContent(List<String> ids) {
+    public String detailContent(List<String> ids) throws Exception {
         String url = ids.get(0).startsWith("http") ? ids.get(0) : HOST + ids.get(0);
-        Document doc = Jsoup.parse(OkHttp.string(url, HEADERS), url);
+        tv.engine.PublicHttp.requirePublicUrl(url, false);
+        Document doc = Jsoup.parse(tv.engine.PublicHttp.string(url, HEADERS), url);
         Vod vod = new Vod(url, doc.select("h1").text(), doc.select(".book img").attr("src"));
         vod.setVodContent(doc.select(".book-des--p, .book-des p").text());
         List<String> episodes = new ArrayList<>();
@@ -71,7 +78,7 @@ public class AudioBook extends Spider {
 
     @Override
     public String searchContent(String key, boolean quick, String pg) {
-        return Result.string(items(HOST + "/search.asp?page=" + pg + "&searchword=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&searchtype=-1"));
+        return Result.string(items(HOST + "/search.asp?page=" + page(pg) + "&searchword=" + URLEncoder.encode(key, StandardCharsets.UTF_8) + "&searchtype=-1"));
     }
 
     @Override

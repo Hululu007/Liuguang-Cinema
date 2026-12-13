@@ -14,7 +14,7 @@ COLUMNS = ("repository_id", "repository_name", "site_key", "name", "type", "api"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path)
-    parser.add_argument("--matrix", type=Path, default=Path("docs/site-matrix.csv"))
+    parser.add_argument("--matrix", type=Path, default=Path("docs/项目经验/专题/site-matrix.csv"))
     parser.add_argument("--date", type=date.fromisoformat, required=True)
     parser.add_argument("--note", default="")
     parser.add_argument("--repository-id", default="")

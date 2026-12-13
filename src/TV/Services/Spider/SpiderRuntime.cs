@@ -16,17 +16,27 @@ public sealed class SpiderRuntime : IDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<long, PendingRequest> _pending = new();
     private readonly ExternalSpiderPolicy _externalCode;
+    private readonly bool _allowLoopbackForTests;
     private Process? _process;
     private bool _reportsPreparation;
     private long _requestId;
     private bool _disposed;
     private static string? _javaPath;
 
-    public SpiderRuntime(DatabaseService database) => _externalCode = new ExternalSpiderPolicy(database);
+    public SpiderRuntime(DatabaseService database) : this(database, false) { }
+
+    internal SpiderRuntime(DatabaseService database, bool allowLoopbackForTests)
+    {
+        _externalCode = new ExternalSpiderPolicy(database);
+        _allowLoopbackForTests = allowLoopbackForTests;
+    }
 
     public async Task<JsonElement> SendAsync(SourceSite site, string action, Dictionary<string, object?> parameters, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        // Catalog compatibility is optional; playback must never start or reuse the Java bridge.
+        if (action.Equals("play", StringComparison.OrdinalIgnoreCase) || action.Equals("proxy", StringComparison.OrdinalIgnoreCase))
+            throw new TV.Services.Vod.SiteUnavailableException("此播放请求尚未映射到 C#。", "csharp-playback-unavailable");
         var jar = site.EffectiveJar;
         var externalAllowed = jar.Length > 0 &&
             ExternalSpiderPolicy.TryExecutableUri(jar.Split(';', 2)[0].Trim(), out _) &&
@@ -73,21 +83,22 @@ public sealed class SpiderRuntime : IDisposable
             if (reportsPreparation) request["reportPreparation"] = true;
             var json = JsonSerializer.Serialize(request, JsonUtil.Options);
             await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
-            var writeStarted = false;
-            var writeCompleted = false;
+            var restart = false;
             try
             {
-                writeStarted = true;
                 await process.StandardInput.WriteLineAsync(json.AsMemory(), timeout.Token).ConfigureAwait(false);
                 await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
-                writeCompleted = true;
             }
-            catch when (writeStarted && !writeCompleted)
+            catch
             {
-                Restart(process);
+                restart = true;
                 throw;
             }
-            finally { _writeLock.Release(); }
+            finally
+            {
+                _writeLock.Release();
+                if (restart) Restart(process);
+            }
             if (reportsPreparation)
             {
                 var ready = await Task.WhenAny(completion.Task, prepared.Task).WaitAsync(timeout.Token).ConfigureAwait(false);
@@ -113,11 +124,47 @@ public sealed class SpiderRuntime : IDisposable
         finally { _pending.TryRemove(id, out _); }
     }
 
+    private sealed class BoundedLineReader(StreamReader reader)
+    {
+        private readonly char[] _buffer = new char[8192];
+        private readonly StringBuilder _line = new();
+        private int _offset;
+        private int _count;
+
+        public async Task<string?> ReadLineAsync()
+        {
+            _line.Clear();
+            while (true)
+            {
+                if (_offset >= _count)
+                {
+                    _count = await reader.ReadAsync(_buffer.AsMemory(0, _buffer.Length)).ConfigureAwait(false);
+                    _offset = 0;
+                    if (_count == 0) return _line.Length == 0 ? null : _line.ToString();
+                }
+                var start = _offset;
+                while (_offset < _count && _buffer[_offset] != '\n') _offset++;
+                if (_offset > start)
+                {
+                    _line.Append(_buffer, start, _offset - start);
+                    if (_line.Length > 16 * 1024 * 1024) throw new InvalidDataException("爬虫响应超过大小限制。");
+                }
+                if (_offset < _count && _buffer[_offset] == '\n')
+                {
+                    _offset++;
+                    if (_line.Length > 0 && _line[^1] == '\r') _line.Length--;
+                    return _line.ToString();
+                }
+            }
+        }
+    }
+
     private async Task ReadResponsesAsync(Process process)
     {
         try
         {
-            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
+            var lines = new BoundedLineReader(process.StandardOutput);
+            while (await lines.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
                 if (line.Length > 16 * 1024 * 1024) throw new InvalidDataException("爬虫响应超过大小限制。");
                 JsonDocument document;
@@ -161,8 +208,10 @@ public sealed class SpiderRuntime : IDisposable
                         Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"} {errorType} {errorSymbol} {errorMember} {errorSite}");
                         Exception failure = kind switch
                         {
-                            "android-native-library" => new NotSupportedException("此站点需要 Android 原生库。可使用站点提供的桌面接口或仓库适配包。"),
-                            "external-code-disabled" => new NotSupportedException("此站点需要受信任的外部 Java 适配器。可在「设置 → 片源」查看外部适配器选项。"),
+                            "android-native-library" => new Vod.SiteUnavailableException("此站点依赖 Android 原生组件，当前桌面运行时无法执行。请切换站点，或使用站点提供的桌面接口。", "android-native-library"),
+                            "native-crypto-unverified" => new Vod.SiteUnavailableException("当前站点调用了尚未移植或验证的原生解密函数。为避免返回错误内容，当前运行时不会执行该函数；请更新对应仓库与适配包，或切换站点。", "native-crypto-unverified"),
+                            "external-code-disabled" => new Vod.SiteUnavailableException("此站点需要受信任的外部 Java 适配器。可在「设置 → 片源」查看外部适配器选项。", "external-code-disabled"),
+                            "external-operation-blocked" => new Vod.SiteUnavailableException("此适配器尝试启动附加程序或加载本地原生库，已被桌面安全策略阻止。请使用对应的 C# 原生规则或更新适配包。", "external-operation-blocked"),
                             _ => new InvalidOperationException("站点适配器请求失败。")
                         };
                         if (errorType is not null) failure.Data["adapterErrorType"] = errorType;
@@ -215,6 +264,8 @@ public sealed class SpiderRuntime : IDisposable
         var spiderDataDir = Path.Combine(AppPaths.Root, "spider");
         Directory.CreateDirectory(spiderDataDir);
         start.Environment["TV_SPIDER_DATA_DIR"] = spiderDataDir;
+        start.Environment["TV_REPOSITORY_ROOT"] = AppPaths.LocalRepositories;
+        if (_allowLoopbackForTests) start.ArgumentList.Add("-Dtv.engine.allowLoopbackHttp=true");
         foreach (var argument in new[] { "-Xms16m", "-Xmx512m", "-XX:MaxMetaspaceSize=256m", "-XX:+UseG1GC", "-XX:MaxGCPauseMillis=100", "-Dfile.encoding=UTF-8", "-jar", Path.GetFileName(jar) }) start.ArgumentList.Add(argument);
         var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动爬虫运行时。");
         var stderrLogged = 0;
@@ -292,7 +343,7 @@ public sealed class SpiderRuntime : IDisposable
                 return _javaPath = candidate;
             }
         }
-        throw new NotSupportedException("该站点需要 Java 17 或更高版本。请使用带 Java 运行时的流光影院安装包。");
+        throw new Vod.SiteUnavailableException("请使用带 Java 运行时的流光影院完整安装包，或安装 Java 17 及以上版本后重试。", "runtime-missing");
     }
 
     private static int ProbeJavaMajor(string javaExe)
@@ -315,9 +366,9 @@ public sealed class SpiderRuntime : IDisposable
             if (process is null) return -1;
             var errTask = process.StandardError.ReadToEndAsync();
             var outTask = process.StandardOutput.ReadToEndAsync();
-            if (!process.WaitForExit(3000)) { try { process.Kill(); } catch { } return -1; }
-            var text = (errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty) +
-                       (outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty);
+            if (!process.WaitForExit(3000)) { try { process.Kill(); } catch { } }
+            Task.WhenAll(errTask, outTask).GetAwaiter().GetResult();
+            var text = errTask.Result + outTask.Result;
             var match = Regex.Match(text, "version \"(\\d+)(?:\\.(\\d+))?");
             if (!match.Success) return -1;
             var major = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
@@ -342,13 +393,18 @@ public sealed class SpiderRuntime : IDisposable
 
     private void Restart(Process? expected = null)
     {
-        lock (_sync)
+        _writeLock.Wait();
+        try
         {
-            if (expected is not null && !ReferenceEquals(_process, expected)) return;
-            try { if (_process is { HasExited: false }) _process.Kill(true); } catch { }
-            _process?.Dispose();
-            _process = null;
+            lock (_sync)
+            {
+                if (expected is not null && !ReferenceEquals(_process, expected)) return;
+                try { if (_process is { HasExited: false }) _process.Kill(true); } catch { }
+                _process?.Dispose();
+                _process = null;
+            }
         }
+        finally { _writeLock.Release(); }
     }
 
     public void Dispose()

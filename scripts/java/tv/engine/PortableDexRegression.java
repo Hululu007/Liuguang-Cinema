@@ -39,6 +39,11 @@ public class PortableDexRegression {
         check(missing.get("errorType").getAsString().equals("NoClassDefFoundError")&&missing.get("errorSymbol").getAsString().equals("android/provider/Settings$Secure"),"Wrapped adapter errors expose a bounded missing-class diagnostic");
         var privateError=Bridge.errorResponse("fixture",new RuntimeException("https://private.invalid/?token=do-not-disclose"));
         check(!privateError.toString().contains("do-not-disclose")&&!privateError.toString().contains("private.invalid"),"Adapter diagnostic never includes exception messages or source credentials");
+        var cryptoFailure = new UnsatisfiedLinkError("https://private.invalid/?token=do-not-disclose");
+        cryptoFailure.setStackTrace(new StackTraceElement[] { new StackTraceElement("com.github.catvod.spider.MyCrypto", "extDe", null, -2) });
+        var cryptoNotice = Bridge.errorResponse("fixture", cryptoFailure);
+        check(cryptoNotice.get("errorCode").getAsString().equals("native-crypto-unverified") && !cryptoNotice.toString().contains("do-not-disclose"),
+            "Unported cryptography has a specific user-facing reason without exposing arbitrary exception content");
         var missingMethod=Bridge.errorResponse("fixture",new NoSuchMethodError("'void android.view.View.setVisibility(int)'"));
         check(missingMethod.get("errorMember").getAsString().equals("void android.view.View.setVisibility(int)"),"Missing Android methods expose only a validated member signature");
         check(!Bridge.errorResponse("fixture",new NoSuchMethodError("https://private.invalid/?token=do-not-disclose")).toString().contains("private.invalid"),"Malformed linkage diagnostics cannot expose source addresses or tokens");

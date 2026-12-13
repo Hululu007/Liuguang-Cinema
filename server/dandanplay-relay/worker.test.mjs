@@ -7,6 +7,7 @@ import { onRequest as edgeOneRequest } from "./edgeone/functions/[[default]].js"
 import esaWorker from "./esa/index.mjs";
 import esaStandalone from "./esa/standalone.mjs";
 import { createRelayServer, handleNodeRequest } from "./node-server.mjs";
+import lafHandler from "./laf/dandanplay-relay.ts";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -361,4 +362,85 @@ test("Node adapter destroys response instead of appending error JSON when stream
   assert.equal(destroyed, true);
   assert.equal(ended, false);
   assert.equal(written.join(""), '{"animes":[');
+});
+
+test("client LRU eviction never resets the independent service rate bucket", async () => {
+  let upstreamCalls = 0;
+  globalThis.fetch = async () => { upstreamCalls++; return Response.json({ success: true, animes: [] }); };
+  const env = { ...bareCredentials, CLIENT_RATE_LIMIT: "10000", SERVICE_RATE_LIMIT: "3" };
+  const invoke = (index) => esaWorker.fetch(new Request(`https://esa.example/api/v2/search/episodes?anime=client${index}`, {
+    headers: { "Ali-CDN-Real-IP": `203.0.${Math.floor(index / 250) + 1}.${(index % 250) + 1}` },
+  }), env);
+  for (let index = 0; index < 3; index++) assert.equal((await invoke(index)).status, 200);
+  let last;
+  for (let index = 3; index < 4105; index++) last = await invoke(index);
+  assert.equal(last.status, 429);
+  assert.equal(upstreamCalls, 3);
+});
+
+test("Node trusts only the configured right-most XFF hops and ignores malformed Host", async () => {
+  globalThis.fetch = async () => Response.json({ success: true, animes: [] });
+  const env = { ...bareCredentials, CLIENT_RATE_LIMIT: "1", TRUST_PROXY: "1", TRUST_PROXY_HOPS: "2" };
+  async function invoke(xff, host = "malformed host [") {
+    let status = 0;
+    const req = { method: "GET", url: "/api/v2/search/episodes?anime=proxy", headers: { host, "x-forwarded-for": xff }, socket: { remoteAddress: "198.51.100.200" } };
+    const res = { headersSent: false, writeHead(code) { status = code; this.headersSent = true; }, write() { return true; }, end() {}, destroy() {} };
+    await handleNodeRequest(req, res, env);
+    return status;
+  }
+  assert.equal(await invoke("192.0.2.1, 203.0.113.10, 198.51.100.1"), 200);
+  assert.equal(await invoke("192.0.2.2, 203.0.113.10, 198.51.100.1"), 429);
+  assert.equal(await invoke("192.0.2.3, 203.0.113.11, 198.51.100.1"), 200);
+  const server = createRelayServer(bareCredentials);
+  assert.equal(server.headersTimeout, 10_000);
+  assert.equal(server.requestTimeout, 15_000);
+});
+
+test("Laf uses core route/body validation and cancels an oversized upstream stream", async () => {
+  const names = ["DANDANPLAY_APP_ID", "DANDANPLAY_APP_SECRET", "DANDANPLAY_BACKUP_SECRET"];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, bareCredentials);
+  try {
+    globalThis.fetch = async () => Response.json({ success: true, animes: [] });
+    async function invoke(path, method = "GET", headers = {}, body) {
+      let status = 0;
+      let destroyed = false;
+      let ended = false;
+      const responseHeaders = {};
+      const written = [];
+      const res = {
+        status(code) { status = code; return this; },
+        setHeader(key, value) { responseHeaders[key.toLowerCase()] = value; },
+        json(payload) { written.push(JSON.stringify(payload)); ended = true; return this; },
+        write(chunk) { written.push(Buffer.from(chunk)); return true; },
+        end() { ended = true; },
+        destroy() { destroyed = true; },
+      };
+      await lafHandler({ request: { method, originalUrl: path, headers: { host: "laf.example", ...headers }, ip: "198.51.100.120" }, response: res, body });
+      return { status, destroyed, ended, responseHeaders, body: Buffer.concat(written.map((part) => Buffer.isBuffer(part) ? part : Buffer.from(part))).toString("utf8") };
+    }
+    assert.equal((await invoke("/dandanplay/health")).status, 200);
+    assert.equal((await invoke("/dandanplay/api/v2/search/episodes?anime=a&anime=b")).status, 404);
+    assert.equal((await invoke("/dandanplay/api/v2/match", "POST", {}, { fileName: "fixture" })).status, 400);
+    assert.equal((await invoke("/dandanplay/api/v2/search/episodes?anime=ok")).status, 200);
+
+    let sent = 0;
+    const chunk = new Uint8Array(1024 * 1024);
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent++ < 13) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    globalThis.fetch = async () => new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
+    const bounded = await invoke("/dandanplay/api/v2/comment/105?withRelated=true&chConvert=1");
+    assert.equal(bounded.status, 200);
+    assert.equal(bounded.destroyed, true);
+    assert.equal(bounded.ended, false);
+  } finally {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  }
 });

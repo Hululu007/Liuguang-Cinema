@@ -72,6 +72,8 @@ public sealed class NativeVodProviderRouter : IDisposable
             new PushVodProvider(cloud),
             new MyDriveVodProvider(cloud),
             new HttpSpiderProvider(http),
+            new AmnsVodProvider(http),
+            new JianpianVodProvider(http),
             new XbpqVodProvider(http, cloud),
             new AndroidAppVodProvider(http),
             new UniversalProtocolVodProvider(http, cloud)

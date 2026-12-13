@@ -69,6 +69,7 @@ internal sealed class PlaybackSeekCoordinator
     {
         _manualPaused = paused;
         _pauseOverrideActive = false;
+        if (!paused) _lastProgressAtMs = NowMs();
     }
 
     public void BeginDrag() => _isDragging = true;
@@ -137,7 +138,9 @@ internal sealed class PlaybackSeekCoordinator
             else
                 effectivePlaying = _pauseDesiredPlaying;
         }
-        else if (!_manualPaused && _hasPlayedMedia && snapshot.State is VLCState.Buffering or VLCState.Opening)
+        else if (!_manualPaused && _hasPlayedMedia &&
+            (snapshot.State is VLCState.Buffering or VLCState.Opening ||
+             _seekLockActive && snapshot.PositionPending && snapshot.State == VLCState.Paused))
         {
             effectivePlaying = true;
         }

@@ -145,20 +145,25 @@ final class DexForwardingConstructors {
             if(intersection.equals(previous))return false;states.set(target,intersection);return true;
         }
         @Override public void visitLabel(DexLabel label){if(!flowing&&targets.contains(label))pending.clear();}
+        private void clearDestination(Op op,int a) {
+            pending.remove(a);
+            String name=op.name();
+            if(name.contains("WIDE")||name.contains("LONG")||name.contains("DOUBLE"))pending.remove(a+1);
+        }
         @Override public void visitTypeStmt(Op op,int a,int b,String type) {
             if(op==Op.NEW_INSTANCE)pending.put(a,new Allocation(type,code.stmts.get(index),false));
-            else if(op!=Op.CHECK_CAST)pending.remove(a);
+            else if(op!=Op.CHECK_CAST)clearDestination(op,a);
         }
-        @Override public void visitConstStmt(Op op,int a,Object value){pending.remove(a);}
-        @Override public void visitStmt1R(Op op,int a){if(op.name().startsWith("MOVE"))pending.remove(a);else if(op.name().startsWith("RETURN")||op==Op.THROW)pending.clear();}
+        @Override public void visitConstStmt(Op op,int a,Object value){clearDestination(op,a);}
+        @Override public void visitStmt1R(Op op,int a){if(op.name().startsWith("MOVE"))clearDestination(op,a);else if(op.name().startsWith("RETURN")||op==Op.THROW)pending.clear();}
         @Override public void visitStmt0R(Op op){if(op==Op.RETURN_VOID)pending.clear();}
         @Override public void visitStmt2R(Op op,int a,int b) {
             if(op.name().startsWith("MOVE_OBJECT")){Allocation value=pending.get(b);if(value==null)pending.remove(a);else pending.put(a,value);}
-            else pending.remove(a);
+            else clearDestination(op,a);
         }
-        @Override public void visitStmt3R(Op op,int a,int b,int c){if(!op.name().startsWith("APUT"))pending.remove(a);}
-        @Override public void visitStmt2R1N(Op op,int a,int b,int number){pending.remove(a);}
-        @Override public void visitFieldStmt(Op op,int a,int b,Field field){if(op.name().contains("GET"))pending.remove(a);}
+        @Override public void visitStmt3R(Op op,int a,int b,int c){if(!op.name().startsWith("APUT"))clearDestination(op,a);}
+        @Override public void visitStmt2R1N(Op op,int a,int b,int number){clearDestination(op,a);}
+        @Override public void visitFieldStmt(Op op,int a,int b,Field field){if(op.name().contains("GET"))clearDestination(op,a);}
         @Override public void visitJumpStmt(Op op,int a,int b,DexLabel label){if(!flowing)pending.clear();}
         @Override public void visitPackedSwitchStmt(Op op,int a,int first,DexLabel[] labels){if(!flowing)pending.clear();}
         @Override public void visitSparseSwitchStmt(Op op,int a,int[] keys,DexLabel[] labels){if(!flowing)pending.clear();}

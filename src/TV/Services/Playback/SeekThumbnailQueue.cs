@@ -1,7 +1,7 @@
 namespace TV.Services.Playback;
 
-// All requests and continuations run on the seek bar's UI context. Let a cold
-// decoder finish opening while pointer events replace the next target.
+// The UI owns the request loop. A superseded decode gets a brief grace period
+// to finish and populate the cache, then yields the decoder to the latest target.
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "LoadAsync owns and disposes its cancellation source after the provider returns.")]
 internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? clearDisplay = null)
 {
@@ -19,6 +19,8 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
     private bool _visualCleared;
     private long _retryAfterMs;
     private CancellationTokenSource? _active;
+    private CancellationTokenSource? _attempt;
+    private bool _retiring;
 
     internal void Request(long position, long duration)
     {
@@ -27,6 +29,12 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
         var sameDisplayed = bucket == _displayed && duration == _displayedDuration && _displayedGeneration == _mediaGeneration;
         if (bucket == _target && duration == _duration &&
             (_active is not null || (sameDisplayed && !_visualCleared) || Environment.TickCount64 < _retryAfterMs)) return;
+        if (_attempt is { } previous && !_retiring)
+        {
+            _retiring = true;
+            previous.CancelAfter(120);
+        }
+        PrefetchCancel?.Invoke();
         _target = bucket;
         _duration = duration;
         if (sameDisplayed && !_visualCleared) return;
@@ -56,12 +64,15 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
     {
         using (request)
         {
+            var lastSucceeded = false;
             try
             {
-                var fastRetriedBucket = -1L;
+                var retriedBucket = -1L;
+                var retries = 0;
                 while (Provider is { } provider && mediaGeneration == _mediaGeneration &&
                     (_target != _displayed || _duration != _displayedDuration || _displayedGeneration != mediaGeneration || _visualCleared))
                 {
+                    lastSucceeded = false;
                     var bucket = _target;
                     var duration = _duration;
                     var dwellMs = DwellDelayMs?.Invoke() ?? 0;
@@ -69,6 +80,8 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                     {
                         await Task.Delay(dwellMs, request.Token);
                         if (request.IsCancellationRequested || mediaGeneration != _mediaGeneration) return;
+                        if (!_visualCleared && _target == _displayed && _duration == _displayedDuration &&
+                            _displayedGeneration == mediaGeneration) return;
                         if (_target != bucket || _duration != duration) continue;
                     }
                     if (IsDecodeDeferred?.Invoke() == true)
@@ -78,12 +91,18 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                     }
                     var attemptStarted = Environment.TickCount64;
                     SeekThumbnail? frame = null;
-                    try { frame = await provider(bucket, duration, request.Token); }
+                    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(request.Token);
+                    _attempt = attempt;
+                    _retiring = false;
+                    try { frame = await provider(bucket, duration, attempt.Token); }
+                    catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
                     catch (Exception ex) when (!request.IsCancellationRequested)
                     {
                         Diagnostics.Log($"进度缩略图读取失败: {ex.GetType().Name}");
                     }
+                    finally { if (ReferenceEquals(_attempt, attempt)) _attempt = null; }
                     if (request.IsCancellationRequested || mediaGeneration != _mediaGeneration) return;
+                    if (attempt.IsCancellationRequested) continue;
                     if (_target != bucket || _duration != duration) continue;
                     if (frame is not null && (_displayed != bucket || _displayedDuration != duration || _displayedGeneration != mediaGeneration || _visualCleared))
                     {
@@ -91,6 +110,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                         _displayed = bucket;
                         _displayedDuration = duration;
                         _displayedGeneration = mediaGeneration;
+                        lastSucceeded = true;
                         display(frame);
                     }
                     else if (frame is null && IsDecodeDeferred?.Invoke() == true)
@@ -98,10 +118,12 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                         await Task.Delay(250, request.Token);
                         continue;
                     }
-                    else if (frame is null && IsDecodeDeferred?.Invoke() != true && fastRetriedBucket != bucket &&
-                        Environment.TickCount64 - attemptStarted <= 350)
+                    else if (frame is null)
                     {
-                        fastRetriedBucket = bucket;
+                        if (retriedBucket != bucket) { retriedBucket = bucket; retries = 0; }
+                        if (++retries > 2) break;
+                        if (retries > 1 || Environment.TickCount64 - attemptStarted > 350)
+                            await Task.Delay(150 * retries, request.Token);
                         continue;
                     }
                     break;
@@ -114,7 +136,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                 if (ReferenceEquals(_active, request))
                 {
                     _active = null;
-                    _retryAfterMs = Environment.TickCount64 + 1500;
+                    _retryAfterMs = lastSucceeded ? 0 : Environment.TickCount64 + 1500;
                 }
             }
         }
@@ -133,6 +155,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
         PrefetchCancel?.Invoke();
         var previous = _active;
         _active = null;
+        _attempt = null;
         _target = _displayed = -1;
         _duration = _displayedDuration = 0;
         _displayedGeneration = -1;

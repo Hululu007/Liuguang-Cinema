@@ -43,7 +43,6 @@ import java.util.zip.ZipOutputStream;
  */
 final class ExternalJarLoader {
     private static final long MAX_JAR_BYTES = 32L * 1024 * 1024;
-    private static final long MAX_EXPANDED_BYTES = 96L * 1024 * 1024;
     private static final long RAW_ORIGIN_TTL_MS = TimeUnit.HOURS.toMillis(24);
     private static final long TMP_STALE_MS = TimeUnit.MINUTES.toMillis(5);
     private static final int MAX_LOADED_JARS = 12;
@@ -58,17 +57,21 @@ final class ExternalJarLoader {
         "https://ghfast.top/"
     };
 
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP = PublicHttp.secureBuilder(new OkHttpClient.Builder())
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(false)
         .build();
 
+    private static final Object[] JAR_LOCKS = new Object[64];
+    static {
+        for (int i = 0; i < JAR_LOCKS.length; i++) JAR_LOCKS[i] = new Object();
+    }
+
     private final File cacheRoot;
     private final DesktopApplication app;
     private final Map<String, LoadedJar> loadedJars = new ConcurrentHashMap<>();
-    private final Map<String, Object> jarLocks = new ConcurrentHashMap<>();
 
     ExternalJarLoader(DesktopApplication app) {
         this.app = app;
@@ -80,29 +83,31 @@ final class ExternalJarLoader {
     }
 
     private void pruneCachesOnStartup() {
+        pruneDirectory(new File(cacheRoot, "raw"), 24, MAX_CACHED_JVM_BYTES);
+        pruneDirectory(new File(cacheRoot, "raw-origin"), 32, MAX_CACHED_JVM_BYTES);
+        pruneDirectory(new File(cacheRoot, "jvm"), MAX_CACHED_JVM_JARS, MAX_CACHED_JVM_BYTES);
+        pruneDirectory(new File(cacheRoot, "portable-resources"), 16, MAX_CACHED_JVM_BYTES);
+        pruneDirectory(new File(cacheRoot, "guarded"), MAX_CACHED_JVM_JARS, MAX_CACHED_JVM_BYTES);
+    }
+
+    private static void pruneDirectory(File dir, int maxCount, long maxBytes) {
         long staleBefore = System.currentTimeMillis() - TMP_STALE_MS;
-        for (String sub : new String[]{"raw", "raw-origin", "jvm"}) {
-            File dir = new File(cacheRoot, sub);
-            File[] files = dir.listFiles();
-            if (files == null) continue;
-            for (File f : files) {
-                if (f.isFile() && f.getName().endsWith(".tmp") && f.lastModified() < staleBefore) {
-                    f.delete();
-                }
-            }
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isFile() && file.getName().endsWith(".tmp") && file.lastModified() < staleBefore) file.delete();
         }
-        File jvmDir = new File(cacheRoot, "jvm");
-        File[] jars = jvmDir.listFiles((d, name) -> name.endsWith(".jar"));
-        if (jars == null || jars.length == 0) return;
+        File[] jars = dir.listFiles((parent, name) -> name.endsWith(".jar"));
+        if (jars == null) return;
         java.util.Arrays.sort(jars, java.util.Comparator.comparingLong(File::lastModified));
         long totalBytes = 0;
         for (File jar : jars) totalBytes += jar.length();
         int remaining = jars.length;
         for (File jar : jars) {
-            if (remaining <= MAX_CACHED_JVM_JARS && totalBytes <= MAX_CACHED_JVM_BYTES) break;
-            long len = jar.length();
+            if (remaining <= maxCount && totalBytes <= maxBytes) break;
+            long length = jar.length();
             if (jar.delete()) {
-                totalBytes -= len;
+                totalBytes -= length;
                 remaining--;
             }
         }
@@ -110,54 +115,75 @@ final class ExternalJarLoader {
 
     ReflectiveSpider createSpider(String jarSpec, String api) throws Exception {
         LoadedJar jar = loadJar(jarSpec);
-        Class<?> spiderClass = jar.resolveSpiderClass(api);
-        if (spiderClass == null) {
-            throw new ClassNotFoundException("Spider class not found in external jar for " + api);
+        boolean owned = true;
+        try {
+            Class<?> spiderClass = jar.resolveSpiderClass(api);
+            if (spiderClass == null) throw new ClassNotFoundException("Spider class not found in external jar for " + api);
+            Object instance = spiderClass.getDeclaredConstructor().newInstance();
+            ReflectiveSpider spider = new ReflectiveSpider(instance, jar);
+            owned = false;
+            return spider;
+        } finally {
+            if (owned) jar.release();
         }
-        Object instance = spiderClass.getDeclaredConstructor().newInstance();
-        return new ReflectiveSpider(instance, jar.classLoader);
     }
 
     private LoadedJar loadJar(String rawSpec) throws Exception {
         ParsedSpec spec = parseSpec(rawSpec);
         String cacheKey = sha256Hex(spec.url + "|" + spec.algorithm + "|" + spec.digest);
-        LoadedJar existing = loadedJars.get(cacheKey);
-        if (existing != null) {
-            existing.touch();
-            return existing;
-        }
-
-        Object lock = jarLocks.computeIfAbsent(cacheKey, k -> new Object());
-        synchronized (lock) {
-            existing = loadedJars.get(cacheKey);
+        while (true) {
+            LoadedJar existing = loadedJars.get(cacheKey);
             if (existing != null) {
-                existing.touch();
-                return existing;
+                if (existing.retain()) {
+                    existing.touch();
+                    return existing;
+                }
+                loadedJars.remove(cacheKey, existing);
             }
 
-            File rawFile = obtainRawJar(spec, cacheKey);
-            validateArchive(rawFile);
-            File resource = PortableResourceLoader.resolve(rawFile, new File(cacheRoot,"portable-resources"), HTTP);
-            File jvmJar = materializeArchive(resource, resource.equals(rawFile) ? null : rawFile);
-            Set<String> classNames = indexSpiderClasses(jvmJar);
+            synchronized (JAR_LOCKS[(cacheKey.hashCode() & Integer.MAX_VALUE) % JAR_LOCKS.length]) {
+                existing = loadedJars.get(cacheKey);
+                if (existing != null) {
+                    if (existing.retain()) {
+                        existing.touch();
+                        return existing;
+                    }
+                    loadedJars.remove(cacheKey, existing);
+                    continue;
+                }
 
-            SpiderClassLoader loader = new SpiderClassLoader(
-                new URL[]{jvmJar.toURI().toURL()},
-                ExternalJarLoader.class.getClassLoader());
+                File rawFile = obtainRawJar(spec, cacheKey);
+                ArchiveSafety.validateArchive(rawFile);
+                PortableResourceLoader.ResolvedResource resolved = PortableResourceLoader.resolveWithPayload(
+                    rawFile, new File(cacheRoot, "portable-resources"), HTTP);
+                File resource = resolved.file();
+                File jvmJar = materializeArchive(resource, resource.equals(rawFile) ? null : rawFile, resolved.payload(), true);
+                jvmJar = AdapterBytecodePolicy.prepare(jvmJar,new File(cacheRoot,"guarded"),CONVERSION_RUNTIME_ID);
+                Set<String> classNames = indexSpiderClasses(jvmJar);
 
-            ClassLoader prev = Thread.currentThread().getContextClassLoader();
-            Thread.currentThread().setContextClassLoader(loader);
-            try {
-                tryInitExternalJar(loader);
-                tryRegisterExternalProxy(loader);
-            } finally {
-                Thread.currentThread().setContextClassLoader(prev);
+                SpiderClassLoader loader = new SpiderClassLoader(
+                    new URL[]{jvmJar.toURI().toURL()}, ExternalJarLoader.class.getClassLoader());
+                boolean registered = false;
+                try {
+                    ClassLoader previous = Thread.currentThread().getContextClassLoader();
+                    Thread.currentThread().setContextClassLoader(loader);
+                    try {
+                        tryInitExternalJar(loader);
+                        tryRegisterExternalProxy(loader);
+                    } finally {
+                        Thread.currentThread().setContextClassLoader(previous);
+                    }
+                    LoadedJar loaded = new LoadedJar(loader, classNames);
+                    loadedJars.put(cacheKey, loaded);
+                    registered = true;
+                    evictLoadedJarsIfNeeded(cacheKey);
+                    return loaded;
+                } finally {
+                    if (!registered) {
+                        try { loader.close(); } catch (IOException closeFailure) { System.err.println("[ExternalJarLoader] Loader cleanup failed: " + closeFailure.getClass().getSimpleName()); }
+                    }
+                }
             }
-
-            LoadedJar loaded = new LoadedJar(loader, classNames);
-            loadedJars.put(cacheKey, loaded);
-            evictLoadedJarsIfNeeded(cacheKey);
-            return loaded;
         }
     }
 
@@ -170,35 +196,37 @@ final class ExternalJarLoader {
         entries.sort(java.util.Comparator.comparingLong(e -> e.getValue().lastAccessNanos));
         int toRemove = loadedJars.size() - MAX_LOADED_JARS;
         for (int i = 0; i < entries.size() && i < toRemove; i++) {
-            String victimKey = entries.get(i).getKey();
-            loadedJars.remove(victimKey);
-            jarLocks.remove(victimKey);
+            Map.Entry<String, LoadedJar> victim = entries.get(i);
+            if (loadedJars.remove(victim.getKey(), victim.getValue())) victim.getValue().retire();
         }
     }
 
-    private void tryInitExternalJar(ClassLoader loader) {
+    private void tryInitExternalJar(ClassLoader loader) throws Exception {
+        String name = "com.github.catvod.spider.Init";
+        // Init is the SDK entry point. Renamed InitOrigin/AwInit implementation
+        // classes are not startup contracts: guessing them can start Android-only
+        // Go downloaders, port scans and UI retry loops before any spider is used.
+        final Class<?> initClass;
+        try { initClass = loader.loadClass(name); }
+        catch (ClassNotFoundException optionalInitializer) { return; }
         try {
-            String name = "com.github.catvod.spider.Init";
-            if (loader instanceof URLClassLoader urls && urls.findResource("com/github/catvod/spider/Init.class") == null) {
-                if (urls.findResource("com/github/catvod/spider/InitOrigin.class") != null) name = "com.github.catvod.spider.InitOrigin";
-                else if (urls.findResource("com/github/catvod/spider/AwInit.class") != null) name = "com.github.catvod.spider.AwInit";
-            }
-            Class<?> initClass = loader.loadClass(name);
-            try {
-                Method init = initClass.getDeclaredMethod("init", Context.class);
-                init.setAccessible(true);
-                init.invoke(null, app);
-                return;
-            } catch (NoSuchMethodException ignored) { }
-            try {
-                Method init = initClass.getDeclaredMethod("init", android.app.Application.class);
-                init.setAccessible(true);
-                init.invoke(null, app);
-            } catch (NoSuchMethodException ignored) { }
-        } catch (Throwable ignored) { }
+            Method init = initClass.getDeclaredMethod("init", Context.class);
+            init.setAccessible(true);
+            init.invoke(null, app);
+            return;
+        } catch (NoSuchMethodException alternateSignature) {
+            // Try the Android Application signature below.
+        }
+        try {
+            Method init = initClass.getDeclaredMethod("init", android.app.Application.class);
+            init.setAccessible(true);
+            init.invoke(null, app);
+        } catch (NoSuchMethodException noInitializer) {
+            // A spider without a static initializer needs no setup here.
+        }
     }
 
-    private void tryRegisterExternalProxy(ClassLoader loader) {
+    private void tryRegisterExternalProxy(ClassLoader loader) throws IOException {
         try {
             String name = loader instanceof URLClassLoader urls &&
                     urls.findResource("com/github/catvod/spider/ProxyOrigin.class") != null &&
@@ -206,18 +234,27 @@ final class ExternalJarLoader {
                     ? "com.github.catvod.spider.ProxyOrigin" : "com.github.catvod.spider.Proxy";
             Class<?> proxyClass = loader.loadClass(name);
             Proxy.registerExternalProxy(proxyClass);
-        } catch (Throwable ignored) { }
+        } catch (ClassNotFoundException optionalProxy) {
+            // External proxies are optional.
+        } catch (Throwable error) {
+            throw new IOException("External proxy registration failed", error);
+        }
     }
 
     private File obtainRawJar(ParsedSpec spec, String cacheKey) throws IOException {
-        if (spec.url.startsWith("file://")) {
-            File local = new File(URI.create(spec.url));
-            if (!local.isFile()) throw new IOException("Local spider jar not found: " + local);
-            if (!matchesChecksum(spec, local)) {
-                throw new IOException("Local spider JAR checksum does not match the source configuration");
-            }
+        if (spec.url.regionMatches(true, 0, "file:", 0, 5)) {
+            final File local;
+            try { local = new File(URI.create(spec.url)); }
+            catch (IllegalArgumentException invalid) { throw new IOException("Invalid local spider JAR URI", invalid); }
+            String repositoryRoot = System.getenv("TV_REPOSITORY_ROOT");
+            if (!Boolean.getBoolean("tv.engine.allowLocalJars") &&
+                (repositoryRoot == null || !isManagedLocalFile(local, new File(repositoryRoot))))
+                throw new IOException("Local spider JAR must belong to a repository imported by the desktop host");
+            if (!local.isFile()) throw new IOException("Local spider jar not found");
+            if (!matchesChecksum(spec, local)) throw new IOException("Local spider JAR checksum does not match the source configuration");
             return local;
         }
+        PublicHttp.requirePublicUrl(spec.url, true);
         boolean hasDigest = !spec.digest.isEmpty();
         File cached = new File(new File(cacheRoot, hasDigest ? "raw" : "raw-origin"), cacheKey + ".jar");
         File etagFile = hasDigest ? null : new File(cached.getParentFile(), cacheKey + ".etag");
@@ -241,6 +278,7 @@ final class ExternalJarLoader {
         IOException lastError = null;
         for (String candidate : candidates) {
             try {
+                PublicHttp.requirePublicUrl(candidate, true);
                 DownloadResult downloaded = downloadBytes(candidate, cachedUsable ? cachedEtag : null);
                 if (downloaded.notModified && cachedUsable) {
                     cached.setLastModified(System.currentTimeMillis());
@@ -253,9 +291,16 @@ final class ExternalJarLoader {
                 if (hasDigest && !spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, bytes)))
                     throw new IOException("Spider JAR checksum does not match the source configuration");
                 File tmp = new File(cached.getParentFile(), cached.getName() + "." + System.nanoTime() + ".tmp");
+                File published = cached;
                 try {
                     Files.write(tmp.toPath(), bytes);
-                    Files.move(tmp.toPath(), cached.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    try {
+                        Files.move(tmp.toPath(), cached.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    } catch (java.nio.file.FileSystemException locked) {
+                        // A running URLClassLoader can pin the previous raw JAR on Windows. Publish a complete generation instead.
+                        published = new File(cached.getParentFile(), cacheKey + "-" + Long.toUnsignedString(System.nanoTime(), 16) + ".jar");
+                        Files.move(tmp.toPath(), published.toPath());
+                    }
                 } finally {
                     Files.deleteIfExists(tmp.toPath());
                 }
@@ -266,9 +311,12 @@ final class ExternalJarLoader {
                         } else {
                             Files.deleteIfExists(etagFile.toPath());
                         }
-                    } catch (IOException ignored) { }
+                    } catch (IOException metadataFailure) {
+                        System.err.println("[ExternalJarLoader] ETag metadata update failed: " + metadataFailure.getClass().getSimpleName());
+                    }
                 }
-                return cached;
+                pruneDirectory(cached.getParentFile(), hasDigest ? 24 : 32, MAX_CACHED_JVM_BYTES);
+                return published;
             } catch (IOException ex) {
                 lastError = ex;
             }
@@ -277,6 +325,17 @@ final class ExternalJarLoader {
             return cached;
         }
         throw lastError != null ? lastError : new IOException("Failed to download spider jar: " + spec.url);
+    }
+
+    static boolean isManagedLocalFile(File file, File root) {
+        try {
+            var base = root.toPath().toRealPath();
+            var path = file.toPath().toRealPath();
+            if (!path.startsWith(base) || path.equals(base) || !Files.isRegularFile(path)) return false;
+            for (var current = file.toPath().toAbsolutePath().normalize(); current != null && current.startsWith(root.toPath().toAbsolutePath().normalize()); current = current.getParent())
+                if (Files.isSymbolicLink(current)) return false;
+            return true;
+        } catch (IOException invalid) { return false; }
     }
 
     private static List<String> buildDownloadCandidates(ParsedSpec spec) {
@@ -298,23 +357,7 @@ final class ExternalJarLoader {
     }
 
     private static void validateArchive(File file) throws IOException {
-        long total = 0;
-        try (java.util.jar.JarFile zip = new java.util.jar.JarFile(file)) {
-            if (zip.size() > 20_000) throw new IOException("Spider JAR contains too many entries");
-            var entries = zip.entries();
-            while (entries.hasMoreElements()) {
-                var entry = entries.nextElement();
-                long size = entry.getSize();
-                if (size < 0 || size > MAX_EXPANDED_BYTES - total)
-                    throw new IOException("Expanded spider JAR exceeds size limit");
-                if ("META-INF/MANIFEST.MF".equalsIgnoreCase(entry.getName()) && size > 1024 * 1024)
-                    throw new IOException("Spider JAR manifest exceeds size limit");
-                total += size;
-            }
-            var manifest = zip.getManifest();
-            if (manifest != null && manifest.getMainAttributes().getValue("Class-Path") != null)
-                throw new IOException("External JAR Class-Path is not supported");
-        }
+        ArchiveSafety.validateArchive(file);
     }
 
     private record DownloadResult(byte[] bytes, String etag, boolean notModified) { }
@@ -352,16 +395,20 @@ final class ExternalJarLoader {
     }
 
     File materializeArchive(File rawFile, File wrapperResources) throws IOException {
-        validateArchive(rawFile);
-        String contentHash = sha256File(rawFile);
-        if (wrapperResources != null) {
-            validateArchive(wrapperResources);
-            contentHash = sha256Hex(contentHash + "|wrapper:" + sha256File(wrapperResources));
-        }
-        return ensureJvmJar(rawFile, contentHash, wrapperResources);
+        return materializeArchive(rawFile, wrapperResources, null, false);
     }
 
-    private File ensureJvmJar(File rawFile, String contentHash, File wrapperResources) throws IOException {
+    private File materializeArchive(File rawFile, File wrapperResources, PortableDexUnpacker.Payload preloaded, boolean validated) throws IOException {
+        if (!validated) ArchiveSafety.validateArchive(rawFile);
+        String contentHash = sha256File(rawFile);
+        if (wrapperResources != null) {
+            if (!validated) ArchiveSafety.validateArchive(wrapperResources);
+            contentHash = sha256Hex(contentHash + "|wrapper:" + sha256File(wrapperResources));
+        }
+        return ensureJvmJar(rawFile, contentHash, wrapperResources, preloaded);
+    }
+
+    private File ensureJvmJar(File rawFile, String contentHash, File wrapperResources, PortableDexUnpacker.Payload preloaded) throws IOException {
         List<String> dexEntries = new ArrayList<>();
         boolean hasClassFiles = false;
         try (ZipFile zip = new ZipFile(rawFile)) {
@@ -379,11 +426,18 @@ final class ExternalJarLoader {
         // Frame inference also depends on the host's Android type hierarchy.
         File converted = new File(new File(cacheRoot, "jvm"), contentHash + "-portable-v10-" + CONVERSION_RUNTIME_ID + ".jar");
         if (converted.isFile() && converted.length() > 128) {
-            return converted;
+            try {
+                ArchiveSafety.validateArchive(converted);
+                return converted;
+            } catch (IOException invalidCache) {
+                try { Files.deleteIfExists(converted.toPath()); }
+                catch (IOException locked) { System.err.println("[ExternalJarLoader] Invalid locked cache will be replaced by a new generation"); }
+            }
         }
 
         File tmpOut = new File(converted.getParentFile(), converted.getName() + "." + System.nanoTime() + ".tmp");
         List<Path> tempZips = new ArrayList<>();
+        long[] expanded = {0};
         boolean complete = false;
         try (ZipFile sourceZip = new ZipFile(rawFile);
              ZipOutputStream outZip = new ZipOutputStream(new FileOutputStream(tmpOut))) {
@@ -392,7 +446,7 @@ final class ExternalJarLoader {
             // Translate every classes*.dex entry into JVM bytecode via Apache-2.0 dex2jar.
             // ZIP paths are case sensitive even on Windows. A disk directory silently
             // overwrites obfuscated classes such as merge/P0/e and merge/p0/e.
-            PortableDexUnpacker.Payload portable = PortableDexUnpacker.unpackPayload(sourceZip);
+            PortableDexUnpacker.Payload portable = preloaded != null ? preloaded : PortableDexUnpacker.unpackPayload(sourceZip);
             byte[] portableDex = portable == null ? null : portable.dex();
             if (dexEntries.isEmpty()) {
                 if (portableDex == null) throw new IOException("Spider archive contains neither DEX nor JVM classes nor a recognized portable payload");
@@ -401,11 +455,8 @@ final class ExternalJarLoader {
             for (String dexName : dexEntries) {
                 ZipEntry dexEntry = sourceZip.getEntry(dexName);
                 if (dexEntry == null && portableDex == null) continue;
-                byte[] dexBytes;
-                if (portableDex != null) dexBytes = portableDex;
-                else try (InputStream in = sourceZip.getInputStream(dexEntry)) { dexBytes = in.readNBytes((int)MAX_JAR_BYTES + 1); }
-                if (dexBytes.length > MAX_JAR_BYTES) throw new IOException("Spider DEX exceeds size limit");
-                Path singleZip = Files.createTempFile(converted.getParentFile().toPath(), "d2j-", ".jar");
+                byte[] dexBytes = portableDex != null ? portableDex : ArchiveSafety.readEntry(sourceZip, dexEntry, (int) MAX_JAR_BYTES);
+                Path singleZip = Files.createTempFile(converted.getParentFile().toPath(), "d2j-", ".tmp");
                 tempZips.add(singleZip);
                 Files.delete(singleZip);
                 try (var fs = java.nio.file.FileSystems.newFileSystem(
@@ -415,7 +466,7 @@ final class ExternalJarLoader {
                     Dex2jar.from(DexConstructorNormalizer.reader(dexBytes)).skipExceptions(false).to(fs.getPath("/"));
                 }
                 try (ZipFile translated = new ZipFile(singleZip.toFile())) {
-                    copyZipEntries(translated, outZip, written, false);
+                    copyZipEntries(translated, outZip, written, false, expanded);
                 }
                 if (portableDex != null) break;
             }
@@ -423,63 +474,69 @@ final class ExternalJarLoader {
             // Inner assets belong to the restored code. Keep them ahead of outer
             // wrapper assets; ZIP entry names retain their case on Windows.
             if (portable != null) for (var resource : portable.resources().entrySet()) {
+                ArchiveSafety.validateEntryName(resource.getKey());
                 if (!written.add(resource.getKey())) continue;
+                ArchiveSafety.accountBytes(expanded, resource.getValue().length);
                 outZip.putNextEntry(new ZipEntry(resource.getKey()));
                 outZip.write(resource.getValue());
                 outZip.closeEntry();
             }
             // Copy original non-dex, non-signature resources (assets, properties, etc.)
-            copyZipEntries(sourceZip, outZip, written, true);
+            copyZipEntries(sourceZip, outZip, written, true, expanded);
             if (wrapperResources != null) try (var wrapper = new ZipFile(wrapperResources)) {
-                copyZipEntries(wrapper, outZip, written, true);
+                copyZipEntries(wrapper, outZip, written, true, expanded);
             }
             complete = true;
         } finally {
             for (Path zip : tempZips) Files.deleteIfExists(zip);
             if (!complete) Files.deleteIfExists(tmpOut.toPath());
         }
+        File published = converted;
         try {
             PortableNativeCryptoRewriter.rewrite(tmpOut);
             JvmFrameRepair.repair(tmpOut);
-            try { Files.move(tmpOut.toPath(), converted.toPath()); }
-            catch (java.nio.file.FileAlreadyExistsException completedByAnotherProcess) { /* Reuse the completed cache. */ }
+            try {
+                Files.move(tmpOut.toPath(), converted.toPath());
+            } catch (java.nio.file.FileAlreadyExistsException completedByAnotherProcess) {
+                ArchiveSafety.validateArchive(converted);
+            } catch (java.nio.file.FileSystemException lockedPreviousGeneration) {
+                published = new File(converted.getParentFile(), converted.getName().replaceFirst("\\.jar$", "") + "-" + Long.toUnsignedString(System.nanoTime(), 16) + ".jar");
+                Files.move(tmpOut.toPath(), published.toPath());
+            }
         } finally { Files.deleteIfExists(tmpOut.toPath()); }
-        return converted;
+        pruneDirectory(converted.getParentFile(), MAX_CACHED_JVM_JARS, MAX_CACHED_JVM_BYTES);
+        return published;
     }
 
-    private static void copyZipEntries(ZipFile source, ZipOutputStream dest, Set<String> written, boolean skipDexAndMetaSig) throws IOException {
+    private static void copyZipEntries(ZipFile source, ZipOutputStream dest, Set<String> written, boolean skipDexAndMetaSig, long[] expanded) throws IOException {
         Enumeration<? extends ZipEntry> entries = source.entries();
-        byte[] buf = new byte[16384];
         while (entries.hasMoreElements()) {
             ZipEntry entry = entries.nextElement();
-            if (entry.isDirectory()) continue;
             String name = entry.getName();
+            ArchiveSafety.validateEntryName(name);
+            if (entry.isDirectory()) continue;
             if (skipDexAndMetaSig) {
-                if (name.endsWith(".dex") || name.startsWith("META-INF/") && (name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA"))) {
-                    continue;
-                }
+                if (name.endsWith(".dex") || name.startsWith("META-INF/") && (name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA"))) continue;
             }
             if (!written.add(name)) continue;
             dest.putNextEntry(new ZipEntry(name));
-            try (InputStream in = source.getInputStream(entry)) {
-                int read;
-                while ((read = in.read(buf)) != -1) dest.write(buf, 0, read);
-            }
+            ArchiveSafety.copyEntry(source, entry, dest, expanded);
             dest.closeEntry();
         }
     }
 
-    private static Set<String> indexSpiderClasses(File jarFile) {
+    private static Set<String> indexSpiderClasses(File jarFile) throws IOException {
         Set<String> names = new HashSet<>();
         try (ZipFile zip = new ZipFile(jarFile)) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 String name = entries.nextElement().getName();
+                ArchiveSafety.validateEntryName(name);
                 if (name.startsWith("com/github/catvod/spider/") && name.endsWith(".class") && !name.contains("$")) {
                     names.add(name.substring(0, name.length() - 6).replace('/', '.'));
                 }
             }
-        } catch (IOException ignored) { }
+        }
         return names;
     }
 
@@ -581,6 +638,9 @@ final class ExternalJarLoader {
         final SpiderClassLoader classLoader;
         final Set<String> spiderClasses;
         volatile long lastAccessNanos;
+        private int references = 1;
+        private boolean retired;
+        private boolean closed;
 
         LoadedJar(SpiderClassLoader classLoader, Set<String> spiderClasses) {
             this.classLoader = classLoader;
@@ -588,8 +648,30 @@ final class ExternalJarLoader {
             this.lastAccessNanos = System.nanoTime();
         }
 
-        void touch() {
-            this.lastAccessNanos = System.nanoTime();
+        void touch() { this.lastAccessNanos = System.nanoTime(); }
+        synchronized boolean retain() {
+            if (retired || closed) return false;
+            references++;
+            return true;
+        }
+        void release() {
+            synchronized (this) {
+                if (references <= 0) return;
+                references--;
+            }
+            closeIfUnused();
+        }
+        void retire() {
+            synchronized (this) { retired = true; }
+            closeIfUnused();
+        }
+        private void closeIfUnused() {
+            synchronized (this) {
+                if (closed || !retired || references != 0) return;
+                closed = true;
+            }
+            try { classLoader.close(); }
+            catch (IOException error) { System.err.println("[ExternalJarLoader] ClassLoader close failed: " + error.getClass().getSimpleName()); }
         }
 
         Class<?> resolveSpiderClass(String api) throws ClassNotFoundException {
@@ -674,6 +756,9 @@ final class ExternalJarLoader {
         }
 
         private static boolean shouldDelegateToParent(String name) {
+            // The host's SDK initializer only binds its Application; external
+            // replacements may download native helpers before any catalog call.
+            if(name.equals("com.github.catvod.spider.Init"))return true;
             for (String prefix : PARENT_FIRST_PREFIXES) {
                 if (name.startsWith(prefix)) return true;
             }
@@ -684,10 +769,13 @@ final class ExternalJarLoader {
     static final class ReflectiveSpider {
         private final Object instance;
         private final ClassLoader classLoader;
+        private final LoadedJar owner;
+        private boolean destroyed;
 
-        ReflectiveSpider(Object instance, ClassLoader classLoader) {
+        ReflectiveSpider(Object instance, LoadedJar owner) {
             this.instance = instance;
-            this.classLoader = classLoader;
+            this.classLoader = owner.classLoader;
+            this.owner = owner;
         }
 
         void init(Context context, String ext) throws Exception {
@@ -761,12 +849,20 @@ final class ExternalJarLoader {
         }
 
         void destroy() {
+            synchronized (this) {
+                if (destroyed) return;
+                destroyed = true;
+            }
             try {
                 withContextLoader(() -> {
                     invokeIfPresent("destroy", new Class<?>[0]);
                     return null;
                 });
-            } catch (Throwable ignored) { }
+            } catch (Throwable error) {
+                System.err.println("[ExternalJarLoader] Spider destroy failed: " + error.getClass().getSimpleName());
+            } finally {
+                owner.release();
+            }
         }
 
         String liveContent(String url) throws Exception {

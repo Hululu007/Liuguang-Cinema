@@ -79,6 +79,8 @@ public sealed class CloudLoginService
             CloudProviderKind.Baidu => await StartBaiduAsync(cancellationToken).ConfigureAwait(false),
             _ => throw new NotSupportedException("不支持此网盘。")
         };
+        if (_states.Count >= 64)
+            foreach (var pair in _states.OrderBy(pair => pair.Value.Session.ExpiresAt).Take(16)) _states.TryRemove(pair.Key, out _);
         _states[state.Session.Id] = state;
         return state.Session;
     }

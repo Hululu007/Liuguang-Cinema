@@ -12,6 +12,22 @@ namespace TV.Controls;
 /// </summary>
 public static class DialogKit
 {
+    private static readonly SemaphoreSlim ShowGate = new(1, 1);
+    private static int _activeDialogs;
+    internal static bool HasActiveDialog => Volatile.Read(ref _activeDialogs) > 0;
+
+    public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
+    {
+        await ShowGate.WaitAsync();
+        Interlocked.Increment(ref _activeDialogs);
+        try { return await dialog.ShowAsync(); }
+        finally
+        {
+            Interlocked.Decrement(ref _activeDialogs);
+            ShowGate.Release();
+        }
+    }
+
     public static double ComputeWidthForViewport(double viewportWidth, double preferred = 440, double min = 300, double max = 560)
     {
         if (double.IsNaN(viewportWidth) || double.IsInfinity(viewportWidth) || viewportWidth <= 0)

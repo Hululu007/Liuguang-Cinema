@@ -1,0 +1,76 @@
+{
+  "date": "2026-12-11",
+  "total": 657,
+  "summaries": [
+    {
+      "repository": "feimao",
+      "name": "肥猫",
+      "rows": 42,
+      "home": 29,
+      "resolved": 23,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 2
+    },
+    {
+      "repository": "moyu",
+      "name": "摸鱼",
+      "rows": 105,
+      "home": 55,
+      "resolved": 40,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 2
+    },
+    {
+      "repository": "xiaosa",
+      "name": "潇洒",
+      "rows": 116,
+      "home": 85,
+      "resolved": 57,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 4
+    },
+    {
+      "repository": "xiaohuban",
+      "name": "小虎斑",
+      "rows": 147,
+      "home": 110,
+      "resolved": 86,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 4
+    },
+    {
+      "repository": "fantaitang",
+      "name": "饭太硬",
+      "rows": 55,
+      "home": 37,
+      "resolved": 30,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 2
+    },
+    {
+      "repository": "aowu",
+      "name": "嗷呜",
+      "rows": 92,
+      "home": 26,
+      "resolved": 22,
+      "unsupported": 8,
+      "decoded": 2,
+      "attempted": 2
+    },
+    {
+      "repository": "wangerxiao",
+      "name": "王二小",
+      "rows": 100,
+      "home": 62,
+      "resolved": 14,
+      "unsupported": 0,
+      "decoded": 2,
+      "attempted": 2
+    }
+  ]
+}

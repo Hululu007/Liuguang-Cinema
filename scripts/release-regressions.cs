@@ -66,6 +66,12 @@ if (stressIndex >= 0)
     return;
 }
 var database = new DatabaseService();
+if (args.Contains("--shader-only", StringComparer.Ordinal))
+{
+    ShaderRegressions.Run(Check);
+    Console.WriteLine($"{checks} shader checks passed");
+    return;
+}
 if (args.Contains("--repository-adaptation-only", StringComparer.Ordinal))
 {
     await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
@@ -104,6 +110,14 @@ foreach (var inlineManifest in new[] { true, false })
     await Task.Delay(100);
     Check(origin.Count(0) == 0 && origin.Count(1) == 0,
         "Preview playlist reads cannot start playback segment prefetch (inline=" + inlineManifest + ")");
+    var rewritten = await response.Content.ReadAsStringAsync();
+    using var scan = new HttpRequestMessage(HttpMethod.Get, rewritten.Split('\n').First(line => line.StartsWith("http", StringComparison.Ordinal)).Trim());
+    scan.Headers.UserAgent.ParseAdd(SeekThumbnailService.SegmentPreviewUserAgent);
+    using var scanResponse = await client.SendAsync(scan, HttpCompletionOption.ResponseHeadersRead);
+    var sequential = scanResponse.Headers.AcceptRanges.Contains("none") && scanResponse.Content.Headers.ContentLength is null;
+    var scanBytes = await scanResponse.Content.ReadAsByteArrayAsync();
+    Check(sequential && scanBytes.Length == 32768 && origin.Count(0) == 1 && origin.Count(1) == 0,
+        "Short TS preview returns exactly one complete sequential segment without warming the main stream (inline=" + inlineManifest + ")");
 }
 {
     var timeline = new PlayerSnapshot(VLCState.Playing, true, 1000, 5000, true, 100, [], [], -1, -1, null, 1);
@@ -112,6 +126,86 @@ foreach (var inlineManifest in new[] { true, false })
           !(timeline with { State = VLCState.Error }).CanControlTimeline &&
           !(timeline with { State = VLCState.Stopped }).CanControlTimeline,
         "Completed, stopped and failed media cannot advertise a controllable native timeline");
+}
+// Audit cases deliberately exercise cancellation and synchronous completion boundaries.
+using (var emptyDns = new DnsResolverService(database))
+using (var emptyPacks = new RepoPackService(new SourceHttpClient(new StaticTextFixture("{}")), emptyDns,
+    Path.Combine(args[0], "empty-packs")))
+{
+    Check(emptyPacks.InstalledPacks.Count == 0,
+        "A clean release profile contains no repository or installed adaptation pack");
+}
+Check(SourceHttpClient.IsPublicHttpAddress(new Uri("https://example.invalid/media")) &&
+      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://127.0.0.1/media")) &&
+      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://10.0.0.2/media")) &&
+      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://[::1]/media")) &&
+      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://user:pass@example.invalid/media")),
+    "Public HTTP validation rejects loopback, private networks and userinfo");
+{
+    var magnet = (MagnetPlayback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MagnetPlayback));
+    var request = new PlaybackRequest { Url = "magnet:test", Magnet = magnet };
+    Check(ReferenceEquals(request.Copy().Magnet, magnet), "PlaybackRequest.Copy preserves the magnet input");
+    var item = new VodItem();
+    item.SourceShares.Add(new SourceShareEntry("source", new Uri("https://example.invalid/share"), "ok"));
+    var copy = item.Copy();
+    copy.SourceShares.Clear();
+    Check(item.SourceShares.Count == 1 && !ReferenceEquals(item.SourceShares, copy.SourceShares),
+        "VodItem.Copy does not share mutable source-share lists");
+}
+{
+    var nested = "{}";
+    for (var i = 0; i < 18; i++) nested = JsonSerializer.Serialize(nested);
+    using var document = JsonDocument.Parse(JsonSerializer.Serialize(nested));
+    Check(HeaderValueParser.Parse(document.RootElement).Count == 0,
+        "Nested JSON header strings stop at the recursion safety limit");
+}
+Check(SecretStore.Unprotect(SecretStore.Protect("  password with spaces  ")) == "  password with spaces  ",
+    "DPAPI secrets preserve leading and trailing password spaces");
+{
+    var ladder = new[] { new QualityOption("1080p", 1080) { ProviderId = 1 }, new QualityOption("720p", 720) { ProviderId = 2 } };
+    Check(AdaptiveQualityLadder.FindNextLower(ladder, null, 900).Option?.Height == 720 &&
+          AdaptiveQualityLadder.FindNextLower(ladder, null, 500).Option is null,
+        "Adaptive quality never upgrades a non-standard height while stepping down");
+}
+{
+    var zipPath = Path.Combine(args[0], "unsafe-pack.zip");
+    if (File.Exists(zipPath)) File.Delete(zipPath);
+    using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+    using (var entry = archive.CreateEntry("payload.exe.").Open())
+    {
+        entry.Write([1, 2, 3], 0, 3);
+    }
+    var destination = Path.Combine(args[0], "unsafe-pack");
+    await CheckThrows<InvalidDataException>(() => Task.Run(() => RepoPackService.ExtractZipSafely(zipPath, destination)),
+        "RepoPack extraction rejects trailing-dot executable extensions");
+}
+{
+    var backup = Path.Combine(args[0], "unsafe-backup.json");
+    await File.WriteAllTextAsync(backup, "{\"schemaVersion\":1,\"settings\":{\"source.allowExternalExecutables\":\"true\",\"downloads.defaultFolder\":\"C:/unsafe\"}}");
+    var imported = await database.ImportUserDataBackupAsync(backup);
+    Check(imported.SettingsCount == 0 && await database.GetSettingAsync("source.allowExternalExecutables") is null &&
+          await database.GetSettingAsync("downloads.defaultFolder") is null,
+        "Backup import cannot enable external code or redirect cleanup folders");
+    await database.SetSettingAsync("cloud.saved.example", "cached-value");
+    Check((await database.GetSettingsByPrefixAsync("cloud.saved.")).Any(pair => pair.Key == "cloud.saved.example" && pair.Value == "cached-value"),
+        "Cleanup inspection lists non-sensitive cloud.saved metadata");
+}
+// Audit cases deliberately exercise cancellation and synchronous completion boundaries.
+{
+    var longCues = SubtitleFileCodec.ParseVttOrSrt("1\n90:12.500 --> 92:00.000\nminutes\n\n2\n25:00:00,000 --> 25:00:01,000\nhours\n\nNOTE comment\nnot a cue");
+    Check(longCues.Count == 2, "Subtitle parser retains long-minute and long-hour cues while skipping NOTE blocks");
+    Check(longCues[0].Start == TimeSpan.FromMinutes(90) + TimeSpan.FromSeconds(12.5) &&
+          longCues[1].Start == TimeSpan.FromHours(25), "Subtitle timestamps accept long WebVTT minutes and 24h+ SRT");
+    var ass = SubtitleFileCodec.ParseAss("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l 1 1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\b1}visible");
+    Check(ass.Count == 1 && ass[0].Text == "visible", "ASS vector drawings are excluded from translatable subtitle text");
+    var utf32Path = Path.Combine(args[0], "utf32.srt");
+    var utf32Bom = new byte[] { 0xFF, 0xFE, 0, 0 }.Concat(Encoding.UTF32.GetBytes("1\n00:00:01,000 --> 00:00:02,000\nutf32")).ToArray();
+    await File.WriteAllBytesAsync(utf32Path, utf32Bom);
+    Check(SubtitleFileCodec.ReadSubtitleText(utf32Path).Contains("utf32"), "UTF-32 LE subtitle BOM is not misread as UTF-16");
+    Check(BailianSubtitleService.IsAliyunHttpsUrl("https://dashscope-result.oss-cn-beijing.aliyuncs.com/result.json") &&
+          !BailianSubtitleService.IsAliyunHttpsUrl("http://dashscope-result.oss-cn-beijing.aliyuncs.com/result.json") &&
+          !BailianSubtitleService.IsAliyunHttpsUrl("https://aliyuncs.com.evil.invalid/result.json"),
+        "Bailian upload and transcription URLs require an Aliyun HTTPS origin");
 }
 // Audit cases deliberately exercise cancellation and synchronous completion boundaries.
 {
@@ -832,6 +926,30 @@ Check(!staleTick.ShouldUpdatePosition && staleTick.DisplayPositionMs == 420_000,
 var pendingTick = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 420_000, 1_000_000, 5) with { PositionPending = true },
     420_000, 1520, false);
 Check(!pendingTick.ShouldUpdatePosition, "The seek display waits for native landing even when the command was dispatched");
+var heldTick = seekCoord.EvaluateTick(Snap(VLCState.Paused, false, 100_000, 1_000_000, 5) with { PositionPending = true },
+    420_000, 1530, false);
+Check(heldTick.EffectivePlaying && !heldTick.ShouldUpdatePosition && heldTick.DisplayPositionMs == 420_000,
+    "A decoder hold during a pending seek neither flashes pause nor revives the old position");
+seekCoord.SyncPauseIntent(true);
+var pausedHold = seekCoord.EvaluateTick(Snap(VLCState.Paused, false, 100_000, 1_000_000, 4) with { PositionPending = true },
+    420_000, 1540, false);
+Check(!pausedHold.EffectivePlaying && !pausedHold.ShouldUpdatePosition && pausedHold.DisplayPositionMs == 420_000,
+    "A paused HLS seek keeps the target and remains paused until explicit resume");
+seekCoord.SyncPauseIntent(false);
+{
+    var input = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "http://127.0.0.1/media/test.mp4?x=y" };
+    Check(!PlayerService.PreferMp4ResumeDemuxer(input) && !PlayerService.DeferPausedSeek(input),
+        "Fresh MP4 playback and paused MP4 seeks retain the normal path");
+    input.StartPositionMs = 14000;
+    Check(PlayerService.PreferMp4ResumeDemuxer(input), "Progressive loopback MP4 resume prefers avformat");
+    input.Url = "https://example.invalid/test.mp4";
+    Check(!PlayerService.PreferMp4ResumeDemuxer(input), "Direct remote MP4 retains its existing demuxer");
+    input.Url = "https://example.invalid/test.m3u8?quality=1";
+    Check(!PlayerService.PreferMp4ResumeDemuxer(input) && PlayerService.DeferPausedSeek(input),
+        "HLS VOD holds the paused target for the next play command");
+    Check(!PlayerService.DeferPausedSeek(new PlaybackRequest { Kind = PlaybackKind.Live, Url = input.Url }),
+        "Live playback never waits on a deferred VOD seek");
+}
 var settledTick = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 420_800, 1_000_000, 5), 420_000, 1550, false);
 Check(settledTick.ShouldUpdatePosition && settledTick.DisplayPositionMs == 420_800,
     "Seek coordinator releases lock immediately once LibVLC converges near target");
@@ -934,6 +1052,39 @@ Check(PlayerService.ShouldConfirmAudioOnly(false, true, false, 5000, 2) == false
 var blockFixture = new CloudBlockFixture(totalSize: 25 * 1024 * 1024);
 using var blockHttp = new HttpClient(blockFixture);
 using var providerGate = new SemaphoreSlim(3, 3);
+using (var seeded = new CloudBlockCache(blockHttp, new Uri("https://example.invalid/a.mp4"),
+    new Uri("https://example.invalid/a.mp4"), new Dictionary<string, string>(), 25 * 1024 * 1024,
+    "video/mp4", null, 1024 * 1024, 3, providerGate, null, null, CancellationToken.None))
+{
+    // Opening response drops mid-block after a non-aligned prefix has already reached the reader.
+    var first = new MemoryStream(Enumerable.Repeat((byte)77, 65539).ToArray());
+    seeded.SeedFromStream(0, first, seeded.BlockSize, first);
+    await using var reader = seeded.OpenRangeStream(0, seeded.BlockSize - 1);
+    var bytes = new byte[seeded.BlockSize];
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await reader.ReadExactlyAsync(bytes, timeout.Token);
+    Check(blockFixture.LastFrom == 65539 && bytes.AsSpan(0, 65539).IndexOfAnyExcept((byte)77) == -1 &&
+        bytes.AsSpan(65539).IndexOfAnyExcept((byte)1) == -1, "Opening block survives a dropped connection without repeating or losing bytes");
+}
+using (var segmentReplay = new ProgressiveSegmentBuffer())
+{
+    var first = new byte[70000];
+    first[65536] = 7;
+    segmentReplay.Start(90000, "video/mp2t");
+    segmentReplay.Append(first);
+    Check(segmentReplay.MatchesPrefix(65000, first.AsSpan(65000)) && !segmentReplay.MatchesPrefix(65000, new byte[5000]),
+        "HLS replay checks the previous payload across pooled chunk boundaries when Range is ignored");
+    using var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(new byte[20000]) };
+    response.Content.Headers.ContentRange = new ContentRangeHeaderValue(70000, 89999, 90000);
+    var originalTag = new EntityTagHeaderValue("\"original\"");
+    Check(CloudMediaProxy.MatchesContinuation(response, 70000, 89999, 90000, originalTag) &&
+        !CloudMediaProxy.MatchesContinuation(response, 70000, 89999, 90001, originalTag) &&
+        !CloudMediaProxy.MatchesContinuation(response, 70000, 89998, 90000, originalTag),
+        "Media resume requires an exact suffix and matching entity size");
+    response.Headers.ETag = new EntityTagHeaderValue("\"replaced\"");
+    Check(!CloudMediaProxy.MatchesContinuation(response, 70000, 89999, 90000, originalTag),
+        "Media resume rejects a changed resource even if the byte range matches");
+}
 using (var cache = new CloudBlockCache(
     blockHttp,
     new Uri("https://cloud-block.example.invalid/video.mp4"),
@@ -1065,6 +1216,20 @@ Check(VideoColorMath.PqInverse(0) == 0 && Math.Abs(VideoColorMath.PqInverse(1) -
             VideoColorKind.Hdr10, 1.0, nowMs: 1_000, knownFullRange: false, masteringPeakNits: 1000);
         Check(settings.AverageNits < 95 && Math.Abs(settings.TargetNits - 203) < 0.001,
             "Log-luminance scene analysis prevents isolated HDR highlights from dominating exposure or moving diffuse white");
+        Array.Clear(scene);
+        var black = analyzer.ObserveP010(pin.AddrOfPinnedObject(), 96, 48, 27, VideoColorKind.Hdr10, 1, 1200);
+        Check(black == settings, "Black transitions hold HDR levels instead of pumping exposure");
+        analyzer.Reset();
+        VideoToneMapSettings ReadRange(long at) => analyzer.ObserveP010(pin.AddrOfPinnedObject(), 96, 48, 27,
+            VideoColorKind.Hdr10, 1, at);
+        Array.Fill(scene, (ushort)(980 << 6));
+        Check(!ReadRange(1500).FullRange && !ReadRange(1700).FullRange && ReadRange(1900).FullRange,
+            "Range inference needs repeated evidence");
+        Array.Fill(scene, (ushort)(480 << 6));
+        for (var i = 1; i <= 8; i++) ReadRange(1900 + i * 200);
+        Check(analyzer.Current.FullRange && !analyzer.ObserveP010(pin.AddrOfPinnedObject(), 96, 48, 27,
+            VideoColorKind.Hdr10, 1, 3800, knownFullRange: false).FullRange,
+            "Midtones retain full range and explicit stream metadata takes precedence");
     }
     finally { pin.Free(); }
 }
@@ -1306,6 +1471,31 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
         "Non-severe buffering clears stale timing so only eight consecutive severe seconds trigger a downgrade");
 
     var deficitCtrl = new AdaptivePlaybackController();
+    long[] variants = [12_000_000, 10_000_000, 6_000_000, 3_000_000];
+    Check(AdaptiveQualityLadder.LowerBitrate(variants, variants[0], 800_000) == 6_000_000 &&
+          AdaptiveQualityLadder.LowerBitrate(variants, variants[0], 200_000) == 3_000_000 &&
+          AdaptiveQualityLadder.LowerBitrate(variants, variants[0]) == 10_000_000,
+        "Measured byte budget selects the highest sustainable same-size track in bits, including a deep deficit");
+    var speedCtrl = new AdaptivePlaybackController();
+    var staleCtrl = new AdaptivePlaybackController();
+    var manualCtrl = new AdaptivePlaybackController();
+    AdaptivePlaybackDecision speedResult = default;
+    var guarded = true;
+    for (var i = 0; i < 5; i++)
+    {
+        var falling = BufferingSample(1000 + i * 1000, 10 - i * 2, 1_600_000, false)
+            with { PlaybackRate = 2, HasSameResolutionLowerBitrate = true };
+        speedResult = speedCtrl.Evaluate(falling);
+        guarded &= !staleCtrl.Evaluate(falling with { ThroughputStale = true }).SuggestLowerQuality &&
+            !manualCtrl.Evaluate(falling with { IsAutomatic = false }).SuggestLowerQuality;
+    }
+    Check(speedResult.Action == AdaptiveAction.LowerBitrate && speedResult.TargetBytesPerSecond <= 800_000 && guarded,
+        "2x playback anticipates empty buffers without reacting to idle measurements or overriding a manual choice");
+    Check(speedCtrl.UpdateEnhancement(18, 16, false) < 0.65 &&
+          speedCtrl.UpdateEnhancement(6, 16, false) < 0.65 &&
+          speedCtrl.UpdateEnhancement(6, 16, true) == 0 &&
+          speedCtrl.UpdateEnhancement(6, 16, false) is > 0 and < 0.1,
+        "Audio pressure suspends sharpening and a healthy render budget restores it gradually");
     AdaptivePlaybackDecision deficitDecision = default;
     for (var step = 0; step <= 13; step++)
     {
@@ -1809,7 +1999,7 @@ if (verifyBundled || args.Contains("--verify-python"))
             "The Windows payload includes Python and the WebView2 bootstrapper");
         Environment.SetEnvironmentVariable("TV_PYTHON_EXECUTABLE", bundledPython);
     }
-    var pythonScript = Path.Combine(Directory.CreateDirectory(Path.Combine(args[0], "测试 爬虫")).FullName, "本地.py");
+    var pythonScript = Path.Combine(Directory.CreateDirectory(Path.Combine(AppPaths.LocalRepositories, "测试 爬虫")).FullName, "本地.py");
     await File.WriteAllTextAsync(pythonScript, """
         from base.spider import Spider as BaseSpider
         class Spider(BaseSpider):
@@ -1867,7 +2057,8 @@ if (verifyBundled || args.Contains("--verify-python"))
         Check(Convert.ToHexString(SHA256.HashData(preparationClass)).Equals(preparationFixture.RootElement.GetProperty("classSha256").GetString(), StringComparison.OrdinalIgnoreCase) &&
               Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(preparationSource))).Equals(preparationFixture.RootElement.GetProperty("sourceSha256").GetString(), StringComparison.OrdinalIgnoreCase),
             "The offline Java preparation fixture matches its source and bytecode identities");
-        var preparationJar = Path.Combine(args[0], "preparation-fixture.jar");
+        Directory.CreateDirectory(AppPaths.LocalRepositories);
+        var preparationJar = Path.Combine(AppPaths.LocalRepositories, "preparation-fixture.jar");
         using (var archive = ZipFile.Open(preparationJar, ZipArchiveMode.Create))
         using (var content = archive.CreateEntry(preparationFixture.RootElement.GetProperty("className").GetString()! + ".class").Open()) content.Write(preparationClass);
         var delayedSite = new SourceSite { Key = "prepared-fixture", Api = "csp_PreparedSource", Type = 3,
@@ -2076,8 +2267,8 @@ using var packCloud = new CloudDriveService(customDb, packDns);
 var packBili = new BilibiliVodProvider(customHttp, packCloud);
 var packNative = NativeVodProviderRouter.CreateDefault(customHttp, packCloud, packBili);
 var packVod = new RepoPackVodProvider(packSvc, packNative, packBili, jsAesClient, new CmsClient(customHttp));
-var infoHome = await packVod.GetHomeAsync(new SourceSite { Key = "d1", Name = "演示", Type = 3, Api = "csp_DemoInfo" });
-Check(infoHome.List.Count == 1 && infoHome.List[0].Content == "资源包生效", "RepoPackVodProvider executes installed pack rule immediately");
+await CheckThrows<SiteUnavailableException>(() => packVod.GetHomeAsync(new SourceSite { Key = "d1", Name = "演示", Type = 3, Api = "csp_DemoInfo" }),
+    "An installed info rule opens the unified site notice instead of manufacturing a movie card");
 using var fallbackRuntime = new SpiderRuntime(customDb);
 var routed = new VodClientRouter(new CmsClient(discoveryHttp), new SpiderVodClient(fallbackRuntime), packNative,
     autoHtml: autodetect, repoPack: packVod);
@@ -2092,9 +2283,10 @@ var unsupportedWeb = new SourceSite
     Key = "pack-fallback", Api = "csp_DemoInfo", Type = 3, Name = "通用不匹配",
     Ext = JsonSerializer.SerializeToElement("https://archive.example.invalid/blank/")
 };
-var fallbackHome = await routed.GetHomeAsync(unsupportedWeb);
-var fallbackDetail = await routed.GetDetailAsync(unsupportedWeb, fallbackHome.List.Single().Id);
-Check(fallbackDetail.Content == "资源包生效", "A matched package serves detail after a confirmed generic mismatch");
+await CheckThrows<SiteUnavailableException>(() => routed.GetHomeAsync(unsupportedWeb),
+    "A confirmed generic mismatch reaches the package's explicit unavailable notice");
+await CheckThrows<SiteUnavailableException>(() => routed.GetDetailAsync(unsupportedWeb, "pack-info:pack-fallback"),
+    "Historical info-card identities cannot become playable movie details");
 var verifiedOnly = new SourceSite
 {
     Key = "pack-verification", Api = "csp_DemoInfo", Type = 3, Name = "验证站点",
@@ -2569,6 +2761,58 @@ using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(
     retryQueue.Request(8000, 12000);
     Check(retryRequests == 2 && shown.Last() == 8000,
         "A transient fast thumbnail failure retries immediately once without a fixed backoff delay");
+    Check(HlsManifest.SelectQualities("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nvideo/index.m3u8\n",
+        new QualityOption("自动", 0), null) is { SingleVideoVariantUri: "video/index.m3u8", PreviewVariantUri: null },
+        "A single HLS rendition can supply the preview timeline without being advertised as a cheaper stream");
+    var stoppedSlow = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var latestShown = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var superseding = new SeekThumbnailQueue(frame => latestShown.TrySetResult(frame.TimestampMs))
+    {
+        Provider = async (target, _, cancellation) =>
+        {
+            if (target == 12000)
+            {
+                using var registration = cancellation.Register(() => stoppedSlow.TrySetResult(true));
+                await Task.Delay(5000, cancellation);
+            }
+            return first with { TimestampMs = target };
+        }
+    };
+    superseding.Request(12000, 7200000);
+    superseding.Request(82000, 7200000);
+    superseding.Request(53999, 7200000);
+    Check(await latestShown.Task.WaitAsync(TimeSpan.FromSeconds(2)) == 53000 && stoppedSlow.Task.IsCompleted,
+        "A long movie hover cancels the obsolete decode and serves the final visible second after reversal");
+    var stationaryShown = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var stationaryAttempts = 0;
+    var stationary = new SeekThumbnailQueue(frame => stationaryShown.TrySetResult(frame.TimestampMs))
+    {
+        Provider = async (target, _, cancellation) =>
+        {
+            if (++stationaryAttempts > 1) return first with { TimestampMs = target };
+            await Task.Delay(380, cancellation);
+            return null;
+        }
+    };
+    stationary.Request(59999, 60000);
+    Check(await stationaryShown.Task.WaitAsync(TimeSpan.FromSeconds(2)) == 59000 && stationaryAttempts == 2,
+        "Hovering over the end of the timeline retries a slow provider failure without requiring another pointer event");
+    var afterSweep = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var sweepTargets = new List<long>();
+    var sweep = new SeekThumbnailQueue(image => afterSweep.TrySetResult(image.TimestampMs))
+    {
+        DwellDelayMs = () => 85,
+        Provider = (target, _, _) =>
+        {
+            sweepTargets.Add(target);
+            return Task.FromResult<SeekThumbnail?>(first with { TimestampMs = target });
+        }
+    };
+    sweep.Request(14000, 148467);
+    sweep.Request(132000, 148467);
+    sweep.Request(49142, 148467);
+    Check(await afterSweep.Task.WaitAsync(TimeSpan.FromSeconds(2)) == 49000 && sweepTargets.SequenceEqual(new long[] { 49000 }),
+        "A reversing pointer within the dwell window opens only the final preview input");
     var durations = new List<long>();
     var durationQueue = new SeekThumbnailQueue(_ => { })
     {
@@ -2624,9 +2868,11 @@ using (var coalescingRuntime = new SpiderRuntime(database))
         "Cancelling one search waiter does not abandon another waiter's result");
     var shared = await second.WaitAsync(TimeSpan.FromSeconds(3));
     var cached = await coalescingRouter.SearchAsync(coalescingSite, "同一片名", 1);
-    Check(shared.List.Single().Name == "合并结果" && ReferenceEquals(shared, cached) &&
+    Check(shared.List.Single().Name == "合并结果" && !ReferenceEquals(shared, cached) &&
           coalescingFixture.Reads == 1 && !coalescingFixture.Cancelled,
-        "Concurrent searches share one bounded read and reuse its fresh result");
+        "Concurrent searches share one bounded read and return isolated fresh results");
+    cached.List[0].Name = "调用方修改";
+    Check(shared.List[0].Name == "合并结果", "Cached search results cannot be mutated by downstream callers");
 }
 
 var baiduDriveFixture = new BaiduDriveApiFixture();
@@ -2843,6 +3089,24 @@ await historyWriter.FlushAsync(default);
 Check(historyWrites.Count == 2 && historyWrites[^1].Request.EpisodeIndex == 1 && historyWrites[^1].PositionMs == 8000,
     "History writes drain in order and a stale generation cannot replace the latest episode");
 var historyBadge = new HistoryEntry { RequestJson = JsonSerializer.Serialize(nextHistoryEpisode, JsonUtil.Options) };
+{
+    var batch = new EpisodeCollection();
+    var notices = 0;
+    batch.CollectionChanged += (_, _) => notices++;
+    var longSeries = Enumerable.Range(1, 2000).Select(i => new Episode { Name = i.ToString() }).ToArray();
+    batch.Replace(longSeries);
+    batch.Replace(longSeries);
+    Check(notices == 1 && batch.Count == 2000 && ReferenceEquals(batch[^1], longSeries[^1]),
+        "Episode selection publishes 2000 episodes in one reset and skips an unchanged refresh");
+    batch.Replace([longSeries[4]]);
+    Check(notices == 2 && batch.Count == 1 && ReferenceEquals(batch[0], longSeries[4]),
+        "Filtered episodes preserve original identity and order");
+    _ = historyBadge.WatchedEpisodeLabel;
+    var firstResume = historyBadge.CreateResumeRequest()!;
+    firstResume.Lines.Clear();
+    Check(historyBadge.CreateResumeRequest()!.Lines.Count == 1,
+        "History badge request reuse never shares mutable playback lines between opens");
+}
 Check(historyBadge.WatchedEpisodeLabel == "看到 第二集" &&
       new HistoryEntry { RequestJson = "not-json" }.WatchedEpisodeLabel.Length == 0,
     "History posters derive the watched episode and tolerate malformed legacy JSON");
@@ -3391,6 +3655,15 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           PlayerService.IsAudioStarvationLog("main", "buffer too late (-69500 us): dropped"),
         "PlayerService classifies starvation bursts for its periodic audio pipeline summary");
 
+    var audioClock = new AudioClockRecovery();
+    Check(!audioClock.Observe(1000, 50, true) && !audioClock.Observe(2200, 50, true) &&
+          !audioClock.Observe(2300, 150, false) && !audioClock.Observe(2400, 150, true),
+        "Startup bursts and losses while seeking or buffering cannot force an audio clock reset");
+    Check(!audioClock.Observe(3000, 155, true) && !audioClock.Observe(3400, 161, true) &&
+          !audioClock.Observe(3800, 168, true) && audioClock.Observe(4200, 173, true) &&
+          !audioClock.Observe(4600, 190, true) && !audioClock.Observe(5000, 210, true),
+        "Continued audio loss can realign a stable input once without starting a seek loop");
+
     var diagLogPath = Path.Combine(AppPaths.Root, "diagnostic.log");
     Diagnostics.Log("reset-writer-before");
     Diagnostics.ResetWriter();
@@ -3734,6 +4007,25 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           HlsManifest.FindPreviewSegment(previewPlaylist.Replace("#EXT-X-ENDLIST", "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXT-X-ENDLIST"),
               new Uri("https://media.example.invalid/low.m3u8"), 99_000) is null,
         "HLS preview selects a real containing or near-future MPEG-TS segment and preserves encrypted-stream fallback");
+    {
+        var origin = new Uri("http://127.0.0.1:12345/media/test.m3u8");
+        var keyed = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:255\n#EXT-X-KEY:METHOD=AES-128,URI=\"k1\"\n" +
+            "#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k2\",IV=0x00112233445566778899aabbccddeeff\n" +
+            "#EXTINF:4,\nc.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\nd.ts\n#EXT-X-ENDLIST\n";
+        var second = HlsManifest.FindPreviewSegment(keyed, origin, 4000);
+        var third = HlsManifest.FindPreviewSegment(keyed, origin, 7100);
+        Check(second?.Key == new Uri(origin, "k1") && second.IV is { Length: 16 } &&
+              Convert.ToHexString(second.IV) == "00000000000000000000000000000100" &&
+              third?.Key == new Uri(origin, "k2") && third.IV is not null &&
+              Convert.ToHexString(third.IV) == "00112233445566778899AABBCCDDEEFF" &&
+              HlsManifest.FindPreviewSegment(keyed, origin, 13000) is { Key: null, IV: null, StartMs: 12000 },
+            "HLS preview honors media sequence carry, key rotation, explicit IV and METHOD=NONE");
+        Check(HlsManifest.FindPreviewSegment(keyed.Replace("k1", "http://127.0.0.1:12346/k"), origin, 0) is null &&
+              HlsManifest.FindPreviewSegment(keyed.Replace("AES-128", "SAMPLE-AES"), origin, 0) is null &&
+              HlsManifest.FindPreviewSegment(keyed.Replace("0x0011", "0x00ZZ"), origin, 8000) is null &&
+              HlsManifest.FindPreviewSegment(keyed.Replace("a.ts", "https://other.invalid/a.ts"), origin, 0) is null,
+            "HLS preview rejects foreign key and segment origins, unsupported methods and malformed IVs");
+    }
     var mdatBox = Box("mdat", new byte[600 * 1024]);
     var remoteMp4 = new byte[dimensionFtyp.Length + mdatBox.Length + dimensionMoov.Length];
     Buffer.BlockCopy(dimensionFtyp, 0, remoteMp4, 0, dimensionFtyp.Length);
@@ -3964,11 +4256,17 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
           !playerSource218.Contains("ShouldTriggerDeadAudioRecovery", StringComparison.Ordinal),
         "PlayerService no longer resets or swaps the audio output on its own");
 
-    Check(PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "Unsupported bitdepth 10 for HEVC Main profile") &&
+    Check(!PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "Unsupported bitdepth 10 for HEVC Main profile") &&
           PlayerService.IsHardwareDecoderUnavailableLog("dxva2", "Failed to create video decoder") &&
+          PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "CreateDevice failed") &&
           !PlayerService.IsHardwareDecoderUnavailableLog("direct3d11", "Display creation failed") &&
           !PlayerService.IsHardwareDecoderUnavailableLog("main", "playback way too late (325854): flushing buffers"),
-        "Only a failed hardware decoder module asks for a software restart, never a display or audio fault");
+        "Only a failed hardware decoder module asks for a software restart, never a harmless HEVC Main->Main10 profile probe or display/audio fault");
+
+    Check(PlayerService.IsVideoConverterFailureLog("chain", "Too high level of recursion (3)") &&
+          PlayerService.IsVideoConverterFailureLog("main", "Failed to create video converter") &&
+          !PlayerService.IsVideoConverterFailureLog("main", "normal playback"),
+        "PlayerService detects HDR video converter recursion failures for clean SDR fallback");
 
     Check(new PlaybackRequest { Kind = PlaybackKind.Vod, ForceSoftwareDecoding = true }.Copy().ForceSoftwareDecoding &&
           !new PlaybackRequest { Kind = PlaybackKind.Vod }.Copy().ForceSoftwareDecoding,
@@ -3976,7 +4274,7 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
 
     Check(viewModelSource218.Contains("snapshot.HardwareDecoderUnavailable", StringComparison.Ordinal) &&
           viewModelSource218.Contains("software.ForceSoftwareDecoding = true", StringComparison.Ordinal) &&
-          viewModelSource218.Contains("snapshot.State is VLCState.Paused or VLCState.Playing && snapshot.TimeMs > 1000", StringComparison.Ordinal) &&
+          viewModelSource218.Contains("snapshot.State is VLCState.Paused or VLCState.Playing && snapshot.TimeMs > 2400", StringComparison.Ordinal) &&
           viewModelSource218.Contains("_services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing", StringComparison.Ordinal),
         "PlayerViewModel restarts in software decoding and prewarms preview playlists during playback");
 
@@ -3986,7 +4284,8 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://media.example.invalid/low.m3u8" };
         await prewarm.PrepareAsync(request, 0, 10_000, CancellationToken.None);
         Check(prewarm.GetType().GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is null &&
-              prewarm.GetType().GetField("_previewPlaylistText", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is string text && text.Contains("#EXTINF:"),
+              prewarm.GetType().GetField("_previewPlaylist", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is { } preview &&
+              preview.GetType().GetProperty("Text")?.GetValue(preview) is string text && text.Contains("#EXTINF:"),
             "Playing-state preparation caches the preview playlist without creating a native decoder");
     }
 
@@ -4215,6 +4514,12 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         Check(!passiveSvc.TryPeekCached(passiveReq, 13_100, 120_000, out var outside) && outside is null &&
               passiveSvc.TryPeekCached(passiveReq, 12_900, 120_000, out var valid) && valid is not null,
             "Thumbnail cache checks the actual frame timestamp rather than treating a shared bucket as visual accuracy");
+        Check(passiveSvc.TryIngestPassiveFrame(passiveReq, 2620500, 2622160, (_, _, _) => true) &&
+              passiveSvc.TryPeekCached(passiveReq, 2619900, 2622160, out var tail) && tail?.TimestampMs == 2620500 &&
+              !passiveSvc.TryPeekCached(passiveReq, 2617000, 2622160, out _) &&
+              !passiveSvc.TryPeekCached(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example.invalid/other.mp4" },
+                  2619900, 2622160, out _),
+            "Adjacent thumbnail reuse respects the time window and playback identity");
     }
 
     // 3. SeekThumbnailQueue: clears stale image on uncached bucket, invalidates across media change, avoids deferred retry
@@ -4662,6 +4967,111 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var diagSnap = diagPlayer.CaptureDiagnosticsSnapshot();
         Check(diagSnap.AudioBackend == "DirectSound (mmdevice)",
             "PlayerService.CaptureDiagnosticsSnapshot reports configured audio output backend");
+        var sport = new PlaybackRequest { SiteKey = "FeiqLive", Url = "rtmp://example.invalid/stream" };
+        var regular = new PlaybackRequest { SiteKey = "AiGua", Url = "https://example.invalid/test.m3u8" };
+        Check(diagPlayer.PreferCompleteLiveFrames(sport, 1) && !diagPlayer.PreferCompleteLiveFrames(sport, 2) &&
+              !diagPlayer.PreferCompleteLiveFrames(regular, 1) &&
+              !diagPlayer.PreferCompleteLiveFrames(new PlaybackRequest { SiteKey = sport.SiteKey, Url = sport.Url, IsMusic = true }, 1),
+            "Normal-speed Feiq RTMP video can retain late frames while music, accelerated playback and ordinary VOD stay isolated");
+        var hd = new PlaybackRequest { MainVideoHeight = 1080, ResolvedQuality = new QualityOption("HD", 1080) { FrameRate = 30 } };
+        var uhd = new PlaybackRequest { MainVideoHeight = 2160 };
+        Check(PlayerService.DecoderThreads(hd, false, 1, 1) == 1 &&
+            PlayerService.DecoderThreads(new PlaybackRequest { MainVideoHeight = 480 }, false, 2, 1) == 2 &&
+            PlayerService.DecoderThreads(hd, false, 2, 1) == 4 &&
+            PlayerService.DecoderThreads(hd, false, 4, 1) == 4 &&
+            PlayerService.DecoderThreads(hd, false, 24, 1) == 4 &&
+            PlayerService.DecoderThreads(hd, false, 24, 2) > 4 &&
+            PlayerService.DecoderThreads(uhd, false, 8, 1) == 6 &&
+            PlayerService.DecoderThreads(uhd, false, 24, 1) == 12 &&
+            PlayerService.DecoderThreads(uhd, true, 24, 1) == 2,
+            "Software decoder workers follow available processors, resolution and speed instead of the display refresh rate");
+        var budgetControl = new AdaptivePlaybackController();
+        var cpuBudget = budgetControl.CpuBudget;
+        cpuBudget.Observe(1000, 0, 4, true);
+        cpuBudget.Observe(2000, 3200, 4, true);
+        var ignoresSpike = !cpuBudget.Busy;
+        cpuBudget.Observe(3000, 6400, 4, true);
+        var limited = cpuBudget.Busy && budgetControl.UpdateEnhancement(1, 16, false) <= 0.60;
+        for (var seconds = 4; seconds <= 6; seconds++) cpuBudget.Observe(seconds * 1000, 6400, 4, true);
+        var held = cpuBudget.Busy;
+        cpuBudget.Observe(7000, 6400, 4, true);
+        Check(ignoresSpike && limited && held && !cpuBudget.Busy && budgetControl.UpdateEnhancement(1, 16, false) > 0.60,
+            "CPU guard ignores single spikes, limits optional work after sustained load and releases with hysteresis");
+        await diagPlayer.EnsureOutputModeAsync(sport, 1, CancellationToken.None);
+        var sportCore = diagPlayer.MediaPlayer;
+        await diagPlayer.EnsureOutputModeAsync(sport, 1, CancellationToken.None);
+        var retained = ReferenceEquals(sportCore, diagPlayer.MediaPlayer);
+        await diagPlayer.EnsureOutputModeAsync(regular, 1, CancellationToken.None);
+        var vodCore = diagPlayer.MediaPlayer;
+        await diagPlayer.EnsureOutputModeAsync(regular, 1, CancellationToken.None);
+        Check(retained && !ReferenceEquals(sportCore, vodCore) && ReferenceEquals(vodCore, diagPlayer.MediaPlayer) &&
+              diagPlayer.AudioOutputMode == 1, "Leaving sports live restores default VOD timing once and preserves the selected audio backend");
+
+        // Beta6 regressions: HLS discontinuity seek preview, same-site verification upgrade, spider placeholder guard,
+        // 2.39:1 letterbox-immune HDR metering, and byte-weighted ABR throughput stability.
+        var discontPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:5.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        var discontSeg = HlsManifest.FindPreviewSegment(discontPlaylist, new Uri("https://cdn.example/vod/index.m3u8"), 6_500);
+        Check(discontSeg == new HlsPreviewSegment("https://cdn.example/vod/seg1.ts", 5_000),
+            "HlsManifest.FindPreviewSegment resolves standalone segments across EXT-X-DISCONTINUITY playlists");
+
+        Check(NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("http://example.com/vod"), new Uri("https://www.example.com/vod")) &&
+              NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://www.example.com/vod"), new Uri("https://example.com/vod")) &&
+              !NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://example.com/vod"), new Uri("http://example.com/vod")) &&
+              !NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://example.com/vod"), new Uri("https://evil.invalid/vod")),
+            "NativeSiteToolkit.IsSameSiteOrUpgrade accepts http->https and apex<->www while rejecting downgrade/cross-site");
+
+        var loadingOnlyResp = new CmsResponse
+        {
+            List = [new VodItem { Id = "0", Name = "爬虫正在加载", Remarks = "请稍后刷新" }]
+        };
+        var mixedResp = new CmsResponse
+        {
+            List = [new VodItem { Id = "0", Name = "爬虫正在加载", Remarks = "请稍后刷新" }, new VodItem { Id = "1", Name = "三体", Remarks = "全30集" }]
+        };
+        Check(SpiderVodClient.IsLoadingPlaceholderOnly(loadingOnlyResp) &&
+              !SpiderVodClient.IsLoadingPlaceholderOnly(mixedResp) &&
+              TV.ViewModels.VodViewModel.NormalizeHomeResponse(loadingOnlyResp) is null &&
+              TV.ViewModels.VodViewModel.NormalizeHomeResponse(mixedResp)?.List.Count == 1,
+            "Spider loading placeholder detection catches placeholder-only responses and strips placeholder items cleanly");
+
+        // 2.39:1 letterboxed HDR scene should yield nearly identical average nits to the un-letterboxed active scene
+        var fullBright = new ushort[48 * 27];
+        var letterboxed = new ushort[48 * 27];
+        for (var r = 0; r < 27; r++)
+        {
+            for (var c = 0; c < 48; c++)
+            {
+                fullBright[r * 48 + c] = (ushort)(520 << 6);
+                letterboxed[r * 48 + c] = (ushort)((r < 4 || r >= 23 ? 64 : 520) << 6);
+            }
+        }
+        var restorerFull = new VideoColorRestorer();
+        var restorerBox = new VideoColorRestorer();
+        restorerFull.Reset(1000, false);
+        restorerBox.Reset(1000, false);
+        var pinFull = System.Runtime.InteropServices.GCHandle.Alloc(fullBright, System.Runtime.InteropServices.GCHandleType.Pinned);
+        var pinBox = System.Runtime.InteropServices.GCHandle.Alloc(letterboxed, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            var sFull = restorerFull.ObserveP010(pinFull.AddrOfPinnedObject(), 48 * 2, 48, 27, VideoColorKind.Hdr10, 1.0, 1000, false, 1000);
+            var sBox = restorerBox.ObserveP010(pinBox.AddrOfPinnedObject(), 48 * 2, 48, 27, VideoColorKind.Hdr10, 1.0, 1000, false, 1000);
+            Check(Math.Abs(sFull.AverageNits - sBox.AverageNits) < 1.0,
+                "VideoColorRestorer excludes top/bottom cinemascope black bars from HDR luminance metering");
+        }
+        finally
+        {
+            pinFull.Free();
+            pinBox.Free();
+        }
+
+        var weightedMeter = new NetworkThroughputMeter();
+        for (var k = 0; k < 6; k++)
+            weightedMeter.Record(1024 * 1024, TimeSpan.FromSeconds(1), 1000 + k * 1000);
+        var beforeProbe = weightedMeter.Snapshot(7000);
+        weightedMeter.Record(4096, TimeSpan.FromMilliseconds(5), 7500);
+        var afterProbe = weightedMeter.Snapshot(7500);
+        Check(afterProbe.Stability > 0.70 && Math.Abs(afterProbe.BytesPerSecond - beforeProbe.BytesPerSecond) / beforeProbe.BytesPerSecond < 0.20,
+            "NetworkThroughputMeter byte-weights EWMA and variance so tiny probes do not distort stability");
     }
 
     {
@@ -4778,9 +5188,18 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var filtered = SourceRecoveryService.SelectCandidateSites([slowJavaSite, fastNativeSite], "current", 3, recServices.SourceRecovery.IsUnsupportedNativeSite);
         Check(filtered.Count == 1 && filtered[0].Key == "guazi-native",
             "SourceRecoveryService excludes session-recorded unsupported Android-native (.so) sites from subsequent auto-recovery");
+        Check(!recServices.SourceRecovery.IsUnsupportedNativeSite(new SourceSite
+            { Type = 3, Key = slowJavaSite.Key, Api = slowJavaSite.Api, RepositoryFingerprint = "updated-repository" }),
+            "A native failure in one repository identity does not suppress the same site key in an updated repository");
+        recServices.SourceRecovery.MarkUnsupportedNativeSite(slowJavaSite, DateTimeOffset.UtcNow - TimeSpan.FromMinutes(11));
+        var retried = SourceRecoveryService.SelectCandidateSites([slowJavaSite, fastNativeSite], "current", 3, recServices.SourceRecovery.IsUnsupportedNativeSite);
+        Check(retried.Count == 2,
+            "Expired native failure suppression permits recovery to retry a station after adapters may have changed");
     }
 }
 
+await DebugRegressions.RunAsync(args[0], Check);
+ShaderRegressions.Run(Check);
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
@@ -5320,10 +5739,12 @@ sealed class RelayAndUniversalFixture : HttpMessageHandler
 
 sealed class CloudBlockFixture(long totalSize) : HttpMessageHandler
 {
+    internal long LastFrom { get; private set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         var range = request.Headers.Range?.Ranges.FirstOrDefault();
         var from = range?.From ?? 0;
+        LastFrom = from;
         var to = Math.Min(range?.To ?? (totalSize - 1), totalSize - 1);
         var length = (int)(to - from + 1);
         // Simulate slow network for speculative lookahead blocks (blocks 1..5) so a distant seek jump cancels them mid-flight

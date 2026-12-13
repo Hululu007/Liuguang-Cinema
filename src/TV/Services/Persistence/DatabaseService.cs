@@ -8,7 +8,7 @@ namespace TV.Services.Persistence;
 
 public sealed partial class DatabaseService : IDisposable
 {
-    private readonly string _connectionString = $"Data Source={AppPaths.Database};Pooling=True";
+    private readonly string _connectionString = new SqliteConnectionStringBuilder { DataSource = AppPaths.Database, Pooling = true }.ToString();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private readonly ConcurrentDictionary<string, string?> _settings = new(StringComparer.OrdinalIgnoreCase);
@@ -51,9 +51,12 @@ public sealed partial class DatabaseService : IDisposable
                 CREATE TABLE IF NOT EXISTS downloads (
                     path TEXT PRIMARY KEY COLLATE NOCASE, title TEXT NOT NULL, episode TEXT NOT NULL, added INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS local_files (
-                    path TEXT PRIMARY KEY COLLATE NOCASE, title TEXT NOT NULL, folder TEXT NOT NULL,
+                    path TEXT PRIMARY KEY COLLATE NOCASE, title TEXT NOT NULL, folder TEXT NOT NULL COLLATE NOCASE,
                     size INTEGER NOT NULL, modified INTEGER NOT NULL, added INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_local_files_folder ON local_files(folder);
+                CREATE INDEX IF NOT EXISTS idx_metadata_expires ON metadata(expires);
+                CREATE INDEX IF NOT EXISTS idx_downloads_added ON downloads(added DESC);
+                CREATE INDEX IF NOT EXISTS idx_local_files_added ON local_files(added DESC);
                 """;
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await using var read = connection.CreateCommand();
@@ -162,6 +165,14 @@ public sealed partial class DatabaseService : IDisposable
         SensitiveCredentialSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
         SensitiveCredentialPrefixes.Any(prefix => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsUnsafeBackupSetting(string key, string value) =>
+        key.Equals("source.allowExternalExecutables", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("source.imports", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("downloads.defaultFolder", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("local.folders", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("danmaku.dandanplay.relayUrl", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("source.", StringComparison.OrdinalIgnoreCase) && value.Contains("file://", StringComparison.OrdinalIgnoreCase);
+
     public async Task ResetCustomSettingsAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -263,7 +274,8 @@ public sealed partial class DatabaseService : IDisposable
             return [];
 
         return _settings
-            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !IsSensitiveSettingKey(pair.Key))
+            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                (!IsSensitiveSettingKey(pair.Key) || pair.Key.StartsWith("cloud.saved.", StringComparison.OrdinalIgnoreCase)))
             .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
             .Take(Math.Clamp(limit, 1, 1000))
             .Select(pair => (pair.Key, pair.Value ?? string.Empty))
@@ -743,12 +755,16 @@ public sealed partial class DatabaseService : IDisposable
     public async Task<UserDataBackupSummary> ImportUserDataBackupAsync(string sourcePath, CancellationToken cancellationToken = default)
     {
         if (!File.Exists(sourcePath)) throw new FileNotFoundException("找不到备份文件。", sourcePath);
+        if (new FileInfo(sourcePath).Length > 16 * 1024 * 1024)
+            throw new InvalidDataException("备份文件超过 16 MB 安全上限。");
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         var json = await File.ReadAllTextAsync(sourcePath, System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
         var doc = System.Text.Json.JsonSerializer.Deserialize<UserDataBackupDocument>(json, JsonUtil.Options)
             ?? throw new InvalidDataException("备份文件格式无效。");
         if (doc.SchemaVersion != 1)
             throw new InvalidDataException($"不支持的备份版本（Schema v{doc.SchemaVersion}）。");
+        if (doc.Settings.Count > 4096 || doc.History.Count > 10_000 || doc.Favorites.Count > 10_000)
+            throw new InvalidDataException("备份条目数量超过安全上限。");
 
         var settingsCount = 0;
         var historyCount = 0;
@@ -770,7 +786,7 @@ public sealed partial class DatabaseService : IDisposable
                 var pVal = cmd.Parameters.Add("$value", SqliteType.Text);
                 foreach (var (key, value) in doc.Settings)
                 {
-                    if (string.IsNullOrWhiteSpace(key) || value is null || IsSensitiveCredentialKey(key)) continue;
+                    if (string.IsNullOrWhiteSpace(key) || value is null || IsSensitiveCredentialKey(key) || IsUnsafeBackupSetting(key, value)) continue;
                     pKey.Value = key;
                     pVal.Value = value;
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -1038,7 +1054,7 @@ public sealed partial class DatabaseService : IDisposable
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var timeout = connection.CreateCommand();
-            timeout.CommandText = "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON;";
+            timeout.CommandText = "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-3000; PRAGMA temp_store=MEMORY;";
             await timeout.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return connection;
         }

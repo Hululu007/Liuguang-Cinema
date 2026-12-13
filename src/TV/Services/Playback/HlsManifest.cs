@@ -19,6 +19,7 @@ internal sealed record HlsSelection(string? Playlist, IReadOnlySet<int> Heights,
     public IReadOnlyList<long> SameResolutionBitratesBps { get; init; } = [];
     public bool AudioOnly { get; init; }
     public string? PreviewVariantUri { get; init; }
+    internal string? SingleVideoVariantUri { get; init; }
     public string? IFramePlaylistUri { get; init; }
 }
 
@@ -101,7 +102,11 @@ internal static partial class HlsManifest
                 }
                 continue;
             }
-            if (++index >= lines.Length || lines[index].Length == 0 || lines[index].StartsWith('#')) return null;
+            // Empty lines and ordinary comments are legal between a variant tag and URI.
+            // A new HLS tag instead means this variant is malformed; never pair it with another rendition.
+            while (++index < lines.Length && (lines[index].Length == 0 ||
+                lines[index].StartsWith('#') && !lines[index].StartsWith("#EXT", StringComparison.Ordinal))) { }
+            if (index >= lines.Length || lines[index].StartsWith('#')) return null;
             var attributes = ParseAttributes(line[VariantTag.Length..]);
             var resolution = attributes.GetValueOrDefault("RESOLUTION", "").Split('x', 'X');
             var variantHeight = resolution.Length == 2 && int.TryParse(resolution[1], NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : 0;
@@ -260,20 +265,27 @@ internal static partial class HlsManifest
             SelectedQuality = selected,
             ColorNotice = colorNotice,
             EnhancedColorAvailable = original.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision),
-            IsDolbyProfile5 = isProfile5,
+            IsDolbyProfile5 = isProfile5 && (rewrite || variantCount == originalVariantCount),
             SelectedBandwidthBps = selectedBandwidth,
             SameResolutionBitratesBps = sameResBitrates,
             PreviewVariantUri = previewVariantUri,
+            SingleVideoVariantUri = original is [{ RequiresDolbyVision: false } only] ? only.Url : null,
             IFramePlaylistUri = iFramePlaylistUri
         };
     }
 
     internal static HlsPreviewSegment? FindPreviewSegment(string playlist, Uri baseUri, long targetMs)
     {
-        if (!IsClosedVodPlaylist(playlist) || playlist.Contains("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase) ||
+        if (!IsClosedVodPlaylist(playlist) ||
             playlist.Contains("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase) ||
-            playlist.Contains("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase) ||
-            playlist.Contains("#EXT-X-DISCONTINUITY", StringComparison.OrdinalIgnoreCase)) return null;
+            playlist.Contains("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase)) return null;
+        // Only handle ordinary whole-segment AES in a rewritten local VOD.
+        // Leave other key formats, remote manifests and partial inputs to VLC.
+        var encrypted = playlist.Contains("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase);
+        if (encrypted && !baseUri.IsLoopback) return null;
+        Uri? key = null;
+        byte[]? iv = null;
+        ulong sequence = 0;
         HlsPreviewSegment? containing = null;
         var startSeconds = 0d;
         var durationSeconds = 0d;
@@ -281,6 +293,29 @@ internal static partial class HlsManifest
         while (reader.ReadLine() is { } raw)
         {
             var line = raw.Trim();
+            if (encrypted && line.StartsWith("#EXT-X-MEDIA-SEQUENCE:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (startSeconds != 0 || !ulong.TryParse(line[22..], NumberStyles.None, CultureInfo.InvariantCulture, out sequence)) return null;
+                continue;
+            }
+            if (encrypted && line.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase))
+            {
+                var attrs = ParseAttributes(line[11..]);
+                key = null;
+                iv = null;
+                if (attrs.GetValueOrDefault("METHOD") == "NONE") continue;
+                if (attrs.GetValueOrDefault("METHOD") != "AES-128" ||
+                    attrs.GetValueOrDefault("KEYFORMAT", "identity") != "identity" ||
+                    !attrs.TryGetValue("URI", out var resource) || string.IsNullOrWhiteSpace(resource) ||
+                    !Uri.TryCreate(baseUri, resource, out key) || !MediaRequestHeaders.SameOrigin(baseUri, key)) return null;
+                if (attrs.TryGetValue("IV", out var valueHex))
+                {
+                    if (valueHex.Length != 34 || !valueHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ||
+                        !valueHex.Skip(2).All(Uri.IsHexDigit)) return null;
+                    iv = Convert.FromHexString(valueHex.AsSpan(2));
+                }
+                continue;
+            }
             if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
             {
                 var value = line[8..].Split(',', 2)[0];
@@ -293,9 +328,22 @@ internal static partial class HlsManifest
                 Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() is ".m4s" or ".mp4" or ".cmfv" or ".cmfa") return null;
             var startMs = (long)Math.Round(startSeconds * 1000);
             var endMs = (long)Math.Round((startSeconds + durationSeconds) * 1000);
-            if (targetMs >= startMs && targetMs < endMs) containing = new(uri.AbsoluteUri, startMs);
+            if (encrypted && !MediaRequestHeaders.SameOrigin(baseUri, uri)) return null;
+            if (targetMs >= startMs && targetMs < endMs || startMs >= targetMs)
+            {
+                if (startMs - targetMs > 2000) return containing;
+                var vector = iv;
+                if (key is not null && vector is null)
+                {
+                    vector = new byte[16];
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(vector.AsSpan(8), sequence);
+                }
+                containing = new(uri.AbsoluteUri, startMs, key, vector);
+            }
             if (startMs >= targetMs)
-                return startMs - targetMs <= 2000 ? new(uri.AbsoluteUri, startMs) : containing;
+                return containing;
+            if (sequence == ulong.MaxValue) return null;
+            sequence++;
             startSeconds += durationSeconds;
             durationSeconds = 0;
         }

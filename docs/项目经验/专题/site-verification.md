@@ -1,12 +1,12 @@
 # 站点适配与验收
 
-本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv) 与 [仓库调试矩阵](repository-debug-matrix.csv)；深度调试证据见 [七仓深度调试](repository-adaptation-deep-debug.md) 与 [2.2.2-beta.3 审计台账](releases/release-2.2.2-beta3-audit.md)。
+本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv) 与 [仓库调试矩阵](repository-debug-matrix.csv)；深度调试证据见 [七仓深度调试](../复验/repository-adaptation-deep-debug.md) 与 [2.2.2-beta.3 审计台账](../../releases/release-2.2.2-beta3-audit.md)。
 
 ---
 
 ## 1. 三层适配优先级架构
 
-新增适配按 **原生 > 通用 > 单独适配包** 选择。处理器命中顺序、专属覆盖条件和包格式见 [仓库与站点适配规范](repository-site-adaptation.md)，本地仓库导入与扩展能力见 [适配扩展与能力协商](repository-adaptation-2026-12-03.md)。
+新增适配按 **原生 > 通用 > 单独适配包** 选择。处理器命中顺序、专属覆盖条件和包格式见 [仓库与站点适配规范](repository-site-adaptation.md)，本地仓库导入与扩展能力见 [适配扩展与能力协商](../复验/repository-adaptation-2026-12-03.md)。
 
 | 优先级 | 适配层 | 核心能力 |
 | --- | --- | --- |

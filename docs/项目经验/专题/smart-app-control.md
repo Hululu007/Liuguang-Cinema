@@ -28,5 +28,5 @@ Windows 11 的 **智能应用控制（Smart App Control, SAC）** 运行在内�
 ## 3. 开启 SAC 设备上的用户合规指引
 
 1. **优先核对发布页 SHA-256**，确认安装包完整未被篡改；
-2. **本机源码构建（推荐）**：按 [README](../README.md#从源码构建) 执行本地 `dotnet build` 或 `build-installer.ps1`，本机编译产物通常可直接运行；
+2. **本机源码构建（推荐）**：按 [README](../../../README.md#从源码构建) 执行本地 `dotnet build` 或 `build-installer.ps1`，本机编译产物通常可直接运行；
 3. 需在所有开启 SAC 的设备上免提示部署时，请使用已签发可信 Authenticode 证书的发行包。

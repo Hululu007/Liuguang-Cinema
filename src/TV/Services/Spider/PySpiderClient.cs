@@ -15,19 +15,21 @@ namespace TV.Services.Spider;
 /// Auto-detects system Python 3, caches downloaded .py scripts, provides a lightweight MIT
 /// base.spider.Spider shim, and invokes standard TVBox spider methods via clean JSON stdio framing.
 /// </summary>
-public sealed class PySpiderClient
+public sealed class PySpiderClient : IDisposable
 {
     private static readonly TimeSpan ScriptCacheTtl = TimeSpan.FromHours(6);
     private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly SourceHttpClient _http;
     private readonly ExternalSpiderPolicy _externalCode;
-    private readonly Lazy<Task<(string Exe, string? Prefix)?>> _python = new(() => Task.Run(FindPython));
+    private readonly object _pythonSync = new();
+    private Task<(string Exe, string? Prefix)?>? _pythonTask;
+    private readonly DatabaseService? _ownedDatabase;
     private readonly Lazy<string> _runtimeDirectory = new(EnsureRuntimeFiles);
 
     public PySpiderClient(SourceHttpClient http, DatabaseService? database = null)
     {
         _http = http;
-        _externalCode = new ExternalSpiderPolicy(database ?? new DatabaseService());
+        _externalCode = new ExternalSpiderPolicy(database ?? (_ownedDatabase = new DatabaseService()));
     }
 
     public static bool Supports(SourceSite site)
@@ -95,8 +97,14 @@ public sealed class PySpiderClient
         token.ThrowIfCancellationRequested();
         if (!await _externalCode.IsEnabledAsync(token).ConfigureAwait(false))
             throw new NotSupportedException("此站点需要受信任的外部 Python 适配器。可在「设置 → 片源」查看外部适配器选项。");
-        var python = await _python.Value.WaitAsync(token).ConfigureAwait(false) ??
+        Task<(string Exe, string? Prefix)?> probe;
+        lock (_pythonSync) probe = _pythonTask ??= Task.Run(FindPython);
+        var python = await probe.WaitAsync(token).ConfigureAwait(false);
+        if (python is not { } selected)
+        {
+            lock (_pythonSync) if (ReferenceEquals(_pythonTask, probe)) _pythonTask = null;
             throw new NotSupportedException("该站点需要 Python 3。请使用带 Python 运行时的流光影院安装包，或指定本机 Python 解释器。");
+        }
         var runtimeDir = _runtimeDirectory.Value;
         var scriptPath = await EnsureScriptFileAsync(site, token).ConfigureAwait(false);
         var ext = site.Ext.ValueKind switch
@@ -116,7 +124,7 @@ public sealed class PySpiderClient
 
         var start = new ProcessStartInfo
         {
-            FileName = python.Exe,
+            FileName = selected.Exe,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardInput = true,
@@ -127,7 +135,7 @@ public sealed class PySpiderClient
             StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = runtimeDir
         };
-        if (python.Prefix is { } prefix)
+        if (selected.Prefix is { } prefix)
             start.ArgumentList.Add(prefix);
         start.ArgumentList.Add("-X");
         start.ArgumentList.Add("utf8");
@@ -140,15 +148,15 @@ public sealed class PySpiderClient
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout, 8, 45)));
 
-        var outTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
-        var errTask = process.StandardError.ReadToEndAsync(timeout.Token);
+        var outTask = ReadBoundedAsync(process.StandardOutput, 8 * 1024 * 1024, timeout.Token);
+        var errTask = ReadBoundedAsync(process.StandardError, 2 * 1024 * 1024, timeout.Token);
         try
         {
             await process.StandardInput.WriteLineAsync(payload.AsMemory(), timeout.Token).ConfigureAwait(false);
             process.StandardInput.Close();
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch
         {
             try { process.Kill(true); } catch { }
             throw;
@@ -173,6 +181,19 @@ public sealed class PySpiderClient
             : string.Empty;
     }
 
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars, CancellationToken token)
+    {
+        var output = new StringBuilder();
+        var buffer = new char[4096];
+        while (true)
+        {
+            var read = await reader.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
+            if (read == 0) return output.ToString();
+            if (output.Length + read > maxChars) throw new InvalidDataException("Python 爬虫输出超过大小限制。");
+            output.Append(buffer, 0, read);
+        }
+    }
+
     private async Task<string> EnsureScriptFileAsync(SourceSite site, CancellationToken token)
     {
         var rawTarget = site.Api.Trim().Split('?', 2)[0].EndsWith(".py", StringComparison.OrdinalIgnoreCase)
@@ -180,12 +201,17 @@ public sealed class PySpiderClient
             : site.Ext.ValueKind == JsonValueKind.String ? (site.Ext.GetString()?.Trim() ?? "") : "";
         if (!ExternalSpiderPolicy.TryExecutableUri(rawTarget, out var uri))
             throw new InvalidDataException("Python 适配器需要 HTTPS 地址或本地文件。");
-        if (uri.IsFile) return uri.LocalPath;
+        if (uri.IsFile)
+        {
+            if (!Configuration.LocalRepositoryStorage.IsManagedFile(uri))
+                throw new InvalidDataException("本地 Python 脚本不在已导入的仓库目录内。");
+            return uri.LocalPath;
+        }
 
         var dir = Path.Combine(AppPaths.Root, "spider", "py-origin-cache");
         Directory.CreateDirectory(dir);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri.AbsoluteUri)))[..24].ToLowerInvariant();
-        var cachePath = Path.Combine(dir, key + ".py");
+        var cachePath = Path.Combine(dir, key, "spider.py");
         if (File.Exists(cachePath) && DateTimeOffset.UtcNow - File.GetLastWriteTimeUtc(cachePath) < ScriptCacheTtl)
             return cachePath;
 
@@ -196,6 +222,7 @@ public sealed class PySpiderClient
             var payload = await _http.GetTrustedBytesAsync(uri, headers, 4 * 1024 * 1024,
                 destination => MediaRequestHeaders.SameOrigin(uri, destination), token).ConfigureAwait(false);
             var content = SourceHttpClient.DecodeText(payload.Content);
+            Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
             if (string.IsNullOrWhiteSpace(content) || content.TrimStart().StartsWith('<'))
                 throw new InvalidDataException("Python 爬虫地址返回了网页内容。");
             var temporary = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -222,10 +249,9 @@ public sealed class PySpiderClient
         var configured = Environment.GetEnvironmentVariable("TV_PYTHON_EXECUTABLE");
         if (!string.IsNullOrWhiteSpace(configured) && Path.IsPathFullyQualified(configured) && File.Exists(configured))
             candidates.Add((configured, null));
-        // Preserve environments with extra Python packages. Packaged Python supplies a clean fallback.
-        candidates.AddRange([("py", "-3"), ("python", null), ("python3", null)]);
         var bundled = Path.Combine(AppContext.BaseDirectory, "runtime", "python", "python.exe");
         if (File.Exists(bundled)) candidates.Add((bundled, null));
+        candidates.AddRange([("py", "-3"), ("python", null), ("python3", null)]);
 
         foreach (var (exe, prefixArg) in candidates)
         {
@@ -243,6 +269,8 @@ public sealed class PySpiderClient
                 psi.Environment["PYTHON_MANAGER_AUTOMATIC_INSTALL"] = "0";
                 using var p = Process.Start(psi);
                 if (p is null) continue;
+                var stdoutTask = p.StandardOutput.ReadToEndAsync();
+                var stderrTask = p.StandardError.ReadToEndAsync();
                 if (!p.WaitForExit(2000))
                 {
                     p.Kill(entireProcessTree: true);
@@ -250,7 +278,8 @@ public sealed class PySpiderClient
                 }
                 if (p.ExitCode == 0)
                 {
-                    var output = (p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd()).Trim();
+                    Task.WhenAll(stdoutTask, stderrTask).GetAwaiter().GetResult();
+                    var output = (stdoutTask.Result + stderrTask.Result).Trim();
                     if (output.StartsWith("Python 3.", StringComparison.OrdinalIgnoreCase))
                     {
                         return (exe, prefixArg);
@@ -455,4 +484,6 @@ public sealed class PySpiderClient
                 real_out.write(json.dumps({"ok": False, "error": f"{type(err).__name__}: {err}"}, ensure_ascii=False) + "\n")
                 real_out.flush()
         """;
+
+    public void Dispose() => _ownedDatabase?.Dispose();
 }

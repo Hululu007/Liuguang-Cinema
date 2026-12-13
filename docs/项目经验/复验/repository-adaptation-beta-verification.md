@@ -1,6 +1,6 @@
 # 四仓适配与 2.2.2-beta.1 验证（2026-12-04）
 
-本文件是 2.2.2-beta.1 的历史证据；beta.2 的范围与验证见 [2.2.2-beta.2 发行说明](releases/release-2.2.2-beta.2.md) 与 [七仓深度验证](repository-adaptation-deep-debug.md)。
+本文件是 2.2.2-beta.1 的历史证据；beta.2 的范围与验证见 [2.2.2-beta.2 发行说明](../../releases/release-2.2.2-beta.2.md) 与 [七仓深度验证](repository-adaptation-deep-debug.md)。
 
 ## 适配包去重与升级
 

@@ -141,13 +141,44 @@ internal static partial class NativeSiteToolkit
         exchange.HasCloudflareChallenge ||
         html.Contains("cf-browser-verification", StringComparison.OrdinalIgnoreCase) ||
         html.Contains("browser verification required", StringComparison.OrdinalIgnoreCase) ||
+        html.Contains("cf-turnstile", StringComparison.OrdinalIgnoreCase) && html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
         html.Contains("Just a moment...", StringComparison.OrdinalIgnoreCase) &&
             (html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
              html.Contains("_cf_chl_opt", StringComparison.OrdinalIgnoreCase));
 
-    internal static bool IsVerifiedResponse(Uri requested, HttpExchangeResult exchange) =>
-        (int)exchange.StatusCode is >= 200 and < 300 && MediaRequestHeaders.SameOrigin(requested, exchange.Payload.FinalUri) &&
-        !IsBrowserChallenge(exchange, SourceHttpClient.DecodeText(exchange.Payload.Content));
+    internal static bool IsSameSiteOrUpgrade(Uri requested, Uri actual)
+    {
+        if (MediaRequestHeaders.SameOrigin(requested, actual)) return true;
+        if (requested.Scheme is not ("http" or "https") || actual.Scheme is not ("http" or "https")) return false;
+        if (requested.Scheme == "https" && actual.Scheme == "http") return false;
+        var hostA = StripWww(requested.IdnHost);
+        var hostB = StripWww(actual.IdnHost);
+        if (!hostA.Equals(hostB, StringComparison.OrdinalIgnoreCase)) return false;
+        var defaultPortTransition = requested.IsDefaultPort && actual.IsDefaultPort;
+        return defaultPortTransition || requested.Port == actual.Port;
+    }
+
+    private static string StripWww(string host) =>
+        host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) && host.Length > 4 ? host[4..] : host;
+
+    internal static bool IsVerifiedResponse(Uri requested, HttpExchangeResult exchange)
+    {
+        if ((int)exchange.StatusCode is < 200 or >= 300 || !IsSameSiteOrUpgrade(requested, exchange.Payload.FinalUri))
+            return false;
+        var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+        if (IsBrowserChallenge(exchange, text)) return false;
+        var trimmed = text.TrimStart('\uFEFF', ' ', '\r', '\n', '\t');
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(trimmed);
+                if (ReadJsonString(document.RootElement, "code") == "4001") return false;
+            }
+            catch (JsonException) { return false; }
+        }
+        return true;
+    }
 
     internal static async Task<(IDocument Document, Uri FinalUri)> FetchHtmlAsync(
         SourceHttpClient http,
@@ -167,7 +198,7 @@ internal static partial class NativeSiteToolkit
         {
             var target = Uri.TryCreate(relativePath, UriKind.Absolute, out var abs) && abs.Scheme is "http" or "https"
                 ? abs : new Uri(origin, relativePath);
-            var headers = CreateBrowserHeaders(origin, siteHeaders);
+            var headers = CreateBrowserHeaders(origin, MediaRequestHeaders.ForTarget(siteHeaders, origin, target));
             try
             {
                 var exchange = await http.GetExchangeAsync(target.AbsoluteUri, headers, maxBytes: maxBytes, cancellationToken: token).ConfigureAwait(false);
@@ -206,8 +237,11 @@ internal static partial class NativeSiteToolkit
         if (!match.Success) return false;
         try
         {
-            using var doc = JsonDocument.Parse(match.Groups[1].Value);
+            var bytes = Encoding.UTF8.GetBytes(html[(match.Index + match.Length)..].TrimStart());
+            var reader = new Utf8JsonReader(bytes, new JsonReaderOptions { AllowTrailingCommas = true });
+            using var doc = JsonDocument.ParseValue(ref reader);
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
             var rawUrl = ReadJsonString(root, "url");
             var from = ReadJsonString(root, "from");
             var encrypt = ReadJsonInt(root, "encrypt", 0);
@@ -384,7 +418,7 @@ internal static partial class NativeSiteToolkit
         return list;
     }
 
-    [GeneratedRegex(@"player_aaaa\s*=\s*(\{.*?\})\s*;?\s*(?:</script>|[\r\n]|$)", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\bplayer_aaaa\s*=\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     internal static partial Regex PlayerAaaaRegex();
 
     [GeneratedRegex(@"url\(\s*['""]?([^'""\)]+)['""]?\s*\)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

@@ -22,7 +22,8 @@ using TV.Services.Playback;
 
 internal static class PlaybackStabilityRegressions
 {
-    internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check, bool automaticQuality = false)
+    internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check, bool automaticQuality = false,
+        bool hardwareDecoding = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds * 2 + 180));
         var token = deadline.Token;
@@ -65,8 +66,10 @@ internal static class PlaybackStabilityRegressions
         foreach (var mode in online ? new[] { "online-direct", "online-resolved" } : new[] { "local", "paced-proxy" })
         {
             Console.WriteLine("## Playback and audio/video stability: " + mode);
-            using var player = new PlayerService { HardwareDecoding = true };
-            // Match the app's hardware-decoding default; only the output surface is replaced by a dummy.
+            using var player = new PlayerService { HardwareDecoding = hardwareDecoding };
+            Console.WriteLine("Decoder: " + (hardwareDecoding ? "hardware-preferred" : "software"));
+            // Dummy vout cannot provide the D3D11 device/output lifetime used by the real WinUI surface.
+            // Software is the deterministic headless gate; hardware is an explicit driver diagnostic.
             var core = ((LibVLC Vlc, MediaPlayer Player))typeof(PlayerService)
                 .GetMethod("CreateCore", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
@@ -74,9 +77,13 @@ internal static class PlaybackStabilityRegressions
             typeof(PlayerService).GetField("_mediaPlayer", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Player);
             player.SetVolume(0);
             var faults = new ConcurrentQueue<string>();
+            var timestampErrors = 0;
             var monitoring = false;
             player.LibVLC.Log += (_, log) =>
             {
+                if (log.Message.Contains("Timestamp conversion failed", StringComparison.OrdinalIgnoreCase) ||
+                    log.Message.Contains("Could not convert timestamp", StringComparison.OrdinalIgnoreCase))
+                    Interlocked.Increment(ref timestampErrors);
                 if (monitoring && IsFatalAudioFault(log.Module, log.Message)) faults.Enqueue(log.Message);
             };
             var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "Playback stress fixture", SiteKey = "qa-public-stream", VodId = file,
@@ -128,6 +135,9 @@ internal static class PlaybackStabilityRegressions
             monitoring = true;
             using var observed = player.MediaPlayer.Media!;
             var initialStats = observed.Statistics;
+            var initialAudio = player.CaptureDiagnosticsSnapshot();
+            check(initialStats.LostAudioBuffers == 0 && initialAudio.AudioLateDrops == 0,
+                mode + " startup has no audio discards before continuous monitoring");
             check(initial.VideoFormat is not null && initial.AudioInfo.Length > 0, mode + " decodes both video and audio");
             using var thumbnails = new SeekThumbnailService();
             thumbnails.ActiveMainVideoHeight = request.MainVideoHeight;
@@ -165,6 +175,7 @@ internal static class PlaybackStabilityRegressions
             var audioMissing = 0;
             var freezeReported = false;
             long maximumSeekSettleMs = 0;
+            PlayerDiagnosticsSnapshot? continuousAudio = null;
             while (watch.Elapsed.TotalSeconds < total)
             {
                 var sample = await player.ReadSnapshotAsync(token);
@@ -172,6 +183,7 @@ internal static class PlaybackStabilityRegressions
                     throw new IOException(mode + " entered Error or unexpectedly reopened its media.");
                 if (sample.State == VLCState.Ended || sample.TimeMs > initial.LengthMs - 2000 || watch.ElapsedMilliseconds >= nextSeek)
                 {
+                    continuousAudio ??= player.CaptureDiagnosticsSnapshot();
                     // Revisit the same session so short reproducible fixtures can soak beyond their duration.
                     var target = Math.Min(6000, initial.LengthMs / 4);
                     var seekTimer = Stopwatch.StartNew();
@@ -201,14 +213,21 @@ internal static class PlaybackStabilityRegressions
                 await Task.Delay(150, token);
             }
             await thumbnailWork;
-            check(timings.Count > 0 && timings[0] < 2500, mode + " prepared first hover finishes within 2.5 seconds on the public test source");
-            check(timings.Count == 4 && timings.All(value => value < 2500), mode + " every uncached hover finishes within 2.5 seconds");
+            check(timings.Count > 0 && timings[0] <= 1000, mode + " prepared first hover finishes within 1 second");
+            check(timings.Count == 4 && timings.All(value => value <= 1000), mode + " every uncached hover finishes within 1 second");
             check(player.LastSnapshot.MediaGeneration == initial.MediaGeneration, mode + " keeps its media session throughout the stress run");
             Console.WriteLine($"{mode} audioMissing={audioMissing}, faults={faults.Count}, maxGap={maximumGap}, thumbnails={JsonSerializer.Serialize(timings)}");
             check(audioMissing == 0 && faults.IsEmpty, mode + " has no missing audio track or fatal audio endpoint fault");
             check(maximumGap < 3000, mode + " playback clock never freezes for 3 seconds");
             check(maximumSeekSettleMs < 10000, mode + " seeks regain an advancing clock within 10 seconds");
             var beforeControls = observed.Statistics;
+            check(timestampErrors == 0, mode + " rapid seeks produce no reference-clock conversion failures");
+            continuousAudio ??= player.CaptureDiagnosticsSnapshot();
+            var lateDrops = continuousAudio.AudioLateDrops - initialAudio.AudioLateDrops;
+            var outputFlushes = continuousAudio.AudioOutputFlushes - initialAudio.AudioOutputFlushes;
+            var silenceInserts = continuousAudio.AudioSilenceInserts - initialAudio.AudioSilenceInserts;
+            check(lateDrops < 3 && outputFlushes < 2 && silenceInserts < 2,
+                mode + " continuous playback avoids repeated audio drops, flushes and silence insertion before the first seek");
             player.SetPause(true);
             await WaitAsync(s => s.State == VLCState.Paused);
             var paused = player.MediaPlayer.Time;
@@ -223,7 +242,7 @@ internal static class PlaybackStabilityRegressions
             uint liveWidth = 0, liveHeight = 0;
             player.MediaPlayer.Size(0, ref liveWidth, ref liveHeight);
             metrics.Add(new { mode, startupMs, seconds = watch.Elapsed.TotalSeconds, seeks, maximumClockGapMs = maximumGap,
-                missingAudioSamples = audioMissing, fatalAudioFaults = faults.Count, stats.DecodedAudio, stats.DecodedVideo,
+                missingAudioSamples = audioMissing, fatalAudioFaults = faults.Count, lateDrops, outputFlushes, silenceInserts, stats.DecodedAudio, stats.DecodedVideo,
                 stats.PlayedAudioBuffers, stats.LostAudioBuffers, stats.DisplayedPictures, stats.LostPictures,
                 beforeControlsLostAudio = beforeControls.LostAudioBuffers, beforeControlsLostPictures = beforeControls.LostPictures,
                 initialLostAudio = initialStats.LostAudioBuffers, initialLostPictures = initialStats.LostPictures,
@@ -232,16 +251,25 @@ internal static class PlaybackStabilityRegressions
             check(stats.DecodedAudio > 0 && stats.DecodedVideo > 0, mode + " native statistics confirm decoded audio and video frames");
             Console.WriteLine("## Resume and audio/video continuity: " + mode);
             var selection = await player.CaptureTrackSelectionAsync(token);
+            Console.WriteLine("Resume phase: track selection captured");
             await player.StopAsync();
+            Console.WriteLine("Resume phase: previous input stopped");
             request.StartPositionMs = initial.LengthMs / 3;
             request.KnownDurationMs = initial.LengthMs;
             var resumeTimer = Stopwatch.StartNew();
+            Console.WriteLine("Resume phase: starting prepared request");
             await player.PlayAsync(request, selection with { Paused = false }, token);
+            Console.WriteLine("Resume phase: play request accepted");
             var resumed = await WaitAsync(s => s.State == VLCState.Playing && !s.PositionPending &&
-                s.AudioTrack >= 0 && Math.Abs(s.TimeMs - request.StartPositionMs) < 8000);
+                s.AudioTrack >= 0 && s.TimeMs >= request.StartPositionMs + 1000 && s.TimeMs < request.StartPositionMs + 8000);
             check(resumed.AudioTrack >= 0 && resumed.TimeMs > request.StartPositionMs - 8000,
                 mode + " resumes the requested timeline with its audio track available");
-            metrics.Add(new { mode, resumeMs = resumeTimer.ElapsedMilliseconds, targetMs = request.StartPositionMs, actualMs = resumed.TimeMs });
+            using var resumedMedia = player.MediaPlayer.Media!;
+            var resumeStats = resumedMedia.Statistics;
+            check(resumeStats.PlayedAudioBuffers > 0 && resumeStats.LostAudioBuffers == 0 && timestampErrors == 0,
+                mode + " resume advances with audio and no discarded preroll or invalid timestamps");
+            metrics.Add(new { mode, resumeMs = resumeTimer.ElapsedMilliseconds, targetMs = request.StartPositionMs,
+                actualMs = resumed.TimeMs, resumeStats.PlayedAudioBuffers, resumeStats.LostAudioBuffers, timestampErrors });
             await player.StopAsync();
         }
         Console.WriteLine("## Danmaku clock continuity at 240 Hz");

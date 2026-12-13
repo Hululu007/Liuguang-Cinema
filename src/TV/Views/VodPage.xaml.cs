@@ -137,7 +137,7 @@ public sealed partial class VodPage : Page
             case SourceTool.Push when XamlRoot is not null:
                 var input = new TextBox { Header = "媒体直链或网盘分享地址", PlaceholderText = "https://", MaxLength = 4096 };
                 var dialog = DialogKit.CreatePrompt(XamlRoot, "播放推送链接", input, null, "播放", eyebrow: "STREAM · 推送直链", theme: ActualTheme);
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary) return;
                 if (Uri.TryCreate(input.Text.Trim(), UriKind.Absolute, out var uri) && TV.Services.Http.MediaRequestHeaders.IsHttpAddress(uri))
                     ViewModel.PlayPushedLink(uri);
                 else ViewModel.StatusMessage = "请输入有效的 HTTP 或 HTTPS 链接。";
@@ -195,6 +195,7 @@ public sealed partial class VodPage : Page
             var dialog = new SiteVerificationDialog(App.Services, challenge, XamlRoot);
             if (await dialog.ShowAsync() && IsLoaded)
             {
+                App.Services.Vod.InvalidateSiteCache(ViewModel.SelectedSite);
                 ViewModel.PendingVerification = null;
                 ViewModel.ReloadCommand.Execute(null);
             }
@@ -340,6 +341,21 @@ public sealed partial class VodPage : Page
         MotionService.SetFloatingVisible(BackToTop, visible, offsetY: 16, hiddenScale: 0.84f);
     }
 
+    private void OnEmptyImportRepositoryClick(object sender, RoutedEventArgs e) => App.Window.Navigate("settings");
+
+    private async void OnEmptyOpenLocalVideoClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+            foreach (var extension in new[] { ".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".mp3", ".flac" })
+                picker.FileTypeFilter.Add(extension);
+            var file = await picker.PickSingleFileAsync();
+            if (file is not null) App.Window.OpenLocal(file.Path);
+        }
+        catch (Exception ex) { ViewModel.StatusMessage = "打开本地视频失败：" + ex.Message; }
+    }
+
     private async void OnCategorySelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingCategory) return;
@@ -353,7 +369,7 @@ public sealed partial class VodPage : Page
             _categoryNav.Sync(animate: false);
             if (XamlRoot is null) return;
             using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
-            try { await dialog.ShowAsync(); }
+            try { await DialogKit.ShowAsync(dialog); }
             catch (Exception) { ViewModel.StatusMessage = "B 站账号面板无法打开，请重试。"; }
             return;
         }

@@ -8,6 +8,7 @@ public sealed partial class HistoryEntry
 {
     private string? _cachedRequestJson;
     private string? _cachedEpisodeLabel;
+    private WeakReference<PlaybackRequest>? _preparedRequest;
 
     public string Id { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
@@ -58,7 +59,11 @@ public sealed partial class HistoryEntry
         try
         {
             if (string.IsNullOrWhiteSpace(RequestJson)) return string.Empty;
-            if (ReadRequest() is not { Kind: PlaybackKind.Vod } request || request.EpisodeIndex < 0) return string.Empty;
+            _preparedRequest = null;
+            if (DeserializeRequest() is not { Kind: PlaybackKind.Vod } request || request.EpisodeIndex < 0) return string.Empty;
+            // Transfer the parsed graph to the first reader at most once. A
+            // history list must not pin every series or share mutable lines.
+            _preparedRequest = new(request);
             var line = request.Lines.ElementAtOrDefault(request.LineIndex);
             if (line is not null && request.EpisodeIndex < line.Episodes.Count)
             {
@@ -93,7 +98,12 @@ public sealed partial class HistoryEntry
     [GeneratedRegex(@"\b(?:EP|E)(\d{1,3})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex EpTokenPattern();
 
-    internal PlaybackRequest? ReadRequest() => System.Text.Json.JsonSerializer.Deserialize<PlaybackRequest>(RequestJson, JsonUtil.Options);
+    private PlaybackRequest? DeserializeRequest() => System.Text.Json.JsonSerializer.Deserialize<PlaybackRequest>(RequestJson, JsonUtil.Options);
+
+    internal PlaybackRequest? ReadRequest() =>
+        Interlocked.Exchange(ref _preparedRequest, null) is { } prepared &&
+        string.Equals(_cachedRequestJson, RequestJson, StringComparison.Ordinal) &&
+        prepared.TryGetTarget(out var request) ? request : DeserializeRequest();
 
     public string? LocalMediaPath
     {

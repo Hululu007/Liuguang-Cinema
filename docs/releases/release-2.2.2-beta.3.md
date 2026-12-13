@@ -47,7 +47,7 @@
   - `scripts/Test-PageNavigationSmoke.ps1` 与 `scripts/Test-LocalFileRelaunch.ps1`：**双通过**。
 - **接口解析与短样本实播解码通过（七仓 657 项全量扫测 + 七仓全覆盖实播解码）**：
   - 六大弹幕源端到端实时拉取：弹弹play 主中继（5,993 条）、B 站 64 位 `aid`/`cid`（3,600 条）、腾讯视频（30,000 条）、爱奇艺（13,649 条）、爱壹帆（3,216 条）、人人视频（2,217 条）；
-  - 七仓 657 项全量实网探测（去重后记录于 `docs/repository-debug-matrix.csv`）：首页 426 `SAMPLE`、分类 390 `SAMPLE`、搜索 212 `SAMPLE`、详情 292 `SAMPLE`、播放 **232 `RESOLVED` + 13 `SAMPLE` 真实解码**，覆盖全部 7 仓（肥猫 `csp_Bili`/`csp_Gz360`/`一起`、摸鱼 `bili`、潇洒 `漫国动漫`/`瓜子影视`、小虎斑 `miaokan`、饭太硬 `瓜子`/`花生`、嗷呜 `JinPai`/`DMxigua`、王二小 `WexAiWenCai`/`AiNewLibvio`，均输出 233–284 视频帧与有效音频缓冲、时钟推进 3650–4472 ms）。
+  - 七仓 657 项全量实网探测（去重后记录于 `docs/项目经验/专题/repository-debug-matrix.csv`）：首页 426 `SAMPLE`、分类 390 `SAMPLE`、搜索 212 `SAMPLE`、详情 292 `SAMPLE`、播放 **232 `RESOLVED` + 13 `SAMPLE` 真实解码**，覆盖全部 7 仓（肥猫 `csp_Bili`/`csp_Gz360`/`一起`、摸鱼 `bili`、潇洒 `漫国动漫`/`瓜子影视`、小虎斑 `miaokan`、饭太硬 `瓜子`/`花生`、嗷呜 `JinPai`/`DMxigua`、王二小 `WexAiWenCai`/`AiNewLibvio`，均输出 233–284 视频帧与有效音频缓冲、时钟推进 3650–4472 ms）。
 - **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过**：
   - `playback-stability-regressions.cs` 四模式（`online-direct` / `online-resolved` / `local` / `paced-proxy`）覆盖公网 HLS、DASH 与本地 1080p MP4：**3×36 = 108/108 全部通过**（`MainPlaybackActive=true` 播放态缩略图全出图，Shaka DASH 拖动恢复由 10012ms FAIL 降至 2952ms 且 `LostAudioBuffers=0`，HLS `maximumSeekSettleMs=843ms`，`paced-proxy` `LostAudioBuffers=0`）。
 - **真实桌面 WinUI 在线播放实机验证通过**：

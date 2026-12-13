@@ -463,6 +463,9 @@ public sealed partial class SourceConfigService : IDisposable
             var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == ActiveRepositoryId);
             if (snapshot is null || !TryGetRepositoryUri(snapshot.Url, out var address)) return;
             var (document, error, _) = await ReadRepositoryEntryAsync(address, snapshot.Name, token).ConfigureAwait(false);
+            static bool HasContent(ConfigDocument? candidate) => candidate is not null &&
+                (candidate.Sites.Count + candidate.Lives.Count + candidate.Urls.Count + candidate.StoreHouse.Count > 0);
+            if (!HasContent(document) && HasContent(snapshot.Document)) document = null;
             var usedUrl = address.AbsoluteUri;
             string? notice = null;
             if (document is null && TryGetRepositoryUri(snapshot.BackupUrl, out var backupAddress))
@@ -481,6 +484,8 @@ public sealed partial class SourceConfigService : IDisposable
                     Diagnostics.Log($"仓库主地址与备用地址均刷新失败: {snapshot.Name} {backupError ?? "未知"}");
                 }
             }
+            if (!HasContent(document) && HasContent(snapshot.Document))
+                throw new InvalidOperationException("仓库返回空配置，已保留现有片源，请检查主地址与备用地址。");
             if (document is null) throw new InvalidOperationException("仓库刷新失败。" + (error ?? "未获取到可用片源。"));
             HydrateDocument(document, usedUrl, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
                 ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity);
@@ -734,15 +739,20 @@ public sealed partial class SourceConfigService : IDisposable
             var separator = text.IndexOfAny([';', '|']);
             return new Uri(path).AbsoluteUri + (separator >= 0 ? text[separator..] : "");
         }
-        JsonElement RewriteExt(JsonElement value) => value.ValueKind switch
+        JsonElement RewriteExtRoot(JsonElement value) => RewriteExt(value, 0);
+        JsonElement RewriteExt(JsonElement value, int depth)
         {
-            JsonValueKind.String => JsonSerializer.SerializeToElement(Rewrite(value.GetString() ?? "")),
-            JsonValueKind.Object => JsonSerializer.SerializeToElement(value.EnumerateObject().ToDictionary(p => p.Name, p => RewriteExt(p.Value))),
-            JsonValueKind.Array => JsonSerializer.SerializeToElement(value.EnumerateArray().Select(RewriteExt).ToArray()),
-            _ => value
-        };
+            if (depth >= 16) return value;
+            if (value.ValueKind == JsonValueKind.String) return JsonSerializer.SerializeToElement(Rewrite(value.GetString() ?? ""));
+            if (value.ValueKind == JsonValueKind.Array)
+                return JsonSerializer.SerializeToElement(value.EnumerateArray().Select(item => RewriteExt(item, depth + 1)).ToArray());
+            if (value.ValueKind != JsonValueKind.Object) return value;
+            var properties = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var property in value.EnumerateObject()) properties[property.Name] = RewriteExt(property.Value, depth + 1);
+            return JsonSerializer.SerializeToElement(properties);
+        }
         document.Spider = Rewrite(document.Spider ?? "");
-        foreach (var site in document.Sites) { site.Api = Rewrite(site.Api); site.Jar = Rewrite(site.Jar); site.Ext = RewriteExt(site.Ext); }
+        foreach (var site in document.Sites) { site.Api = Rewrite(site.Api); site.Jar = Rewrite(site.Jar); site.Ext = RewriteExtRoot(site.Ext); }
         foreach (var live in document.Lives) live.Url = Rewrite(live.Url);
     }
 

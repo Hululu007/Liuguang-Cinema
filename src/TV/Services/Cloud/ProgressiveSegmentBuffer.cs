@@ -130,6 +130,22 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
 
     internal Stream OpenStream() => new Reader(this);
 
+    internal bool MatchesPrefix(int offset, ReadOnlySpan<byte> data)
+    {
+        lock (_sync)
+        {
+            if (_disposed || offset < 0 || offset > _length - data.Length) return false;
+            while (!data.IsEmpty)
+            {
+                var part = Math.Min(data.Length, ChunkSize - offset % ChunkSize);
+                if (!data[..part].SequenceEqual(_chunks[offset / ChunkSize].AsSpan(offset % ChunkSize, part))) return false;
+                offset += part;
+                data = data[part..];
+            }
+            return true;
+        }
+    }
+
     /// <summary>
     /// Non-destructively copies a completed, error-free segment into a standalone byte array so
     /// preview requests can borrow already-prefetched HLS segments without consuming or racing

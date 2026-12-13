@@ -17,7 +17,8 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
         string BackupDriveId,
         string UserId,
         bool IsOpenApi,
-        AliDeviceSession? DeviceSession);
+        AliDeviceSession? DeviceSession,
+        DateTimeOffset AccessExpiresAt);
 
     private readonly CloudHttpClient _http;
     private readonly CloudShareTokenCache _tokens = new();
@@ -28,7 +29,6 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
     private readonly ConcurrentDictionary<string, string> _saveDirIds = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private DriveAccountContext? _account;
-    private DateTimeOffset _accessExpiresAt;
     private readonly SemaphoreSlim _accountLock = new(1, 1);
 
     private static readonly Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase)
@@ -120,10 +120,24 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
     {
         Interlocked.Increment(ref _accountEpoch);
         Volatile.Write(ref _account, null);
-        _accessExpiresAt = DateTimeOffset.MinValue;
         _markers.Clear();
         _savedIds.Clear();
         _saveDirIds.Clear();
+    }
+
+    internal async Task<bool> VerifyCredentialAsync(string refresh, CancellationToken token)
+    {
+        await _accountLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var oauth = await AliOAuth.RefreshAsync(_http, refresh, token).ConfigureAwait(false);
+            if (oauth is null) return false;
+            if (_database is not null && oauth.RefreshToken.Length > 0)
+                await _database.SetSettingAsync("cloud.aliToken", SecretStore.Protect(oauth.RefreshToken), token).ConfigureAwait(false);
+            InvalidateAccountCache();
+            return true;
+        }
+        finally { _accountLock.Release(); }
     }
 
     public async Task<CloudShare> GetShareAsync(string url, CancellationToken cancellationToken = default)
@@ -715,7 +729,7 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
             var cached = Volatile.Read(ref _account);
             if (cached is not null && cached.AccessToken.Length > 0 && cached.DefaultDriveId.Length > 0 &&
                 !string.Equals(cached.AccessToken, failedAccessToken, StringComparison.Ordinal) &&
-                _accessExpiresAt > DateTimeOffset.UtcNow.AddMinutes(2))
+                cached.AccessExpiresAt > DateTimeOffset.UtcNow.AddMinutes(2))
                 return cached;
             var epoch = Volatile.Read(ref _accountEpoch);
             if (_credential is null) throw new CloudAuthenticationException(Kind, "阿里云盘需要扫码登录。");
@@ -741,9 +755,9 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
 
             if (Volatile.Read(ref _accountEpoch) != epoch)
                 throw new CloudAuthenticationException(Kind, "阿里云盘登录状态已变更，请重试。");
-            var next = new DriveAccountContext(token.AccessToken, primaryDrive, resourceDrive, backupDrive, userId, token.IsOpenApi, session);
+            var next = new DriveAccountContext(token.AccessToken, primaryDrive, resourceDrive, backupDrive, userId, token.IsOpenApi, session,
+                DateTimeOffset.UtcNow.AddSeconds(token.ExpiresIn > 600 ? token.ExpiresIn - 300 : 1800));
             Volatile.Write(ref _account, next);
-            _accessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(token.ExpiresIn > 600 ? token.ExpiresIn - 300 : 1800);
             return next;
         }
         finally { _accountLock.Release(); }

@@ -125,9 +125,16 @@ internal static class LocalRepositoryStorage
             var relative = match.Groups[1].Value.Replace("\\/", "/");
             var from = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(source)!, relative));
             var to = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(target)!, relative));
-            if (!from.StartsWith(sourceRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                !to.StartsWith(targetRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(from) ||
+            if (!from.StartsWith(Path.TrimEndingDirectorySeparator(sourceRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                !to.StartsWith(Path.TrimEndingDirectorySeparator(targetRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(from) ||
                 (File.GetAttributes(from) & FileAttributes.ReparsePoint) != 0 || !Extensions.Contains(Path.GetExtension(from))) continue;
+            var hasLinkedAncestor = false;
+            for (var parent = Path.GetDirectoryName(from); parent is not null && parent.Length >= Path.TrimEndingDirectorySeparator(sourceRoot).Length; parent = Path.GetDirectoryName(parent))
+            {
+                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0) { hasLinkedAncestor = true; break; }
+                if (string.Equals(Path.TrimEndingDirectorySeparator(parent), Path.TrimEndingDirectorySeparator(sourceRoot), StringComparison.OrdinalIgnoreCase)) break;
+            }
+            if (hasLinkedAncestor) continue;
             if (new FileInfo(from).Length > 32 * 1024 * 1024 || Directory.GetFiles(targetRoot, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) + new FileInfo(from).Length > MaxBytes)
                 throw new InvalidDataException("本地资源超过允许大小。");
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);

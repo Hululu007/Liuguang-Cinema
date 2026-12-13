@@ -18,13 +18,14 @@ import json
 import re
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_ZIP_BYTES = 32 * 1024 * 1024
+MAX_ENTRY_BYTES = 4 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 1024
-ALLOWED_SUFFIXES = {".json", ".js", ".md", ".txt", ""}
+ALLOWED_SUFFIXES = {".json", ".js", ".md", ".txt"}
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
 SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -33,6 +34,43 @@ KINDS = {"alias", "js", "cms", "bili-preset", "info"}
 
 def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def safe_relative_name(value: object) -> PurePosixPath | None:
+    if not isinstance(value, str) or not value or "\x00" in value or "\\" in value or ":" in value:
+        return None
+    if value.startswith("/"):
+        return None
+    path = PurePosixPath(value)
+    if any(part in ("", ".", "..") for part in path.parts):
+        return None
+    return path
+
+
+def read_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, remaining: int,
+                   capture: bool = False) -> tuple[int, bytes]:
+    chunks: list[bytes] = []
+    total = 0
+    limit = min(MAX_ENTRY_BYTES, MAX_MANIFEST_BYTES) if info.filename == "pack.json" else MAX_ENTRY_BYTES
+    with archive.open(info, "r") as source:
+        while True:
+            chunk = source.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit or total > remaining:
+                raise ValueError(f"实际解压字节超限：{info.filename}")
+            if capture:
+                chunks.append(chunk)
+    return total, b"".join(chunks)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class Report:
@@ -59,16 +97,28 @@ class Report:
 
 
 def check_pack_json(pack_json: dict, source: str, report: Report, advanced: bool = False) -> str:
+    if not isinstance(pack_json, dict):
+        report.error(f"{source}: pack.json 根节点必须为对象")
+        return ""
+    for field in ("matchHosts", "matchRepositoryUrls", "matchUrlKeywords", "matchSiteApis"):
+        value = pack_json.get(field)
+        if value is not None and (not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value)):
+            report.error(f"{source}: {field} 必须为非空字符串数组")
+    fingerprints = pack_json.get("repositoryFingerprints")
+    if fingerprints is not None and (not isinstance(fingerprints, list) or not all(isinstance(item, str) and SHA_PATTERN.fullmatch(item) for item in fingerprints)):
+        report.error(f"{source}: repositoryFingerprints 必须为 SHA-256 字符串数组")
     pack_id = str(pack_json.get("id") or "")
-    if not ID_PATTERN.match(pack_id):
+    if not ID_PATTERN.fullmatch(pack_id):
         report.error(f"{source}: id 「{pack_id}」不合法（1-64 个 ASCII 字母/数字/连字符/下划线）")
     version = str(pack_json.get("version") or "")
-    if not VERSION_PATTERN.match(version.strip().lstrip("vV")):
+    if not VERSION_PATTERN.fullmatch(version.strip().lstrip("vV")):
         report.error(f"{source}: version 「{version}」需为主.次.修订三段数字")
     if not str(pack_json.get("name") or "").strip():
         report.error(f"{source}: 缺少 name")
 
-    restrict = bool(pack_json.get("restrictToRepository"))
+    if "restrictToRepository" in pack_json and not isinstance(pack_json["restrictToRepository"], bool):
+        report.error(f"{source}: restrictToRepository 必须为布尔值")
+    restrict = pack_json.get("restrictToRepository") is True
     hosts = pack_json.get("matchHosts") or []
     if restrict and not (hosts or pack_json.get("repositoryFingerprints") or pack_json.get("matchRepositoryUrls")):
         report.error(f"{source}: restrictToRepository=true 但未声明 matchHosts / repositoryFingerprints / matchRepositoryUrls")
@@ -83,9 +133,15 @@ def check_pack_json(pack_json: dict, source: str, report: Report, advanced: bool
                     report.error(f"{source} lives[{idx}]: 直播条目缺少 url 或 channels")
 
     sites = pack_json.get("sites") or []
+    if not isinstance(sites, list):
+        report.error(f"{source}: sites 必须为数组")
+        sites = []
     seen_keys: dict[str, str] = {}
     for index, rule in enumerate(sites):
         where = f"{source} sites[{index}]"
+        if not isinstance(rule, dict):
+            report.error(f"{where}: 规则必须为对象")
+            continue
         key = str(rule.get("key") or "")
         api = str(rule.get("api") or "")
         if not key and not api:
@@ -99,24 +155,32 @@ def check_pack_json(pack_json: dict, source: str, report: Report, advanced: bool
         if kind not in KINDS | ({"protocol"} if advanced else set()):
             report.error(f"{where}: kind 「{rule.get('kind')}」不受支持（可选 {sorted(KINDS)}）")
             continue
-        if advanced and (not rule.get("requires") or not all(isinstance(c, str) for c in rule["requires"])):
+        requires = rule.get("requires")
+        if requires is not None and (not isinstance(requires, list) or not all(isinstance(capability, str) and capability for capability in requires)):
+            report.error(f"{where}: requires 必须为字符串数组")
+            requires = []
+        if advanced and not requires:
             report.error(f"{where}: 扩展规则必须声明非空 requires 能力列表")
-        if rule.get("reuseIdentities") and (
-            "rule-reuse-v1" not in rule.get("requires", [])
-            or not all(SHA_PATTERN.fullmatch(s) for s in rule["reuseIdentities"])
+        reuse_identities = rule.get("reuseIdentities")
+        if reuse_identities is not None and (
+            not isinstance(reuse_identities, list)
+            or "rule-reuse-v1" not in (requires or [])
+            or not all(isinstance(identity, str) and SHA_PATTERN.fullmatch(identity) for identity in reuse_identities)
         ):
             report.error(f"{where}: 共享规则必须声明 rule-reuse-v1 和有效的 SHA-256 站点身份")
+        protocol = rule.get("protocol")
         if kind == "protocol" and (
-            "http-json-v1" not in rule.get("requires", [])
-            or not isinstance(rule.get("protocol", {}).get("requests"), dict)
+            "http-json-v1" not in (requires or [])
+            or not isinstance(protocol, dict)
+            or not isinstance(protocol.get("requests"), dict)
         ):
             report.error(f"{where}: 声明式协议缺少 http-json-v1 能力或 requests")
         if kind == "js":
             script = str(rule.get("scriptFile") or "")
             if not script:
                 report.error(f"{where}: js 规则缺少 scriptFile")
-            elif Path(script).is_absolute() or ".." in Path(script).parts:
-                report.error(f"{where}: scriptFile 必须是包内相对路径：{script}")
+            elif safe_relative_name(script) is None:
+                report.error(f"{where}: scriptFile 必须是安全 POSIX 相对路径：{script}")
         elif kind == "alias":
             if not str(rule.get("aliasApi") or "").strip():
                 report.error(f"{where}: alias 规则缺少 aliasApi")
@@ -131,9 +195,11 @@ def check_pack_json(pack_json: dict, source: str, report: Report, advanced: bool
             report.error(f"{where}: preferredFlag 必须为字符串")
 
     extension = pack_json.get("extensions")
-    if extension and not advanced:
-        if extension.get("schemaVersion") != 1:
-            report.error(f"{source}: extensions.schemaVersion 必须为 1")
+    if extension is not None and not isinstance(extension, dict):
+        report.error(f"{source}: extensions 必须为对象")
+    elif extension and not advanced:
+        if type(extension.get("schemaVersion")) is not int or extension.get("schemaVersion") != 1:
+            report.error(f"{source}: extensions.schemaVersion 必须为整数 1")
         else:
             check_pack_json(
                 {**pack_json, "sites": extension.get("sites", []), "extensions": None},
@@ -155,26 +221,32 @@ def check_pack_directory(pack_dir: Path, report: Report) -> dict:
         report.error(f"{pack_json_path}: 读取或解析失败（{exc}）")
         return {}
     pack_id = check_pack_json(pack_json, str(pack_json_path), report)
+    if not isinstance(pack_json, dict):
+        return {}
 
     directory_name = pack_dir.name
     if pack_id and pack_id != directory_name:
         report.warn(f"{pack_dir}: 目录名 {directory_name} 与 pack.json id {pack_id} 不一致")
 
-    all_rules = list(pack_json.get("sites") or [])
+    raw_sites = pack_json.get("sites") or []
+    all_rules = [rule for rule in raw_sites if isinstance(rule, dict)] if isinstance(raw_sites, list) else []
     ext = pack_json.get("extensions") or {}
-    if isinstance(ext, dict):
-        all_rules.extend(ext.get("sites") or [])
+    if isinstance(ext, dict) and isinstance(ext.get("sites"), list):
+        all_rules.extend(rule for rule in ext["sites"] if isinstance(rule, dict))
     for script_rule in all_rules:
         if str(script_rule.get("kind") or "").lower() != "js":
             continue
         script = str(script_rule.get("scriptFile") or "")
-        if not script or Path(script).is_absolute() or ".." in Path(script).parts:
+        safe_script = safe_relative_name(script)
+        if not safe_script:
             continue
-        if not (pack_dir / script).is_file():
+        if not (pack_dir / safe_script.as_posix()).is_file():
             report.error(f"{pack_dir}: scriptFile 「{script}」在包目录中不存在")
 
     for child in sorted(pack_dir.rglob("*")):
-        if child.is_file() and child.suffix.lower() not in ALLOWED_SUFFIXES:
+        if child.is_symlink():
+            report.error(f"{child}: 不允许符号链接或联接点")
+        elif child.is_file() and child.suffix.lower() not in ALLOWED_SUFFIXES:
             report.error(f"{child}: 目录源文件扩展名 {child.suffix} 不在允许列表（发布 ZIP 会被客户端拒绝）")
     return pack_json
 
@@ -183,53 +255,68 @@ def check_zip(zip_path: Path, report: Report) -> dict | None:
     size = zip_path.stat().st_size
     if size > MAX_ZIP_BYTES:
         report.error(f"{zip_path}: ZIP 超过 32 MiB 上限（{size} 字节）")
-    sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    sha256 = file_sha256(zip_path)
     print(f"[信息] {zip_path.name}: {size} 字节, sha256={sha256}")
+    pack_json = None
     try:
         with zipfile.ZipFile(zip_path) as archive:
+            infos = archive.infolist()
             names = archive.namelist()
-            if len(names) > MAX_ENTRIES:
+            if len(infos) > MAX_ENTRIES:
                 report.error(f"{zip_path}: 条目数超过 1024")
             root_pack = "pack.json" in names
             if not root_pack:
                 report.error(f"{zip_path}: ZIP 根目录未直接包含 pack.json")
-            total = 0
+            remaining = MAX_UNCOMPRESSED_BYTES
             seen: set[str] = set()
-            for info in archive.infolist():
+            pack_bytes: bytes | None = None
+            for info in infos:
                 normalized = info.filename.rstrip("/")
-                if normalized in seen:
-                    report.error(f"{zip_path}: 重复条目 {info.filename}")
-                seen.add(normalized)
-                if ":" in info.filename or info.filename.startswith("/") or ".." in Path(info.filename).parts:
-                    report.error(f"{zip_path}: 可疑路径 {info.filename}")
-                suffix = Path(info.filename).suffix.lower()
-                if info.filename and not info.filename.endswith("/") and suffix not in ALLOWED_SUFFIXES:
+                identity = normalized.casefold()
+                if identity in seen:
+                    report.error(f"{zip_path}: 重复或大小写冲突条目 {info.filename}")
+                seen.add(identity)
+                relative = safe_relative_name(normalized)
+                if not normalized:
+                    continue
+                if relative is None:
+                    report.error(f"{zip_path}: 可疑路径 {info.filename!r}")
+                    continue
+                if info.is_dir():
+                    continue
+                suffix = relative.suffix.lower()
+                if suffix not in ALLOWED_SUFFIXES:
                     report.error(f"{zip_path}: 条目扩展名 {suffix or '(无)'} 不在允许列表：{info.filename}")
-                total += info.file_size
-                if total > MAX_UNCOMPRESSED_BYTES:
-                    report.error(f"{zip_path}: 解压后总大小超过 64 MiB")
-                    break
-            pack_json = None
-            if root_pack:
                 try:
-                    pack_json = json.loads(archive.read("pack.json").decode("utf-8-sig"))
+                    consumed, payload = read_zip_entry(archive, info, remaining, info.filename == "pack.json")
+                    remaining -= consumed
+                    if info.filename == "pack.json":
+                        pack_bytes = payload
+                except (ValueError, OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+                    report.error(f"{zip_path}: 实际解压校验失败（{exc}）")
+                    break
+            if root_pack and pack_bytes is not None:
+                try:
+                    pack_json = json.loads(pack_bytes.decode("utf-8-sig"))
                     check_pack_json(pack_json, f"{zip_path}!pack.json", report)
-                    expected = f"{pack_json.get('id')}-v{pack_json.get('version')}.zip"
-                    if zip_path.name != expected:
-                        report.warn(f"{zip_path}: 文件名建议为 {expected}")
-                except (ValueError, KeyError) as exc:
+                    if isinstance(pack_json, dict):
+                        expected = f"{pack_json.get('id')}-v{pack_json.get('version')}.zip"
+                        if zip_path.name != expected:
+                            report.warn(f"{zip_path}: 文件名建议为 {expected}")
+                except ValueError as exc:
                     report.error(f"{zip_path}!pack.json: 解析失败（{exc}）")
-            all_rules = list((pack_json or {}).get("sites") or [])
-            ext = (pack_json or {}).get("extensions") or {}
-            if isinstance(ext, dict):
-                all_rules.extend(ext.get("sites") or [])
+            raw_sites = (pack_json or {}).get("sites") or [] if isinstance(pack_json, dict) else []
+            all_rules = [rule for rule in raw_sites if isinstance(rule, dict)] if isinstance(raw_sites, list) else []
+            ext = pack_json.get("extensions") if isinstance(pack_json, dict) else None
+            if isinstance(ext, dict) and isinstance(ext.get("sites"), list):
+                all_rules.extend(rule for rule in ext["sites"] if isinstance(rule, dict))
             for script_rule in all_rules:
                 if str(script_rule.get("kind") or "").lower() != "js":
                     continue
                 script = str(script_rule.get("scriptFile") or "")
-                if script and script not in names:
-                    report.error(f"{zip_path}: scriptFile 「{script}」不在 ZIP 内")
-    except zipfile.BadZipFile as exc:
+                if script and (safe_relative_name(script) is None or script not in names):
+                    report.error(f"{zip_path}: scriptFile 「{script}」不在 ZIP 内或路径不安全")
+    except (zipfile.BadZipFile, OSError) as exc:
         report.error(f"{zip_path}: 不是有效的 ZIP（{exc}）")
         return None
     return {"sha256": sha256, "size": size, "pack": pack_json}
@@ -247,6 +334,9 @@ def hosts_or_keywords(entry: dict) -> bool:
 
 def check_manifest(manifest_path: Path, report: Report) -> list[dict]:
     try:
+        if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+            report.error(f"{manifest_path}: 清单超过 2 MiB")
+            return []
         raw = manifest_path.read_bytes()
     except OSError as exc:
         report.error(f"{manifest_path}: 读取失败（{exc}）")
@@ -258,8 +348,11 @@ def check_manifest(manifest_path: Path, report: Report) -> list[dict]:
     except ValueError as exc:
         report.error(f"{manifest_path}: JSON 解析失败（{exc}）")
         return []
-    if manifest.get("schemaVersion") != 1:
-        report.error(f"{manifest_path}: schemaVersion 必须为 1")
+    if not isinstance(manifest, dict):
+        report.error(f"{manifest_path}: 清单根节点必须为对象")
+        return []
+    if type(manifest.get("schemaVersion")) is not int or manifest.get("schemaVersion") != 1:
+        report.error(f"{manifest_path}: schemaVersion 必须为整数 1")
     entries = manifest.get("packs")
     if not isinstance(entries, list) or not entries:
         report.error(f"{manifest_path}: 缺少 packs 数组")
@@ -267,16 +360,23 @@ def check_manifest(manifest_path: Path, report: Report) -> list[dict]:
     seen_ids: set[str] = set()
     for index, entry in enumerate(entries):
         where = f"{manifest_path} packs[{index}]"
+        if not isinstance(entry, dict):
+            report.error(f"{where}: 条目必须为对象")
+            continue
+        for field in ("matchHosts", "matchRepositoryUrls", "matchUrlKeywords", "matchSiteApis", "repositoryFingerprints", "repositorySignature"):
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, list) or not all(isinstance(item, str) and item for item in value)):
+                report.error(f"{where}: {field} 必须为字符串数组")
         pack_id = str(entry.get("id") or "")
-        if not ID_PATTERN.match(pack_id):
+        if not ID_PATTERN.fullmatch(pack_id):
             report.error(f"{where}: id 「{pack_id}」不合法")
         elif pack_id.lower() in seen_ids:
             report.error(f"{where}: id 「{pack_id}」重复")
         else:
             seen_ids.add(pack_id.lower())
-        if not VERSION_PATTERN.match(str(entry.get("version") or "").strip().lstrip("vV")):
+        if not VERSION_PATTERN.fullmatch(str(entry.get("version") or "").strip().lstrip("vV")):
             report.error(f"{where}: version 无效")
-        if not SHA_PATTERN.match(str(entry.get("sha256") or "")):
+        if not SHA_PATTERN.fullmatch(str(entry.get("sha256") or "")):
             report.error(f"{where}: sha256 必须为 64 位十六进制")
         download_url = str(entry.get("downloadUrl") or "")
         if not download_url.startswith("https://"):
@@ -284,16 +384,19 @@ def check_manifest(manifest_path: Path, report: Report) -> list[dict]:
         if not hosts_or_keywords(entry):
             report.error(f"{where}: 缺少 matchHosts / matchUrlKeywords / matchSiteApis / repositoryFingerprints / matchRepositoryUrls 中的至少一项")
         size_bytes = entry.get("sizeBytes")
-        if size_bytes is not None and size_bytes <= 0:
-            report.error(f"{where}: sizeBytes 必须大于 0（当前 {size_bytes}）")
+        if size_bytes is not None and (
+            isinstance(size_bytes, bool) or not isinstance(size_bytes, int)
+            or size_bytes <= 0 or size_bytes > MAX_ZIP_BYTES
+        ):
+            report.error(f"{where}: sizeBytes 必须为 1..{MAX_ZIP_BYTES} 的整数（当前 {size_bytes}）")
     aliases = manifest.get("aliases", {})
     if not isinstance(aliases, dict):
         report.error(f"{manifest_path}: aliases 必须为对象")
     else:
         for old_id, target in aliases.items():
-            if not ID_PATTERN.fullmatch(old_id) or old_id.lower() in seen_ids or not isinstance(target, str) or target.lower() not in seen_ids:
+            if not isinstance(old_id, str) or not ID_PATTERN.fullmatch(old_id) or old_id.lower() in seen_ids or not isinstance(target, str) or target.lower() not in seen_ids:
                 report.error(f"{manifest_path}: aliases 必须从非活动旧 ID 指向唯一活动 ID")
-    return entries
+    return [entry for entry in entries if isinstance(entry, dict)]
 
 
 def cross_check_dirs(entries: list[dict], pack_dirs: dict[str, Path], report: Report) -> None:
@@ -327,16 +430,24 @@ def verify_zip_against_entry(zip_info: dict, entry: dict, source: str, report: R
     if expected_sha != actual_sha:
         report.error(f"{source}: SHA-256 不一致（清单 {expected_sha} / 实际 {actual_sha}）")
     expected_size = entry.get("sizeBytes")
-    if expected_size is not None and int(expected_size) != int(zip_info["size"]):
+    if expected_size is not None and (
+        isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size != zip_info["size"]
+    ):
         report.error(f"{source}: sizeBytes 不一致（清单 {expected_size} / 实际 {zip_info['size']}）")
-    pack_json = zip_info.get("pack") or {}
+    pack_json = zip_info.get("pack")
+    if not isinstance(pack_json, dict):
+        report.error(f"{source}: ZIP 内 pack.json 根节点不是对象")
+        return
     if str(pack_json.get("id") or "") != str(entry.get("id") or ""):
         report.error(f"{source}: ZIP 内 pack.json id 与清单不一致")
     if str(pack_json.get("version") or "") != str(entry.get("version") or ""):
         report.error(f"{source}: ZIP 内 pack.json version 与清单不一致")
     site_count = entry.get("siteCount")
-    if site_count is not None and int(site_count) != len(pack_json.get("sites") or []):
-        report.error(f"{source}: ZIP 内规则数 {len(pack_json.get('sites') or [])} 与清单 siteCount {site_count} 不一致")
+    sites = pack_json.get("sites") or []
+    if site_count is not None and (
+        isinstance(site_count, bool) or not isinstance(site_count, int) or not isinstance(sites, list) or site_count != len(sites)
+    ):
+        report.error(f"{source}: ZIP 内规则数 {len(sites) if isinstance(sites, list) else '(非数组)'} 与清单 siteCount {site_count} 不一致")
 
 
 def main() -> int:

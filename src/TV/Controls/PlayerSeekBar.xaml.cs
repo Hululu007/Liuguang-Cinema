@@ -221,6 +221,9 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void DisplayThumbnail(SeekThumbnail frame)
     {
+#if WINUI_PLAYBACK_QA
+        _testFrameTime = frame.TimestampMs;
+#endif
         if (_reusableBitmap is null || _reusableBitmap.PixelWidth != frame.Width || _reusableBitmap.PixelHeight != frame.Height)
         {
             _reusableBitmap = new WriteableBitmap(frame.Width, frame.Height);
@@ -253,7 +256,7 @@ public sealed partial class PlayerSeekBar : UserControl
         }
         catch { }
         using var stream = bitmap.PixelBuffer.AsStream();
-        stream.Write(source, 0, source.Length);
+        stream.Write(source, 0, (int)Math.Min((long)bitmap.PixelBuffer.Capacity, source.LongLength));
     }
 
     private void ClearDisplayedThumbnail()

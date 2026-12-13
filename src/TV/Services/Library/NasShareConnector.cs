@@ -114,7 +114,9 @@ internal static partial class NasShareConnector
                     Type = ResourceTypeDisk,
                     RemoteName = shareRoot
                 };
-                var code = WNetAddConnection2(ref nr, string.IsNullOrEmpty(password) ? null : password, username.Trim(), 0);
+                var code = WNetAddConnection2(ref nr, password ?? string.Empty, username.Trim(), 0);
+                if (code == ErrorSessionCredentialConflict)
+                    throw new MediaServerAuthException(serverId, "Windows 已使用另一组凭据连接该 NAS，请先断开现有共享会话后再切换账号。");
                 if (code is ErrorLogonFailure or ErrorInvalidPassword or ErrorAccessDenied)
                     throw new MediaServerAuthException(serverId, "NAS 共享账号或密码验证失败，请核对凭据后重试。");
                 if (code is ErrorBadNetPath or ErrorBadNetName or ErrorNetworkUnreachable)

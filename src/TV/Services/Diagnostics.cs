@@ -11,6 +11,7 @@ public static partial class Diagnostics
     private static long _size;
     private static bool _closed;
     private static bool _dirCreated;
+    private static long _nextRotateAttemptTick;
 
     public static void Log(string message)
     {
@@ -30,14 +31,19 @@ public static partial class Diagnostics
                 if (_writer is null)
                 {
                     _size = File.Exists(path) ? new FileInfo(path).Length : 0;
-                    if (_size >= MaximumLogBytes) RotateCore(path);
+                    if (_size >= MaximumLogBytes && Environment.TickCount64 >= _nextRotateAttemptTick)
+                    {
+                        try { RotateCore(path); }
+                        catch (IOException) { _nextRotateAttemptTick = Environment.TickCount64 + 60_000; }
+                        catch (UnauthorizedAccessException) { _nextRotateAttemptTick = Environment.TickCount64 + 60_000; }
+                    }
                     _writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write,
                         FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };
                 }
                 var line = $"[{DateTimeOffset.Now:O}] {safe}";
                 _writer.WriteLine(line);
                 _size += Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
-                if (_size >= MaximumLogBytes)
+                if (_size >= MaximumLogBytes && Environment.TickCount64 >= _nextRotateAttemptTick)
                 {
                     _writer.Dispose();
                     _writer = null;
@@ -116,12 +122,12 @@ public static partial class Diagnostics
     [GeneratedRegex(@"(?i)https?://(?:127\.0\.0\.1|localhost):\d+/(?:media|proxy)/[^\s""']+")]
     private static partial Regex LoopbackMediaPattern();
 
-    [GeneratedRegex(@"(?i)((?:https?|cloud)://[^\s?""'<>]+)\?[^\s""'<>]+")]
+    [GeneratedRegex(@"(?i)((?:https?|cloud|wss?|rtsps?|rtmps?|webdavs?)://[^\s?""'<>]+)\?[^\s""'<>]+")]
     private static partial Regex UrlQueryPattern();
 
     [GeneratedRegex(@"(?i)((?:https?|rtsps?|rtmps?|smb|ftps?|webdavs?)://)[^\s/@\""'<>]+@")]
     private static partial Regex UrlUserInfoPattern();
 
-    [GeneratedRegex(@"(?i)\b(X-Signature|X-Emby-Token|X-MediaBrowser-Token|AppSecret|api[_-]?key|refresh_token|access_token|stoken|share_token|share_fid_token|bdstoken|__puus|BDUSS|SESSDATA|bili_jct|DedeUserID)\b[""']?\s*[:=]\s*[""']?[^\s;,&""']+")]
+    [GeneratedRegex(@"(?i)\b(X-Signature|X-Emby-Token|X-MediaBrowser-Token|AppSecret|api[_-]?key|refresh[_-]?token|access[_-]?token|password|pwd|token|Basic|Signature|OSSAccessKeyId|ac_time_value|stoken|share_token|share_fid_token|bdstoken|__puus|BDUSS|SESSDATA|bili_jct|DedeUserID)\b[""']?\s*[:=]\s*[""']?[^\s;,&""']+")]
     private static partial Regex SecretHeaderPattern();
 }

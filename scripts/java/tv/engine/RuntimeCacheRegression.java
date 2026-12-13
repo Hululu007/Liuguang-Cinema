@@ -17,7 +17,7 @@ public final class RuntimeCacheRegression {
         Path helper=Path.of(RuntimeCacheRegression.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         Path java=Path.of(System.getProperty("java.home"),"bin","java.exe");
         if(!Files.isRegularFile(java))java=java.resolveSibling("java");
-        var command=List.of(java.toString(),"-Xmx384m","-cp",helper+System.getProperty("path.separator")+engine,
+        var command=List.of(java.toString(),"-Dtv.engine.allowLocalJars=true","-Xmx384m","-cp",helper+System.getProperty("path.separator")+engine,
                 RuntimeCacheRegression.class.getName(),"--load",reference.toString(),profile.toString());
         var process=new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.resolve(label+".log").toFile()).start();
         if(!process.waitFor(45,TimeUnit.SECONDS)){process.destroyForcibly();throw new AssertionError("Cache child timed out: "+label);}

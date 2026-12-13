@@ -156,7 +156,7 @@ public sealed partial class LibraryPage : Page
                 "删除",
                 eyebrow: "COLLECTION · 观看记录",
                 theme: ActualTheme);
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
+            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
                 SetHistoryEditMode(false);
         }
         catch (Exception ex) { Diagnostics.Log($"删除观看记录对话框异常: {ex.GetType().Name}"); }
@@ -203,7 +203,7 @@ public sealed partial class LibraryPage : Page
             {
                 var message = DialogKit.CreatePrompt(root, "已观看剧集", new TextBlock { Text = "暂无分集记录。" },
                     hint: null, primaryText: "", closeText: "关闭", theme: ActualTheme);
-                await message.ShowAsync();
+                await DialogKit.ShowAsync(message);
                 return;
             }
             var list = new ListView { MaxHeight = Math.Clamp(root.Size.Height - 210, 140, 380), SelectionMode = ListViewSelectionMode.Single };
@@ -219,7 +219,7 @@ public sealed partial class LibraryPage : Page
             }
             list.SelectedIndex = 0;
             var dialog = DialogKit.CreatePrompt(root, "已观看剧集", list, hint: null, primaryText: "继续播放", theme: ActualTheme);
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: WatchedEpisode selected })
+            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: WatchedEpisode selected })
                 ViewModel.OpenWatchedEpisode(entry, selected);
         }
         catch (Exception ex) { Diagnostics.Log($"展示已观看剧集失败: {ex.GetType().Name}"); }
@@ -272,7 +272,7 @@ public sealed partial class LibraryPage : Page
         {
             var dialog = new MediaServerDialog(ViewModel.MediaServerService, editing);
             DialogKit.Configure(dialog, XamlRoot, ActualTheme, maxWidth: 540);
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedServer is { } saved)
+            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && dialog.SavedServer is { } saved)
             {
                 SegmentList.SelectedIndex = 4;
                 ViewModel.SelectedTab = 4;
@@ -296,7 +296,7 @@ public sealed partial class LibraryPage : Page
                 "移除",
                 eyebrow: "MEDIA SERVER · 移除连接",
                 theme: ActualTheme);
-            if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+            if (await DialogKit.ShowAsync(confirm) == ContentDialogResult.Primary)
                 await ViewModel.RemoveMediaServerAsync(server);
         }
         catch (Exception ex) { Diagnostics.Log($"移除媒体服务器失败: {ex.GetType().Name}"); }

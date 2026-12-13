@@ -17,7 +17,7 @@ namespace TV.Services.Packs;
 ///   - `js`: runs a bundled drpy2/CatVod-JS script inside our sandboxed Jint `JsSpiderClient`
 ///   - `cms`: queries a live MacCMS JSON/XML endpoint with optional category filter & line preference
 ///   - `bili-preset`: presents curated Bilibili topic/music/audiobook/kids channels via `BilibiliVodProvider`
-///   - `info`: shows clean explanatory cards for non-playable utility / Android-ARM-only `.so` entries
+///   - `info`: reports the adapter boundary for the unified site notice page
 /// </summary>
 public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePlaybackProvider
 {
@@ -53,6 +53,17 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
 
     public bool CanHandle(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: false, out _, out _);
     public bool IsInfoOnly(SourceSite site) => _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase);
+
+    internal bool CanResolvePlayNatively(SourceSite site)
+    {
+        if (!_packs.TryFindRule(site, false, out _, out var rule)) return false;
+        return rule.Kind.ToLowerInvariant() switch
+        {
+            "protocol" or "cms" or "bili-preset" => true,
+            "alias" => _native.TryGet(CreateAliasedSite(site, rule), out var provider) && provider is INativePlaybackProvider,
+            _ => false
+        };
+    }
 
     public bool CanOverrideUniversal(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: true, out _, out _);
 
@@ -118,12 +129,7 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
             "js" => await _js.ExecuteInlineDetailAsync(site, ReadBundledScript(pack, rule), id, cancellationToken).ConfigureAwait(false),
             "cms" => await _cms.GetDetailAsync(CreateCmsAlias(site, rule), id, cancellationToken).ConfigureAwait(false),
             "bili-preset" => await _bilibili.GetDetailAsync(site, id, cancellationToken).ConfigureAwait(false),
-            "info" => new VodItem
-            {
-                Id = id, SiteKey = site.Key, SiteName = site.Name,
-                Name = string.IsNullOrWhiteSpace(rule.Title) ? site.Name : rule.Title,
-                Content = rule.Message
-            },
+            "info" => throw CreateInfoException(rule),
             _ => throw new NotSupportedException($"资源包规则类型不受支持：{rule.Kind}")
         };
         ApplyPreferredFlag(item, rule.PreferredFlag);
@@ -169,11 +175,13 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
                     return await playback.ResolvePlayAsync(aliased, flag, id, token).ConfigureAwait(false);
                 return new SpiderPlayResult(id, NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders()), PlayUrlResolver.IsDirectMediaUrl(id) ? 0 : 1, 0);
             case "js":
-                return await _js.ExecuteInlinePlayAsync(site, ReadBundledScript(pack, rule), flag, id, token).ConfigureAwait(false);
+                throw new SiteUnavailableException("此脚本播放流程尚未映射到 C#。", "csharp-playback-unavailable");
             case "cms":
                 return new SpiderPlayResult(id, NativeSiteToolkit.CreateBrowserHeaders(null, site.GetHeaders()), PlayUrlResolver.IsDirectMediaUrl(id) ? 0 : 1, 0);
             case "bili-preset":
                 return await _bilibili.ResolvePlayAsync(site, flag, id, token).ConfigureAwait(false);
+            case "info":
+                throw CreateInfoException(rule);
             default:
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(rule.Message) ? "该条目无可播放流。" : rule.Message);
         }
@@ -360,24 +368,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         return cats.Count > 0 ? cats[0].Id : (!string.IsNullOrWhiteSpace(rule.DefaultKeyword) ? rule.DefaultKeyword : site.Name);
     }
 
-    private static CmsResponse CreateInfoResponse(SourceSite site, RepoPackSiteRule rule) => new()
-    {
-        HomeCategoryName = "站点说明",
-        Categories = [new VodCategory { Id = "info", Name = "说明" }],
-        List =
-        [
-            new VodItem
-            {
-                Id = "pack-info:" + site.Key,
-                SiteKey = site.Key,
-                SiteName = site.Name,
-                Name = string.IsNullOrWhiteSpace(rule.Title) ? site.Name : rule.Title,
-                Remarks = "桌面提示",
-                Content = rule.Message
-            }
-        ],
-        Page = 1,
-        PageCount = 1,
-        Total = 1
-    };
+    private static SiteUnavailableException CreateInfoException(RepoPackSiteRule rule) => new(
+        string.IsNullOrWhiteSpace(rule.Message) ? "此站点暂未提供可用的桌面适配。请切换站点，或更新对应仓库与适配包后重试。" : rule.Message);
+
+    private static CmsResponse CreateInfoResponse(SourceSite site, RepoPackSiteRule rule) => throw CreateInfoException(rule);
 }

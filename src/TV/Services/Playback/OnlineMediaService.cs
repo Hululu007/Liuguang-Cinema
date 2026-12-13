@@ -86,6 +86,10 @@ public sealed class OnlineMediaService(SourceHttpClient http, BilibiliVodProvide
         }
     }
 
-    private static string Timestamp(double seconds) =>
-        TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture);
+    private static string Timestamp(double seconds)
+    {
+        var value = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}:{2:00}.{3:000}",
+            (int)value.TotalHours, value.Minutes, value.Seconds, value.Milliseconds);
+    }
 }

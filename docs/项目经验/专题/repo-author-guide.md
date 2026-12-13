@@ -2,7 +2,7 @@
 
 > 面向片源仓库作者与维护者的实用手册：教你如何**从零制作高性能的流光影院 Windows 原生仓库**，以及如何将**已有 Android TVBox 仓库以最低成本完美移植到 Windows 桌面端**。
 >
-> 如需查阅底层协议字段与能力协商细节，可搭配阅读 [仓库与站点适配规范](repository-site-adaptation.md) 与 [适配扩展规范](repository-adaptation-2026-12-03.md)。
+> 如需查阅底层协议字段与能力协商细节，可搭配阅读 [仓库与站点适配规范](repository-site-adaptation.md) 与 [适配扩展规范](../复验/repository-adaptation-2026-12-03.md)。
 
 ---
 

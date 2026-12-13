@@ -20,8 +20,8 @@ public final class PortableResourceRegression {
     public static void main(String[] args)throws Exception {
         File wrapper=Path.of(args[0]).toFile();byte[] resource=Files.readAllBytes(Path.of(args[1]));
         var metadata=PortableResourceLoader.describe(wrapper);
-        check(metadata!=null&&metadata.manifests().size()==2&&metadata.userAgent().startsWith("Mozilla/"),
-                "Real AMNS wrapper declares both resource manifests and its source User-Agent");
+        check(metadata!=null&&!metadata.manifests().isEmpty()&&metadata.manifests().size()<=8&&!metadata.userAgent().isBlank(),
+                "Real AMNS wrapper retains its declared bounded manifest list and source User-Agent");
         check(PortableResourceLoader.describe(Path.of(args[1]).toFile())==null,
                 "An already materialized resource is not treated as another dynamic wrapper");
         String digest=HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(resource));

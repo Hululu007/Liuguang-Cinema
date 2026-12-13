@@ -118,6 +118,8 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         MediaSource? source = null;
         try
         {
+            if (media.Headers.Keys.Any(key => key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+                throw new NotSupportedException("当前媒体需要登录凭据，无法分享给其他设备。");
             var prepared = prepareMedia?.Invoke(media) ?? media;
             if (prepared.Url != media.Url) ownedProxy = prepared.Url;
             var address = new Uri(prepared.Url);

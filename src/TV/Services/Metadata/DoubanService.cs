@@ -70,6 +70,7 @@ public sealed class DoubanService : IDisposable
 
     public async Task<IReadOnlyList<VodItem>> GetTrendingAsync(CancellationToken token)
     {
+        if (!await IsEnabledAsync(token).ConfigureAwait(false)) return [];
         const string key = "douban.trending.movies";
         var cached = await _database.GetMetadataAsync(key, token).ConfigureAwait(false);
         var previous = cached is null ? [] : ReadTrending(cached.Json);
@@ -84,7 +85,7 @@ public sealed class DoubanService : IDisposable
             await _database.SaveMetadataAsync(key, json, DateTimeOffset.UtcNow.AddHours(6), deadline.Token).ConfigureAwait(false);
             return items;
         }
-        catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or InvalidDataException)
+        catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or InvalidDataException or InvalidOperationException or JsonException)
         {
             Diagnostics.Log($"豆瓣推荐不可用: {ex.Message}");
             return previous;
@@ -203,10 +204,10 @@ public sealed class DoubanService : IDisposable
         var subjectUrl = $"https://movie.douban.com/subject/{candidate.Id}/";
         var html = await ThrottledGetStringAsync(subjectUrl, cancellationToken).ConfigureAwait(false);
         var context = BrowsingContext.New(AngleSharp.Configuration.Default);
-        var document = await context.OpenAsync(request => request.Content(html).Address(subjectUrl), cancellationToken).ConfigureAwait(false);
+        using var document = await context.OpenAsync(request => request.Content(html).Address(subjectUrl), cancellationToken).ConfigureAwait(false);
         var rating = document.QuerySelector("strong[property='v:average']")?.TextContent.Trim()
             ?? document.QuerySelector("[property='v:average']")?.TextContent.Trim() ?? string.Empty;
-        if (decimal.TryParse(rating, out var score)) rating = score.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        if (decimal.TryParse(rating, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var score)) rating = score.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
         var picture = document.QuerySelector("meta[property='og:image']")?.GetAttribute("content")
             ?? document.QuerySelector("#mainpic img")?.GetAttribute("src") ?? candidate.Picture;
         var summary = document.QuerySelector("span[property='v:summary']")?.TextContent.Trim()
@@ -244,7 +245,7 @@ public sealed class DoubanService : IDisposable
         var url = "https://www.douban.com/search?cat=1002&q=" + Uri.EscapeDataString(title);
         var html = await ThrottledGetStringAsync(url, cancellationToken).ConfigureAwait(false);
         var context = BrowsingContext.New(AngleSharp.Configuration.Default);
-        var document = await context.OpenAsync(request => request.Content(html).Address(url), cancellationToken).ConfigureAwait(false);
+        using var document = await context.OpenAsync(request => request.Content(html).Address(url), cancellationToken).ConfigureAwait(false);
         var result = new List<SubjectCandidate>();
         foreach (var anchor in document.QuerySelectorAll(".result h3 a, .result .content h3 a"))
         {

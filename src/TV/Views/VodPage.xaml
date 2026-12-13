@@ -388,6 +388,60 @@
                 </Border>
             </Grid>
 
+            <Grid x:Name="SiteUnavailableHost" Visibility="{Binding ShowSiteUnavailablePage, Converter={StaticResource BoolToVisibility}}"
+                  Canvas.ZIndex="18" Padding="24,148,24,24" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
+                        Background="{ThemeResource SettingsCardBackgroundBrush}"
+                        BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
+                        MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="420">
+                        <StackPanel Spacing="14">
+                            <TextBlock Text="站点适配提示" Style="{StaticResource EyebrowText}" />
+                            <TextBlock Text="{Binding SiteUnavailableTitle}" Style="{StaticResource SectionTitleText}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding SelectedSite.Name}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding SiteUnavailableCause}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding SiteUnavailableMessage}" Style="{StaticResource BodyText}"
+                                       Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
+                            <TextBlock Text="可切换上方站点；仓库或适配包更新后，可重新检查。"
+                                       Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
+                                <Button Content="重新检查" Command="{Binding ReloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
+                                        AutomationProperties.Name="重新检查站点适配" />
+                                <Button Content="管理仓库与适配包" Click="OnEmptyImportRepositoryClick" Style="{StaticResource SecondaryButtonStyle}"
+                                        AutomationProperties.Name="管理仓库与适配包" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Border>
+            </Grid>
+
+            <Grid Visibility="{Binding ShowEmptyRepositoryState, Converter={StaticResource BoolToVisibility}}"
+                  Canvas.ZIndex="20" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="560" Margin="24">
+                <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
+                        Background="{ThemeResource SettingsCardBackgroundBrush}"
+                        BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusPanel}" Padding="36,32">
+                    <StackPanel Spacing="14" HorizontalAlignment="Center">
+                        <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="42"
+                                           Foreground="{ThemeResource TertiaryTextBrush}" HorizontalAlignment="Center" />
+                        <TextBlock Text="从仓库开始你的媒体库" Style="{StaticResource SectionTitleText}"
+                                   HorizontalAlignment="Center" TextAlignment="Center" />
+                        <TextBlock Style="{StaticResource BodyText}" Foreground="{ThemeResource SecondaryTextBrush}"
+                                   TextAlignment="Center" TextWrapping="Wrap"
+                                   Text="当前未导入任何仓库，也没有启用的仓库适配包。导入对应仓库后，客户端会提示并下载匹配的适配包；你也可以直接播放本地视频。" />
+                        <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,8,0,0">
+                            <Button Content="导入仓库" Style="{StaticResource PrimaryButtonStyle}"
+                                    Click="OnEmptyImportRepositoryClick" AutomationProperties.Name="导入仓库" />
+                            <Button Content="播放本地视频" Style="{StaticResource SecondaryButtonStyle}"
+                                    Click="OnEmptyOpenLocalVideoClick" AutomationProperties.Name="播放本地视频" />
+                        </StackPanel>
+                        <TextBlock Text="仓库与适配包需一一对应；未导入对应仓库时，下载前会给出地址提示。"
+                                   Style="{StaticResource MetaText}" TextWrapping="Wrap" TextAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
             <Button x:Name="BackToTop" Visibility="Collapsed" Click="OnTopClick" Canvas.ZIndex="30"
                     Style="{StaticResource GlassFabButtonStyle}"
                     AutomationProperties.Name="回到顶部" ToolTipService.ToolTip="回到顶部"

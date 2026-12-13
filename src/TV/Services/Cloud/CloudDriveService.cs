@@ -176,6 +176,8 @@ public sealed class CloudDriveService : IDisposable
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetVodTimeline(address) : null;
 
     internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
+
+    internal bool OwnsMediaAddress(Uri address) => _mediaProxy.IsValueCreated && _mediaProxy.Value.OwnsAddress(address);
     internal void ResetPlaybackTelemetry()
     {
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ResetPlaybackTelemetry();
@@ -295,7 +297,7 @@ public sealed class CloudDriveService : IDisposable
         {
             var valid = provider switch
             {
-                CloudProviderKind.Ali => await Login.VerifyAliTokenAsync(credential, cancellationToken).ConfigureAwait(false),
+                CloudProviderKind.Ali => await ((AliCloudProvider)_providers[provider]).VerifyCredentialAsync(credential, cancellationToken).ConfigureAwait(false),
                 CloudProviderKind.Quark or CloudProviderKind.UC => await ((QuarkCloudProvider)_providers[provider]).VerifyCookieAsync(cancellationToken).ConfigureAwait(false),
                 CloudProviderKind.Baidu => await Login.VerifyBaiduCookieAsync(credential, cancellationToken).ConfigureAwait(false),
                 _ => false

@@ -84,6 +84,7 @@ public sealed class AudioExtractionService
         {
             TV.Services.Playback.PlayerService.EnsureVlcRuntimeInitialized();
             using var vlc = new LibVLC(
+                TV.Services.Playback.PlayerService.PlaybackClockOption,
                 "--no-video",
                 "--vout=none",
                 "--aout=none",
@@ -99,7 +100,8 @@ public sealed class AudioExtractionService
                 : new Media(vlc, mediaUrl, FromType.FromLocation);
 
             // Escape backslashes, single quotes, and braces for VLC sout syntax (handles Unicode/spaces/special usernames)
-            var escapedDst = outputPath.Replace("\\", "\\\\").Replace("'", "\\'");
+            var escapedDst = outputPath.Replace("\\", "\\\\").Replace("'", "\\'")
+                .Replace("{", "\\{").Replace("}", "\\}").Replace(",", "\\,");
             media.AddOption($":sout=#transcode{{vcodec=none,{transcodeAudio}}}:std{{access=file,mux={mux},dst='{escapedDst}'}}");
             media.AddOption(":no-sout-all");
             media.AddOption(":sout-keep");
@@ -107,6 +109,7 @@ public sealed class AudioExtractionService
             {
                 foreach (var (key, value) in headers)
                 {
+                    if (value.Contains('\r') || value.Contains('\n')) throw new InvalidDataException("媒体请求头包含非法换行。");
                     if (key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase))
                         media.AddOption($":http-user-agent={value}");
                     else if (key.Equals("Referer", StringComparison.OrdinalIgnoreCase) || key.Equals("Referrer", StringComparison.OrdinalIgnoreCase))
@@ -135,6 +138,8 @@ public sealed class AudioExtractionService
                     await Task.WhenAny(tcs.Task, Task.Delay(350, token)).ConfigureAwait(false);
                     var pos = player.Position;
                     long currentBytes = File.Exists(outputPath) ? new FileInfo(outputPath).Length : 0;
+                    if (currentBytes > lastFileBytes) lastFileBytes = currentBytes;
+                    currentBytes = File.Exists(outputPath) ? new FileInfo(outputPath).Length : currentBytes;
                     if (pos is > 0f and <= 1f)
                         progress?.Report(new AiSubtitleProgress($"正在提取音轨 ({pos * 100:0}%)…", pos * 100));
                     if (currentBytes > MaxUploadAudioBytes)

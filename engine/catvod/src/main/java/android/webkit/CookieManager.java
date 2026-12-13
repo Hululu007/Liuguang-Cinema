@@ -22,7 +22,9 @@ public class CookieManager {
                 String byHost = cookies.get(host);
                 if (byHost != null) return byHost;
             }
-        } catch (Exception ignored) { }
+        } catch (IllegalArgumentException invalidUrl) {
+            // The literal key remains usable when a spider supplies a non-URI cookie key.
+        }
         return "";
     }
 
@@ -32,7 +34,9 @@ public class CookieManager {
         try {
             java.net.URI uri = java.net.URI.create(url);
             if (uri.getHost() != null) cookies.put(uri.getHost(), value);
-        } catch (Exception ignored) { }
+        } catch (IllegalArgumentException invalidUrl) {
+            // The literal key remains usable when a spider supplies a non-URI cookie key.
+        }
     }
 
     public void removeAllCookies(ValueCallback<Boolean> callback) {

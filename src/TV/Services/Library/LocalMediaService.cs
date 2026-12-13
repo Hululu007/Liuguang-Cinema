@@ -87,7 +87,7 @@ public sealed class LocalMediaService : IDisposable
 
     public async Task RemoveFolderAsync(string path, CancellationToken token = default)
     {
-        path = Path.GetFullPath(path);
+        path = Path.GetFullPath(NasShareConnector.NormalizePath(path));
         await _refreshGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -213,14 +213,19 @@ public sealed class LocalMediaService : IDisposable
         if (_lifetimeToken.IsCancellationRequested || !Directory.Exists(folder) || _watchers.ContainsKey(folder)) return;
         try
         {
-            var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
+            var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = true, InternalBufferSize = 64 * 1024, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
             FileSystemEventHandler changed = (_, args) => Schedule(args.FullPath, null, folder);
             RenamedEventHandler renamed = (_, args) => Schedule(args.FullPath, args.OldFullPath, folder);
             watcher.Created += changed;
             watcher.Changed += changed;
             watcher.Deleted += changed;
             watcher.Renamed += renamed;
-            watcher.Error += (_, _) => Schedule(folder, null, folder);
+            watcher.Error += (_, _) =>
+            {
+                if (_watchers.TryRemove(folder, out var failed)) failed.Dispose();
+                Watch(folder);
+                Schedule(folder, null, folder);
+            };
             watcher.EnableRaisingEvents = true;
             if (!_watchers.TryAdd(folder, watcher)) watcher.Dispose();
             else if (_lifetimeToken.IsCancellationRequested && _watchers.TryRemove(new KeyValuePair<string, FileSystemWatcher>(folder, watcher)))

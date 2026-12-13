@@ -186,7 +186,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _mediaServersBadge = "0 个";
     [ObservableProperty] private string _downloadsCountBadge = "0 项";
     [ObservableProperty] private string _downloadFolder = string.Empty;
-    [ObservableProperty] private int _networkCache = 2000;
+    [ObservableProperty] private int _networkCache = PlayerService.DefaultNetworkCachingMs;
     [ObservableProperty] private int _liveCache = 1500;
     [ObservableProperty] private bool _adaptiveQuality = true;
     [ObservableProperty] private bool _nativeAdvancedColor = true;
@@ -327,7 +327,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _settingDanmakuOrder = true;
             DanmakuOrderIndex = DanmakuSourceOrder.IndexOfPreset(order) is var presetIndex && presetIndex >= 0 ? presetIndex : 0;
             _settingDanmakuOrder = false;
-            NetworkCache = await Int("playback.networkCache", 2000);
+            NetworkCache = await Int("playback.networkCache", PlayerService.DefaultNetworkCachingMs);
             LiveCache = await Int("playback.liveCache", 1500);
             AdaptiveQuality = await Bool(PlaybackFeatures.AdaptiveQualityKey, true);
             NativeAdvancedColor = await Bool(PlaybackFeatures.NativeAdvancedColorKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.NativeAdvancedColorKey));
@@ -825,9 +825,37 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally { IsLoadingRepoPacks = false; }
     }
 
+    private static bool RequiresRepository(RepoPackManifestEntry entry) =>
+        entry.MatchHosts.Count + entry.MatchRepositoryUrls.Count + entry.RepositoryFingerprints.Count +
+        entry.RepositorySignature.Count + entry.MatchSiteApis.Count + entry.MatchUrlKeywords.Count > 0;
+
+    private async Task<bool> HasCorrespondingRepositoryAsync(RepoPackManifestEntry entry)
+    {
+        if (!RequiresRepository(entry)) return true;
+        var manifest = new RepoPackManifest { Packs = [entry] };
+        var imports = await _services.Config.GetImportsAsync();
+        return imports.Any(repository => RepoPackService.MatchManifestEntry(manifest,
+            repository.GroupUrl ?? repository.Url, repository.Document) is not null);
+    }
+
+    private static string MissingRepositoryMessage(RepoPackManifestEntry entry)
+    {
+        var address = entry.MatchRepositoryUrls.FirstOrDefault() ?? entry.MatchHosts.FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(address) && !address.Contains("://", StringComparison.Ordinal)) address = "https://" + address;
+        return string.IsNullOrWhiteSpace(address)
+            ? $"「{entry.Name}」需要先导入对应仓库，再启用适配包。"
+            : $"「{entry.Name}」需要先导入对应仓库：{address}。请先在“片源 → 仓库地址”导入，再下载适配包。";
+    }
+
     public async Task InstallRepoPackAsync(RepoPackItemViewModel? item)
     {
         if (item?.Entry is null || IsDownloadingRepoPack) return;
+        if (!await HasCorrespondingRepositoryAsync(item.Entry))
+        {
+            RepoPackStatus = MissingRepositoryMessage(item.Entry);
+            StatusMessage = RepoPackStatus;
+            return;
+        }
         IsDownloadingRepoPack = true;
         RepoPackDownloadProgress = 0;
         RepoPackStatus = $"正在下载「{item.Name}」…";
@@ -865,7 +893,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             var pack = await _services.RepoPacks.ImportPackAsync(path);
             await RefreshRepoPacksSafeAsync(forceRefresh: false);
-            RepoPackStatus = $"已从本地导入并启用「{pack.Name}」v{pack.Version}";
+            var entry = new RepoPackManifestEntry
+            {
+                Id = pack.Id, Name = pack.Name, MatchHosts = pack.MatchHosts, MatchRepositoryUrls = pack.MatchRepositoryUrls,
+                RepositoryFingerprints = pack.RepositoryFingerprints, RepositorySignature = pack.RepositorySignature
+            };
+            RepoPackStatus = await HasCorrespondingRepositoryAsync(entry)
+                ? $"已从本地导入并启用「{pack.Name}」v{pack.Version}"
+                : MissingRepositoryMessage(entry);
+            StatusMessage = RepoPackStatus;
         }
         catch (Exception ex) { RepoPackStatus = "导入资源包失败。 " + ex.Message; }
         finally { IsDownloadingRepoPack = false; }

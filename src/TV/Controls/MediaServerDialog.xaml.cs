@@ -36,6 +36,10 @@ public sealed partial class MediaServerDialog : ContentDialog
                 SecretBox.PlaceholderText = "已加密保存，留空保持不变";
         }
         UpdateFieldsForKind();
+        AddressBox.TextChanged += (_, _) => _lastPassedTest = null;
+        RootPathBox.TextChanged += (_, _) => _lastPassedTest = null;
+        UsernameBox.TextChanged += (_, _) => _lastPassedTest = null;
+        SecretBox.PasswordChanged += (_, _) => _lastPassedTest = null;
     }
 
     private MediaServerKind SelectedKind => (MediaServerKind)Math.Clamp(KindBox.SelectedIndex, 0, 3);

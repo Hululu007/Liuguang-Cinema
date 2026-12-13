@@ -21,6 +21,7 @@ public sealed class RealtimeSubtitleService : IDisposable
     private Func<long>? _getMediaTimeMs;
     private long _currentTurnStartMs;
     private long _captionVersion;
+    private readonly StringBuilder _partialTranscript = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly SemaphoreSlim _translateGate = new(2, 2);
 
@@ -122,6 +123,13 @@ public sealed class RealtimeSubtitleService : IDisposable
         {
             var unexpected = !lifetime.IsCancellationRequested;
             await lifetime.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                if (socket.State == WebSocketState.Open)
+                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "session ended", CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            }
+            catch (Exception ex) { Diagnostics.Log("实时字幕连接关闭失败: " + ex.GetType().Name); }
             try { await Task.WhenAll(sender, receiver).ConfigureAwait(false); }
             finally { capture.Dispose(); }
             if (unexpected)
@@ -261,13 +269,17 @@ public sealed class RealtimeSubtitleService : IDisposable
             if (type == "input_audio_buffer.speech_started")
             {
                 Interlocked.Increment(ref _captionVersion);
+                _partialTranscript.Clear();
                 _currentTurnStartMs = Math.Max(0, _getMediaTimeMs?.Invoke() ?? 0);
                 return;
             }
 
             if (type is "conversation.item.input_audio_transcription.text" or "conversation.item.input_audio_transcription.delta")
             {
-                var partial = ReadTextField(root, "text", "stash", "delta");
+                var fragment = ReadTextField(root, "text", "stash", "delta");
+                if (type.EndsWith(".delta", StringComparison.Ordinal)) _partialTranscript.Append(fragment);
+                else _partialTranscript.Clear().Append(fragment);
+                var partial = _partialTranscript.ToString();
                 if (!string.IsNullOrWhiteSpace(partial))
                 {
                     Interlocked.Increment(ref _captionVersion);
@@ -279,6 +291,7 @@ public sealed class RealtimeSubtitleService : IDisposable
             if (type == "conversation.item.input_audio_transcription.completed")
             {
                 var final = ReadTextField(root, "transcript", "text");
+                _partialTranscript.Clear();
                 if (string.IsNullOrWhiteSpace(final)) return;
 
                 var startMs = _currentTurnStartMs;
