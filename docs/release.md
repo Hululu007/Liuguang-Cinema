@@ -15,7 +15,7 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 
 ## GitHub 预发行
 
-Windows 流水线运行适配包校验时，保持该步骤的 `PYTHONIOENCODING=utf-8`。重定向输出时按系统代码页编码可能导致中文报告写入失败。
+Windows 流水线运行适配包校验时，保持该步骤的 `PYTHONIOENCODING=utf-8`。重定向输出时按系统代码页编码可能导致中文报告写入失败。Java SQLite 回归须用独立进程读回中文路径下的原数据库。
 
 1. 对照上一个公开版本整理 `docs/releases/release-<版本>.md`，同步 Directory.Build.props。核对远端提交、标签与发行状态。确认无敏感内容，检查主文档和经验。
 2. 先创建同名、无附件的 Release 草稿，标明预发行。beta 采用完整更新，说明含 `[FORCE-FULL-UPDATE]`。推送目标提交和版本标签，检查 [发布工作流](../.github/workflows/release.yml)。

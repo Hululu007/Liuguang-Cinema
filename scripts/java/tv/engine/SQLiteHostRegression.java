@@ -20,7 +20,9 @@ public final class SQLiteHostRegression {
     }
     public static void main(String[] args)throws Exception {
         if(args[0].equals("--read")) {
-            try(var db=SQLiteDatabase.openDatabase(args[1],null,SQLiteDatabase.OPEN_READONLY);
+            Path database = Path.of(java.net.URI.create(args[1]));
+            check(database.getFileName().toString().equals("中文 cache.sqlite"),"The child opens the original Unicode filename");
+            try(var db=SQLiteDatabase.openDatabase(database.toString(),null,SQLiteDatabase.OPEN_READONLY);
                 var row=db.rawQuery("SELECT n,bin FROM items WHERE name=?",new String[]{"process-persistent"})) {
                 check(row.moveToFirst()&&row.getLong(0)==9007199254740993L&&Arrays.equals(row.getBlob(1),new byte[]{0,-1,1,-128}),
                         "A fresh JVM reads the committed original integer and BLOB from the SQLite file");
@@ -128,7 +130,8 @@ public final class SQLiteHostRegression {
         check(rejects(IllegalStateException.class,()->lifetime.execSQL("CREATE TABLE bad(v)")),"A fully closed database cannot report successful SQL execution");
         Path java=Path.of(System.getProperty("java.home"),"bin","java.exe");
         if(!Files.exists(java))java=java.resolveSibling("java");
-        var child=new ProcessBuilder(java.toString(),"-cp",System.getProperty("java.class.path"),SQLiteHostRegression.class.getName(),"--read",file.toString())
+        // Older Windows Java launchers can lose Unicode arguments through the ANSI code page.
+        var child=new ProcessBuilder(java.toString(),"-cp",System.getProperty("java.class.path"),SQLiteHostRegression.class.getName(),"--read",file.toUri().toASCIIString())
                 .redirectErrorStream(true).redirectOutput(root.resolve("child-read.log").toFile()).start();
         if(!child.waitFor(20,TimeUnit.SECONDS)){child.destroyForcibly();throw new AssertionError("Persistence child timed out");}
         check(child.exitValue()==0,"A second JVM verifies persistence across the process boundary");

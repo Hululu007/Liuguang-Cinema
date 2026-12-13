@@ -74,6 +74,12 @@ foreach ($suite in $suites) {
     if ($result -ne 0) {
         $failedSuites.Add($suite.Name)
         Write-Warning "Java regression $($suite.Name) failed; see $log. Continuing independent suites."
+        if ($suite.Name -eq 'SQLiteHostRegression' -and $env:GITHUB_ACTIONS -eq 'true') {
+            # Only the synthetic SQLite fixture has no external inputs or request data.
+            Get-Content -LiteralPath $log -Tail 18
+            Get-ChildItem -LiteralPath (Join-Path $output 'database') -Filter 'child-read.log' -File -Recurse -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 10 }
+        }
         continue
     }
     Write-Host (Get-Content -LiteralPath $log -Tail 1)
