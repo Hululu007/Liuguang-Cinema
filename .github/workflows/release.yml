@@ -145,6 +145,8 @@ jobs:
 
       - name: Verify bundled repository packs and real archive limits
         shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python ./scripts/validate-repo-packs.py --assets-dir ./src/TV/Assets/RepoPacks --verify-sha
           if ($LASTEXITCODE -ne 0) { throw 'Repository pack validation failed' }
