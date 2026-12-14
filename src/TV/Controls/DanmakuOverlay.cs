@@ -35,6 +35,8 @@ public sealed class DanmakuOverlay : Canvas
                 RenderTransform = new TranslateTransform { X = 1.2, Y = 1.2 }
             };
             Label = new TextBlock { IsHitTestVisible = false };
+            if (ThemeResources.TryGet<FontFamily>("DanmakuFontFamily") is { } font)
+                Label.FontFamily = Shadow.FontFamily = font;
             Root = new Grid
             {
                 IsHitTestVisible = false,

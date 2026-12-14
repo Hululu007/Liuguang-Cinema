@@ -4,12 +4,14 @@ const
   CreateNew = 1;
   OpenExisting = 3;
   DeleteOnClose = $04000000;
+  DRIVE_REMOTE = 4;
   AccessDenied = 5;
   SHCNE_UPDATEITEM = $00002000;
   SHCNE_ASSOCCHANGED = $08000000;
   SHCNF_IDLIST = $0000;
   SHCNF_PATHW = $0005;
   SHCNF_FLUSH = $1000;
+  SHCNF_FLUSHNOWAIT = $2000;
 
 function CreateFileW(const FileName: String; DesiredAccess, ShareMode: Cardinal;
   SecurityAttributes: THandle; CreationDisposition, FlagsAndAttributes: Cardinal;
@@ -18,6 +20,9 @@ function CreateFileW(const FileName: String; DesiredAccess, ShareMode: Cardinal;
 
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function GetDriveTypeW(const RootPathName: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall';
 
 procedure SHChangeNotify(EventId: LongInt; Flags: LongWord; Item1, Item2: LongWord);
   external 'SHChangeNotify@shell32.dll stdcall';
@@ -44,18 +49,20 @@ begin
   DesktopLink := ExpandConstant('{autodesktop}\{#MyAppName}.lnk');
   TaskbarLink := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\{#MyAppName}.lnk');
 
+  { Queue icon invalidations together. Waiting for every Explorer extension
+    here delays automatic restart after an update. }
   if FileExists(ExePath) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, ExePath, 0);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW, ExePath, 0);
   if FileExists(IcoPath) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, IcoPath, 0);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW, IcoPath, 0);
   if FileExists(GroupLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, GroupLink, 0);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW, GroupLink, 0);
   if FileExists(DesktopLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, DesktopLink, 0);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW, DesktopLink, 0);
   if FileExists(TaskbarLink) then
-    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW or SHCNF_FLUSH, TaskbarLink, 0);
+    SHChangeNotifyPath(SHCNE_UPDATEITEM, SHCNF_PATHW, TaskbarLink, 0);
 
-  SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSH, 0, 0);
+  SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST or SHCNF_FLUSHNOWAIT, 0, 0);
 end;
 
 function HasCommandLineSwitch(const SwitchName: String): Boolean;
@@ -105,19 +112,37 @@ begin
     (Pos('\qa-211-installer-results', Lower) > 0);
 end;
 
+function IsNetworkDir(const Dir: String): Boolean;
+var
+  Path, Root: String;
+begin
+  Path := Trim(Dir);
+  Result := Copy(Path, 1, 2) = '\\';
+  if Result then exit;
+  if Length(Path) >= 2 then
+  begin
+    Root := Copy(Path, 1, 2);
+    { GetDriveTypeW is a local, cheap query. Probing a disconnected mapped
+      drive with FileExists/DirExists can block the wizard for several seconds. }
+    if Copy(Root, 2, 1) = ':' then
+      Result := GetDriveTypeW(Root + '\') = DRIVE_REMOTE;
+  end;
+end;
+
 function TryResolveInstallDirFromShortcut(const LinkPath: String; var FoundDir: String): Boolean;
 var
   ShellObj, ShortcutObj: Variant;
   TargetExe, CandidateDir: String;
 begin
   Result := False;
+  if IsNetworkDir(LinkPath) then exit;
   if not FileExists(LinkPath) then exit;
   try
     ShellObj := CreateOleObject('WScript.Shell');
     ShortcutObj := ShellObj.CreateShortcut(LinkPath);
     TargetExe := Trim(String(ShortcutObj.TargetPath));
-    if (TargetExe <> '') and FileExists(TargetExe) and
-       (CompareText(ExtractFileName(TargetExe), '{#MyAppExeName}') = 0) then
+    if (TargetExe <> '') and (not IsNetworkDir(TargetExe)) and
+       (CompareText(ExtractFileName(TargetExe), '{#MyAppExeName}') = 0) and FileExists(TargetExe) then
     begin
       CandidateDir := RemoveBackslash(ExtractFileDir(TargetExe));
       if (CandidateDir <> '') and (not IsPollutedOrTempInstallDir(CandidateDir)) then

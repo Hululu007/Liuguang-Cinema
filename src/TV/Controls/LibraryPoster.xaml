@@ -15,16 +15,17 @@
                 CornerRadius="{StaticResource RadiusCard}" BorderThickness="1"
                 BorderBrush="{ThemeResource GlassEdgeBrush}" Background="{ThemeResource PosterPlaceholderBrush}">
             <Grid>
-                <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="28"
-                                   Foreground="{ThemeResource TertiaryTextBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <Border controls:PosterImage.SceneTitle="{Binding Title, ElementName=PosterRoot}" IsHitTestVisible="False"
+                        Visibility="{Binding Source, ElementName=Artwork, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
                 <Image x:Name="Artwork" Stretch="UniformToFill" />
 
                 <!-- 底部柔暗护底渐变：确保浅色海报与不同 DPI 下右下角集数角标与进度条均清晰可读 -->
-                <Border VerticalAlignment="Bottom" Height="62" IsHitTestVisible="False">
+                <Border VerticalAlignment="Bottom" Height="62" IsHitTestVisible="False"
+                        Visibility="{Binding Source, ElementName=Artwork, Converter={StaticResource StringToVisibility}}">
                     <Border.Background>
                         <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
                             <GradientStop Color="#00000000" Offset="0" />
-                            <GradientStop Color="#B808090C" Offset="1" />
+                            <GradientStop Color="#8608090C" Offset="1" />
                         </LinearGradientBrush>
                     </Border.Background>
                 </Border>
@@ -39,14 +40,14 @@
                             CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
                             BorderBrush="#36FFFFFF" BorderThickness="0.8"
                             Visibility="{Binding IsCompleted, ElementName=PosterRoot, Converter={StaticResource BoolToVisibility}}">
-                        <TextBlock Text="已看完" FontSize="11" FontWeight="SemiBold" Foreground="#FFF8F7F2"
+                        <TextBlock Text="已看完" FontSize="{ThemeResource TypeSize14}" FontWeight="SemiBold" Foreground="#FFF8F7F2"
                                    MaxLines="1" AutomationProperties.Name="已看完" />
                     </Border>
                     <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Padding="7,2.5"
                             CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassDarkBadgeBrush}"
                             BorderBrush="#36FFFFFF" BorderThickness="0.8"
                             Visibility="{Binding EpisodeLabel, ElementName=PosterRoot, Converter={StaticResource StringToVisibility}}">
-                        <TextBlock Text="{Binding EpisodeLabel, ElementName=PosterRoot}" FontSize="11" FontWeight="SemiBold"
+                        <TextBlock Text="{Binding EpisodeLabel, ElementName=PosterRoot}" FontSize="{ThemeResource TypeSize14}" FontWeight="SemiBold"
                                    Foreground="#FFF8F7F2" MaxLines="1" TextTrimming="CharacterEllipsis"
                                    ToolTipService.ToolTip="{Binding EpisodeLabel, ElementName=PosterRoot}"
                                    AutomationProperties.Name="{Binding EpisodeLabel, ElementName=PosterRoot}" />

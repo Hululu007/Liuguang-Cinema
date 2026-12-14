@@ -10,18 +10,50 @@ namespace TV.Services.Vod.Native;
 public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlaybackProvider, ICategoryFilterVodProvider
 {
     private const string UserAgent = "Mozilla/5.0 (Linux; Android 7.1.2; V2049A Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/81.0.4044.117 Mobile Safari/537.36;webank/h5face;webank/1.0;netType:NETWORK_WIFI;appVersion:422;packageName:com.jp3.xg3";
-    private sealed class EndpointState(JsonElement ext, string[] addresses)
+    private sealed class EndpointState(SourceSite site, string[] addresses)
     {
-        internal JsonElement Ext { get; } = ext;
+        internal JsonElement Ext { get; } = site.Ext;
+        internal JsonElement Header { get; } = site.Header;
+        internal string Key { get; } = site.Key;
+        internal string Api { get; } = site.Api;
+        internal string Name { get; } = site.Name;
         internal string[] Addresses { get; } = addresses;
         internal string? Selected;
     }
-    private readonly ConditionalWeakTable<SourceSite, EndpointState> _endpoints = new();
-    public bool CanHandle(SourceSite site) => site.Type == 3 &&
-        site.Api.Equals("csp_Jianpian", StringComparison.OrdinalIgnoreCase) && Addresses(site.Ext).Length > 0;
-
-    private static string[] Addresses(JsonElement ext)
+    private static readonly HashSet<string> ApiNames = new(StringComparer.OrdinalIgnoreCase)
     {
+        "csp_Jianpian", "csp_JianpianCAT", "csp_JPJGuard", "csp_WexAiJianPianGuard", "csp_JPianAmns"
+    };
+    private readonly ConditionalWeakTable<SourceSite, EndpointState> _endpoints = new();
+    internal static bool Supports(SourceSite site) => site.Type == 3 &&
+        ApiNames.Contains(site.Api) && Addresses(site).Length > 0;
+    public bool CanHandle(SourceSite site) => Supports(site);
+
+    private static string[] Addresses(SourceSite site)
+    {
+        var ext = site.Ext;
+        // Existing identities that publish the native /api/dyTag contract but
+        // list no host. A user-supplied header or another ext never leaves its site.
+        if (site.Header.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            const string publicOrigin = "https://www.zxfmj.com";
+            if (ext.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            {
+                return (site.Api, site.Key) switch
+                {
+                    ("csp_JPJGuard", "荐片") or ("csp_Jianpian", "Jianpian") when site.Name.Contains("荐片") => [publicOrigin],
+                    ("csp_WexAiJianPianGuard", "賤賤") when site.Name.Contains("贱片") => [publicOrigin],
+                    _ => []
+                };
+            }
+            if (ext.ValueKind == JsonValueKind.String && site.Name.Contains("荐片"))
+            {
+                if (site.Api == "csp_JPianAmns" && site.Key == "JPian" && ext.GetString() == site.Key)
+                    return [publicOrigin];
+                if (site.Api == "csp_JianpianCAT" && site.Key == "jianpian" && ext.GetString()?.TrimEnd('/') == "https://zxfmj.com")
+                    return ["https://zxfmj.com", publicOrigin];
+            }
+        }
         var values = new List<string>();
         void Read(JsonElement value, int depth = 0)
         {
@@ -32,8 +64,10 @@ public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlayback
                 values.AddRange((value.GetString() ?? "").Split([',', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Take(32 - values.Count));
         }
         if (ext.ValueKind == JsonValueKind.Object)
-            foreach (var key in new[] { "site", "url", "siteUrl", "host" })
+        {
+            foreach (var key in new[] { "site", "url", "siteUrl", "host", "api" })
                 if (ext.TryGetProperty(key, out var value)) Read(value);
+        }
         else Read(ext);
         return values.Select(v => v.Trim().TrimEnd('/')).Where(v => Uri.TryCreate(v, UriKind.Absolute, out var uri) &&
             MediaRequestHeaders.IsHttpAddress(uri) && uri.Fragment.Length == 0).Distinct(StringComparer.Ordinal).Take(8).ToArray();
@@ -41,19 +75,26 @@ public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlayback
 
     private async Task<JsonElement> RequestAsync(SourceSite site, string path, CancellationToken token)
     {
-        if (!_endpoints.TryGetValue(site, out var state) || !state.Ext.Equals(site.Ext))
+        if (!_endpoints.TryGetValue(site, out var state) || !state.Ext.Equals(site.Ext) ||
+            !state.Header.Equals(site.Header) || state.Api != site.Api || state.Key != site.Key || state.Name != site.Name)
         {
-            state = new(site.Ext, Addresses(site.Ext));
+            state = new(site, Addresses(site));
             _endpoints.AddOrUpdate(site, state);
         }
         Exception? failure = null;
-        foreach (var address in new[] { Volatile.Read(ref state.Selected) }.Concat(state.Addresses).OfType<string>().Distinct(StringComparer.Ordinal))
+        var candidates = new[] { Volatile.Read(ref state.Selected) }.Concat(state.Addresses).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        for (var i = 0; i < candidates.Length; i++)
         {
+            token.ThrowIfCancellationRequested();
+            var address = candidates[i];
             try
             {
                 var headers = new Dictionary<string, string>(site.GetHeaders(), StringComparer.OrdinalIgnoreCase);
                 headers.TryAdd("User-Agent", UserAgent);
-                var response = await http.GetExchangeAsync(address + path, headers, maxBytes: 8 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
+                // A stalled primary must leave time for an announced mirror.
+                var response = await http.GetExchangeAsync(address + path, headers, maxBytes: 8 * 1024 * 1024,
+                    cancellationToken: token, scopeRedirectHeaders: true,
+                    requestTimeout: i + 1 < candidates.Length ? TimeSpan.FromSeconds(3) : null).ConfigureAwait(false);
                 var text = SourceHttpClient.DecodeText(response.Payload.Content);
                 if (NativeSiteToolkit.IsBrowserChallenge(response, text))
                     throw new SiteVerificationRequiredException(site.Key, site.Name, response.Payload.FinalUri,
@@ -66,7 +107,9 @@ public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlayback
                 Volatile.Write(ref state.Selected, address);
                 return document.RootElement.Clone();
             }
-            catch (Exception error) when (error is HttpRequestException or JsonException or IOException && !token.IsCancellationRequested)
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && i + 1 < candidates.Length)
+            { failure = new TimeoutException("荐片线路响应超时。"); }
+            catch (Exception error) when (error is HttpRequestException or JsonException or IOException or TimeoutException && !token.IsCancellationRequested)
             { failure = error; }
         }
         if (failure is not null) throw failure;
@@ -100,8 +143,15 @@ public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlayback
             if (type == "0" && entry.TryGetProperty("top_category", out var top) && Text(top, "id") is { Length: > 0 } topId) type = topId;
             var picture = Image(Text(entry, type == "67" ? "cover_image" : "path"));
             if (picture.Length == 0) picture = Image(Text(entry, "thumbnail"));
-            result.Add(new VodItem { Id = string.Join("$$$", id, title, picture, type), Name = title, Picture = picture,
-                Remarks = Text(entry, "mask"), SiteKey = site.Key, SiteName = site.Name });
+            var score = Text(entry, "score");
+            result.Add(new VodItem
+            {
+                Id = string.Join("$$$", id, title, picture, type), Name = title, Picture = picture,
+                WidePicture = Image(Text(entry, "tvimg")),
+                SiteRating = double.TryParse(score, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var rating) && rating is > 0 and <= 10 ? score : "",
+                Remarks = Text(entry, "mask"), SiteKey = site.Key, SiteName = site.Name
+            });
         }
         foreach (var item in data.EnumerateArray())
         {
@@ -129,7 +179,9 @@ public sealed class JianpianVodProvider(SourceHttpClient http) : INativePlayback
         var path = categoryId == "67" ? $"/api/crumb/shortList?fcate_pid=67&sort=update&page={page}&category_id={Value("category_id")}" :
             $"/api/crumb/list?fcate_pid={Uri.EscapeDataString(categoryId)}&category_id={Value("category_id")}&area={Value("area")}&year={Value("year")}&type={Value("type")}&sort={Value("sort", "hot")}&page={page}";
         var list = Cards(site, await RequestAsync(site, path, cancellationToken).ConfigureAwait(false), categoryId);
-        return new CmsResponse { Page = page, PageCount = list.Count < 24 ? page : page + 1, Limit = 24, List = list };
+        // Both list and shortList return 15 items per page. Older servers return 24.
+        var limit = list.Count > 15 ? 24 : 15;
+        return new CmsResponse { Page = page, PageCount = list.Count < limit ? page : page + 1, Limit = limit, List = list };
     }
     public async Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default)
     {

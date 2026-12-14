@@ -31,8 +31,8 @@ public sealed partial class ImageCacheService : IDisposable
     private const int MaxMemoryItems = 140;
     private const long MaxMemoryPixels = 24_000_000;
     private const int MaxBytesPerImage = 8 * 1024 * 1024;
-    private const int DefaultCardDecodeWidth = 280;
-    private const int HighResDecodeWidth = 480;
+    private const int DefaultCardDecodeWidth = 352;
+    private const int HighResDecodeWidth = 768;
     private const long MaxDiskCacheBytes = 160L * 1024 * 1024;
     private const int MaxDiskCacheAgeDays = 14;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
@@ -82,13 +82,23 @@ public sealed partial class ImageCacheService : IDisposable
     public Task<BitmapImage?> GetImageAsync(string? url, CancellationToken cancellationToken = default) =>
         GetImageAsync(url, highRes: false, cancellationToken);
 
+    internal Task<BitmapImage?> GetWidgetImageAsync(string? url, CancellationToken cancellationToken) =>
+        Widgets.WidgetNetwork.IsAllowed(url, true)
+            ? LoadImageAsync("W|" + url, false, cancellationToken)
+            : Task.FromResult<BitmapImage?>(null);
+
     public Task<BitmapImage?> GetImageAsync(string? url, bool highRes, CancellationToken cancellationToken = default)
     {
-        if (_disposed) return Task.FromResult<BitmapImage?>(null);
         url = Unwrap(url);
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             (uri.Scheme is not ("http" or "https") && LocalArtworkPath(uri) is null))
             return Task.FromResult<BitmapImage?>(null);
+        return LoadImageAsync(url, highRes, cancellationToken);
+    }
+
+    private Task<BitmapImage?> LoadImageAsync(string url, bool highRes, CancellationToken cancellationToken)
+    {
+        if (_disposed) return Task.FromResult<BitmapImage?>(null);
 
         var cacheKey = highRes ? "H|" + url : url;
         lock (_memoryLock)
@@ -285,8 +295,10 @@ public sealed partial class ImageCacheService : IDisposable
 
     private async Task<byte[]> FetchImageBytesAsync(string url)
     {
-        var uri = new Uri(url);
         using var cts = new CancellationTokenSource(RequestTimeout);
+        if (url.StartsWith("W|", StringComparison.Ordinal))
+            return await Widgets.WidgetNetwork.FetchPosterAsync(url[2..], cts.Token).ConfigureAwait(false);
+        var uri = new Uri(url);
         for (var hop = 0; hop <= 6; hop++)
         {
             if (!SourceHttpClient.IsPublicHttpAddress(uri)) throw new InvalidDataException("图片地址未通过公网安全校验。");

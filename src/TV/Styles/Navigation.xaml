@@ -11,17 +11,17 @@
 
     <!-- 导航文字基础样式（不硬编码 Foreground，自动继承导航项 Normal / PointerOver / Selected 语义色） -->
     <Style x:Key="NavItemTextStyle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightBody}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightBody}" />
         <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     </Style>
 
     <Style x:Key="NavSegmentTextStyle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightSecondary}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightSecondary}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     </Style>
@@ -39,7 +39,7 @@
         <Setter Property="Padding" Value="14,0" />
         <Setter Property="Margin" Value="0,2" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="Foreground" Value="{ThemeResource NavItemForegroundBrush}" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -151,12 +151,6 @@
         </Setter>
     </Style>
 
-    <!-- 应用主侧栏一级导航项（MainWindow） -->
-    <Style x:Key="MainNavRailItemStyle" TargetType="ListViewItem" BasedOn="{StaticResource VerticalNavItemStyle}">
-        <Setter Property="Margin" Value="10,2" />
-        <Setter Property="Padding" Value="14,0" />
-    </Style>
-
     <!-- 搜索页站点遥测导航项（双行 + 右侧验证/重试操作区） -->
     <Style x:Key="SearchScopeNavItemStyle" TargetType="ListViewItem" BasedOn="{StaticResource VerticalNavItemStyle}">
         <Setter Property="MinHeight" Value="54" />
@@ -177,7 +171,7 @@
         <Setter Property="Padding" Value="12,0,14,0" />
         <Setter Property="Margin" Value="0,2" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -295,7 +289,7 @@
         <Setter Property="MinWidth" Value="0" />
         <Setter Property="Padding" Value="18,0" />
         <Setter Property="Margin" Value="0,0,8,0" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CornerRadius" Value="19" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -395,7 +389,7 @@
         <Setter Property="MinWidth" Value="0" />
         <Setter Property="Padding" Value="18,0" />
         <Setter Property="Margin" Value="0,0,4,0" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CornerRadius" Value="19" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -471,6 +465,18 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+    </Style>
+
+    <Style x:Key="DesktopTabStyle" TargetType="ListViewItem" BasedOn="{StaticResource HorizontalNavSegmentItemStyle}">
+        <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource NavItemSelectedForegroundBrush}" />
+        <Setter Property="FocusVisualSecondaryBrush" Value="{ThemeResource AppBackgroundBrush}" />
+        <Setter Property="FocusVisualPrimaryThickness" Value="1.5" />
+        <Setter Property="FocusVisualSecondaryThickness" Value="1" />
+        <Setter Property="FocusVisualMargin" Value="2" />
+        <Setter Property="Height" Value="44" />
+        <Setter Property="Margin" Value="0,0,3,0" />
+        <Setter Property="Padding" Value="14,0" />
+        <Setter Property="CornerRadius" Value="12" />
     </Style>
 
     <!-- 横向状态卡片导航项（云盘四网盘切换带：零模糊晶透卡片 + 交互玻璃光学 + 底部水平滑行朱砂指示条） -->

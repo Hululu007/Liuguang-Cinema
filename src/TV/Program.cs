@@ -18,6 +18,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is [Services.Widgets.WidgetWorker.Argument])
+        {
+            Environment.ExitCode = Services.Widgets.WidgetWorker.Run();
+            return;
+        }
         if (args is [MagnetMetadataWorker.Argument])
         {
             Environment.ExitCode = MagnetMetadataWorker.RunAsync().GetAwaiter().GetResult();

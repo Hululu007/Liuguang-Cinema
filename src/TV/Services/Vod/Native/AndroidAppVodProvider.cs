@@ -15,11 +15,17 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
 {
     private sealed record Profile(string Address, string Key, string Iv, string Version, string Token, bool Qi, string Init, string UserAgent, string Search);
     private static readonly string[] AddressExtensions = [".txt", ".json", ".conf"];
+    private static readonly HashSet<string> ApiNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "csp_AppGet", "csp_HBgetappCAT", "csp_AppGetGuard", "csp_AppGetAmns",
+        "csp_AppQi", "csp_HBAppQiCAT", "csp_AppQiGuard", "csp_AppQiAmns"
+    };
     private readonly ConcurrentDictionary<string, (DateTimeOffset Expires, string Address)> _addresses = new();
     private readonly string _device = Guid.NewGuid().ToString("N");
 
-    public static bool Supports(SourceSite site) => site.Type == 3 &&
-        (site.Api.Equals("csp_AppGet", StringComparison.OrdinalIgnoreCase) || site.Api.Equals("csp_AppQi", StringComparison.OrdinalIgnoreCase)) && TryProfile(site, out _);
+    // Guard the extra CAT/AMNS class names behind a fully parsed plaintext profile, so an
+    // encrypted FishGuard ext still reaches the router's confirmed-unadaptable notice.
+    public static bool Supports(SourceSite site) => site.Type == 3 && ApiNames.Contains(site.Api) && TryProfile(site, out _);
     public bool CanHandle(SourceSite site) => Supports(site);
 
     private static bool TryProfile(SourceSite site, out Profile profile)
@@ -51,7 +57,7 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
             uri.UserInfo.Length != 0 || Encoding.UTF8.GetByteCount(key) is not (16 or 24 or 32) || Encoding.UTF8.GetByteCount(iv) != 16) return false;
         if (init.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(init, "^initV[0-9]{1,4}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) return false;
         if (!System.Text.RegularExpressions.Regex.IsMatch(search, "^[a-zA-Z0-9_]{1,64}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)) return false;
-        profile = new(address, key, iv, version, token, site.Api.Equals("csp_AppQi", StringComparison.OrdinalIgnoreCase), init, userAgent, search);
+        profile = new(address, key, iv, version, token, site.Api.Contains("AppQi", StringComparison.OrdinalIgnoreCase), init, userAgent, search);
         return true;
     }
 

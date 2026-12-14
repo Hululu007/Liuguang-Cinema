@@ -10,6 +10,7 @@ param(
     [string]$RepositoryName,
     [string[]]$RepoPack,
     [switch]$AllowExternal,
+    [switch]$RoutesOnly,
     [string]$SearchTerm,
     [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
@@ -21,6 +22,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($RoutesOnly -and ($AllowExternal -or $ImportUrl -or $DecodeSample -or $DecodeAllLines)) {
+    throw 'RoutesOnly expects a local repository and no live or external execution.'
+}
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $dotnet = (Get-Item -LiteralPath '.dotnet/dotnet.exe').FullName
 $directories = if ($AppDirectory) { @($AppDirectory) } else {
@@ -55,6 +59,7 @@ try {
     if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
     foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
     if ($AllowExternal) { $hostArguments += '--allow-external' }
+    if ($RoutesOnly) { $hostArguments += '--routes-only' }
     if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
     if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
     if ($SearchTerm) { $hostArguments += "--search-term=$SearchTerm" }

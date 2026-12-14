@@ -8,6 +8,7 @@ $actual = @(Get-ChildItem -LiteralPath $docs -Filter '*.md' -File)
 if (Compare-Object $expected $actual.Name) { throw 'Unexpected main documents under docs/' }
 $files = @($actual) + @(Get-ChildItem -LiteralPath "$docs/项目经验" -File -Recurse -Filter '*.md') +
     @(Get-Item -LiteralPath "$root/AGENTS.md","$root/README.md","$docs/项目经验/README.md") +
+    @(Get-ChildItem -LiteralPath "$docs/legal" -File -Filter '*.md') +
     @(Get-ChildItem -LiteralPath "$docs/releases" -Filter '*.md' -File)
 $errors = @()
 $count = 0

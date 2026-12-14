@@ -56,6 +56,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
          site.Api.Equals("csp_Bili", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliAmns", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliYS", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_BiliYsGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliCAT", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Bilibili", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliBili", StringComparison.OrdinalIgnoreCase));
@@ -98,7 +99,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         }
         response.Categories ??= [];
         response.List ??= [];
-        response.Categories.RemoveAll(static category => category is null);
+        response.Categories.RemoveAll(static category => category is null || IsLoginCategory(category.Id));
         response.List.RemoveAll(static item => item is null);
         if (response.Categories.Count == 0)
             response.Categories.AddRange(DefaultBiliCategories);
@@ -134,7 +135,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
         if (categoryId.Length == 0) return GetHomeAsync(site, cancellationToken);
-        if (IsLoginCategory(categoryId)) throw new InvalidOperationException("请通过点播页的登录配置管理 B 站账号。");
+        if (IsLoginCategory(categoryId)) throw new InvalidOperationException("请在云盘或设置的网盘页管理 B 站账号。");
         if (categoryId.EndsWith("/{pg}", StringComparison.Ordinal) && NumericId(categoryId[..^5]))
             return ReadUploaderAsync(site, categoryId[..^5], page, cancellationToken);
         var topic = filters?.GetValueOrDefault("tid");
@@ -168,6 +169,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
     {
+        if (site.Key == LibraryKey && id.StartsWith("ss", StringComparison.Ordinal))
+            return await ReadSeasonAsync(site, id, cancellationToken).ConfigureAwait(false);
         var keys = id.Split('@', 2);
         var useBvid = IsBvid(keys[0]);
         var submittedId = useBvid ? keys[0] : keys[^1];
@@ -175,14 +178,20 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var data = await ReadWbiApiAsync(site, "/x/web-interface/view", cancellationToken,
             (useBvid ? "bvid" : "aid", submittedId)).ConfigureAwait(false);
         var item = Item(site, data) ?? throw new InvalidDataException("哔哩哔哩没有返回视频详情。");
-        item.Id = id;
+        var personal = site.Key == LibraryKey;
         var aid = Text(data, "aid");
+        if (personal && submittedId != (useBvid ? Text(data, "bvid") : aid))
+            throw new InvalidDataException("B 站未返回收藏的视频。");
+        item.Id = id;
         var episodes = Array(data, "pages").Select(part => EpisodeEntry(aid, Text(part, "cid"), Text(part, "part")))
             .Where(entry => entry is not null).ToList();
         if (episodes.Count == 0 && EpisodeEntry(aid, Text(data, "cid"), "正片") is { } episode) episodes.Add(episode);
         if (episodes.Count == 0) return item;
         item.PlayFrom = "B站";
         item.PlayUrl = string.Join('#', episodes);
+        // Related uploads are independent works. They must never be counted as
+        // parts of a favorite or used as failover sources for it.
+        if (personal) return item;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromMilliseconds(1400));
         try
@@ -222,26 +231,30 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (cloud is null) throw new NotSupportedException("直达播放模式不支持在线媒体代理，请在完整应用中打开此内容。");
         var ids = id.Split('+', 3);
         if (ids.Length < 2 || !NumericId(ids[0]) || !NumericId(ids[1])) throw new InvalidDataException("哔哩分集编号无效。");
+        var ep = site.Key == LibraryKey && ids.Length == 3 && ids[2].StartsWith("ep", StringComparison.Ordinal)
+            ? ids[2][2..] : null;
+        if (ep is not null && !NumericId(ep)) throw new InvalidDataException("番剧分集编号无效。");
         var requested = quality.ProviderId ?? (quality.Height > 0 ? DefaultQualityIds.GetValueOrDefault(quality.Height) : HighestQuality);
         if (requested <= 0) throw new NotSupportedException($"该线路未提供 {quality.Name}。");
         var cookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(cookie))
+        var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
+        var effectiveCookie = string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie;
+        if (CookieValue(effectiveCookie, "buvid3") is null)
         {
-            var explicitSiteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
-            if (string.IsNullOrWhiteSpace(explicitSiteCookie))
-            {
-                var (buvid3, _, _) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
-                if (buvid3.Length > 0) cookie = $"buvid3={buvid3}";
-            }
+            var (buvid3, _, _) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+            if (buvid3.Length > 0)
+                cookie = AppendCookie(string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie, "buvid3", buvid3);
         }
         var danmaku = new Uri($"{Api}/x/v1/dm/list.so?oid={ids[1]}");
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase)
         {
-            ["Referer"] = $"{SiteUrl}video/av{ids[0]}/"
+            ["Referer"] = ep is null ? $"{SiteUrl}video/av{ids[0]}/" : $"{SiteUrl}bangumi/play/ep{ep}"
         };
         Task<JsonElement> ReadPlaybackAsync(int qn, string format, CancellationToken cancellationToken) =>
-            ReadApiQueryAsync(site, "/x/player/playurl", FormattableString.Invariant($"avid={ids[0]}&cid={ids[1]}&qn={qn}&{format}"),
-                cancellationToken, cookie);
+            ep is null
+                ? ReadApiQueryAsync(site, "/x/player/playurl", FormattableString.Invariant($"avid={ids[0]}&cid={ids[1]}&qn={qn}&{format}"),
+                    cancellationToken, cookie)
+                : ReadSeasonPlaybackAsync(site, ep, ids[1], qn, format, cookie, cancellationToken);
 
         const string progressiveFormat = "fnval=1&platform=html5&high_quality=1";
         if (site.Api is "csp_Buguyy" or "csp_ChuXin" or "csp_AiTingMusic" or "csp_Music24bit")
@@ -499,30 +512,40 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     private async Task<JsonElement> ReadWbiApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters)
     {
-        var (buvid3, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
-        var existingCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
-        string? sessionCookie = existingCookie;
-        if (!string.IsNullOrWhiteSpace(buvid3) &&
-            (string.IsNullOrWhiteSpace(existingCookie) || !existingCookie.Contains("buvid3=", StringComparison.OrdinalIgnoreCase)))
+        for (var attempt = 0; ; attempt++)
         {
-            sessionCookie = string.IsNullOrWhiteSpace(existingCookie)
-                ? $"buvid3={buvid3}"
-                : $"{existingCookie.TrimEnd(';', ' ')}; buvid3={buvid3}";
+            var (buvid3, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+            var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
+            var accountCookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
+            var sessionCookie = MergeCookies(accountCookie, siteCookie);
+            if (buvid3.Length > 0 && CookieValue(sessionCookie, "buvid3") is null)
+                sessionCookie = AppendCookie(sessionCookie, "buvid3", buvid3);
+            try
+            {
+                if (img.Length > 0 && sub.Length > 0)
+                {
+                    var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
+                    return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie).ConfigureAwait(false);
+                }
+                if (path.Contains("/wbi/", StringComparison.Ordinal))
+                    throw new InvalidDataException("哔哩哔哩 WBI 校验参数暂不可用，请稍后重试。");
+                var rawQuery = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+                return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (attempt == 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+                Diagnostics.Log($"哔哩 WBI 请求被拒绝，刷新校验参数后重试 ({site.Key})");
+                _wbiState = new WbiState(string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
+                await Task.Delay(TimeSpan.FromMilliseconds(400), token).ConfigureAwait(false);
+            }
         }
-        if (img.Length > 0 && sub.Length > 0)
-        {
-            var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
-            return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie).ConfigureAwait(false);
-        }
-        var rawQuery = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
-        return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie).ConfigureAwait(false);
     }
 
     private async Task<(string Buvid3, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
     {
         var now = DateTimeOffset.UtcNow;
         var cached = _wbiState;
-        if (now < cached.ExpiresAt && cached.Img.Length > 0 && cached.Sub.Length > 0)
+        if (now < cached.ExpiresAt && cached.Buvid3.Length > 0 && cached.Img.Length > 0 && cached.Sub.Length > 0)
             return (cached.Buvid3, cached.Img, cached.Sub);
 
         await PublicWbiGate.WaitAsync(token).ConfigureAwait(false);
@@ -530,7 +553,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         {
             now = DateTimeOffset.UtcNow;
             cached = _wbiState;
-            if (now < cached.ExpiresAt && cached.Img.Length > 0 && cached.Sub.Length > 0)
+            if (now < cached.ExpiresAt && cached.Buvid3.Length > 0 && cached.Img.Length > 0 && cached.Sub.Length > 0)
                 return (cached.Buvid3, cached.Img, cached.Sub);
 
             if (cached.Buvid3.Length == 0)
@@ -556,7 +579,9 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 var sub = Text(wbi, "sub_url");
                 if (img.Length > 0 && sub.Length > 0)
                 {
-                    _wbiState = new WbiState(_wbiState.Buvid3, img, sub, DateTimeOffset.UtcNow + TimeSpan.FromMinutes(30));
+                    // Without buvid3 the context is incomplete and 412-prone; retry it soon instead of caching for 30 minutes.
+                    var ttl = _wbiState.Buvid3.Length > 0 ? TimeSpan.FromMinutes(30) : TimeSpan.FromSeconds(45);
+                    _wbiState = new WbiState(_wbiState.Buvid3, img, sub, DateTimeOffset.UtcNow + ttl);
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
@@ -576,7 +601,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     private Task<JsonElement> ReadApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters) =>
         ReadApiQueryAsync(site, path, string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}")), token);
 
-    private async Task<JsonElement> ReadApiQueryAsync(SourceSite site, string path, string query, CancellationToken token, string? session = null)
+    private async Task<JsonElement> ReadApiQueryAsync(SourceSite site, string path, string query, CancellationToken token,
+        string? session = null, bool allowLoginRetry = true)
     {
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase);
         var cookie = session ?? site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
@@ -594,13 +620,52 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (code.ValueKind != JsonValueKind.Number || !code.TryGetInt32(out var status))
             throw new InvalidDataException("哔哩哔哩响应格式无法识别。");
         if (status == 0 || path == "/x/web-interface/nav" && status == -101) return data.Clone();
-        if (status == -101 && session is not null)
-            return await ReadApiQueryAsync(site, path, query, token).ConfigureAwait(false);
+        if (status == -101 && session is not null && allowLoginRetry)
+        {
+            var buvid3 = CookieValue(session, "buvid3")
+                ?? (_wbiState.Buvid3.Length > 0 ? _wbiState.Buvid3 : null);
+            return await ReadApiQueryAsync(site, path, query, token,
+                buvid3 is null ? string.Empty : $"buvid3={buvid3}", allowLoginRetry: false).ConfigureAwait(false);
+        }
         if (status == -412) throw new HttpRequestException("哔哩哔哩拒绝当前请求。", null, HttpStatusCode.PreconditionFailed);
         if (status == -352) throw new SiteVerificationRequiredException(site.Key, site.Name,
             new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge, "站点搜索需要验证码。");
         if (status == -101) throw new InvalidOperationException("此哔哩哔哩视频需要登录。");
         throw new InvalidDataException($"哔哩哔哩接口返回 {status}。");
+    }
+
+    private static string? MergeCookies(string? preferred, string? fallback)
+    {
+        if (string.IsNullOrWhiteSpace(preferred)) return string.IsNullOrWhiteSpace(fallback) ? null : fallback.Trim();
+        if (string.IsNullOrWhiteSpace(fallback)) return preferred.Trim();
+        var values = new List<string>();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in new[] { preferred, fallback })
+        {
+            foreach (var part in source.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var separator = part.IndexOf('=');
+                if (separator <= 0 || !names.Add(part[..separator].Trim())) continue;
+                values.Add(part);
+            }
+        }
+        return values.Count > 0 ? string.Join("; ", values) : null;
+    }
+
+    private static string AppendCookie(string? cookie, string name, string value) =>
+        string.IsNullOrWhiteSpace(cookie) ? $"{name}={value}" : $"{cookie.TrimEnd(';', ' ')}; {name}={value}";
+
+    private static string? CookieValue(string? cookie, string name)
+    {
+        if (string.IsNullOrWhiteSpace(cookie)) return null;
+        foreach (var part in cookie.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var separator = part.IndexOf('=');
+            if (separator <= 0 || !string.Equals(part[..separator].Trim(), name, StringComparison.OrdinalIgnoreCase)) continue;
+            var value = part[(separator + 1)..].Trim();
+            return value.Length > 0 ? value : null;
+        }
+        return null;
     }
 
     private static List<VodItem> Videos(SourceSite site, JsonElement data, string property) =>
@@ -624,7 +689,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var author = Text(Value(data, "owner"), "name");
         return new VodItem
         {
-            Id = IsBvid(bvid) ? $"{bvid}@{aid}" : aid, Name = name, Picture = AsHttpUri(picture)?.AbsoluteUri ?? string.Empty,
+            Id = IsBvid(bvid) ? $"{bvid}@{aid}" : aid, Name = name,
+            Picture = site.Key == LibraryKey ? LibraryPicture(data, "pic") : AsHttpUri(picture)?.AbsoluteUri ?? string.Empty,
             Year = year, Remarks = duration, TypeName = Text(data, "tname"), Director = author.Length > 0 ? author : Text(data, "author"),
             Content = PlaybackParsing.StripHtml(Text(data, "desc")), SiteKey = site.Key, SiteName = site.Name
         };

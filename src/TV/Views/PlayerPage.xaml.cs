@@ -230,6 +230,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     public PlayerPage()
     {
         InitializeComponent();
+        ProgressRow.AttachPreviewLayer(SeekPreviewLayer);
         MotionService.AttachTactile(PlayPauseButton, 1.06f, 0.92f, 0f);
         MotionService.AttachTactile(CenterPlayButton, 1.06f, 0.92f, 0f);
         MotionService.AttachTactile(PlayerBackButton, 1.05f, 0.93f, 0f);
@@ -245,6 +246,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         MotionService.AttachTactile(DanmakuToggleButton, 1.05f, 0.93f, 0f);
         MotionService.AttachTactile(CastButton, 1.05f, 0.93f, 0f);
         MotionService.AttachTactile(FullScreenButton, 1.05f, 0.93f, 0f);
+        MotionService.AttachTactile(InlineMute, 1.025f, 0.95f, 0f);
+        MotionService.AttachTactile(PiPButton, 1.025f, 0.95f, 0f);
+        PlaylistRange.SelectionChanged += (_, _) =>
+        {
+            if (!_updatingPlaylist && PlaylistRange.SelectedIndex >= 0) ShowPlaylistRange(PlaylistRange.SelectedIndex, false);
+        };
         _pointerMovedHandler = OnPointerMoved;
         _hideTimer = DispatcherQueue.CreateTimer();
         _hideTimer.Interval = TimeSpan.FromSeconds(3);
@@ -330,6 +337,9 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        RefreshFullscreenAction();
+        AppTypography.Changed -= OnTypographyChanged;
+        AppTypography.Changed += OnTypographyChanged;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
         ViewModel.DanmakuChanged -= OnDanmakuChanged;
@@ -430,6 +440,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        AppTypography.Changed -= OnTypographyChanged;
         _liveGuide?.Hide();
         _bilibiliLoginDialog?.Hide();
         if (_cloudLoginDialog is not null)
@@ -635,6 +646,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void ShowPlaybackToast(string message, bool positive)
     {
         AdaptiveToastText.Text = message;
+        _adaptiveToastTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(2000 + 118 * message.Length, 3200, 12000));
         AdaptiveToastDot.Fill = new SolidColorBrush(positive
             ? Windows.UI.Color.FromArgb(255, 74, 222, 128)   // Restrained emerald on quality recovery
             : Windows.UI.Color.FromArgb(255, 245, 185, 66)); // Restrained amber on bitrate/quality step-down
@@ -874,6 +886,24 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (IsLoaded && e.PropertyName == nameof(PlayerViewModel.QualityMessage) && !ViewModel.IsMusicMode)
+        {
+            var notice = ViewModel.QualityMessage;
+            if (!string.IsNullOrWhiteSpace(notice))
+            {
+                // Keep the seek track stationary when the notice comes and goes.
+                ShowPlaybackToast(notice, positive: false);
+                ToolTipService.SetToolTip(PlaybackOptionsButton, notice);
+            }
+            else
+            {
+                _adaptiveToastTimer.Stop();
+                HideAdaptiveToast();
+                ToolTipService.SetToolTip(PlaybackOptionsButton, "更多播放选项");
+            }
+        }
+        if (PlaylistFlyout.IsOpen && e.PropertyName is nameof(PlayerViewModel.SelectedLine) or nameof(PlayerViewModel.SelectedEpisode))
+            UpdatePlaylist(followCurrent: true);
         if (e.PropertyName == nameof(PlayerViewModel.ShowMediaInfo) && ViewModel.ShowMediaInfo)
             UpdateMediaInfoDetails(ViewModel.Service.LastSnapshot);
         if (e.PropertyName == nameof(PlayerViewModel.IsMusicMode)) SyncMusicStage();
@@ -930,14 +960,118 @@ public sealed partial class PlayerPage : Page, IDisposable
         }
     }
 
+    private bool _updatingPlaylist;
+    private bool _playlistReversed;
+    private IReadOnlyList<Episode> _playlistRows = [];
+    private const int PlaylistBlockSize = 50;
+
     private void OnPlaylistOpening(object? sender, object args)
     {
         OnMenuFlyoutOpening(sender, args);
-        PlaylistEpisodes.MaxHeight = Math.Clamp(ActualHeight - 175, 100, 400);
-        if (ViewModel.SelectedEpisode is { } episode) PlaylistEpisodes.ScrollIntoView(episode);
+        _updatingPlaylist = true;
+        PlaylistQuery.Text = "";
+        _updatingPlaylist = false;
+        UpdatePlaylist(followCurrent: true);
     }
 
-    private void OnPlaylistClosed(object? sender, object args) => OnMenuFlyoutClosed(sender, args);
+    private void OnPlaylistOpened(object? sender, object args)
+    {
+        // Flyout content isn't measured yet in Opening, so defer the native scroll to Opened.
+        if (PlaylistEpisodes.SelectedItem is Episode playing)
+            PlaylistEpisodes.ScrollIntoView(playing, ScrollIntoViewAlignment.Leading);
+    }
+
+    private void OnPlaylistClosed(object? sender, object args)
+    {
+        _playlistRows = [];
+        PlaylistEpisodes.ItemsSource = null;
+        OnMenuFlyoutClosed(sender, args);
+    }
+
+    private void OnPlaylistFilter(object sender, TextChangedEventArgs args)
+    {
+        if (!_updatingPlaylist && PlaylistFlyout?.IsOpen == true) UpdatePlaylist(followCurrent: string.IsNullOrWhiteSpace(PlaylistQuery.Text));
+    }
+
+    private void OnPlaylistKey(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter || PlaylistEpisodes.Items.Count == 0) return;
+        e.Handled = true;
+        if (PlaylistEpisodes.Items[0] is Episode episode) PlayFromPlaylist(episode);
+    }
+
+    private void OnPlaylistSort(object sender, RoutedEventArgs e)
+    {
+        _playlistReversed = !_playlistReversed;
+        PlaylistSort.Content = _playlistReversed ? "正序" : "倒序";
+        UpdatePlaylist(followCurrent: false);
+    }
+
+    private void OnPlaylistItem(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is Episode episode) PlayFromPlaylist(episode);
+    }
+
+    private void PlayFromPlaylist(Episode episode)
+    {
+        if (ViewModel.SelectedLine?.Episodes.Contains(episode) != true) return;
+        PlaylistFlyout.Hide();
+        ViewModel.SelectedEpisode = episode;
+    }
+
+    private void UpdatePlaylist(bool followCurrent)
+    {
+        if (_updatingPlaylist || !IsLoaded) return;
+        _updatingPlaylist = true;
+        try
+        {
+            var line = ViewModel.SelectedLine;
+            var tools = line is { Episodes.Count: >= 6 };
+            if (!tools) PlaylistQuery.Text = "";
+            _playlistRows = EpisodeCollection.Visible(line, PlaylistQuery.Text, _playlistReversed);
+            PlayerPlaylistPanel.Width = Math.Clamp(ActualWidth - 90, 236, 352);
+            PlaylistLineChoice.Visibility = ViewModel.Lines.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            PlaylistTools.Visibility = tools ? Visibility.Visible : Visibility.Collapsed;
+            var rangeCount = (_playlistRows.Count + PlaylistBlockSize - 1) / PlaylistBlockSize;
+            var longLine = line is { Episodes.Count: > PlaylistBlockSize };
+            PlaylistRangeSlot.Visibility = longLine ? Visibility.Visible : Visibility.Collapsed;
+            PlaylistRange.Visibility = rangeCount > 1 ? Visibility.Visible : Visibility.Collapsed;
+            PlaylistMatches.Text = rangeCount <= 1 ? $"匹配 {_playlistRows.Count} 集" : "";
+            PlaylistEmpty.Visibility = rangeCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+            var listHeight = Math.Clamp(ActualHeight - 210 - (tools ? 56 : 0)
+                - (longLine ? 54 : 0) - (ViewModel.Lines.Count > 1 ? 54 : 0), 86, 446);
+            PlaylistListSlot.Height = tools ? Math.Min(listHeight, line!.Episodes.Count * 46 * Math.Max(1, AppTypography.Scale)) : double.NaN;
+            PlaylistEpisodes.MaxHeight = listHeight;
+            var current = 0;
+            if (followCurrent && ViewModel.SelectedEpisode is { } episode)
+                for (var i = 0; i < _playlistRows.Count; i++)
+                    if (ReferenceEquals(_playlistRows[i], episode)) { current = i / PlaylistBlockSize; break; }
+            PlaylistRange.ItemsSource = rangeCount > 1 ? Enumerable.Range(0, rangeCount).Select(i =>
+            {
+                var start = i * PlaylistBlockSize;
+                var last = Math.Min(start + PlaylistBlockSize, _playlistRows.Count);
+                return _playlistReversed ? $"{_playlistRows.Count - start} – {_playlistRows.Count - last + 1}" : $"{start + 1} – {last}";
+            }).ToArray() : Array.Empty<string>();
+            PlaylistRange.SelectedIndex = rangeCount > 1 ? current : -1;
+            ShowPlaylistRange(current, followCurrent);
+        }
+        finally { _updatingPlaylist = false; }
+    }
+
+    private void ShowPlaylistRange(int index, bool followCurrent)
+    {
+        var episodes = _playlistRows.Skip(index * PlaylistBlockSize).Take(PlaylistBlockSize).ToArray();
+        PlaylistEpisodes.ItemsSource = episodes;
+        var selected = ViewModel.SelectedEpisode is { } current && episodes.Contains(current) ? current : null;
+        PlaylistEpisodes.SelectedItem = selected;
+        if (episodes.Length == 0) return;
+        var anchor = followCurrent && selected is not null ? selected : episodes[0];
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsLoaded && PlaylistFlyout.IsOpen && PlaylistEpisodes.Items.Contains(anchor))
+                PlaylistEpisodes.ScrollIntoView(anchor, ScrollIntoViewAlignment.Leading);
+        });
+    }
 
     private async void OnOpenMagnetClick(object sender, RoutedEventArgs e)
     {
@@ -2439,7 +2573,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                     return;
                 }
             }
-            if (source == "auto" && origin is { IsFile: true }) source = "origin";
+            if (source == "auto" && (origin is { IsFile: true } || ViewModel.IsPersonalBilibili && !forceMatch))
+                source = "origin";
             var order = source == "auto" && !isLive && _localDanmakuOverride is null
                 ? DanmakuSourceOrder.Parse(await ReadDanmakuOrderAsync(token))
                 : null;
@@ -2611,7 +2746,8 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!IsLoaded) return;
-        // 进入/退出全屏或缩放窗口后控件位置变化，重新校准指针是否在控件上，防止悬浮态卡死阻止自动隐藏
+        RefreshFullscreenAction();
+        if (PlaylistFlyout.IsOpen) UpdatePlaylist(followCurrent: true);
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             if (!IsLoaded) return;
@@ -2676,15 +2812,57 @@ public sealed partial class PlayerPage : Page, IDisposable
         e.Handled = true;
     }
 
+    private void RefreshFullscreenAction()
+    {
+        var full = App.Window.IsPlayerFullScreen;
+        FullScreenGlyph.PathData = (string)Application.Current.Resources[full ? "IconExitFullscreen" : "IconFullscreen"];
+        var caption = full ? "退出全屏" : "全屏";
+        ToolTipService.SetToolTip(FullScreenButton, caption + " (F)");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(FullScreenButton, caption);
+    }
+
+    private void OnTypographyChanged(object? sender, EventArgs args)
+    {
+        if (!IsLoaded) return;
+        AppTypography.RefreshResources(this);
+        if (BottomChrome.ActualWidth > 0) ArrangeTransport(BottomChrome.ActualWidth);
+    }
+
     private void OnBottomChromeSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (e.NewSize.Width == e.PreviousSize.Width) return;
-        var stacked = e.NewSize.Width < 680;
+        if (e.NewSize.Width <= 0 || Math.Abs(e.NewSize.Width - e.PreviousSize.Width) < .1) return;
+        ArrangeTransport(e.NewSize.Width);
+    }
+
+    private void ArrangeTransport(double width)
+    {
+        var labelSpace = Math.Max(0, AppTypography.Scale - 1) * 220;
+        var wide = width >= 906 + labelSpace;
+        var stacked = width < 754 + labelSpace;
+        InlineSound.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+        InlineVolume.Width = Math.Clamp((width - labelSpace - 750) * .36, 74, 132);
+        VolumeButton.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
         BottomChromeExtraRow.Height = stacked ? GridLength.Auto : new GridLength(0);
-        Grid.SetColumnSpan(TransportControls, stacked ? 2 : 1);
+        Grid.SetColumn(TransportControls, stacked ? 0 : 1);
+        Grid.SetColumnSpan(TransportControls, stacked ? 3 : 1);
+        Grid.SetRow(SoundControls, stacked ? 1 : 0);
+        Grid.SetColumnSpan(SoundControls, stacked ? 2 : 1);
         Grid.SetRow(MediaControls, stacked ? 1 : 0);
-        Grid.SetColumn(MediaControls, stacked ? 0 : 1);
-        Grid.SetColumnSpan(MediaControls, stacked ? 2 : 1);
+        Grid.SetColumn(MediaControls, stacked ? 0 : 2);
+        Grid.SetColumnSpan(MediaControls, stacked ? 3 : 1);
+        SoundControls.HorizontalAlignment = HorizontalAlignment.Left;
+        // In a compact window keep the time controls on their own row.
+        if (stacked && width < 550 + labelSpace)
+        {
+            Grid.SetRow(SoundControls, 0);
+            TransportControls.HorizontalAlignment = HorizontalAlignment.Right;
+            MediaControls.HorizontalAlignment = HorizontalAlignment.Center;
+        }
+        else
+        {
+            TransportControls.HorizontalAlignment = HorizontalAlignment.Center;
+            MediaControls.HorizontalAlignment = HorizontalAlignment.Right;
+        }
     }
 
     private void OnVideoPointerPressed(object sender, PointerRoutedEventArgs e)

@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateRange(20,600)][int]$Seconds = 90,
     [switch]$AutomaticQuality,
+    [switch]$DecodeToMemory,
     [switch]$SoftwareDecoding,
     [switch]$HardwareDecoding
 )
@@ -31,6 +32,7 @@ try {
     $uri = $null
     if (-not ([Uri]::TryCreate($Media, [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -in @('http','https'))) { $mediaAddress = (Resolve-Path -LiteralPath $Media).Path }
     $arguments = @('exec','--runtimeconfig',"$app/TV.runtimeconfig.json",'--depsfile',"$app/TV.deps.json",$assembly,$output,$mediaAddress,[string]$Seconds)
+    if ($DecodeToMemory) { $arguments += 'decode-to-memory' }
     if ($AutomaticQuality) { $arguments += 'automatic' }
     if ($SoftwareDecoding) { $arguments += 'software' }
     if ($HardwareDecoding) { $arguments += 'hardware' }

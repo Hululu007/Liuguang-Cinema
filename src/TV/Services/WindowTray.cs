@@ -8,6 +8,9 @@ internal sealed class WindowTray : IDisposable
     private const uint CallbackMessage = 0x8001;
     private const uint IconId = 1;
     private const uint WmSize = 0x0005;
+    private const uint WmSysColorChange = 0x0015;
+    private const uint WmSettingChange = 0x001A;
+    private const uint WmThemeChanged = 0x031A;
     private const uint WmEraseBkgnd = 0x0014;
     private const uint WmNcCalcSize = 0x0083;
     private const uint WmQueryEndSession = 0x0011;
@@ -94,6 +97,8 @@ internal sealed class WindowTray : IDisposable
     public bool IsEndingSession { get; private set; }
     public event EventHandler? VisibilityChanged;
     public event Action? EndingSession;
+    public event Action? PreferencesChanged;
+    private bool _pendingPreferences;
 
     public void Restore()
     {
@@ -181,6 +186,18 @@ internal sealed class WindowTray : IDisposable
 
     private nint OnMessage(nint window, uint message, nuint wParam, nint lParam, nuint id, nuint data)
     {
+        // Coalesce the desktop broadcast burst and read the new colors after XAML has
+        // processed the message. ThemeSettings.remove_Changed can terminate the process
+        // if it is called from a XAML Unloaded handler after the HWND is gone.
+        if (!_disposed && !_pendingPreferences && window == _window &&
+            message is WmSettingChange or WmSysColorChange or WmThemeChanged)
+        {
+            _pendingPreferences = _dispatcher.TryEnqueue(() =>
+            {
+                _pendingPreferences = false;
+                if (!_disposed) PreferencesChanged?.Invoke();
+            });
+        }
         if (message == WmQueryEndSession) return 1;
         if (message == WmEndSession)
         {

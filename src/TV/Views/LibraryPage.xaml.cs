@@ -38,7 +38,6 @@ public sealed partial class LibraryPage : Page
     {
         try
         {
-            MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, HeaderGrid, SegmentTrack, ContentHost);
             if (SegmentList.SelectedIndex != ViewModel.SelectedTab)
                 SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 4);
             _segmentNav.Sync(animate: false);
@@ -75,20 +74,15 @@ public sealed partial class LibraryPage : Page
     private static void UpdateCoverLayout(GridView? grid)
     {
         if (grid?.ItemsPanelRoot is not ItemsWrapGrid panel || grid.ActualWidth <= 20) return;
-        var available = grid.ActualWidth - 12;
-        // Keep card width bounded (<= 196 DIP) across narrow/high-DPI and ultrawide monitors
-        // so cards never balloon into oversized vertical billboards that push badges/titles off-screen.
-        var columns = Math.Clamp((int)Math.Ceiling(available / 196.0), 1, 10);
-        var cellWidth = Math.Floor(available / columns);
-        if (cellWidth < 136 && columns > 1)
-        {
-            columns = Math.Max(1, (int)(available / 140.0));
-            cellWidth = Math.Floor(available / columns);
-        }
-        var posterWidth = Math.Max(90, cellWidth - 12);
-        var cellHeight = Math.Round(posterWidth * 1.45) + 72;
-        if (Math.Abs(panel.ItemWidth - cellWidth) > 0.5) panel.ItemWidth = cellWidth;
-        if (Math.Abs(panel.ItemHeight - cellHeight) > 0.5) panel.ItemHeight = cellHeight;
+        var viewport = VisualTreeHelpers.FindDescendant<ScrollViewer>(grid)?.ViewportWidth ?? 0;
+        var width = viewport > 0 ? Math.Min(viewport, grid.ActualWidth) : grid.ActualWidth;
+        var wide = grid.Name is "LocalGrid" or "DownloadsGrid" ||
+            grid.Name == "HistoryGrid" && grid.Items.Count > 0 &&
+            grid.Items.Take(12).All(item => item is HistoryEntry { LocalMediaPath: not null });
+        var layout = CoverLayout.Measure(width, wide, 0, grid.XamlRoot?.RasterizationScale ?? 1);
+        var height = layout.CellHeight + Math.Ceiling(47 * Math.Max(0, AppTypography.Scale - 1));
+        if (!double.IsFinite(panel.ItemWidth) || Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
+        if (!double.IsFinite(panel.ItemHeight) || Math.Abs(panel.ItemHeight - height) > .01) panel.ItemHeight = height;
     }
 
     private void OnSegmentSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -97,7 +91,7 @@ public sealed partial class LibraryPage : Page
         if (SegmentList.SelectedIndex < 0 || previous == SegmentList.SelectedIndex) return;
         ViewModel.SelectedTab = SegmentList.SelectedIndex;
         SetHistoryEditMode(false);
-        MotionService.EnterSection(ContentHost, offsetY: 0, offsetX: SegmentList.SelectedIndex > previous ? 18 : -18);
+        MotionService.SlideAcross(ContentHost, SegmentList.SelectedIndex > previous ? 12 : -12);
         DispatcherQueue.TryEnqueue(UpdateVisibleCoverLayout);
     }
 
@@ -109,7 +103,8 @@ public sealed partial class LibraryPage : Page
         if (HistoryGrid is null) return;
         HistoryGrid.IsItemClickEnabled = !enabled;
         HistoryGrid.SelectionMode = enabled ? ListViewSelectionMode.Multiple : ListViewSelectionMode.None;
-        ManageHistoryButton.Content = enabled ? "完成" : "管理观看记录";
+        ManageHistoryButton.Content = enabled ? "完成" : "管理记录";
+        SearchBox.IsEnabled = LibraryRefreshButton.IsEnabled = !enabled;
         SelectVisibleHistoryButton.Visibility = DeleteSelectedHistoryButton.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         UpdateHistorySelection();
     }
@@ -124,14 +119,16 @@ public sealed partial class LibraryPage : Page
         DeleteSelectedHistoryButton.IsEnabled = count > 0;
         DeleteSelectedHistoryButton.Content = count == 0 ? "删除所选" : $"删除所选（{count}）";
         var editing = HistoryGrid?.SelectionMode == ListViewSelectionMode.Multiple;
-        for (var index = 0; HistoryGrid is not null && index < HistoryGrid.Items.Count; index++)
+        if (HistoryGrid?.ItemsPanelRoot is not ItemsWrapGrid panel) return;
+        var end = Math.Min(HistoryGrid.Items.Count - 1, panel.LastCacheIndex);
+        for (var index = Math.Max(0, panel.FirstCacheIndex); index <= end; index++)
             if (HistoryGrid.ContainerFromIndex(index) is GridViewItem item) UpdateHistoryCard(item, editing, item.IsSelected);
     }
 
     private void OnHistoryCardChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        if (args.ItemContainer is GridViewItem item)
-            UpdateHistoryCard(item, HistoryGrid.SelectionMode == ListViewSelectionMode.Multiple, HistoryGrid.SelectedItems.Contains(args.Item));
+        if (!args.InRecycleQueue && args.ItemContainer is GridViewItem item)
+            UpdateHistoryCard(item, HistoryGrid.SelectionMode == ListViewSelectionMode.Multiple, item.IsSelected);
     }
 
     private static void UpdateHistoryCard(GridViewItem item, bool editing, bool selected)
@@ -154,7 +151,7 @@ public sealed partial class LibraryPage : Page
                 $"删除 {selected.Length} 条观看记录？",
                 "这些记录的播放进度与已看集数将一并清除。",
                 "删除",
-                eyebrow: "COLLECTION · 观看记录",
+                eyebrow: "观看记录",
                 theme: ActualTheme);
             if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
                 SetHistoryEditMode(false);
@@ -322,13 +319,19 @@ public sealed partial class LibraryPage : Page
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         var width = e.NewSize.Width;
-        var narrow = width < 700;
-        var mediaToolbarNarrow = width < 620;
+        var narrow = width < 740 * AppTypography.Scale;
+        var mediaToolbarNarrow = width < 1100 * AppTypography.Scale;
         var veryNarrow = width < 540;
-        RootLayout.Padding = veryNarrow ? new Thickness(16, 8, 16, 20) : new Thickness(32, 10, 32, 24);
-        HeaderSubtitle.Visibility = veryNarrow ? Visibility.Collapsed : Visibility.Visible;
+        RootLayout.Padding = veryNarrow ? new Thickness(16, 8, 16, 20) : new Thickness(30, 12, 30, 22);
+        var stacked = width < 990 * AppTypography.Scale;
+        Grid.SetColumnSpan(SegmentTrack, stacked ? 2 : 1);
+        Grid.SetColumn(TabTools, stacked ? 0 : 1);
+        Grid.SetColumnSpan(TabTools, stacked ? 2 : 1);
+        Grid.SetRow(TabTools, stacked ? 1 : 0);
+        TabTools.Margin = new Thickness(0, stacked ? 8 : 0, 0, 0);
+        TabTools.HorizontalAlignment = stacked ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         HeaderGrid.RowSpacing = narrow ? 10 : 0;
-        SearchBox.Width = narrow ? double.NaN : 220;
+        SearchBox.Width = narrow ? double.NaN : Math.Clamp(width * .25, 210, 400);
         SearchBox.HorizontalAlignment = narrow ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
         Grid.SetRow(SearchBox, narrow ? 1 : 0);
         Grid.SetColumn(SearchBox, narrow ? 0 : 1);
@@ -347,13 +350,17 @@ public sealed partial class LibraryPage : Page
         DispatcherQueue.TryEnqueue(() => UpdateVisibleCoverLayout());
     }
 
-    private async void OnRefreshClick(object sender, RoutedEventArgs e)
+    private void OnRefreshClick(object sender, RoutedEventArgs e) => Refresh();
+
+    internal async void Refresh()
     {
+        if (!LibraryRefreshButton.IsEnabled || _dialogOpen) return;
         try
         {
             if (ViewModel.IsLocalTab) await ViewModel.RefreshLocalCommand.ExecuteAsync(null);
             else if (ViewModel.IsMediaServerTab) await ViewModel.RefreshMediaServerAsync();
             else await ViewModel.LoadCommand.ExecuteAsync(null);
+            if (IsLoaded) UpdateVisibleCoverLayout();
         }
         catch (Exception ex) { Diagnostics.Log($"刷新媒体库失败: {ex.GetType().Name}"); }
     }

@@ -1,4 +1,5 @@
 <Page
+    FontFamily="{ThemeResource BodyFontFamily}"
     x:Class="TV.Views.VodPage"
     x:Name="PageRoot"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -11,25 +12,275 @@
     <Page.Resources>
         <local:BoolToVisibilityConverter x:Key="BoolToVisibility" />
         <local:StringToVisibilityConverter x:Key="StringToVisibility" />
+        <LinearGradientBrush x:Key="GalleryShade" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#00071020" Offset="0" />
+            <GradientStop Color="#40071020" Offset=".28" />
+            <GradientStop Color="#BA071020" Offset=".58" />
+            <GradientStop Color="#F2081122" Offset="1" />
+        </LinearGradientBrush>
+        <Style x:Key="FeatureTile" TargetType="Button" BasedOn="{StaticResource MediaTileStyle}">
+            <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
+            <Setter Property="controls:GlassOpticsEngine.Profile" Value="Cinema" />
+            <Setter Property="CornerRadius" Value="20" />
+            <Setter Property="Background" Value="#101A30" />
+        </Style>
+        <DataTemplate x:Key="MainFeature">
+            <Border CornerRadius="20" Background="#18263D">
+                <Grid SizeChanged="OnSpotlightSizeChanged" Loaded="OnFeatureLoaded">
+                    <Grid x:Name="Wash" IsHitTestVisible="False">
+                        <Grid.Background>
+                            <ImageBrush ImageSource="{Binding FeatureArt}" Stretch="UniformToFill" AlignmentY="Center" />
+                        </Grid.Background>
+                        <Border>
+                            <Border.Background>
+                                <AcrylicBrush TintColor="#102039" TintOpacity=".08" TintLuminosityOpacity=".17" FallbackColor="#93142039" />
+                            </Border.Background>
+                        </Border>
+                    </Grid>
+                    <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
+                            Visibility="{Binding FeatureArt, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                    <Border x:Name="GalleryArt" HorizontalAlignment="Right" Width="272">
+                        <Border.Background>
+                            <ImageBrush ImageSource="{Binding FeatureArt}" Stretch="UniformToFill" AlignmentY="Center" />
+                        </Border.Background>
+                    </Border>
+                    <Rectangle IsHitTestVisible="False" x:Name="FeatureEdge">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush StartPoint="0,.5" EndPoint="1,.5">
+                                <GradientStop Color="#820C182F" Offset="0" />
+                                <GradientStop Color="#900C182F" Offset=".16" />
+                                <GradientStop Color="#FF0C182F" Offset=".59" />
+                                <GradientStop Color="#000C182F" Offset=".69" />
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                    <Rectangle x:Name="GlassFloor" VerticalAlignment="Bottom" Fill="{StaticResource GalleryShade}" />
+                    <Grid x:Name="MainCaption" Margin="26,18" VerticalAlignment="Bottom" ColumnSpacing="18">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                        <StackPanel x:Name="CaptionInfo" HorizontalAlignment="Left" VerticalAlignment="Bottom" Spacing="7">
+                            <TextBlock Text="{Binding SpotlightMetadata}" FontSize="{ThemeResource TypeSize16}" FontWeight="Medium" Foreground="#DCF8F1"
+                                       TextTrimming="CharacterEllipsis" Visibility="{Binding SpotlightMetadata, Converter={StaticResource StringToVisibility}}" />
+                            <TextBlock x:Name="FeatureTitle" Text="{Binding Item.Name}" FontFamily="{ThemeResource CardFontFamily}" FontSize="{ThemeResource TypeSize36}"
+                                       FontWeight="Bold" Foreground="White" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding FeatureCast}" FontSize="{ThemeResource TypeSize16}" FontWeight="Medium" Foreground="#F5F9FF"
+                                       TextTrimming="CharacterEllipsis" Visibility="{Binding FeatureCast, Converter={StaticResource StringToVisibility}}" />
+                        </StackPanel>
+                        <Border Grid.Column="1" Width="46" Height="46" CornerRadius="23" BorderBrush="#83FFFFFF" BorderThickness="1" VerticalAlignment="Bottom">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint=".45,1">
+                                    <GradientStop Color="#69FFFFFF" Offset="0" /><GradientStop Color="#2CFFFFFF" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.Background>
+                            <controls:LineIcon PathData="{StaticResource IconChevronRight}" IconSize="24" Foreground="White" />
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="SideFeature">
+            <Border CornerRadius="20" Background="#1B2942">
+                <Grid SizeChanged="OnSpotlightSizeChanged" Loaded="OnFeatureLoaded">
+                    <Grid x:Name="Wash" IsHitTestVisible="False">
+                        <Grid.Background>
+                            <ImageBrush ImageSource="{Binding Poster}" Stretch="UniformToFill" />
+                        </Grid.Background>
+                        <Border>
+                            <Border.Background>
+                                <AcrylicBrush TintColor="#142038" TintOpacity=".42" TintLuminosityOpacity=".26" FallbackColor="#CD111C30" />
+                            </Border.Background>
+                        </Border>
+                    </Grid>
+                    <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
+                            Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                    <Border x:Name="GalleryArt">
+                        <Border.Background>
+                            <ImageBrush ImageSource="{Binding Poster}" Stretch="Uniform" AlignmentY="Top" />
+                        </Border.Background>
+                    </Border>
+                    <Rectangle x:Name="GlassFloor" Fill="{StaticResource GalleryShade}" VerticalAlignment="Bottom" />
+                    <StackPanel Margin="16,14" Spacing="3" VerticalAlignment="Bottom">
+                        <TextBlock x:Name="FeatureTitle" Tag="{Binding Item.Name}" FontFamily="{ThemeResource CardFontFamily}" FontSize="{ThemeResource TypeSize20}"
+                                   Foreground="White" FontWeight="SemiBold" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding FeatureLine}" Foreground="#E1F0F6FF" FontSize="{ThemeResource TypeSize15}"
+                                   TextTrimming="CharacterEllipsis" Visibility="{Binding FeatureLine, Converter={StaticResource StringToVisibility}}" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
     </Page.Resources>
 
-    <Grid x:Name="VodRoot" Padding="{StaticResource PagePaddingWide}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-
-        <!-- 主内容舞台：底层全高海报流 + 顶层 GPU 1:1 可打断收起画册画廊与吸顶磨砂筛选坞 -->
-        <Grid x:Name="VodStage" Grid.Row="0">
-            <!-- 画框质感海报网格：顶部放置与 TopCollapsibleBand + StickyDockBand 等高的透明占位 Header，杜绝滚动高度突变与抖动 -->
-            <GridView x:Name="Posters" AutomationProperties.Name="点播海报" Loaded="OnPostersLoaded"
-                      Unloaded="OnPostersUnloaded" ItemsSource="{Binding Items}" SelectionMode="None"
+    <Grid x:Name="VodRoot" SizeChanged="OnVodResize" Padding="30,4,16,6">
+        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+        <Grid x:Name="VodStage">
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+            <Grid x:Name="BrowseHeader" Margin="0,0,16,12" RowSpacing="0" ColumnSpacing="12">
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="SourcePath" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <DropDownButton x:Name="RepoSwitcherButton"
+                                    Style="{StaticResource GlassDropDownButtonStyle}"
+                                    Background="{ThemeResource GlassChipBrush}"
+                                    BorderBrush="{ThemeResource GlassEdgeBrush}"
+                                    Height="40" MinHeight="40" CornerRadius="12"
+                                    controls:GlassOpticsEngine.RadiusOverride="12"
+                                    Padding="13,0,11,0" VerticalAlignment="Center"
+                                    ToolTipService.ToolTip="切换片源仓库（右键刷新当前仓库）"
+                                    AutomationProperties.Name="切换仓库">
+                        <DropDownButton.Content>
+                            <TextBlock Text="{Binding ActiveRepositoryName}" Style="{StaticResource BodyText}"
+                                       Foreground="{ThemeResource PrimaryTextBrush}" MaxWidth="168"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        </DropDownButton.Content>
+                        <DropDownButton.Flyout>
+                            <MenuFlyout x:Name="RepoSwitcherFlyout" Placement="BottomEdgeAlignedLeft" Opening="OnRepoMenuOpening" />
+                        </DropDownButton.Flyout>
+                        <DropDownButton.ContextFlyout>
+                            <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                                <MenuFlyoutItem Text="刷新当前仓库" Click="OnRefreshRepositoryClick"
+                                                AutomationProperties.Name="刷新当前仓库" />
+                            </MenuFlyout>
+                        </DropDownButton.ContextFlyout>
+                    </DropDownButton>
+                    <controls:LineIcon PathData="{StaticResource IconChevronRight}" IconSize="15" Foreground="{ThemeResource SecondaryTextBrush}" />
+                    <controls:AnchoredChoice x:Name="SiteChoice" Header="站点" ShowHeader="False" ItemsSource="{Binding Sites}" MaxWidth="204"
+                                             DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedSite, Mode=TwoWay}"
+                                             PlaceholderText="选择站点" />
+                </StackPanel>
+                <ScrollViewer x:Name="CategoryScroller" Grid.Column="1"
+                              controls:ScrollWheelBehavior.HorizontalWheelMode="Direct"
+                              HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                              VerticalAlignment="Center">
+                    <Grid x:Name="CategoryTrackHost" VerticalAlignment="Center">
+                        <!-- 统一横向导航高反差弹簧滑行胶囊：单实例物理跟随，杜绝多选态残留 -->
+                        <Border x:Name="CategoryGlidePill" Height="38" Width="84"
+                                CornerRadius="19"
+                                Background="{ThemeResource NavChipSelectedBackgroundBrush}"
+                                HorizontalAlignment="Left" VerticalAlignment="Center"
+                                Opacity="0" IsHitTestVisible="False" />
+                        <ListView x:Name="CategoryNavList" AutomationProperties.Name="点播分类"
+                                  ItemsSource="{Binding Categories}"
+                                  SelectionMode="Single" IsItemClickEnabled="False"
+                                  Background="Transparent" BorderThickness="0" Padding="0"
+                                  ItemContainerStyle="{StaticResource HorizontalNavChipItemStyle}"
+                                  SelectionChanged="OnCategorySelectionChanged"
+                                  ContainerContentChanging="OnCategoryContainerChanging"
+                                  ScrollViewer.HorizontalScrollMode="Disabled"
+                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                  ScrollViewer.VerticalScrollMode="Disabled"
+                                  ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                            <ListView.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ListView.ItemsPanel>
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection />
+                            </ListView.ItemContainerTransitions>
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Name}" Style="{StaticResource NavSegmentTextStyle}" VerticalAlignment="Center" />
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </Grid>
+                </ScrollViewer>
+                <StackPanel x:Name="ShelfTools" Orientation="Horizontal" Grid.Column="2" Spacing="7" VerticalAlignment="Center">
+                    <Button x:Name="ResumeButton" Visibility="Collapsed" Click="OnStartFilm" Style="{StaticResource SecondaryButtonStyle}"
+                            Content="继续观看" AutomationProperties.Name="继续观看" />
+                    <Button x:Name="FilterButton" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center"
+                            AutomationProperties.Name="筛选">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <controls:LineIcon PathData="{StaticResource IconFilter}" IconSize="16" />
+                            <TextBlock x:Name="FilterLabel" Text="{Binding FilterBadge}" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <Flyout Placement="BottomEdgeAlignedRight">
+                                <StackPanel Width="284" Spacing="14">
+                                    <StackPanel Spacing="{StaticResource SpaceSmall}"
+                                                Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
+                                        <controls:AnchoredChoice Header="类型" ItemsSource="{Binding TypeFilters}"
+                                                                 SelectedItem="{Binding TypeFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                        <controls:AnchoredChoice Header="年份" ItemsSource="{Binding YearFilters}"
+                                                                 SelectedItem="{Binding YearFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                        <controls:AnchoredChoice Header="排序" SelectedIndex="{Binding SortIndex, Mode=TwoWay}"
+                                                                 Options="默认|年份|评分" HorizontalAlignment="Stretch" />
+                                    </StackPanel>
+                                    <ItemsControl ItemsSource="{Binding CategoryFilters}"
+                                                  Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <controls:AnchoredChoice Header="{Binding Name}" ItemsSource="{Binding Values}" DisplayMemberPath="Name"
+                                                                         SelectedItem="{Binding Selected, Mode=TwoWay}" HorizontalAlignment="Stretch" Margin="0,0,0,8" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <Button Content="重置筛选" Command="{Binding ResetFiltersCommand}"
+                                            Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Left"
+                                            AutomationProperties.Name="重置筛选"
+                                            Visibility="{Binding HasActiveFilters, Converter={StaticResource BoolToVisibility}}" />
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                    <Button x:Name="ShelfMenu" Style="{StaticResource SecondaryButtonStyle}" ToolTipService.ToolTip="布局与封面" AutomationProperties.Name="布局与封面">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <controls:LineIcon PathData="{StaticResource IconShelf}" IconSize="19" />
+                            <TextBlock x:Name="LayoutLabel" Text="布局" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <Flyout Placement="BottomEdgeAlignedRight">
+                                <StackPanel Width="248" Spacing="16">
+                                    <TextBlock Text="布局" Style="{StaticResource SectionTitleText}" />
+                                    <ToggleSwitch x:Name="ShowSpotlight" OnContent="焦点推荐" OffContent="焦点推荐" IsOn="True"
+                                                  Toggled="OnShelfPreference" AutomationProperties.Name="焦点推荐" />
+                                    <ComboBox x:Name="CoverStyle" Header="封面比例" HorizontalAlignment="Stretch" SelectionChanged="OnShelfPreference">
+                                        <x:String>自动</x:String><x:String>宽屏</x:String><x:String>竖版</x:String>
+                                    </ComboBox>
+                                    <ComboBox x:Name="CoverSize" Header="封面尺寸" HorizontalAlignment="Stretch" SelectionChanged="OnShelfPreference">
+                                        <x:String>标准</x:String><x:String>紧凑</x:String><x:String>宽松</x:String>
+                                    </ComboBox>
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                    <Button x:Name="HeaderReloadButton" Style="{StaticResource IconButtonStyle}" Command="{Binding ReloadCommand}"
+                            ToolTipService.ToolTip="重新加载 (F5)" AutomationProperties.Name="重新加载">
+                        <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="17" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+            <ProgressBar IsIndeterminate="{Binding IsLoading}" Height="2" VerticalAlignment="Bottom" Grid.RowSpan="2" Canvas.ZIndex="32"
+                         Foreground="{ThemeResource VermilionBrush}"
+                         Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibility}}" />
+            <GridView x:Name="Posters" Grid.Row="1" AutomationProperties.Name="点播海报" Loaded="OnPostersLoaded"
+                      Unloaded="OnPostersUnloaded" ItemsSource="{Binding ShelfItems}"
+                      controls:ViewportPaging.Command="{Binding LoadMoreCommand}" controls:ViewportPaging.More="{Binding HasMore}"
+                      controls:ViewportPaging.Busy="{Binding IsLoading}" SelectionMode="None"
                       ContainerContentChanging="OnPosterContainerChanging" SizeChanged="OnPosterViewportChanged"
                       Padding="0" Background="Transparent" BorderThickness="0"
                       ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
                       ScrollViewer.IsVerticalScrollChainingEnabled="False">
                 <GridView.Header>
-                    <Border x:Name="ScrollTopSpacer" Height="328" IsHitTestVisible="False" />
+                    <Grid x:Name="GalleryHost" ColumnSpacing="14" Height="218" Margin="0,0,0,14" HorizontalAlignment="Left" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" /><ColumnDefinition x:Name="SideColumnA" Width="212" /><ColumnDefinition x:Name="SideColumnB" Width="212" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="Headliner" Grid.Column="0" Style="{StaticResource FeatureTile}"
+                                Click="OnCardClick" Content="{Binding}"
+                                ContentTemplate="{StaticResource MainFeature}" PointerEntered="OnFeaturedIn" PointerExited="OnFeaturedOut"
+                                AutomationProperties.Name="{Binding Item.Name}" ToolTipService.ToolTip="{Binding Item.Name}" />
+                        <Button x:Name="SecondFeature" Grid.Column="1" Style="{StaticResource FeatureTile}"
+                                Click="OnCardClick" Content="{Binding}"
+                                ContentTemplate="{StaticResource SideFeature}" PointerEntered="OnFeaturedIn" PointerExited="OnFeaturedOut"
+                                AutomationProperties.Name="{Binding Item.Name}" ToolTipService.ToolTip="{Binding Item.Name}" />
+                        <Button x:Name="ThirdFeature" Grid.Column="2" Style="{StaticResource FeatureTile}"
+                                Click="OnCardClick" Content="{Binding}"
+                                ContentTemplate="{StaticResource SideFeature}" PointerEntered="OnFeaturedIn" PointerExited="OnFeaturedOut"
+                                AutomationProperties.Name="{Binding Item.Name}" ToolTipService.ToolTip="{Binding Item.Name}" />
+                    </Grid>
                 </GridView.Header>
                 <GridView.ItemsPanel>
                     <ItemsPanelTemplate>
@@ -41,22 +292,20 @@
                         <Setter Property="Padding" Value="0" />
                         <Setter Property="Margin" Value="0" />
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                        <Setter Property="VerticalContentAlignment" Value="Top" />
+                        <Setter Property="VerticalContentAlignment" Value="Stretch" />
                     </Style>
                 </GridView.ItemContainerStyle>
                 <GridView.ItemTemplate>
                     <DataTemplate>
-                        <Button Padding="0" BorderThickness="0" Background="Transparent"
-                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        <Button Style="{StaticResource MediaTileStyle}" ToolTipService.ToolTip="{Binding Item.Name}"
                                 AutomationProperties.Name="{Binding Item.Name}"
-                                Margin="0,4,18,20" Click="OnCardClick"
+                                Margin="0,4,14,16" Click="OnCardClick"
                                 PointerEntered="OnCardIn" PointerExited="OnCardOut"
                                 PointerPressed="OnCardPressed" PointerReleased="OnCardReleased" PointerCanceled="OnCardReleased">
                             <Grid RowSpacing="9">
                                 <Grid.RowDefinitions>
-                                    <RowDefinition Height="270" />
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="49" />
                                 </Grid.RowDefinitions>
 
                                 <Border x:Name="PosterFrame" Grid.Row="0" Style="{StaticResource GlassOpticalPanelBorderStyle}"
@@ -64,10 +313,9 @@
                                         BorderThickness="1" BorderBrush="{ThemeResource GlassEdgeBrush}"
                                         Background="{ThemeResource PosterPlaceholderBrush}">
                                     <Grid>
-                                        <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="30"
-                                                           Foreground="{ThemeResource TertiaryTextBrush}"
-                                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <Image x:Name="PosterArt" Source="{Binding Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
+                                        <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
+                                                Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                                        <Image x:Name="PosterArt" Source="{Binding Poster}" Stretch="UniformToFill" />
                                         <Rectangle VerticalAlignment="Bottom" Height="56" IsHitTestVisible="False">
                                             <Rectangle.Fill>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -76,20 +324,20 @@
                                                 </LinearGradientBrush>
                                             </Rectangle.Fill>
                                         </Rectangle>
-                                        <Border Visibility="{Binding Item.Remarks, Converter={StaticResource StringToVisibility}}"
+                                        <Border Visibility="{Binding Badge, Converter={StaticResource StringToVisibility}}"
                                                 Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#2EFFFFFF" BorderThickness="1"
-                                                CornerRadius="5" Height="24" Padding="8,0"
-                                                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="9">
-                                            <TextBlock Text="{Binding Item.Remarks}" FontSize="{StaticResource FontSizeMeta}"
+                                                CornerRadius="8" Height="26" Padding="8,0"
+                                                HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="9">
+                                            <TextBlock Text="{Binding Badge}" FontSize="{ThemeResource FontSizeMeta}"
                                                        FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}"
                                                        MaxWidth="112" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                         </Border>
                                         <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
                                                 Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#2EFFFFFF" BorderThickness="1"
-                                                CornerRadius="5" Height="24" Padding="8,0"
+                                                CornerRadius="8" Height="26" Padding="8,0"
                                                 HorizontalAlignment="Right" VerticalAlignment="Top" Margin="9">
                                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                                <Ellipse Width="4.5" Height="4.5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
+                                                <Ellipse Width="4.5" Height="4.5" Fill="#63E8B0" VerticalAlignment="Center" />
                                                 <TextBlock Text="{Binding Rating}" Style="{StaticResource MonoMetaText}"
                                                            FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}" VerticalAlignment="Center" />
                                             </StackPanel>
@@ -106,364 +354,171 @@
                                     </Grid>
                                 </Border>
 
-                                <TextBlock Grid.Row="1" Text="{Binding Item.Name}" Style="{StaticResource CardTitleText}" MaxLines="1" />
-                                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6">
-                                    <TextBlock Text="{Binding Item.Year}" Style="{StaticResource MonoMetaText}"
-                                               Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
-                                    <TextBlock Text="·" Style="{StaticResource MetaText}"
-                                               Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
-                                    <TextBlock Text="{Binding Item.SiteName}" Style="{StaticResource MetaText}"
-                                               TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
+                                <TextBlock Grid.Row="1" Text="{Binding Item.Name}" Style="{StaticResource CardTitleText}"
+                                           TextWrapping="Wrap" MaxLines="2" Margin="1,0" TextTrimming="CharacterEllipsis" />
                             </Grid>
                         </Button>
                     </DataTemplate>
                 </GridView.ItemTemplate>
             </GridView>
-
-            <!-- 顶部画册报头 + 展陈宽幅卡片（随下滑在 GPU 线程跟手微缩滑隐，任意瞬间可打断折返） -->
-            <StackPanel x:Name="TopCollapsibleBand" VerticalAlignment="Top" Canvas.ZIndex="10"
-                        Margin="0,0,16,0" Padding="0,0,0,8" Spacing="10" Background="Transparent"
-                        SizeChanged="OnHeaderBandSizeChanged">
-                <!-- 现代平面画册报头：左画册索引 + 主标题 + 磨砂站点标 / 右极简磨砂操作 -->
-                <Grid x:Name="BrowseHeader" Margin="0,0,0,2">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Spacing="2" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                            <TextBlock Text="01 · ARCHIVE" Style="{StaticResource EyebrowText}" VerticalAlignment="Center" />
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
-                            <TextBlock Text="点播" Style="{StaticResource PageTitleText}" VerticalAlignment="Center" />
-                            <DropDownButton x:Name="RepoSwitcherButton"
-                                            Style="{StaticResource GlassDropDownButtonStyle}"
-                                            Background="{ThemeResource GlassChipBrush}"
-                                            BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                            Height="34" MinHeight="34" CornerRadius="17"
-                                            controls:GlassOpticsEngine.RadiusOverride="17"
-                                            Padding="13,0,11,0" VerticalAlignment="Center"
-                                            ToolTipService.ToolTip="切换片源仓库（右键刷新当前仓库）"
-                                            AutomationProperties.Name="切换仓库">
-                                <DropDownButton.Content>
-                                    <TextBlock Text="{Binding ActiveRepositoryName}" Style="{StaticResource MetaText}"
-                                               Foreground="{ThemeResource PrimaryTextBrush}" MaxWidth="220"
-                                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                </DropDownButton.Content>
-                                <DropDownButton.Flyout>
-                                    <MenuFlyout x:Name="RepoSwitcherFlyout" Placement="BottomEdgeAlignedLeft" Opening="OnRepoMenuOpening" />
-                                </DropDownButton.Flyout>
-                                <DropDownButton.ContextFlyout>
-                                    <MenuFlyout Placement="BottomEdgeAlignedLeft">
-                                        <MenuFlyoutItem Text="刷新当前仓库" Click="OnRefreshRepositoryClick"
-                                                        AutomationProperties.Name="刷新当前仓库" />
-                                    </MenuFlyout>
-                                </DropDownButton.ContextFlyout>
-                            </DropDownButton>
-                        </StackPanel>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <Button x:Name="HeaderSearchButton" Style="{StaticResource SecondaryButtonStyle}" Click="OnSearchClick"
-                                ToolTipService.ToolTip="全站搜索 (Ctrl+F)" AutomationProperties.Name="打开搜索">
-                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="15" />
-                                <TextBlock Text="搜索" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                        <Button x:Name="HeaderReloadButton" Style="{StaticResource IconButtonStyle}" Command="{Binding ReloadCommand}"
-                                ToolTipService.ToolTip="重新加载 (F5)" AutomationProperties.Name="重新加载">
-                            <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="17" />
-                        </Button>
-                    </StackPanel>
-                </Grid>
-
-                <!-- 美术馆宽幅展陈画廊：磨砂铭牌 + 内嵌图景微缩放（Shift+滚轮可横滑，普通滚轮穿透驱动页面纵滑） -->
-                <Grid x:Name="GalleryHost">
-                    <ScrollViewer x:Name="GalleryScroller" Height="186"
-                                  controls:ScrollWheelBehavior.HorizontalWheelMode="ShiftOnly"
-                                  Visibility="{Binding ShowGallery, Converter={StaticResource BoolToVisibility}}"
-                                  HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
-                                  VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
-                        <ItemsControl ItemsSource="{Binding GalleryItems}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <StackPanel Orientation="Horizontal" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Button Width="336" Height="176" Margin="0,4,18,6" Padding="0" BorderThickness="0"
-                                            Background="Transparent"
-                                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
-                                            AutomationProperties.Name="{Binding Item.Name}"
-                                            Loaded="OnFeaturedLoaded" Click="OnCardClick"
-                                            PointerEntered="OnFeaturedIn" PointerExited="OnFeaturedOut"
-                                            PointerPressed="OnCardPressed" PointerReleased="OnCardReleased" PointerCanceled="OnCardReleased">
-                                        <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
-                                                CornerRadius="{StaticResource RadiusPanel}" BorderThickness="1"
-                                                BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                                Background="{ThemeResource PosterPlaceholderBrush}">
-                                            <Grid>
-                                                <Image x:Name="GalleryArt" Source="{Binding Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
-                                                <Rectangle IsHitTestVisible="False">
-                                                    <Rectangle.Fill>
-                                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                                            <GradientStop Color="#000B0B0D" Offset="0.22" />
-                                                            <GradientStop Color="#A60B0B0D" Offset="1" />
-                                                        </LinearGradientBrush>
-                                                    </Rectangle.Fill>
-                                                </Rectangle>
-                                                <!-- 右上极简磨砂评分印记 -->
-                                                <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
-                                                        Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#33FFFFFF" BorderThickness="1"
-                                                        CornerRadius="6" Height="24" Padding="8,0"
-                                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12">
-                                                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                                        <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                                                        <TextBlock Text="{Binding Rating}" Style="{StaticResource MonoMetaText}"
-                                                                   FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}" VerticalAlignment="Center" />
-                                                    </StackPanel>
-                                                </Border>
-                                                <!-- 底部光学展陈铭牌 -->
-                                                <Border VerticalAlignment="Bottom" Margin="10"
-                                                        Background="{ThemeResource GlassDarkBadgeBrush}"
-                                                        BorderBrush="{StaticResource PlayerGlassBorderBrush}" BorderThickness="1"
-                                                        CornerRadius="10" Padding="12,8">
-                                                    <StackPanel Spacing="2">
-                                                        <TextBlock Text="{Binding Item.Remarks}" Style="{StaticResource MetaText}"
-                                                                   FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeAccentBrush}"
-                                                                   MaxLines="1" TextTrimming="CharacterEllipsis"
-                                                                   Visibility="{Binding Item.Remarks, Converter={StaticResource StringToVisibility}}" />
-                                                        <TextBlock Text="{Binding Item.Name}" FontSize="{StaticResource FontSizeCardTitle}"
-                                                                   LineHeight="{StaticResource LineHeightCardTitle}" FontWeight="SemiBold"
-                                                                   Foreground="{ThemeResource GlassDarkBadgeInkBrush}" MaxLines="1" TextTrimming="CharacterEllipsis" />
-                                                    </StackPanel>
-                                                </Border>
-                                            </Grid>
-                                        </Border>
-                                    </Button>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                    </ScrollViewer>
-                </Grid>
-            </StackPanel>
-
-            <!-- 吸顶磨砂筛选坞 + 细丝加载条：随滚动 1:1 丝滑上移并无缝化为悬浮磨砂玻璃坞 -->
-            <StackPanel x:Name="StickyDockBand" VerticalAlignment="Top" Canvas.ZIndex="20"
-                        Margin="0,0,16,0" SizeChanged="OnHeaderBandSizeChanged">
-                <Grid x:Name="FilterDock" Margin="0,0,0,8">
-                    <controls:GlassSurface x:Name="FilterDockGlass"
-                                           CornerRadius="14" Opacity="0" IsHitTestVisible="False">
-                        <controls:GlassSurface.Shadow>
-                            <ThemeShadow x:Name="FilterDockShadow" />
-                        </controls:GlassSurface.Shadow>
-                    </controls:GlassSurface>
-                    <Border x:Name="FilterDockDivider" Height="1"
-                            Background="{ThemeResource DividerBrush}"
-                            VerticalAlignment="Bottom" IsHitTestVisible="False" />
-                    <Grid x:Name="FilterBar" Padding="10,8,10,10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <ScrollViewer x:Name="CategoryScroller"
-                                      controls:ScrollWheelBehavior.HorizontalWheelMode="ShiftOnly"
-                                      HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
-                                      VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
-                                      VerticalAlignment="Center">
-                            <Grid x:Name="CategoryTrackHost" VerticalAlignment="Center">
-                                <!-- 统一横向导航高反差弹簧滑行胶囊：单实例物理跟随，杜绝多选态残留 -->
-                                <Border x:Name="CategoryGlidePill" Height="38" Width="84"
-                                        CornerRadius="19"
-                                        Background="{ThemeResource NavChipSelectedBackgroundBrush}"
-                                        HorizontalAlignment="Left" VerticalAlignment="Center"
-                                        Opacity="0" IsHitTestVisible="False" />
-                                <ListView x:Name="CategoryNavList" AutomationProperties.Name="点播分类"
-                                          ItemsSource="{Binding Categories}"
-                                          SelectionMode="Single" IsItemClickEnabled="False"
-                                          Background="Transparent" BorderThickness="0" Padding="0"
-                                          ItemContainerStyle="{StaticResource HorizontalNavChipItemStyle}"
-                                          SelectionChanged="OnCategorySelectionChanged"
-                                          ContainerContentChanging="OnCategoryContainerChanging"
-                                          ScrollViewer.HorizontalScrollMode="Disabled"
-                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                          ScrollViewer.VerticalScrollMode="Disabled"
-                                          ScrollViewer.VerticalScrollBarVisibility="Disabled">
-                                    <ListView.ItemsPanel>
-                                        <ItemsPanelTemplate>
-                                            <StackPanel Orientation="Horizontal" />
-                                        </ItemsPanelTemplate>
-                                    </ListView.ItemsPanel>
-                                    <ListView.ItemContainerTransitions>
-                                        <TransitionCollection />
-                                    </ListView.ItemContainerTransitions>
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding Name}" Style="{StaticResource NavSegmentTextStyle}" VerticalAlignment="Center" />
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
-                            </Grid>
-                        </ScrollViewer>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="12,0,0,0">
-                            <controls:AnchoredChoice Header="站点" ItemsSource="{Binding Sites}" MaxWidth="204"
-                                                     DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedSite, Mode=TwoWay}"
-                                                     PlaceholderText="选择站点" />
-                            <Button x:Name="FilterButton" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center"
-                                    AutomationProperties.Name="筛选">
-                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                    <controls:LineIcon PathData="{StaticResource IconFilter}" IconSize="16" />
-                                    <TextBlock Text="{Binding FilterBadge}" VerticalAlignment="Center" />
-                                </StackPanel>
-                                <Button.Flyout>
-                                    <Flyout Placement="BottomEdgeAlignedRight">
-                                        <StackPanel Width="284" Spacing="14">
-                                            <StackPanel Spacing="{StaticResource SpaceSmall}"
-                                                        Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
-                                                <controls:AnchoredChoice Header="类型" ItemsSource="{Binding TypeFilters}"
-                                                                         SelectedItem="{Binding TypeFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
-                                                <controls:AnchoredChoice Header="年份" ItemsSource="{Binding YearFilters}"
-                                                                         SelectedItem="{Binding YearFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
-                                                <controls:AnchoredChoice Header="排序" SelectedIndex="{Binding SortIndex, Mode=TwoWay}"
-                                                                         Options="默认|年份|评分" HorizontalAlignment="Stretch" />
-                                            </StackPanel>
-                                            <ItemsControl ItemsSource="{Binding CategoryFilters}"
-                                                          Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <controls:AnchoredChoice Header="{Binding Name}" ItemsSource="{Binding Values}" DisplayMemberPath="Name"
-                                                                                 SelectedItem="{Binding Selected, Mode=TwoWay}" HorizontalAlignment="Stretch" Margin="0,0,0,8" />
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                            <Button Content="重置筛选" Command="{Binding ResetFiltersCommand}"
-                                                    Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Left"
-                                                    AutomationProperties.Name="重置筛选"
-                                                    Visibility="{Binding HasActiveFilters, Converter={StaticResource BoolToVisibility}}" />
-                                        </StackPanel>
-                                    </Flyout>
-                                </Button.Flyout>
-                            </Button>
-                        </StackPanel>
-                    </Grid>
-                </Grid>
-
-                <ProgressBar IsIndeterminate="{Binding IsLoading}" Height="2" Margin="2,0,2,4"
-                             Foreground="{ThemeResource VermilionBrush}"
-                             Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibility}}" />
-            </StackPanel>
-
-            <!-- 统一特殊站点功能跳转页（设置/配置/网盘/本地媒体库/推送/市场） -->
-            <Grid x:Name="SpecialSiteJumpHost"
-                  Visibility="{Binding ShowSpecialSiteJumpPage, Converter={StaticResource BoolToVisibility}}"
-                  Canvas.ZIndex="15" Padding="24,148,24,24" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
-                        Background="{ThemeResource SettingsCardBackgroundBrush}"
-                        BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
-                        MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <StackPanel Spacing="14">
-                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <Ellipse Width="6" Height="6" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding SpecialSiteEyebrow}" Style="{StaticResource EyebrowText}" VerticalAlignment="Center" />
-                        </StackPanel>
-                        <TextBlock Text="{Binding SpecialSiteTitle}" Style="{StaticResource SectionTitleText}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding SpecialSiteSubtitle}" Style="{StaticResource BodyText}"
-                                   Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
-                        <Border Background="{ThemeResource GlassChipBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                BorderThickness="1" CornerRadius="8" Padding="10,6" HorizontalAlignment="Left">
-                            <TextBlock Text="{Binding SpecialSiteOriginLabel}" Style="{StaticResource MonoMetaText}" TextTrimming="CharacterEllipsis" />
-                        </Border>
-                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
-                            <Button Content="{Binding SpecialSitePrimaryAction}" Style="{StaticResource PrimaryButtonStyle}"
-                                    Click="OnSiteToolClick" AutomationProperties.Name="打开对应功能页面" />
-                            <Button Content="{Binding SpecialSiteSecondaryAction}" Style="{StaticResource SecondaryButtonStyle}"
-                                    Visibility="{Binding HasSpecialSiteSecondaryAction, Converter={StaticResource BoolToVisibility}}"
-                                    Click="OnSiteToolSecondaryClick" AutomationProperties.Name="打开关联功能页面" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-            </Grid>
-
-            <Grid x:Name="SiteUnavailableHost" Visibility="{Binding ShowSiteUnavailablePage, Converter={StaticResource BoolToVisibility}}"
-                  Canvas.ZIndex="18" Padding="24,148,24,24" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
-                        Background="{ThemeResource SettingsCardBackgroundBrush}"
-                        BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
-                        MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="420">
+                <!-- 统一特殊站点功能跳转页（设置/配置/网盘/本地媒体库/推送/市场） -->
+                <Grid x:Name="SpecialSiteJumpHost"
+                      Visibility="{Binding ShowSpecialSiteJumpPage, Converter={StaticResource BoolToVisibility}}"
+                      Canvas.ZIndex="15" Grid.Row="1" Padding="12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                    <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
+                            Background="{ThemeResource SettingsCardBackgroundBrush}"
+                            BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
+                            MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <StackPanel Spacing="14">
-                            <TextBlock Text="站点适配提示" Style="{StaticResource EyebrowText}" />
-                            <TextBlock Text="{Binding SiteUnavailableTitle}" Style="{StaticResource SectionTitleText}" TextWrapping="Wrap" />
-                            <TextBlock Text="{Binding SelectedSite.Name}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
-                            <TextBlock Text="{Binding SiteUnavailableCause}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
-                            <TextBlock Text="{Binding SiteUnavailableMessage}" Style="{StaticResource BodyText}"
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Ellipse Width="6" Height="6" Fill="#63E8B0" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding SpecialSiteEyebrow}" Style="{StaticResource EyebrowText}" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock Text="{Binding SpecialSiteTitle}" Style="{StaticResource SectionTitleText}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding SpecialSiteSubtitle}" Style="{StaticResource BodyText}"
                                        Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
-                            <TextBlock Text="可切换上方站点；仓库或适配包更新后，可重新检查。"
-                                       Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                            <Border Background="{ThemeResource GlassChipBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}"
+                                    BorderThickness="1" CornerRadius="8" Padding="10,6" HorizontalAlignment="Left">
+                                <TextBlock Text="{Binding SpecialSiteOriginLabel}" Style="{StaticResource MonoMetaText}" TextTrimming="CharacterEllipsis" />
+                            </Border>
                             <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
-                                <Button Content="重新检查" Command="{Binding ReloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
-                                        AutomationProperties.Name="重新检查站点适配" />
-                                <Button Content="管理仓库与适配包" Click="OnEmptyImportRepositoryClick" Style="{StaticResource SecondaryButtonStyle}"
-                                        AutomationProperties.Name="管理仓库与适配包" />
+                                <Button Content="{Binding SpecialSitePrimaryAction}" Style="{StaticResource PrimaryButtonStyle}"
+                                        Click="OnSiteToolClick" AutomationProperties.Name="打开对应功能页面" />
+                                <Button Content="{Binding SpecialSiteSecondaryAction}" Style="{StaticResource SecondaryButtonStyle}"
+                                        Visibility="{Binding HasSpecialSiteSecondaryAction, Converter={StaticResource BoolToVisibility}}"
+                                        Click="OnSiteToolSecondaryClick" AutomationProperties.Name="打开关联功能页面" />
                             </StackPanel>
                         </StackPanel>
-                    </ScrollViewer>
-                </Border>
+                    </Border>
+                </Grid>
+
+                <Grid x:Name="SiteUnavailableHost" Visibility="{Binding ShowSiteUnavailablePage, Converter={StaticResource BoolToVisibility}}"
+                      Canvas.ZIndex="18" Grid.Row="1" Padding="12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+                    <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
+                            Background="{ThemeResource SettingsCardBackgroundBrush}"
+                            BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
+                            MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="420">
+                            <StackPanel Spacing="14">
+                                    <TextBlock Text="{Binding SiteUnavailableTitle}" Style="{StaticResource SectionTitleText}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SelectedSite.Name}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SiteUnavailableCause}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding SiteUnavailableMessage}" Style="{StaticResource BodyText}"
+                                           Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
+                                    <Button Content="重新检查" Command="{Binding ReloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
+                                            AutomationProperties.Name="重新检查站点适配" />
+                                    <Button Content="管理仓库与适配包" Click="OnEmptyImportRepositoryClick" Style="{StaticResource SecondaryButtonStyle}"
+                                            AutomationProperties.Name="管理仓库与适配包" />
+                                </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
+
+                <Button x:Name="BackToTop" Grid.Row="1" Visibility="Collapsed" Click="OnTopClick" Canvas.ZIndex="30"
+                        Style="{StaticResource GlassFabButtonStyle}"
+                        AutomationProperties.Name="回到顶部" ToolTipService.ToolTip="回到顶部"
+                        HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,20,18">
+                    <controls:LineIcon PathData="{StaticResource IconArrowUp}" IconSize="18" />
+                </Button>
             </Grid>
-
-            <Grid Visibility="{Binding ShowEmptyRepositoryState, Converter={StaticResource BoolToVisibility}}"
-                  Canvas.ZIndex="20" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="560" Margin="24">
-                <Border Style="{StaticResource GlassOpticalPanelBorderStyle}"
-                        Background="{ThemeResource SettingsCardBackgroundBrush}"
-                        BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusPanel}" Padding="36,32">
-                    <StackPanel Spacing="14" HorizontalAlignment="Center">
-                        <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="42"
-                                           Foreground="{ThemeResource TertiaryTextBrush}" HorizontalAlignment="Center" />
-                        <TextBlock Text="从仓库开始你的媒体库" Style="{StaticResource SectionTitleText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" />
-                        <TextBlock Style="{StaticResource BodyText}" Foreground="{ThemeResource SecondaryTextBrush}"
-                                   TextAlignment="Center" TextWrapping="Wrap"
-                                   Text="当前未导入任何仓库，也没有启用的仓库适配包。导入对应仓库后，客户端会提示并下载匹配的适配包；你也可以直接播放本地视频。" />
-                        <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,8,0,0">
-                            <Button Content="导入仓库" Style="{StaticResource PrimaryButtonStyle}"
-                                    Click="OnEmptyImportRepositoryClick" AutomationProperties.Name="导入仓库" />
-                            <Button Content="播放本地视频" Style="{StaticResource SecondaryButtonStyle}"
-                                    Click="OnEmptyOpenLocalVideoClick" AutomationProperties.Name="播放本地视频" />
-                        </StackPanel>
-                        <TextBlock Text="仓库与适配包需一一对应；未导入对应仓库时，下载前会给出地址提示。"
-                                   Style="{StaticResource MetaText}" TextWrapping="Wrap" TextAlignment="Center" />
-                    </StackPanel>
-                </Border>
-            </Grid>
-
-            <Button x:Name="BackToTop" Visibility="Collapsed" Click="OnTopClick" Canvas.ZIndex="30"
-                    Style="{StaticResource GlassFabButtonStyle}"
-                    AutomationProperties.Name="回到顶部" ToolTipService.ToolTip="回到顶部"
-                    HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,20,18">
-                <controls:LineIcon PathData="{StaticResource IconArrowUp}" IconSize="18" />
-            </Button>
-        </Grid>
-
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="16" Margin="0,12,0,0">
+        <StackPanel x:Name="BrowseFooter" Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="16" Margin="0,12,0,0">
             <Button Content="{Binding SiteToolAction}" Style="{StaticResource SecondaryButtonStyle}"
                     Visibility="{Binding HasSiteTool, Converter={StaticResource BoolToVisibility}}" Click="OnSiteToolClick" />
             <Button Content="打开投屏接收" Style="{StaticResource SecondaryButtonStyle}"
                     Visibility="{Binding IsPushSite, Converter={StaticResource BoolToVisibility}}" Click="OnSiteCastClick" />
-            <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource MetaText}" VerticalAlignment="Center"
-                       MaxWidth="460" TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodyText}" VerticalAlignment="Center"
+                       MaxWidth="460" ToolTipService.ToolTip="{Binding StatusMessage}" TextTrimming="CharacterEllipsis" />
             <Button Content="完成验证" Style="{StaticResource PrimaryButtonStyle}"
                     Click="OnVerifySiteClick"
                     AutomationProperties.Name="完成站点验证"
                     Visibility="{Binding HasPendingVerification, Converter={StaticResource BoolToVisibility}}" />
-            <Button Content="加载更多" Style="{StaticResource SecondaryButtonStyle}"
-                    Command="{Binding LoadMoreCommand}"
-                    Visibility="{Binding HasMore, Converter={StaticResource BoolToVisibility}}" />
         </StackPanel>
+
+        <ScrollViewer x:Name="WelcomeScroll" Grid.RowSpan="2" Visibility="Collapsed"
+                      VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+            <StackPanel x:Name="Welcome" Spacing="20" MaxWidth="1320" Padding="0,0,8,24">
+                <Border x:Name="WelcomeFrame" CornerRadius="22" Background="#162639" MinHeight="288">
+                    <Grid>
+                        <controls:CinemaLandscape />
+                        <StackPanel x:Name="WelcomeCopy" Spacing="14" Padding="36" VerticalAlignment="Center" HorizontalAlignment="Left">
+                            <Border Width="34" Height="4" Background="#FF947A" CornerRadius="2" HorizontalAlignment="Left" />
+                            <TextBlock x:Name="WelcomeTitle" Text="今天看什么？" Foreground="White"
+                                       Style="{StaticResource DisplayText}" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="WelcomeHint" Visibility="Collapsed" Foreground="#EFF4FA"
+                                       Style="{StaticResource BodyText}" MaxWidth="344" HorizontalAlignment="Left" />
+                            <ProgressBar x:Name="ResumeMeter" Maximum="100" Foreground="#FF947A" Background="#60FFFFFF"
+                                         Visibility="Collapsed" Width="220" HorizontalAlignment="Left" />
+                            <controls:WrapPanel HorizontalSpacing="10" Margin="0,10,0,0">
+                                <Button x:Name="StartFilm" Click="OnStartFilm" AutomationProperties.Name="播放本地视频"
+                                        Background="White" Foreground="#14263B" Padding="18,10" CornerRadius="10">
+                                    <StackPanel Orientation="Horizontal" Spacing="9">
+                                        <FontIcon Glyph="&#xE768;" FontSize="15" />
+                                        <TextBlock x:Name="StartLabel" Text="播放本地视频" FontWeight="SemiBold" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="AddSource" Click="OnEmptyImportRepositoryClick" Content="导入仓库" AutomationProperties.Name="导入仓库"
+                                        Background="#8017283E" Foreground="White" BorderBrush="#90FFFFFF" Padding="18,10" CornerRadius="10" />
+                            </controls:WrapPanel>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                <Grid x:Name="WelcomeLinks" ColumnSpacing="12" RowSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Button Grid.Column="0" Tag="library" Click="OnWelcomeLink" AutomationProperties.Name="媒体库"
+                            Style="{StaticResource SecondaryButtonStyle}" Padding="18,16" MinHeight="106"
+                            CornerRadius="15" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Grid RowSpacing="8">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:LineIcon PathData="{StaticResource IconLibrary}" IconSize="20" Foreground="{ThemeResource AccentBrush}" />
+                                <TextBlock Grid.Column="1" Text="媒体库" Style="{StaticResource CardTitleText}" VerticalAlignment="Center"/>
+                                <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="14" />
+                            </Grid>
+                        </Grid>
+                    </Button>
+                    <Button Grid.Column="1" Tag="widgets" Click="OnWelcomeLink" AutomationProperties.Name="组件商店"
+                            Style="{StaticResource SecondaryButtonStyle}" Padding="18,16" MinHeight="106"
+                            CornerRadius="15" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Grid RowSpacing="8">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:LineIcon PathData="{StaticResource IconWidgets}" IconSize="20" Foreground="{ThemeResource AccentBrush}" />
+                                <TextBlock Grid.Column="1" Text="组件商店" Style="{StaticResource CardTitleText}" VerticalAlignment="Center"/>
+                                <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="14" />
+                            </Grid>
+                        </Grid>
+                    </Button>
+                    <Button Grid.Column="2" Tag="cloud" Click="OnWelcomeLink" AutomationProperties.Name="我的云盘"
+                            Style="{StaticResource SecondaryButtonStyle}" Padding="18,16" MinHeight="106"
+                            CornerRadius="15" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Grid RowSpacing="8">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <controls:LineIcon PathData="{StaticResource IconCloud}" IconSize="20" Foreground="{ThemeResource AccentBrush}" />
+                                <TextBlock Grid.Column="1" Text="我的云盘" Style="{StaticResource CardTitleText}" VerticalAlignment="Center"/>
+                                <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="14" />
+                            </Grid>
+                        </Grid>
+                    </Button>
+                </Grid>
+                <TextBlock x:Name="WelcomeStatus" Style="{StaticResource SecondaryText}" />
+            </StackPanel>
+        </ScrollViewer>
     </Grid>
 </Page>

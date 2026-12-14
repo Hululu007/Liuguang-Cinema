@@ -1,6 +1,6 @@
 #define MyAppName "流光影院"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.2"
+  #define MyAppVersion "3.0.0"
 #endif
 #ifndef MyAppId
   #define MyAppId "{{C5F4C5D7-89F2-4D33-A0FC-34DC04A7A60D}"
@@ -36,10 +36,9 @@ SetupMutex=LiuguangCinema.Setup.C5F4C5D7-89F2-4D33-A0FC-34DC04A7A60D
 Uninstallable=not IsPortableSilentUpdate
 CreateUninstallRegKey={#UninstallRegKey}
 OutputBaseFilename=TV-Setup-x64
-; Instant-launch installer tuning (non-regression enforced by scripts/Test-InstallerLaunchSpeed.ps1):
-; - InternalCompressLevel=none: zero-overhead SetupLdr unpacking (<10ms)
-; - SolidCompression=no: avoids whole-archive sequential scan/seek on launch
-; - lzma2/fast + 4MB dictionary: fast decompression & lean download size
+; Keep installer and update package compression settings in sync.
+; Measure actual time to TWizardForm with scripts/Test-InstallerLaunchSpeed.ps1.
+; Loader compression alone cannot predict the cost of process creation.
 InternalCompressLevel=none
 SolidCompression=no
 Compression=lzma2/fast
@@ -145,8 +144,11 @@ begin
   if HasDirCommandLineSwitch then exit;
   CurrentDir := RemoveBackslash(Trim(WizardForm.DirEdit.Text));
   DefaultDir := RemoveBackslash(ExpandConstant('{localappdata}\Programs\{#MyAppName}'));
-  if IsPollutedOrTempInstallDir(CurrentDir) or
-     ((CompareText(CurrentDir, DefaultDir) <> 0) and (not DirExists(CurrentDir)) and (not FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}'))) then
+  { Avoid remote probes before the wizard appears. Installation still checks
+    the selected directory and every lock before changing the payload. }
+  if CompareText(CurrentDir, DefaultDir) = 0 then exit;
+  if IsNetworkDir(CurrentDir) and (not IsPollutedOrTempInstallDir(CurrentDir)) then exit;
+  if IsPollutedOrTempInstallDir(CurrentDir) or (not DirExists(CurrentDir)) then
   begin
     RecoveredDir := '';
     if not TryResolveInstallDirFromShortcut(ExpandConstant('{userprograms}\{#MyAppName}\{#MyAppName}.lnk'), RecoveredDir) then

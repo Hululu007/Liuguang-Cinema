@@ -22,8 +22,46 @@ using TV.Services.Playback;
 
 internal static class PlaybackStabilityRegressions
 {
+#if !WINUI_PLAYBACK_QA
+    // Explicit headless path. Count actual PCM frames and sample part of each buffer while
+    // libvlc owns it. Never save audio, call out to the UI or throw on a native callback.
+    internal sealed class PcmMeter
+    {
+        private long _frames;
+        private int _signal;
+        public long Frames => Interlocked.Read(ref _frames);
+        public bool HasSignal => Volatile.Read(ref _signal) != 0;
+
+        private void Accept(IntPtr data, IntPtr samples, uint count, long pts)
+        {
+            if (samples == IntPtr.Zero || count == 0) return;
+            if (!HasSignal)
+            {
+                for (int i = 0; i < Math.Min(count, 128u); i++)
+                {
+                    if (Math.Abs((int)System.Runtime.InteropServices.Marshal.ReadInt16(samples, i * 4)) <= 2) continue;
+                    Volatile.Write(ref _signal, 1);
+                    break;
+                }
+            }
+            Interlocked.Add(ref _frames, count);
+        }
+
+        public PlayerService CreatePlayer(bool memory)
+        {
+            if (memory)
+            {
+                Console.WriteLine("Audio output: decoded PCM to memory (S16N stereo 48000Hz). No device output is tested.");
+                return new PlayerService(Accept);
+            }
+            var player = new PlayerService();
+            player.SetVolume(0);
+            return player;
+        }
+    }
+
     internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check, bool automaticQuality = false,
-        bool hardwareDecoding = false)
+        bool hardwareDecoding = false, bool decodeToMemory = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds * 2 + 180));
         var token = deadline.Token;
@@ -66,7 +104,9 @@ internal static class PlaybackStabilityRegressions
         foreach (var mode in online ? new[] { "online-direct", "online-resolved" } : new[] { "local", "paced-proxy" })
         {
             Console.WriteLine("## Playback and audio/video stability: " + mode);
-            using var player = new PlayerService { HardwareDecoding = hardwareDecoding };
+            var pcm = new PcmMeter();
+            using var player = pcm.CreatePlayer(decodeToMemory);
+            player.HardwareDecoding = hardwareDecoding;
             Console.WriteLine("Decoder: " + (hardwareDecoding ? "hardware-preferred" : "software"));
             // Dummy vout cannot provide the D3D11 device/output lifetime used by the real WinUI surface.
             // Software is the deterministic headless gate; hardware is an explicit driver diagnostic.
@@ -75,7 +115,6 @@ internal static class PlaybackStabilityRegressions
                 .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
             typeof(PlayerService).GetField("_libVLC", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Vlc);
             typeof(PlayerService).GetField("_mediaPlayer", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Player);
-            player.SetVolume(0);
             var faults = new ConcurrentQueue<string>();
             var timestampErrors = 0;
             var monitoring = false;
@@ -241,13 +280,15 @@ internal static class PlaybackStabilityRegressions
             var stats = observed.Statistics;
             uint liveWidth = 0, liveHeight = 0;
             player.MediaPlayer.Size(0, ref liveWidth, ref liveHeight);
-            metrics.Add(new { mode, startupMs, seconds = watch.Elapsed.TotalSeconds, seeks, maximumClockGapMs = maximumGap,
+            metrics.Add(new { mode, decodeToMemory, pcmFrames = pcm.Frames, pcm.HasSignal, startupMs, seconds = watch.Elapsed.TotalSeconds, seeks, maximumClockGapMs = maximumGap,
                 missingAudioSamples = audioMissing, fatalAudioFaults = faults.Count, lateDrops, outputFlushes, silenceInserts, stats.DecodedAudio, stats.DecodedVideo,
                 stats.PlayedAudioBuffers, stats.LostAudioBuffers, stats.DisplayedPictures, stats.LostPictures,
                 beforeControlsLostAudio = beforeControls.LostAudioBuffers, beforeControlsLostPictures = beforeControls.LostPictures,
                 initialLostAudio = initialStats.LostAudioBuffers, initialLostPictures = initialStats.LostPictures,
                 thumbnailMs = timings, maximumSeekSettleMs, liveWidth, liveHeight, snapshotHeight = player.LastSnapshot.VideoFormat?.Height });
             Console.WriteLine(JsonSerializer.Serialize(metrics.Last()));
+            if (decodeToMemory)
+                check(pcm.Frames > 48000 * 5, mode + " delivered at least five seconds of actual PCM to the in-memory output");
             check(stats.DecodedAudio > 0 && stats.DecodedVideo > 0, mode + " native statistics confirm decoded audio and video frames");
             Console.WriteLine("## Resume and audio/video continuity: " + mode);
             var selection = await player.CaptureTrackSelectionAsync(token);
@@ -357,19 +398,24 @@ internal static class PlaybackStabilityRegressions
         writer.Write(frame.Bgra);
     }
 
-    private sealed class PacedMediaOrigin : IDisposable
+#endif
+    internal sealed class PacedMediaOrigin : IDisposable
     {
         private readonly string _file;
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _lifetime = new();
         private readonly Task _loop;
         internal string Url { get; }
+        private int _gone, _wrong;
+        internal int GoneRequests => Volatile.Read(ref _gone);
+        internal int WrongRequests => Volatile.Read(ref _wrong);
         internal PacedMediaOrigin(string file)
         {
+            if (!File.Exists(file)) throw new FileNotFoundException("The paced media sample is missing.");
             _file = file;
             _listener.Start();
             Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/sample.mp4";
-            _loop = AcceptAsync();
+            _loop = Task.Run(AcceptAsync);
         }
         private async Task AcceptAsync()
         {
@@ -418,6 +464,14 @@ internal static class PlaybackStabilityRegressions
                             }
                         }
                         partial = true;
+                    }
+                    if (request.StartsWith("GET /gone.mp4 ", StringComparison.Ordinal) ||
+                        request.StartsWith("GET /wrong.mp4 ", StringComparison.Ordinal))
+                    {
+                        if (request.StartsWith("GET /wrong", StringComparison.Ordinal)) Interlocked.Increment(ref _wrong);
+                        else Interlocked.Increment(ref _gone);
+                        await stream.WriteAsync("HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
+                        return;
                     }
                     if (from >= size || end < from)
                     {

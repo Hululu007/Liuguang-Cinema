@@ -33,7 +33,7 @@
                             <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="17" Foreground="#FFF8F7F2" />
                         </Button>
                         <Border Width="1" Height="16" Background="#30FFFFFF" VerticalAlignment="Center" />
-                        <TextBlock Text="音乐播放器" FontSize="14" FontWeight="SemiBold"
+                        <TextBlock Text="音乐播放器" FontSize="{ThemeResource TypeSize14}" FontWeight="SemiBold"
                                    Foreground="#FFF8F7F2" VerticalAlignment="Center" />
                     </StackPanel>
                 </controls:GlassSurface>
@@ -86,7 +86,7 @@
                     <StackPanel Spacing="4" MaxWidth="320" HorizontalAlignment="Center">
                         <TextBlock x:Name="TrackTitle" TextWrapping="WrapWholeWords" MaxLines="2"
                                    TextAlignment="Center" Style="{StaticResource SectionTitleText}"
-                                   FontFamily="{StaticResource DisplayFontFamily}" Foreground="#FFF8F7F2" />
+                                   FontFamily="{ThemeResource DisplayFontFamily}" Foreground="#FFF8F7F2" />
                         <TextBlock x:Name="TrackArtist" TextAlignment="Center" Style="{StaticResource SecondaryText}"
                                    Foreground="#B8F8F7F2" Visibility="Collapsed" />
                         <TextBlock x:Name="TrackFormat" TextAlignment="Center" Style="{StaticResource MetaText}"
@@ -118,10 +118,10 @@
                                             Background="Transparent" BorderBrush="Transparent" BorderThickness="1">
                                         <StackPanel Spacing="3">
                                             <TextBlock Text="{Binding Primary}" TextWrapping="Wrap" FontSize="{StaticResource MusicLyricFontSize}"
-                                                       LineHeight="36" FontFamily="{StaticResource DisplayFontFamily}" FontWeight="SemiBold"
+                                                       LineHeight="36" FontFamily="{ThemeResource DisplayFontFamily}" FontWeight="SemiBold"
                                                        Foreground="#FFF8F7F2" />
-                                            <TextBlock Text="{Binding Secondary}" TextWrapping="Wrap" FontSize="16"
-                                                       LineHeight="23" FontFamily="{StaticResource BodyFontFamily}" Foreground="#DAF8F7F2"
+                                            <TextBlock Text="{Binding Secondary}" TextWrapping="Wrap" FontSize="{ThemeResource TypeSize16}"
+                                                       LineHeight="23" FontFamily="{ThemeResource BodyFontFamily}" Foreground="#DAF8F7F2"
                                                        Visibility="{Binding Secondary, Converter={StaticResource MusicTextVisibility}}" />
                                         </StackPanel>
                                     </Border>

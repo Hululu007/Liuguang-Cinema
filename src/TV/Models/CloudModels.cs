@@ -22,6 +22,7 @@ public sealed record CloudAccountInfo(
         _ => provider.ToString()
     };
     public string LoginAutomationName => Name + "扫码";
+    public bool HasCredentials => State is not CloudAccountState.NotLoggedIn;
     public bool IsLoggedIn => State == CloudAccountState.LoggedIn;
     public bool IsWarning => State is CloudAccountState.Expired or CloudAccountState.Error;
     public bool IsNeutral => !IsLoggedIn && !IsWarning;

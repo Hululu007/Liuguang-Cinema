@@ -39,6 +39,7 @@ public sealed class SourceRecoveryService(AppServices services)
     {
         if (site.Type is 0 or 1 or 4) return 0;
         if (Native.HttpSpiderProvider.Supports(site) ||
+            Native.ZhinanVodProvider.Supports(site) ||
             Native.WoggNativeProvider.Supports(site) ||
             Native.GuaziVodProvider.Supports(site) ||
             Native.ReboVodProvider.Supports(site) ||
@@ -50,6 +51,9 @@ public sealed class SourceRecoveryService(AppServices services)
             Native.HtmlVodProvider.Supports(site) ||
             Native.BilibiliVodProvider.Supports(site) ||
             Native.AndroidAppVodProvider.Supports(site) ||
+            Native.JianpianVodProvider.Supports(site) ||
+            Native.TuXiaoBeiVodProvider.Supports(site) ||
+            Native.App99VodProvider.Supports(site) ||
             Native.UniversalProtocolVodProvider.Supports(site))
             return 0;
         if (Spider.JsSpiderClient.Supports(site) || Spider.PySpiderClient.Supports(site))
@@ -72,7 +76,8 @@ public sealed class SourceRecoveryService(AppServices services)
 
         var concurrency = await ReadConcurrencyAsync(token).ConfigureAwait(false);
         var activeBudget = Math.Max(14, limit * 3);
-        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: activeBudget, IsUnsupportedNativeSite);
+        bool Skip(SourceSite site) => IsUnsupportedNativeSite(site) || !services.Vod.CanSearch(site);
+        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: activeBudget, Skip);
         // If the active repo has few fast desktop-native candidates (e.g. heavily .so-gated repos),
         // append top desktop-native sites from the user's other imported repositories as seamless fallback.
         var activeNativeCount = sites.Count(s => ComputeSitePriority(s) <= 1);
@@ -82,8 +87,8 @@ public sealed class SourceRecoveryService(AppServices services)
             var extraSites = services.Config.Repositories
                 .Where(r => !string.Equals(r.Id, services.Config.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase))
                 .SelectMany(r => r.Document.Sites)
-                .Where(s => ComputeSitePriority(s) == 0 && !IsUnsupportedNativeSite(s) && seenKeys.Add(s.Key));
-            sites.AddRange(SelectCandidateSites(extraSites, source.SiteKey, maxSites: Math.Max(6, limit * 2), IsUnsupportedNativeSite));
+                .Where(s => ComputeSitePriority(s) == 0 && !Skip(s) && seenKeys.Add(s.Key));
+            sites.AddRange(SelectCandidateSites(extraSites, source.SiteKey, maxSites: Math.Max(6, limit * 2), Skip));
         }
         if (sites.Count == 0) return [];
 
@@ -154,6 +159,7 @@ public sealed class SourceRecoveryService(AppServices services)
             .Where(site => site.IsSupported && site.Searchable != 0 &&
                 !string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) &&
                 site.Tool == SourceTool.None &&
+                Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(site.Key, site) &&
                 !Native.MyDriveVodProvider.Supports(site) &&
                 !Native.PushVodProvider.Supports(site) &&
                 !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) &&

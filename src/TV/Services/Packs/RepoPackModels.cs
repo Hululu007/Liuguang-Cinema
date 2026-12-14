@@ -66,6 +66,8 @@ public sealed class RepoPackSiteRule
     [JsonPropertyName("api")] public string Api { get; set; } = string.Empty;
     [JsonPropertyName("key")] public string Key { get; set; } = string.Empty;
     [JsonPropertyName("kind")] public string Kind { get; set; } = string.Empty; // alias | js | cms | bili-preset | info
+    [JsonPropertyName("unadaptable")] public bool Unadaptable { get; set; }
+    [JsonPropertyName("reason")] public string Reason { get; set; } = string.Empty;
     [JsonPropertyName("overrideUniversal")] public bool OverrideUniversal { get; set; }
     [JsonPropertyName("aliasApi")] public string AliasApi { get; set; } = string.Empty;
     [JsonPropertyName("aliasExt"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public JsonElement AliasExt { get; set; }
@@ -103,4 +105,7 @@ public sealed record RepoPackUpgradeSummary(
     int UpgradedCount,
     int FailedCount,
     IReadOnlyList<string> UpgradedNames,
-    IReadOnlyList<string> FailedNames);
+    IReadOnlyList<string> FailedNames)
+{
+    public bool VerifiedOnline { get; init; }
+}

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using TV.Models;
@@ -40,6 +41,15 @@ public sealed class VodClientRouter : IDisposable
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _searchReads = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<VodItem>>>> _detailReads = new();
     private static readonly TimeSpan DetailCacheLifetime = TimeSpan.FromMinutes(4);
+    // Closed-source FishGuard ARM .so sites whose ext is an encrypted Base64 blob, not a fetchable address.
+    private static readonly HashSet<string> FishGuardArmApis = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "csp_NiuLai", "csp_AppUn", "csp_App88", "csp_KaiFan", "csp_XieHui", "csp_ShangTou", "csp_FaDai",
+        "csp_HuangYou", "csp_SuiYuan", "csp_TangPing", "csp_LaiChuang", "csp_BanDeng", "csp_DengFeng",
+        "csp_AppGhg", "csp_DaDun", "csp_FanShu", "csp_XingHui", "csp_FishHxq", "csp_AppGet"
+    };
+    private enum JarArmorKind { None, ArmSoProtected, RemoteDexLoader }
+    private static readonly ConcurrentDictionary<string, (long LastWriteUtcTicks, long Length, JarArmorKind Kind)> JarArmorCache = new(StringComparer.OrdinalIgnoreCase);
 
     public VodClientRouter(
         CmsClient cms,
@@ -66,6 +76,177 @@ public sealed class VodClientRouter : IDisposable
         _py?.Dispose();
     }
 
+    // Only an actual C# rule may replace a missing AMNS implementation.
+    // An info row, a similarly named site or a Java-only route is not a mapping.
+    private INativePlaybackProvider? AmnsAlternative(SourceSite site)
+    {
+        if (!AmnsVodProvider.CanUseCatalogRule(site)) return null;
+        var incomplete = AmnsVodProvider.NeedsCatalogMapping(site);
+        if (_repoPack?.CanResolvePlayNatively(site) == true &&
+            (incomplete || _repoPack.CanOverrideUniversal(site))) return _repoPack;
+        return incomplete && _autoHtml?.CanHandle(site) == true ? _autoHtml : null;
+    }
+
+    // Resolve the same route as the UI, without making a network request.
+    // Never turn a runtime error or an unfinished protocol into a permanent exclusion.
+    public string DescribeCatalog(SourceSite site)
+    {
+        if (site.Tool != SourceTool.None) return "Tool";
+        try
+        {
+            if (TryResolveProvider(site, out var provider))
+            {
+                if (ReferenceEquals(provider, _repoPack) && _repoPack!.IsInfoOnly(site)) return "InfoOnly";
+                if (provider is AmnsVodProvider && AmnsVodProvider.NeedsCatalogMapping(site)) return "AmnsPending";
+                return provider.GetType().Name;
+            }
+        }
+        catch (SiteUnavailableException)
+        {
+            // A confirmed desktop boundary is a route label for the UI, not a transient error.
+            // Re-check the deterministic signals so a pack-supplied custom reason still maps
+            // here, while an ordinary "no desktop adaptation yet" notice keeps propagating.
+            if (TryGetConfirmedUnadaptable(site, out _)) return "Unadaptable";
+            throw;
+        }
+        if (_js is not null && JsSpiderClient.Supports(site)) return nameof(JsSpiderClient);
+        if (_py is not null && PySpiderClient.Supports(site)) return nameof(PySpiderClient);
+        return site.Type == 3 ? "Java CatVod" : "CMS";
+    }
+
+    public bool CanSearch(SourceSite site)
+    {
+        if (site.Searchable == 0 || site.Tool != SourceTool.None || PushVodProvider.Supports(site)) return false;
+        // Delegate to DescribeCatalog so working Priority 1-5 adapters always win, confirmed
+        // unadaptable boundaries ("Unadaptable") are excluded even when a JAR is declared, and
+        // ordinary info+JAR sites still resolve as "Java CatVod" and remain searchable.
+        try
+        {
+            var route = DescribeCatalog(site);
+            // A public structured index does not imply a working search or a playable stream.
+            return route is not ("InfoOnly" or "Unadaptable" or nameof(XifanCatalogProvider) or nameof(MusicChartCatalogProvider));
+        }
+        catch (SiteUnavailableException) { return false; }
+    }
+
+    // Evaluate a confirmed boundary only after every C#/JS/Py/executable-pack route above has
+    // had a chance to match, so a working adapter is never downgraded to a notice page.
+    private bool TryGetConfirmedUnadaptable(SourceSite site, out SiteUnavailableException unavailable)
+    {
+        if (string.IsNullOrWhiteSpace(site.Api))
+        {
+            unavailable = new SiteUnavailableException("请更新仓库，或让仓库作者补充站点接口。", "missing-site-api");
+            return true;
+        }
+        if (_repoPack is not null && _repoPack.IsConfirmedUnadaptable(site, out unavailable)) return true;
+        unavailable = null!;
+        if (FishGuardArmApis.Contains(site.Api) && IsEncryptedFishGuardExtension(site.Ext))
+        {
+            unavailable = new SiteUnavailableException(
+                $"{site.Name} 的配置符合 FishGuard 加密格式，当前没有匹配的 Windows 规则。请更新适配包或提供公开接口。",
+                "encrypted-native-ext");
+            return true;
+        }
+        if (site.Type == 3 && site.EffectiveJar.Length > 0 && !SpiderCatalog.IsBuiltIn(site.Api, site.Ext))
+        {
+            var armor = InspectLocalArmoredJar(site.EffectiveJar);
+            if (armor == JarArmorKind.ArmSoProtected)
+            {
+                unavailable = new SiteUnavailableException(
+                    $"{site.Name} 所在仓库包含 Android ARM 加固组件。当前没有匹配的 Windows 规则，请更新适配包或切换站点。",
+                    "arm-so-protected");
+                return true;
+            }
+            if (armor == JarArmorKind.RemoteDexLoader)
+            {
+                unavailable = new SiteUnavailableException(
+                    $"{site.Name} 所在仓库的外部适配包仅包含远端动态加载壳（DexClassLoader），无本地可执行协议且当前站点无 C# 映射，桌面端安全策略不允许加载。",
+                    "remote-dex-loader");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static JarArmorKind InspectLocalArmoredJar(string effectiveJar)
+    {
+        var raw = effectiveJar.Split(';', 2)[0].Trim();
+        if (!raw.StartsWith("file://", StringComparison.OrdinalIgnoreCase) || !Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+            return JarArmorKind.None;
+        var path = uri.LocalPath;
+        if (!File.Exists(path)) return JarArmorKind.None;
+        try
+        {
+            var info = new FileInfo(path);
+            if (JarArmorCache.TryGetValue(path, out var cached) &&
+                cached.LastWriteUtcTicks == info.LastWriteTimeUtc.Ticks && cached.Length == info.Length)
+                return cached.Kind;
+            var kind = ClassifyJarArchive(path);
+            if (JarArmorCache.Count > 128) JarArmorCache.Clear();
+            JarArmorCache[path] = (info.LastWriteTimeUtc.Ticks, info.Length, kind);
+            return kind;
+        }
+        catch (Exception) { return JarArmorKind.None; }
+    }
+
+    private static JarArmorKind ClassifyJarArchive(string path)
+    {
+        using var file = File.OpenRead(path);
+        var probeLen = (int)Math.Min(file.Length, 64 * 1024);
+        var head = new byte[probeLen];
+        file.ReadExactly(head);
+        var zipOffset = -1;
+        for (var i = 0; i <= probeLen - 4; i++)
+        {
+            if (head[i] == (byte)'P' && head[i + 1] == (byte)'K' && head[i + 2] == 3 && head[i + 3] == 4)
+            {
+                zipOffset = i;
+                break;
+            }
+        }
+        if (zipOffset < 0) return JarArmorKind.None;
+        Stream archiveStream = file;
+        MemoryStream? sliced = null;
+        try
+        {
+            if (zipOffset > 0)
+            {
+                if (file.Length - zipOffset > 32 * 1024 * 1024) return JarArmorKind.None;
+                file.Position = zipOffset;
+                sliced = new MemoryStream((int)(file.Length - zipOffset));
+                file.CopyTo(sliced);
+                sliced.Position = 0;
+                archiveStream = sliced;
+            }
+            else file.Position = 0;
+            using var zip = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: true);
+            foreach (var entry in zip.Entries)
+            {
+                var name = entry.FullName.Replace('\\', '/');
+                if (name.Equals("assets/hban.fuck", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("assets/wexshinidie.guard", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("assets/ftyshinidie.guard", StringComparison.OrdinalIgnoreCase))
+                    return JarArmorKind.ArmSoProtected;
+                if (name.Equals("assets/woshinidie.bin", StringComparison.OrdinalIgnoreCase))
+                    return JarArmorKind.RemoteDexLoader;
+            }
+            return JarArmorKind.None;
+        }
+        finally { sliced?.Dispose(); }
+    }
+
+    private static bool IsEncryptedFishGuardExtension(JsonElement ext)
+    {
+        if (ext.ValueKind != JsonValueKind.String) return false;
+        var value = ext.GetString()?.Trim();
+        // Only the observed binary envelope is a signal. Plain identifiers, malformed
+        // Base64 and encoded JSON are insufficient evidence to exclude a searchable site.
+        if (value is null || value.Length is < 88 or > 8192 || value.Length % 4 != 0 || value[0] != 'A') return false;
+        Span<byte> decoded = stackalloc byte[value.Length / 4 * 3];
+        return Convert.TryFromBase64String(value, decoded, out var written) && written >= 65 &&
+            decoded[0] == 1 && (written - 1) % 16 == 0;
+    }
+
     private bool TryResolveProvider(SourceSite site, out INativeVodProvider provider)
     {
         if (_packFallbacks.TryGetValue(site, out var cachedFallback) && cachedFallback.Expires > DateTimeOffset.UtcNow &&
@@ -78,6 +259,11 @@ public sealed class VodClientRouter : IDisposable
         // Priority 1: Native C# & Universal Protocol Providers (except when a RepoPack explicitly overrides a dead endpoint)
         if (_native.TryGet(site, out var native))
         {
+            if (native is AmnsVodProvider && AmnsAlternative(site) is { } alternative)
+            {
+                provider = alternative;
+                return true;
+            }
             if (native is UniversalProtocolVodProvider && _repoPack is not null && _repoPack.CanOverrideUniversal(site))
             {
                 provider = _repoPack;
@@ -93,7 +279,7 @@ public sealed class VodClientRouter : IDisposable
             return false;
         }
         // Priority 3: RepoPack explicit override for non-standard DOM sites
-        if (_repoPack is not null && _repoPack.CanOverrideUniversal(site))
+        if (_repoPack is not null && _repoPack.CanOverrideUniversal(site) && !_repoPack.IsInfoOnly(site))
         {
             provider = _repoPack;
             return true;
@@ -104,14 +290,22 @@ public sealed class VodClientRouter : IDisposable
             provider = _autoHtml;
             return true;
         }
-        // Priority 5: RepoPack dedicated adaptation rules
+        // Priority 5: RepoPack executable dedicated adaptation rules (must run before armored-JAR boundaries)
+        if (_repoPack is not null && _repoPack.CanHandle(site) && !_repoPack.IsInfoOnly(site))
+        {
+            provider = _repoPack;
+            return true;
+        }
+        // Priority 5.5: confirmed missing API / explicit pack boundary / encrypted ARM .so ext / armored local JAR.
+        if (TryGetConfirmedUnadaptable(site, out var unavailable)) throw unavailable;
+        // Priority 6: RepoPack regular info-only notice (does not shadow a real non-armored external JAR)
         if (_repoPack is not null && _repoPack.CanHandle(site) &&
             !(_repoPack.IsInfoOnly(site) && site.Type == 3 && site.EffectiveJar.Length > 0))
         {
             provider = _repoPack;
             return true;
         }
-        if (!site.IsSupported)
+        if (!site.IsSupported || site.Type == 3 && !SpiderCatalog.IsAvailable(site.Api, site.Ext, site.EffectiveJar, includePacks: false))
             throw new SiteUnavailableException("此站点尚无可用的桌面适配。请更新仓库与对应适配包，或切换其他站点。");
         provider = null!;
         return false;
@@ -194,8 +388,15 @@ public sealed class VodClientRouter : IDisposable
         return CloneResponse(result);
     }
 
-    internal bool CanFilterCategory(SourceSite site) => TryResolveProvider(site, out var native)
-        ? native is ICategoryFilterVodProvider : site.Type == 3;
+    internal bool CanFilterCategory(SourceSite site)
+    {
+        try
+        {
+            return TryResolveProvider(site, out var native)
+                ? native is ICategoryFilterVodProvider : site.Type == 3;
+        }
+        catch (SiteUnavailableException) { return false; }
+    }
 
     public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page = 1, CancellationToken cancellationToken = default) =>
         ReadSearchAsync(site, keyword, page, token => TryResolveProvider(site, out var native)
@@ -318,6 +519,11 @@ public sealed class VodClientRouter : IDisposable
         var hasPack = _repoPack?.CanResolvePlayNatively(site) == true;
         if (_native.TryGet(site, out var native) && native is INativePlaybackProvider playback)
         {
+            if (native is AmnsVodProvider && AmnsAlternative(site) is { } alternative)
+            {
+                provider = alternative;
+                return true;
+            }
             provider = native is UniversalProtocolVodProvider && hasPack && _repoPack!.CanOverrideUniversal(site) ? _repoPack! : playback;
             return true;
         }

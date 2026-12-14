@@ -28,6 +28,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _saveTimer;
     private readonly Dictionary<string, string> _pendingWrites = [];
     private readonly SemaphoreSlim _settingsWriteGate = new(1, 1);
+    private const long StorageUsageCacheTtlMs = 10_000;
+    private StorageUsageSnapshot? _storageUsageCache;
+    private long _storageUsageCacheAtMs;
 
     public SettingsViewModel(AppServices services)
     {
@@ -63,11 +66,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         _dispatcher.TryEnqueue(async () =>
         {
-            if (!_hasLoaded) return;
-            SyncRepositories();
-            ActiveSource = _services.Config.ActiveUrl;
-            SyncSourceNotice();
-            await UpdateSourceSummaryAsync();
+            try
+            {
+                if (!_hasLoaded) return;
+                SyncRepositories();
+                ActiveSource = _services.Config.ActiveUrl;
+                SyncSourceNotice();
+                await UpdateSourceSummaryAsync();
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.Log($"刷新源配置失败: {ex.GetType().Name} {ex.Message}");
+            }
         });
     }
 
@@ -82,7 +92,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isBusy;
     public ObservableCollection<SourceRepository> Repositories { get; } = [];
     public ObservableCollection<ImportedRepository> ImportedRepositories { get; } = [];
-    public ObservableCollection<ImportedRepository> VisibleImportedRepositories { get; } = [];
+    public sealed record RepositoryRow(ImportedRepository Source, bool Current)
+    {
+        public bool CanSwitch => !Current;
+    }
+    public ObservableCollection<RepositoryRow> VisibleImportedRepositories { get; } = [];
     public ObservableCollection<RepoPackItemViewModel> RepoPacks { get; } = [];
     public ObservableCollection<RepoPackItemViewModel> VisibleRepoPacks { get; } = [];
     private const int CollapsedListCount = 3;
@@ -115,7 +129,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         VisibleImportedRepositories.Clear();
         foreach (var repository in ShowAllSources ? ImportedRepositories : ImportedRepositories.Take(CollapsedListCount))
-            VisibleImportedRepositories.Add(repository);
+            VisibleImportedRepositories.Add(new(repository, IsCurrentImport(repository)));
         OnPropertyChanged(nameof(HasMoreSources));
         OnPropertyChanged(nameof(SourcesToggleLabel));
     }
@@ -282,17 +296,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             ActiveSource = _services.Config.ActiveUrl;
             SyncSourceNotice();
-            await RefreshCloudAccountsAsync();
-            await UpdateSourceSummaryAsync();
-            await RefreshStorageAsync();
+            // Independent panels: load them together and reuse the recent storage
+            // measurement on quick page re-entry (the explicit command still rescans).
+            await Task.WhenAll(RefreshCloudAccountsAsync(), UpdateSourceSummaryAsync(),
+                RefreshStorageCoreAsync(forceRefresh: false));
             return;
         }
         _loaded = false;
         ActiveSource = _services.Config.ActiveUrl;
         await LoadImportsAsync();
-        await RefreshCloudAccountsAsync();
-        await UpdateSourceSummaryAsync();
-        await RefreshStorageAsync();
+        await Task.WhenAll(RefreshCloudAccountsAsync(), UpdateSourceSummaryAsync(),
+            RefreshStorageCoreAsync(forceRefresh: false));
         await LoadPreferencesAsync();
         AliToken = string.Empty;
         QuarkCookie = string.Empty;
@@ -342,7 +356,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             CloudAcceleration = await Bool("playback.cloudAcceleration", true);
             CloudThreads = await Int("playback.cloudThreads", 3);
             CloudChunkMb = await Int("playback.cloudChunkMb", 2);
-            ThemeIndex = await Int("ui.theme", 0);
+            ThemeIndex = Math.Clamp(await Int("ui.theme", 4), 0, 4);
             AutoCheckUpdates = await Bool("updates.autoCheck", true);
             DnsIndex = await Int("network.dns", 0);
             DownloadFolder = await _services.Database.GetSettingAsync("downloads.defaultFolder") ?? AppPaths.DefaultDownloads;
@@ -613,7 +627,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task SelectImportedRepositoryAsync(ImportedRepository? repository)
     {
-        if (repository is null) return;
+        if (repository is null || IsCurrentImport(repository)) return;
         var repoId = Services.Configuration.SourceConfigService.ComputeRepositoryId(repository.Url);
         await SwitchRepositoryCoreAsync(repoId, repository.Name);
     }
@@ -631,11 +645,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex) { StatusMessage = "切换仓库失败：" + ex.Message; }
     }
 
+    private bool IsCurrentImport(ImportedRepository repository) => string.Equals(
+        Services.Configuration.SourceConfigService.ComputeRepositoryId(repository.Url),
+        _services.Config.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase);
+
     private void SyncRepositories()
     {
         _syncingRepository = true;
         try
         {
+            for (int i = 0; i < VisibleImportedRepositories.Count; i++)
+            {
+                var row = VisibleImportedRepositories[i];
+                var current = IsCurrentImport(row.Source);
+                if (row.Current != current) VisibleImportedRepositories[i] = row with { Current = current };
+            }
             Repositories.Clear();
             foreach (var repo in _services.Config.Repositories) Repositories.Add(repo);
             SelectedRepository = Repositories.FirstOrDefault(r => string.Equals(r.Id, _services.Config.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase))
@@ -775,7 +799,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var summary = await _services.RepoPacks.UpgradeInstalledPacksAsync(forceRefresh: true, includeBundledNewer: true, progress: progress);
             RepoPackDownloadProgress = 100;
             if (summary.CheckedCount == 0)
-                RepoPackStatus = "已安装的在线适配包均为最新版本。";
+                RepoPackStatus = summary.VerifiedOnline ? "未发现可用更新。" : "当前清单没有可用更新，联网确认失败。";
             else if (summary.FailedCount == 0)
                 RepoPackStatus = $"已自动更新 {summary.UpgradedCount} 个适配包：{string.Join("、", summary.UpgradedNames)}";
             else
@@ -791,11 +815,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally { IsDownloadingRepoPack = false; }
     }
 
-    private async Task RefreshRepoPacksSafeAsync(bool forceRefresh)
+    public Task CheckRepoPackAsync(RepoPackItemViewModel item) =>
+        item.CanCheckUpdate && !IsDownloadingRepoPack
+            ? RefreshRepoPacksSafeAsync(true, item) : Task.CompletedTask;
+
+    private async Task RefreshRepoPacksSafeAsync(bool forceRefresh, RepoPackItemViewModel? selected = null)
     {
-        if (IsLoadingRepoPacks) return;
+        if (IsLoadingRepoPacks || forceRefresh && IsDownloadingRepoPack) return;
         IsLoadingRepoPacks = true;
-        RepoPackStatus = "正在检查仓库资源包更新…";
+        RepoPackStatus = selected is null ? "正在检查仓库资源包更新…" : $"正在检查「{selected.Name}」…";
         try
         {
             if (await _services.RepoPacks.GetLocalCatalogAsync() is { } local)
@@ -811,11 +839,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 RepoPackCatalogSource.Bundled => "使用随客户端提供的清单",
                 _ => "在线清单已更新"
             };
-            var updates = _services.RepoPacks.GetAvailableOnlineUpdates(catalog.Manifest).Count;
+            var available = _services.RepoPacks.GetAvailableOnlineUpdates(catalog.Manifest);
+            var updates = available.Count;
             HasRepoPackUpdates = updates > 0;
             UpdateAllRepoPacksLabel = updates > 0 ? $"更新全部 ({updates})" : "更新全部";
             RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用资源包 · 本机已启用 {installedCount} 个" +
                 (updates > 0 ? $" · {updates} 个在线包可更新" : string.Empty);
+            if (selected is not null)
+            {
+                var row = RepoPacks.FirstOrDefault(p => p.Id.Equals(selected.Id, StringComparison.OrdinalIgnoreCase));
+                RepoPackStatus = row?.Entry is not { } entry || !row.CanCheckUpdate
+                    ? $"「{selected.Name}」已卸载、来自本地或不在清单中。"
+                    : available.Contains(entry) ? $"「{row.Name}」可更新到 v{entry.Version}，点击“更新”安装。"
+                    : catalog.Source == RepoPackCatalogSource.Online ? $"「{row.Name}」没有可用更新。"
+                    : $"「{row.Name}」暂时无法联网确认，{sourceText}。";
+            }
         }
         catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
         {
@@ -850,7 +888,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public async Task InstallRepoPackAsync(RepoPackItemViewModel? item)
     {
         if (item?.Entry is null || IsDownloadingRepoPack) return;
-        if (!await HasCorrespondingRepositoryAsync(item.Entry))
+        if (!item.IsInstalled && !await HasCorrespondingRepositoryAsync(item.Entry))
         {
             RepoPackStatus = MissingRepositoryMessage(item.Entry);
             StatusMessage = RepoPackStatus;
@@ -979,9 +1017,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private async Task UpdateSourceSummaryAsync()
     {
         var config = _services.Config.Current;
-        SourceSummary = config is null || _services.Config.ActiveRepository is not { } active
-            ? "导入仓库后可浏览点播和直播。"
-            : $"当前：{active.Name}（{config.Sites.Count} 个点播站点 · {config.Lives.Count} 个直播源）· 共 {Repositories.Count} 个仓库";
+        SourceSummary = config is null || _services.Config.ActiveRepository is null ? "未导入仓库"
+            : $"{Repositories.Count} 个仓库";
         if (DateTimeOffset.TryParse(await _services.Database.GetSettingAsync("source.lastRefresh"), System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.RoundtripKind, out var refreshed))
             LastSourceRefresh = "最近刷新 " + refreshed.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
@@ -991,8 +1028,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RefreshCloudAccountsAsync()
     {
-        var accounts = new List<CloudAccountInfo>();
-        foreach (var provider in Enum.GetValues<CloudProviderKind>()) accounts.Add(await _services.Cloud.GetAccountAsync(provider));
+        // Task.WhenAll preserves provider order in the result array; each account is
+        // an independent persisted read, so there is no reason to serialize them.
+        var accounts = await Task.WhenAll(Enum.GetValues<CloudProviderKind>()
+            .Select(provider => _services.Cloud.GetAccountAsync(provider)));
         CloudAccounts.Clear();
         foreach (var account in accounts) CloudAccounts.Add(account);
     }
@@ -1017,7 +1056,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private static void OpenCloudDrive() => App.Window.Navigate("cloud");
+    private static void OpenCloudDrive()
+    {
+        App.Window.ViewModel.CloudDrive.SelectDrive();
+        App.Window.Navigate("cloud");
+    }
 
     [RelayCommand]
     private void ResetCloudAcceleration()
@@ -1034,11 +1077,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task RefreshStorageAsync()
+    private Task RefreshStorageAsync() => RefreshStorageCoreAsync(forceRefresh: true);
+
+    private async Task RefreshStorageCoreAsync(bool forceRefresh)
     {
         try
         {
-            var usage = await _services.Cleanup.MeasureStorageSnapshotAsync(CancellationToken.None);
+            var usage = await ReadStorageUsageAsync(forceRefresh);
             var history = await _services.Database.CountRowsAsync("history");
             var favorites = await _services.Database.CountRowsAsync("favorites");
             var downloads = await _services.Database.CountRowsAsync("downloads");
@@ -1075,6 +1120,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             UpdateStorageSegments(usage, subtitleAndDanmaku);
         }
         catch (Exception ex) { StorageSummary = "存储统计暂不可用：" + ex.Message; }
+    }
+
+    private async Task<StorageUsageSnapshot> ReadStorageUsageAsync(bool forceRefresh)
+    {
+        var now = Environment.TickCount64;
+        if (!forceRefresh && _storageUsageCache is { } cached && now - _storageUsageCacheAtMs < StorageUsageCacheTtlMs)
+            return cached;
+        var usage = await _services.Cleanup.MeasureStorageSnapshotAsync(CancellationToken.None);
+        _storageUsageCache = usage;
+        _storageUsageCacheAtMs = Environment.TickCount64;
+        return usage;
     }
 
     private void UpdateStorageSegments(StorageUsageSnapshot usage, long subtitleAndDanmaku)
@@ -1193,7 +1249,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             await LoadPreferencesAsync();
             MotionService.Enabled = AnimationsEnabled;
             _services.KeepAwake.Enabled = PreventSleep;
-            App.Window.SetTheme(ThemeIndex switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
+            App.Window.SetTheme(ThemeIndex);
+            if (App.Window.Content is FrameworkElement root) await TV.Controls.AppTypography.RestoreAsync(root);
             App.Window.SetMinimizeToTray(MinimizeToTray);
             App.Window.SetCloseBehavior((WindowCloseBehavior)CloseBehaviorIndex);
             App.Window.ViewModel.Vod.UseRecommendationSource(RecommendationSourceIndex == 1);
@@ -1479,7 +1536,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             await LoadPreferencesAsync();
             MotionService.Enabled = AnimationsEnabled;
             _services.KeepAwake.Enabled = PreventSleep;
-            App.Window.SetTheme(ThemeIndex switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
+            App.Window.SetTheme(ThemeIndex);
+            if (App.Window.Content is FrameworkElement root) await TV.Controls.AppTypography.RestoreAsync(root);
             App.Window.SetMinimizeToTray(MinimizeToTray);
             App.Window.SetCloseBehavior((WindowCloseBehavior)CloseBehaviorIndex);
             App.Window.ViewModel.Vod.UseRecommendationSource(RecommendationSourceIndex == 1);
@@ -1608,7 +1666,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnThemeIndexChanged(int value)
     {
         Save("ui.theme", value);
-        if (_loaded) App.Window.SetTheme(value switch { 1 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark });
+        if (_loaded) App.Window.SetTheme(value);
     }
 
     private async Task<bool> Bool(string key, bool fallback) => await _services.Database.GetSettingAsync(key) is not { } value ? fallback : value != "false";

@@ -33,7 +33,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             SuggestionCatalog = CollectSuggestionCatalog
         });
-        _cloudDrive = new Lazy<CloudDriveViewModel>(() => new CloudDriveViewModel(services, Play));
+        _cloudDrive = new Lazy<CloudDriveViewModel>(() => new CloudDriveViewModel(services, Play, card => Vod.SelectedCard = card));
         _settings = new Lazy<SettingsViewModel>(() => new SettingsViewModel(services));
     }
 
@@ -42,8 +42,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (_vod is { IsValueCreated: true })
         {
             foreach (var card in _vod.Value.Items)
-                if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
-            foreach (var card in _vod.Value.GalleryItems)
                 if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
         }
         if (_library is { IsValueCreated: true })
@@ -78,7 +76,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void Navigate(string? tag)
     {
         tag ??= "vod";
-        PageTitle = tag switch { "live" => "直播", "cast" => "投屏", "library" => "我的媒体库", "cloud" => "我的云盘", "settings" => "设置", "player" => "正在播放", _ => "点播" };
+        PageTitle = tag switch { "live" => "直播", "cast" => "投屏", "widgets" => "组件", "library" => "我的媒体库", "cloud" => "我的云盘", "settings" => "设置", "player" => "正在播放", _ => "点播" };
         NavigationRequested?.Invoke(this, tag);
     }
 

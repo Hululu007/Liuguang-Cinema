@@ -1,4 +1,5 @@
 <Page
+    FontFamily="{ThemeResource BodyFontFamily}"
     x:Class="TV.Views.LivePage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -12,17 +13,50 @@
         <local:BoolToVisibilityConverter x:Key="BoolToVisibility" />
         <local:StringToVisibilityConverter x:Key="StringToVisibility" />
         <local:BoolToFavoriteConverter x:Key="FavoriteText" />
-        <Style x:Key="ChannelRowStyle" TargetType="ListViewItem" BasedOn="{StaticResource VerticalNavInlineItemStyle}">
-            <Setter Property="Padding" Value="10,0,12,0" />
-            <Setter Property="Margin" Value="0,0,0,4" />
-            <Setter Property="MinHeight" Value="58" />
-            <Setter Property="Height" Value="NaN" />
-            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-            <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
+        <Style x:Key="ChannelTile" TargetType="GridViewItem">
+            <Setter Property="UseSystemFocusVisuals" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GridViewItem">
+                        <Grid Margin="0,0,10,10" CornerRadius="{StaticResource RadiusControl}">
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualStateGroup.Transitions><VisualTransition GeneratedDuration="0:0:0.095" /></VisualStateGroup.Transitions>
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver"><VisualState.Setters><Setter Target="SelectedTint.Opacity" Value=".09" /></VisualState.Setters></VisualState>
+                                    <VisualState x:Name="Pressed"><VisualState.Setters><Setter Target="SelectedTint.Opacity" Value=".18" /></VisualState.Setters></VisualState>
+                                    <VisualState x:Name="Selected">
+                                        <VisualState.Setters>
+                                            <Setter Target="SelectedTint.Opacity" Value=".14" />
+                                            <Setter Target="Ring.Opacity" Value=".85" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="PointerOverSelected">
+                                        <VisualState.Setters>
+                                            <Setter Target="SelectedTint.Opacity" Value=".2" />
+                                            <Setter Target="Ring.Opacity" Value="1" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="PressedSelected">
+                                        <VisualState.Setters>
+                                            <Setter Target="SelectedTint.Opacity" Value=".26" />
+                                            <Setter Target="Ring.Opacity" Value="1" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                            <Border Background="{ThemeResource GlassChipBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusControl}" />
+                            <Border x:Name="SelectedTint" Background="{ThemeResource SelectionIndicatorBrush}" Opacity="0" />
+                            <Border x:Name="Ring" CornerRadius="{StaticResource RadiusControl}" BorderBrush="{ThemeResource SelectionIndicatorBrush}" BorderThickness="1.5" Opacity="0" />
+                            <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center" />
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Page.Resources>
 
-    <Grid Padding="{StaticResource PagePaddingWide}">
+    <Grid x:Name="LiveRoot" Padding="30,12,30,22">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -30,49 +64,44 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- 广播控制台报头：呼吸朱砂 ON AIR 徽标 + 磨砂搜索与串流工具 -->
-        <Grid x:Name="LiveHeader" Margin="0,0,0,4">
+        <Grid x:Name="LiveHeader">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <StackPanel Spacing="2" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                    <TextBlock Text="02 · BROADCAST" Style="{StaticResource EyebrowText}" />
-                </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                     <TextBlock Text="直播" Style="{StaticResource PageTitleText}" VerticalAlignment="Center" />
-                    <Border Background="{ThemeResource VermilionSoftBrush}"
+                    <Border x:Name="LiveBadge" Visibility="Collapsed" Background="{ThemeResource VermilionSoftBrush}"
                             BorderBrush="{ThemeResource AccentBorderBrush}" BorderThickness="1"
                             CornerRadius="12" Padding="10,4" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <Ellipse x:Name="LiveBeacon" Width="6" Height="6"
                                      Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                            <TextBlock Text="ON AIR" Style="{StaticResource MonoMetaText}" FontWeight="SemiBold"
+                        <TextBlock Text="{Binding ChannelsSummary}" Style="{StaticResource MonoMetaText}" FontWeight="SemiBold"
                                        Foreground="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
-                <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource SecondaryText}"
-                           TextTrimming="CharacterEllipsis" />
-            </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                <TextBox Width="224" Height="40" MinHeight="40" Padding="12,8" PlaceholderText="搜索频道"
+                <TextBox x:Name="ChannelSearch" Width="264" MaxLength="128" PlaceholderText="搜索频道或分组"
                          AutomationProperties.Name="搜索" VerticalAlignment="Center"
                          Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                 <Button x:Name="LiveReloadButton" Style="{StaticResource IconButtonStyle}" Command="{Binding ReloadCommand}"
                         ToolTipService.ToolTip="刷新" AutomationProperties.Name="刷新">
                     <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="17" />
                 </Button>
-                <Button x:Name="LiveStreamButton" Style="{StaticResource IconButtonStyle}" ToolTipService.ToolTip="打开网络串流"
-                        AutomationProperties.Name="打开网络串流">
-                    <controls:LineIcon PathData="{StaticResource IconLink}" IconSize="17" />
+                <Button x:Name="LiveStreamButton" Style="{StaticResource SecondaryButtonStyle}" ToolTipService.ToolTip="打开网络串流" AutomationProperties.Name="打开网络串流">
+                    <StackPanel Orientation="Horizontal" Spacing="7">
+                        <controls:LineIcon PathData="{StaticResource IconLink}" IconSize="18" />
+                        <TextBlock x:Name="StreamLabel" Text="串流" VerticalAlignment="Center" />
+                    </StackPanel>
                     <Button.Flyout>
                         <Flyout Placement="BottomEdgeAlignedRight">
                             <StackPanel Width="292" Spacing="{StaticResource SpaceSmall}">
                                 <TextBox Header="网络串流" PlaceholderText="https://"
                                          Text="{Binding DirectUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <TextBlock Text="{Binding DirectError}" TextWrapping="Wrap" Style="{StaticResource SecondaryText}"
+                                           Visibility="{Binding DirectError, Converter={StaticResource StringToVisibility}}" />
                                 <Button Content="播放" Command="{Binding PlayDirectCommand}"
                                         Style="{StaticResource PrimaryButtonStyle}" HorizontalAlignment="Right"
                                         AutomationProperties.Name="播放" />
@@ -93,8 +122,19 @@
             <TextBlock x:Name="NarrowStageText" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" />
         </StackPanel>
 
-        <!-- 主体三区：磨砂源组导轨 + 开放式频道流 + 磨砂节目单检视面板 -->
-        <Grid x:Name="BodyGrid" Grid.Row="2" Margin="0,18,0,0"
+        <ScrollViewer Grid.Row="2" Visibility="{Binding NeedsSources, Converter={StaticResource BoolToVisibility}}"
+                      VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Center">
+            <StackPanel Spacing="13" HorizontalAlignment="Center" MaxWidth="420" Padding="12,24">
+                <controls:LineIcon PathData="{StaticResource IconLive}" Foreground="{ThemeResource AccentBrush}"
+                                   IconSize="42" HorizontalAlignment="Center" />
+                <TextBlock Text="添加直播源" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
+                <controls:WrapPanel HorizontalAlignment="Center" Margin="0,6,0,0">
+                    <Button Content="导入仓库" Style="{StaticResource PrimaryButtonStyle}" Click="OnImport" />
+                    <Button Content="打开网络串流" Style="{StaticResource SecondaryButtonStyle}" Click="OnDirect" />
+                </controls:WrapPanel>
+            </StackPanel>
+        </ScrollViewer>
+        <Grid x:Name="BodyGrid" Grid.Row="2" Margin="0,14,0,0"
               ColumnSpacing="{StaticResource SpaceLarge}">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="SourcesColumn" Width="272" />
@@ -102,19 +142,19 @@
                 <ColumnDefinition x:Name="DetailColumn" Width="360" />
             </Grid.ColumnDefinitions>
 
-            <controls:GlassSurface x:Name="LeftPanel" Style="{StaticResource AppPanelGlassStyle}" Padding="16,18">
+            <controls:GlassSurface x:Name="LeftPanel" Style="{StaticResource AppPanelGlassStyle}" Padding="12,14,8,10">
                 <Grid RowSpacing="{StaticResource SpaceMedium}">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="SourceRow" Height="Auto" />
                         <RowDefinition x:Name="GroupRow" Height="*" />
                     </Grid.RowDefinitions>
 
-                    <StackPanel x:Name="SourceSection" Spacing="{StaticResource SpaceSmall}">
-                        <TextBlock Text="SOURCES · 直播源" Style="{StaticResource EyebrowText}" />
+                    <StackPanel x:Name="SourceSection" Margin="0,0,4,0" Spacing="10">
+                        <TextBlock Text="直播源" Style="{StaticResource SectionTitleText}" Margin="5,0,0,0" />
                         <controls:AnchoredChoice ItemsSource="{Binding AvailableSources}"
                                                  SelectedItem="{Binding SelectedRepository, Mode=TwoWay}"
                                                  DisplayMemberPath="Name" PlaceholderText="选择直播源"
-                                                 HorizontalAlignment="Stretch" />
+                                                 HorizontalAlignment="Stretch" MinHeight="44" AutomationProperties.Name="直播源" />
                         <Border Height="1" Background="{ThemeResource DividerBrush}" Margin="0,4,0,0" />
                     </StackPanel>
 
@@ -123,13 +163,12 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                         </Grid.RowDefinitions>
-                        <TextBlock Text="GROUPS · 分组" Style="{StaticResource EyebrowText}" Margin="0,0,0,8" />
                         <Grid x:Name="GroupRailHost" Grid.Row="1">
                             <ListView x:Name="GroupList" ItemsSource="{Binding Groups}"
                                       SelectedItem="{Binding SelectedGroup, Mode=TwoWay}"
                                       SelectionMode="Single" Background="Transparent" BorderThickness="0" Padding="0,0,8,0"
                                       ItemContainerStyle="{StaticResource LiveGroupNavItemStyle}"
-                                      SelectionChanged="OnGroupSelectionChanged"
+                                      IsItemClickEnabled="True" ItemClick="OnGroupClick" SelectionChanged="OnGroupSelectionChanged"
                                       ScrollViewer.HorizontalScrollMode="Disabled">
                                 <ListView.ItemContainerTransitions>
                                     <TransitionCollection />
@@ -144,68 +183,38 @@
                 </Grid>
             </controls:GlassSurface>
 
-            <!-- 中央开放频道区 -->
-            <Grid x:Name="ChannelsPanel" Grid.Column="1">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
-                <Border BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,10">
-                    <Grid ColumnSpacing="{StaticResource SpaceMini}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="频道" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="1" Text="{Binding ChannelsSummary}" Style="{StaticResource MonoMetaText}"
-                                   VerticalAlignment="Center" />
-                    </Grid>
-                </Border>
-
-                <Grid Grid.Row="1" Margin="0,10,0,0">
-                    <ListView x:Name="ChannelList" ItemsSource="{Binding Channels}"
-                              ItemContainerStyle="{StaticResource ChannelRowStyle}"
-                              SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
-                              SelectionMode="Single" Background="Transparent" BorderThickness="0" Padding="0,0,12,0"
-                              DoubleTapped="OnChannelDoubleTapped"
-                              SelectionChanged="OnChannelSelectionChanged"
-                              ScrollViewer.HorizontalScrollMode="Disabled"
-                              ScrollViewer.IsVerticalScrollChainingEnabled="False"
-                              Visibility="{Binding HasChannels, Converter={StaticResource BoolToVisibility}}">
-                        <ListView.ItemTemplate>
-                            <DataTemplate>
-                                <Grid MinHeight="52" ColumnSpacing="{StaticResource SpaceSmall}" Padding="0,6">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Border Style="{StaticResource GlassOpticalChipBorderStyle}" Width="44" Height="44" CornerRadius="8" Padding="5"
-                                            Background="{ThemeResource GlassChipBrush}"
-                                            BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1">
-                                        <Grid>
-                                            <controls:LineIcon PathData="{StaticResource IconLive}" IconSize="18"
-                                                               Foreground="{ThemeResource TertiaryTextBrush}" />
-                                            <Image controls:PosterImage.CachedSource="{Binding Logo}" Stretch="Uniform" />
-                                        </Grid>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                        <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}"
-                                                   FontWeight="SemiBold" MaxLines="1" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Text="{Binding MetaText}" Style="{StaticResource MetaText}"
-                                                   MaxLines="1" TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
-                                    <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="15"
-                                                       Foreground="{ThemeResource TertiaryTextBrush}" VerticalAlignment="Center" />
+            <Grid Grid.Column="1" x:Name="ChannelsPanel" Margin="0,0,-10,0">
+                <GridView x:Name="ChannelList" ItemsSource="{Binding Channels}" SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
+                          AutomationProperties.Name="频道" SelectionMode="Single" Background="Transparent" BorderThickness="0" Padding="0"
+                          ItemContainerStyle="{StaticResource ChannelTile}" ScrollViewer.HorizontalScrollMode="Disabled"
+                          IsItemClickEnabled="True" ItemClick="OnChannelClick" SelectionChanged="OnChannelSelectionChanged"
+                          DoubleTapped="OnChannelDoubleTapped" KeyDown="OnChannelKeyDown" SizeChanged="OnChannelsSizeChanged" Loaded="OnChannelsLoaded"
+                          Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
+                    <GridView.ItemsPanel><ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal" /></ItemsPanelTemplate></GridView.ItemsPanel>
+                    <GridView.ItemContainerTransitions><TransitionCollection /></GridView.ItemContainerTransitions>
+                    <GridView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid ColumnSpacing="12" Padding="14,8" ToolTipService.ToolTip="{Binding Name}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                <Grid Width="41" Height="42" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Number}" Style="{StaticResource SectionTitleText}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                               Foreground="{ThemeResource SelectionIndicatorBrush}" Visibility="{Binding HasLogo, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                    <Image controls:PosterImage.CachedSource="{Binding Logo}" Stretch="Uniform" />
                                 </Grid>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                                    <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" FontWeight="SemiBold" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding MetaText}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis" MaxLines="1"
+                                               Visibility="{Binding MetaText, Converter={StaticResource StringToVisibility}}" />
+                                </StackPanel>
+                            </Grid>
+                        </DataTemplate>
+                    </GridView.ItemTemplate>
+                </GridView>
 
                     <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}"
                                 HorizontalAlignment="Center" VerticalAlignment="Center"
                                 Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibility}}">
-                        <ProgressRing IsActive="True" Width="24" Height="24" Foreground="{ThemeResource VermilionBrush}" />
+                        <ProgressRing IsActive="{Binding IsLoading}" Width="24" Height="24" Foreground="{ThemeResource VermilionBrush}" />
                         <TextBlock Text="正在加载直播频道…" Style="{StaticResource SecondaryText}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
@@ -222,104 +231,62 @@
                         </Border>
                         <TextBlock Text="{Binding EmptyTitle}" Style="{StaticResource SectionTitleText}"
                                    HorizontalAlignment="Center" TextAlignment="Center" />
-                        <TextBlock Text="{Binding EmptyHint}" Style="{StaticResource SecondaryText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
-                        <Button Content="重新加载" Command="{Binding ReloadCommand}"
-                                Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Center"
-                                AutomationProperties.Name="重新加载频道" />
-                    </StackPanel>
-                </Grid>
+                    <TextBlock Text="{Binding EmptyHint}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" TextAlignment="Center"
+                               Visibility="{Binding EmptyHint, Converter={StaticResource StringToVisibility}}" />
+                    <Button Content="清空搜索" Click="OnClearSearch" Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Center"
+                            Visibility="{Binding HasQuery, Converter={StaticResource BoolToVisibility}}" />
+                    <Button Content="重新加载" Command="{Binding ReloadCommand}" Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Center"
+                            Visibility="{Binding HasError, Converter={StaticResource BoolToVisibility}}" />
+                </StackPanel>
             </Grid>
-
-            <!-- 右侧五层光学磨砂频道检视面板 -->
-            <controls:GlassSurface x:Name="DetailPanel" Grid.Column="2" Style="{StaticResource AppPanelGlassStyle}"
-                                   VerticalAlignment="Stretch">
+            <controls:GlassSurface x:Name="DetailPanel" Grid.Column="2" Style="{StaticResource AppPanelGlassStyle}" Padding="18">
                 <Grid>
-                    <StackPanel MaxWidth="280" Spacing="{StaticResource SpaceSmall}"
-                                HorizontalAlignment="Center" VerticalAlignment="Center"
-                                Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
-                        <Border Style="{StaticResource GlassOpticalChipBorderStyle}" Width="64" Height="64" CornerRadius="32"
-                                Background="{ThemeResource GlassChipBrush}"
-                                BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
-                                HorizontalAlignment="Center">
-                            <controls:LineIcon PathData="{StaticResource IconLive}" IconSize="28"
-                                               Foreground="{ThemeResource SecondaryTextBrush}" />
-                        </Border>
-                        <TextBlock Text="选择一个频道" Style="{StaticResource SectionTitleText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" />
-                        <TextBlock Text="查看节目单与全部线路，双击频道可直接播放" Style="{StaticResource SecondaryText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
-                    </StackPanel>
-
-                    <Grid x:Name="ChannelDetailContent" Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}}"
-                          RowSpacing="{StaticResource SpaceMedium}">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-
-                        <StackPanel Spacing="8">
-                            <TextBlock Text="CHANNEL · 检视" Style="{StaticResource EyebrowText}" />
-                            <TextBlock Text="{Binding SelectedChannel.Name}" Style="{StaticResource SectionTitleText}"
-                                       TextWrapping="Wrap" />
-                            <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}">
-                                <TextBlock Text="{Binding SelectedItem.MetaText}" Style="{StaticResource MonoMetaText}" />
-                                <TextBlock Text="·" Style="{StaticResource MetaText}" />
-                                <TextBlock Text="{Binding SelectedChannel.Group}" Style="{StaticResource MetaText}"
-                                           TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                            <Grid ColumnSpacing="10" Margin="0,4,0,0"
-                                  Visibility="{Binding ProgramInfo, Converter={StaticResource StringToVisibility}}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border Width="2" CornerRadius="1" Background="{ThemeResource VermilionBrush}" Opacity="0.75" />
-                                <TextBlock Grid.Column="1" Text="{Binding ProgramInfo}" Style="{StaticResource SecondaryText}"
-                                           MaxLines="4" TextTrimming="CharacterEllipsis" />
-                            </Grid>
-                        </StackPanel>
-
-                        <Grid Grid.Row="1" Margin="0,8,0,0">
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="*" />
-                            </Grid.RowDefinitions>
-                            <StackPanel Spacing="6" Margin="0,0,0,8">
-                                <Border Height="1" Background="{ThemeResource DividerBrush}" />
-                                <TextBlock Text="SIGNALS · 可用线路" Style="{StaticResource EyebrowText}" Margin="0,4,0,0" />
-                            </StackPanel>
-                            <ListView Grid.Row="1" ItemsSource="{Binding SelectedItem.Lines}"
-                                      SelectionMode="None" IsItemClickEnabled="True" ItemClick="OnLineClick"
-                                      Background="Transparent" BorderThickness="0" Padding="0,0,10,0"
-                                      ScrollViewer.HorizontalScrollMode="Disabled"
-                                      ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                      ScrollViewer.IsVerticalScrollChainingEnabled="False">
-                                <ListView.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1" Padding="4,6">
-                                            <Grid MinHeight="42" ColumnSpacing="{StaticResource SpaceSmall}">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel VerticalAlignment="Center" Spacing="1">
-                                                    <TextBlock Text="{Binding Meta}" Style="{StaticResource BodyText}"
-                                                               FontWeight="Medium" MaxLines="1" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding Detail}" Style="{StaticResource MonoMetaText}"
-                                                               MaxLines="1" TextTrimming="CharacterEllipsis" />
+                    <controls:LineIcon PathData="{StaticResource IconLive}" IconSize="60" Opacity=".45" Foreground="{ThemeResource SelectionIndicatorBrush}"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                    <Grid x:Name="ChannelDetailContent" RowSpacing="14" Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}}">
+                        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,0,3,0">
+                            <StackPanel Spacing="16">
+                                <StackPanel Spacing="5" Margin="0,2,0,0">
+                                    <TextBlock Text="{Binding SelectedChannel.Group}" Style="{StaticResource LabelText}" Foreground="{ThemeResource SelectionIndicatorBrush}"
+                                               Visibility="{Binding SelectedChannel.Group, Converter={StaticResource StringToVisibility}}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding SelectedItem.Name}" Style="{StaticResource PageTitleText}" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <Border Background="{ThemeResource GlassChipBrush}" CornerRadius="{StaticResource RadiusControl}" Padding="14"
+                                        BorderThickness="1" BorderBrush="{ThemeResource GlassEdgeBrush}"
+                                        Visibility="{Binding ProgramInfo, Converter={StaticResource StringToVisibility}}">
+                                    <StackPanel Spacing="8">
+                                        <TextBlock Text="{Binding ProgramTime}" Style="{StaticResource MonoMetaText}" Foreground="{ThemeResource SelectionIndicatorBrush}"
+                                                   Visibility="{Binding ShowProgress, Converter={StaticResource BoolToVisibility}}" />
+                                        <TextBlock Text="{Binding ProgramInfo}" Style="{StaticResource BodyText}" TextWrapping="Wrap" FontWeight="SemiBold" MaxLines="3" TextTrimming="CharacterEllipsis" />
+                                        <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgramProgress}" Height="4"
+                                                     Foreground="{ThemeResource SelectionIndicatorBrush}" Visibility="{Binding ShowProgress, Converter={StaticResource BoolToVisibility}}" />
+                                        <TextBlock Text="{Binding NextProgram}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                                                   Visibility="{Binding NextProgram, Converter={StaticResource StringToVisibility}}" />
+                                    </StackPanel>
+                                </Border>
+                                <TextBlock Text="播放线路" Style="{StaticResource SectionTitleText}" />
+                                <ListView ItemsSource="{Binding SelectedItem.Lines}" AutomationProperties.Name="切换并播放线路" Margin="-6,-8,0,0"
+                                          SelectionMode="None" IsItemClickEnabled="True" ItemClick="OnLineClick" MaxHeight="348"
+                                          Background="Transparent" ItemContainerStyle="{StaticResource SearchScopeNavItemStyle}">
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                                <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="18" IsFilled="True" Foreground="{ThemeResource SelectionIndicatorBrush}" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" Spacing="2">
+                                                    <TextBlock Text="{Binding Meta}" Style="{StaticResource LabelText}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding Detail}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis" Visibility="{Binding Detail, Converter={StaticResource StringToVisibility}}" />
                                                 </StackPanel>
-                                                <controls:LineIcon Grid.Column="1" PathData="{StaticResource IconPlaySolid}" IconSize="14"
-                                                                   IsFilled="True" Foreground="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
                                             </Grid>
-                                        </Border>
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </Grid>
-
-                        <Grid Grid.Row="2" ColumnSpacing="10" Margin="0,8,0,0">
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                                <TextBlock Text="{Binding FavoriteNotice}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Visibility="{Binding FavoriteNotice, Converter={StaticResource StringToVisibility}}" />
+                            </StackPanel>
+                        </ScrollViewer>
+                        <Grid Grid.Row="1" ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />

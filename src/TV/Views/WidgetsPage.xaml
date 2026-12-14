@@ -1,0 +1,184 @@
+<Page FontFamily="{ThemeResource BodyFontFamily}" x:Class="TV.Views.WidgetsPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:controls="using:TV.Controls" Background="Transparent"
+      Loaded="OnLoaded" Unloaded="OnUnloaded" NavigationCacheMode="Enabled">
+    <Page.Resources>
+        <DataTemplate x:Key="CategoryTile">
+            <Button Style="{StaticResource MediaTileStyle}" Margin="0,0,12,12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Click="OnCategoryClick"
+                    AutomationProperties.Name="{Binding Title}" ToolTipService.ToolTip="{Binding Title}">
+                <Grid ColumnSpacing="12" Padding="10,8,14,8" CornerRadius="{StaticResource RadiusControl}"
+                      Background="{ThemeResource GlassChipBrush}">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <Border CornerRadius="10" VerticalAlignment="Center" Height="44" Width="44" Background="{ThemeResource PosterPlaceholderBrush}">
+                        <Grid>
+                            <Border Loaded="OnCategoryArtLoaded" DataContextChanged="OnCategoryArt">
+                                <controls:LineIcon IconSize="26" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Image Loaded="OnPoster" DataContextChanged="OnPosterChanged" Unloaded="OnPosterUnloaded" Stretch="UniformToFill" />
+                        </Grid>
+                    </Border>
+                    <TextBlock Grid.Column="1" Text="{Binding Title}" Style="{StaticResource CardTitleText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                    <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="18" Foreground="{ThemeResource SelectionIndicatorBrush}" VerticalAlignment="Center" />
+                </Grid>
+            </Button>
+        </DataTemplate>
+        <DataTemplate x:Key="MediaTile">
+            <Grid ColumnSpacing="14" Margin="0,0,14,12" Padding="10" CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassChipBrush}">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                <Border Width="88" CornerRadius="10" Background="{ThemeResource PosterPlaceholderBrush}">
+                    <Grid>
+                        <Border controls:PosterImage.SceneTitle="{Binding Title}" IsHitTestVisible="False"
+                                Visibility="{Binding Source, ElementName=WidgetImage, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                        <Image x:Name="WidgetImage" Loaded="OnPoster" DataContextChanged="OnPosterChanged" Unloaded="OnPosterUnloaded" Stretch="UniformToFill" />
+                    </Grid>
+                </Border>
+                <StackPanel Grid.Column="1" Spacing="5" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" Style="{StaticResource CardTitleText}" TextTrimming="CharacterEllipsis" MaxLines="2" ToolTipService.ToolTip="{Binding Title}" />
+                    <TextBlock Text="{Binding Subtitle}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis" Visibility="{Binding Subtitle, Converter={StaticResource StringToVisibility}}" />
+                    <TextBlock Text="{Binding Summary}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="{Binding Summary, Converter={StaticResource StringToVisibility}}" />
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+    </Page.Resources>
+    <Grid x:Name="Layout" Padding="30,12,30,22" RowSpacing="14" SizeChanged="OnResize">
+        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+        <Grid ColumnSpacing="20">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <TextBlock Text="组件" Style="{StaticResource PageTitleText}" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Button x:Name="Mine" Content="已安装" Click="OnMine" Style="{StaticResource SecondaryButtonStyle}" />
+                <Button x:Name="Market" Content="组件商店" Click="OnMarket" Style="{StaticResource SecondaryButtonStyle}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button Content="本地导入" MinWidth="100" Click="OnLocal" Style="{StaticResource SecondaryButtonStyle}" />
+                <Button Content="导入链接" MinWidth="100" Click="OnUrl" Style="{StaticResource SecondaryButtonStyle}" />
+            </StackPanel>
+        </Grid>
+        <Grid Grid.Row="1" MinHeight="44" ColumnSpacing="14">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button x:Name="CategoryBack" Style="{StaticResource IconButtonStyle}" Click="OnCategoryBack" Visibility="Collapsed"
+                        AutomationProperties.Name="返回分类" ToolTipService.ToolTip="返回分类">
+                    <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="19" />
+                </Button>
+                <TextBlock x:Name="StoreHeading" Style="{StaticResource SectionTitleText}" Text="流光精选" VerticalAlignment="Center"
+                           MaxWidth="300" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+            </StackPanel>
+            <TextBlock x:Name="Status" Grid.Column="1" Style="{StaticResource SecondaryText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                       ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.LiveSetting="Polite" />
+            <Button Grid.Column="2" x:Name="Cancel" Content="取消" Visibility="Collapsed" Click="OnCancel" Style="{StaticResource GhostButtonStyle}" />
+            <ProgressBar Grid.ColumnSpan="3" x:Name="Progress" Height="2" Visibility="Collapsed" VerticalAlignment="Bottom" Margin="0,0,0,-5" />
+        </Grid>
+        <ScrollViewer x:Name="StoreScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,2,12,10">
+            <StackPanel Spacing="18">
+                <ItemsRepeater x:Name="Offers">
+                    <ItemsRepeater.Layout>
+                        <UniformGridLayout x:Name="StoreLayout" MaximumRowsOrColumns="3" MinItemWidth="350" MinItemHeight="210" MinColumnSpacing="16" MinRowSpacing="16" ItemsStretch="Fill" Orientation="Horizontal" />
+                    </ItemsRepeater.Layout>
+                    <ItemsRepeater.ItemTemplate>
+                        <DataTemplate>
+                            <Button Tag="{Binding}" Click="OnOffer" Loaded="OnOfferLoaded" Background="Transparent" Padding="0" controls:GlassOpticsEngine.Mode="Interactive"
+                                    BorderThickness="0" CornerRadius="{StaticResource RadiusPanel}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" UseSystemFocusVisuals="True"
+                                    AutomationProperties.Name="{Binding AccessibleName}" ToolTipService.ToolTip="{Binding Title}">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <ContentPresenter HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                                          Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+                                    </ControlTemplate>
+                                </Button.Template>
+                                <Grid>
+                                    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                    <Border Grid.RowSpan="2" CornerRadius="{StaticResource RadiusPanel}" Background="{ThemeResource SettingsCardBackgroundBrush}" />
+                                    <Grid>
+                                        <Border Background="{Binding Art}" CornerRadius="20,20,0,0" />
+                                        <Border IsHitTestVisible="False" CornerRadius="20,20,0,0">
+                                            <Border.Background>
+                                                <LinearGradientBrush StartPoint="0,.5" EndPoint="1,.5">
+                                                    <GradientStop Color="#F010192E" Offset="0" />
+                                                    <GradientStop Color="#BB142039" Offset=".37" />
+                                                    <GradientStop Color="#14101A30" Offset=".9" />
+                                                </LinearGradientBrush>
+                                            </Border.Background>
+                                        </Border>
+                                        <StackPanel VerticalAlignment="Center" Margin="22,10" Spacing="10">
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                                <Border Width="36" Height="36" CornerRadius="11" Background="{Binding Tint}"
+                                                        BorderBrush="#4CFFFFFF" BorderThickness="1">
+                                                    <controls:LineIcon PathData="{Binding Icon}" IconSize="23" Foreground="White" />
+                                                </Border>
+                                                <TextBlock Grid.Column="1" Text="{Binding Origin}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                           Foreground="#FFF0F5FF" FontSize="{ThemeResource TypeSize15}" FontWeight="Medium" />
+                                            </Grid>
+                                            <TextBlock Text="{Binding Title}" FontFamily="{ThemeResource DisplayFontFamily}" Foreground="White"
+                                                       FontSize="{ThemeResource TypeSize25}" FontWeight="Bold" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Grid Grid.Row="1" MinHeight="68" Padding="20,10,16,10" ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding Description}" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" Style="{StaticResource BodyText}" />
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Action}" FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold"
+                                                       VerticalAlignment="Center" Foreground="{ThemeResource SelectionIndicatorBrush}" />
+                                            <controls:LineIcon PathData="{StaticResource IconChevronRight}" IconSize="18" Foreground="{ThemeResource SelectionIndicatorBrush}" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Border Grid.RowSpan="2" CornerRadius="{StaticResource RadiusPanel}" BorderBrush="{ThemeResource SubtleBorderBrush}"
+                                            BorderThickness="1" IsHitTestVisible="False" />
+                                </Grid>
+                            </Button>
+                        </DataTemplate>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
+                <TextBlock Text="组件可联网。安装前请核对作者、来源和权限。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" />
+            </StackPanel>
+        </ScrollViewer>
+        <Grid x:Name="Desk" Grid.Row="2" Visibility="Collapsed" ColumnSpacing="20">
+            <Grid.ColumnDefinitions><ColumnDefinition x:Name="Inspector" Width="320" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <controls:GlassSurface CornerRadius="{StaticResource RadiusPanel}" Padding="16,16,10,14">
+                <Grid RowSpacing="12">
+                    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                    <ScrollViewer x:Name="OptionsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,0,8,0">
+                        <StackPanel Spacing="12">
+                            <controls:AnchoredChoice x:Name="Installed" Header="组件" SelectionChanged="OnPackage" DisplayMemberPath="Title" HorizontalAlignment="Stretch" AutomationProperties.Name="已安装组件" />
+                            <controls:AnchoredChoice x:Name="Modules" Header="数据源" SelectionChanged="OnModule" DisplayMemberPath="Title" HorizontalAlignment="Stretch" AutomationProperties.Name="数据源" />
+                            <TextBlock x:Name="Notes" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxLines="4" TextTrimming="CharacterEllipsis" />
+                            <StackPanel x:Name="Fields" Spacing="12" />
+                            <Button x:Name="Run" Style="{StaticResource PrimaryButtonStyle}" Content="加载片单" Click="OnRun" HorizontalAlignment="Stretch" />
+                        </StackPanel>
+                    </ScrollViewer>
+                    <Border Grid.Row="1" Height="1" Background="{ThemeResource DividerBrush}" Margin="0,0,6,0" />
+                    <controls:WrapPanel Grid.Row="2" HorizontalSpacing="4">
+                        <Button x:Name="Pin" Content="固定" Style="{StaticResource GhostButtonStyle}" Click="OnPin" />
+                        <Button x:Name="Update" Content="检查更新" Style="{StaticResource GhostButtonStyle}" Click="OnUpdate" />
+                        <Button x:Name="RemoveButton" ToolTipService.ToolTip="移除组件" AutomationProperties.Name="移除组件" Click="OnRemove" Style="{StaticResource IconButtonStyle}">
+                            <controls:LineIcon PathData="{StaticResource IconTrash}" IconSize="18" />
+                        </Button>
+                    </controls:WrapPanel>
+                </Grid>
+            </controls:GlassSurface>
+            <StackPanel x:Name="DeskEmpty" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440" Spacing="14">
+                <controls:LineIcon x:Name="ModuleIcon" PathData="{StaticResource IconWidgets}" IconSize="54" HorizontalAlignment="Center" Foreground="{ThemeResource SelectionIndicatorBrush}" />
+                <TextBlock x:Name="ModuleName" Style="{StaticResource SectionTitleText}" TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <GridView x:Name="Results" Grid.Column="1" ItemTemplate="{StaticResource MediaTile}" IsItemClickEnabled="True" SelectionMode="None" ItemClick="OnResult"
+                      SizeChanged="OnResultsSize" Loaded="OnResultsLoaded" AutomationProperties.Name="组件片单" Background="Transparent" Padding="0">
+                <GridView.ItemsPanel><ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal" /></ItemsPanelTemplate></GridView.ItemsPanel>
+                <GridView.ItemContainerStyle>
+                    <Style TargetType="GridViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                        <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                    </Style>
+                </GridView.ItemContainerStyle>
+
+            </GridView>
+        </Grid>
+    </Grid>
+</Page>

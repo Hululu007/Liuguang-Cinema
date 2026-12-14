@@ -28,7 +28,8 @@ public sealed partial class SeedhubVodProvider(SourceHttpClient http, CloudDrive
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_SeedhubGuard", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_Seedhub", StringComparison.OrdinalIgnoreCase));
+         site.Api.Equals("csp_Seedhub", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_SeedHubAmns", StringComparison.OrdinalIgnoreCase));
 
     public bool CanHandle(SourceSite site) => Supports(site);
 

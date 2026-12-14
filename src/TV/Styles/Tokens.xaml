@@ -1,8 +1,8 @@
 <!--
     流光影院 · 设计令牌（SHIRO · MA · OPTICAL GLASS）
     品牌方向：原研哉「白与余白」哲学 × 国际现代平面排版 × 五层光学磨砂玻璃。
-    - 暗室素墨（Default）：#0B0B0D 素墨底 + 烟熏磨砂玻璃 + 宣纸白高反差主操作 + 朱砂红落款
-    - 素白画廊（Light）：#ECE9E1 温润宣纸底（低眩光护眼） + 月白晶玉磨砂玻璃 + 深松烟墨主操作 + 印泥朱砂落款
+    - 暗室素墨（Default）：#101218 素墨底 + 烟熏磨砂玻璃 + 宣纸白高反差主操作 + 朱砂红落款
+    - 素白画廊（Light）：#F2F4F6 温润宣纸底（低眩光护眼） + 月白晶玉磨砂玻璃 + 深松烟墨主操作 + 印泥朱砂落款
     - 高对比（HighContrast）：完整系统语义色无障碍映射
 -->
 <ResourceDictionary
@@ -14,17 +14,29 @@
          ============================================================ -->
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Default">
+            <SolidColorBrush x:Key="ActionRedBrush" Color="#FF7464" />
+            <SolidColorBrush x:Key="ActionRedHoverBrush" Color="#FF8A7D" />
+            <SolidColorBrush x:Key="LinkBrush" Color="#A2BCFF" />
+            <SolidColorBrush x:Key="LinkSoftBrush" Color="#22397BF0" />
+            <SolidColorBrush x:Key="PositiveBrush" Color="#6AD9B8" />
+            <SolidColorBrush x:Key="PositiveSoftBrush" Color="#2436C894" />
+            <LinearGradientBrush x:Key="ControlSurfaceBrush" StartPoint="0,0" EndPoint="0.23,1">
+                <GradientStop Color="#C037404F" Offset="0" />
+                <GradientStop Color="#96252D3C" Offset="0.47" />
+                <GradientStop Color="#BC1C2430" Offset="1" />
+            </LinearGradientBrush>
+            <SolidColorBrush x:Key="ActionRedInkBrush" Color="#FFDEDA" />
             <!-- 建筑底层画布与月光大气底纹（深色主题：月光 + 高通透晶澈玻璃） -->
-            <SolidColorBrush x:Key="AppBackgroundBrush" Color="#0B0B0D" />
+            <SolidColorBrush x:Key="AppBackgroundBrush" Color="#101218" />
             <Color x:Key="SolarCanvasKeyColor">#18DCEAFF</Color>
             <Color x:Key="SolarCanvasMidColor">#0A84B2F2</Color>
             <Color x:Key="MusicGlassLightColor">#AD856A58</Color>
             <Color x:Key="MusicGlassRimColor">#946C585F</Color>
             <Color x:Key="MusicGlassScatterColor">#5A455373</Color>
             <LinearGradientBrush x:Key="AppCanvasGradientBrush" StartPoint="0,0" EndPoint="1,1">
-                <GradientStop Color="#0D0E14" Offset="0" />
-                <GradientStop Color="#0A0B0F" Offset="0.55" />
-                <GradientStop Color="#0B0C11" Offset="1" />
+                <GradientStop Color="#11151E" Offset="0" />
+                <GradientStop Color="#10131B" Offset="0.55" />
+                <GradientStop Color="#0D1018" Offset="1" />
             </LinearGradientBrush>
             <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush" MappingMode="RelativeToBoundingBox"
                                  Center="0.12,0.05" GradientOrigin="0.08,0.03" RadiusX="0.62" RadiusY="0.66">
@@ -127,7 +139,11 @@
             <SolidColorBrush x:Key="SurfaceAltBrush" Color="#1A1C24" />
             <SolidColorBrush x:Key="SurfaceHoverBrush" Color="#232631" />
             <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#1C1E27" />
-            <SolidColorBrush x:Key="SettingsCardBackgroundBrush" Color="#CC15171F" />
+            <LinearGradientBrush x:Key="SettingsCardBackgroundBrush" StartPoint="0,0" EndPoint="1,.62">
+                <GradientStop Color="#D6252D3D" Offset="0" />
+                <GradientStop Color="#9B202631" Offset="0.5" />
+                <GradientStop Color="#CC19202C" Offset="1" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="PosterPlaceholderBrush" Color="#15161C" />
             <SolidColorBrush x:Key="ScrimBrush" Color="#D608080A" />
             <SolidColorBrush x:Key="DividerBrush" Color="#16FFFFFF" />
@@ -143,8 +159,8 @@
 
             <!-- 文本（宣纸白 / 温润灰 / 石墨灰） -->
             <SolidColorBrush x:Key="PrimaryTextBrush" Color="#F4F3EE" />
-            <SolidColorBrush x:Key="SecondaryTextBrush" Color="#A2A3AE" />
-            <SolidColorBrush x:Key="TertiaryTextBrush" Color="#727380" />
+            <SolidColorBrush x:Key="SecondaryTextBrush" Color="#B6BDC9" />
+            <SolidColorBrush x:Key="TertiaryTextBrush" Color="#97A1B2" />
             <SolidColorBrush x:Key="OnInverseTextBrush" Color="#0D0D10" />
 
             <!-- 月光透光玻璃菲涅尔冷银外框（顶左受月光清透折射 → 底右微冷反光） -->
@@ -185,17 +201,29 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="ActionRedBrush" Color="#C53E32" />
+            <SolidColorBrush x:Key="ActionRedHoverBrush" Color="#AA2B24" />
+            <SolidColorBrush x:Key="LinkBrush" Color="#305EB2" />
+            <SolidColorBrush x:Key="LinkSoftBrush" Color="#122B61BF" />
+            <SolidColorBrush x:Key="PositiveBrush" Color="#08765D" />
+            <SolidColorBrush x:Key="PositiveSoftBrush" Color="#170B9371" />
+            <LinearGradientBrush x:Key="ControlSurfaceBrush" StartPoint="0,0" EndPoint="0.23,1">
+                <GradientStop Color="#FAFFFFFF" Offset="0" />
+                <GradientStop Color="#D4FCFAF6" Offset="0.47" />
+                <GradientStop Color="#B7E5E8ED" Offset="1" />
+            </LinearGradientBrush>
+            <SolidColorBrush x:Key="ActionRedInkBrush" Color="#83281B" />
             <!-- 素白画廊 · 温润护眼宣纸画布（明度 ~90%，消除高亮度纯白眩光，久看不累） -->
-            <SolidColorBrush x:Key="AppBackgroundBrush" Color="#ECE9E1" />
+            <SolidColorBrush x:Key="AppBackgroundBrush" Color="#F2F4F6" />
             <Color x:Key="SolarCanvasKeyColor">#52FFF9EC</Color>
             <Color x:Key="SolarCanvasMidColor">#18A8C6E8</Color>
             <Color x:Key="MusicGlassLightColor">#AAFFE0AD</Color>
             <Color x:Key="MusicGlassRimColor">#9AF0C5B5</Color>
             <Color x:Key="MusicGlassScatterColor">#72B4C4E2</Color>
             <LinearGradientBrush x:Key="AppCanvasGradientBrush" StartPoint="0,0" EndPoint="1,1">
-                <GradientStop Color="#F0EDE6" Offset="0" />
-                <GradientStop Color="#EAE6DD" Offset="0.54" />
-                <GradientStop Color="#E4DFD4" Offset="1" />
+                <GradientStop Color="#F8F9FA" Offset="0" />
+                <GradientStop Color="#F0F3F5" Offset="0.54" />
+                <GradientStop Color="#E9EDF1" Offset="1" />
             </LinearGradientBrush>
             <!-- 浅色环境柔光场（全视口相对坐标多段衰减：晨光暖白 + 淡青瓷雾 + 柔杏陶土，杜绝边缘裁剪割裂） -->
             <RadialGradientBrush x:Key="BackdropGlowPrimaryBrush" MappingMode="RelativeToBoundingBox"
@@ -300,7 +328,11 @@
             <SolidColorBrush x:Key="SurfaceAltBrush" Color="#E3DFD5" />
             <SolidColorBrush x:Key="SurfaceHoverBrush" Color="#DAD5C9" />
             <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="#FAF8F3" />
-            <SolidColorBrush x:Key="SettingsCardBackgroundBrush" Color="#EEF8F6F1" />
+            <LinearGradientBrush x:Key="SettingsCardBackgroundBrush" StartPoint="0,0" EndPoint="1,.62">
+                <GradientStop Color="#DDFFFFFF" Offset="0" />
+                <GradientStop Color="#ACFAFBFF" Offset="0.5" />
+                <GradientStop Color="#D5EFF0F2" Offset="1" />
+            </LinearGradientBrush>
             <SolidColorBrush x:Key="PosterPlaceholderBrush" Color="#DFDBD0" />
             <SolidColorBrush x:Key="ScrimBrush" Color="#DCECE9E1" />
             <SolidColorBrush x:Key="DividerBrush" Color="#1A2E2A22" />
@@ -317,7 +349,7 @@
             <!-- 护眼文本色阶（深松烟墨 / 青灰墨 / 淡烟墨，零光晕疲劳且高可读） -->
             <SolidColorBrush x:Key="PrimaryTextBrush" Color="#1F2024" />
             <SolidColorBrush x:Key="SecondaryTextBrush" Color="#53555E" />
-            <SolidColorBrush x:Key="TertiaryTextBrush" Color="#72747F" />
+            <SolidColorBrush x:Key="TertiaryTextBrush" Color="#616873" />
             <SolidColorBrush x:Key="OnInverseTextBrush" Color="#FAF8F4" />
 
             <!-- 浅色玻璃四边完整暖矿石细框（配合内层亮白倒角，清晰刻画玻璃立体轮廓） -->
@@ -355,6 +387,14 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="HighContrast">
+            <SolidColorBrush x:Key="ActionRedBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="ActionRedHoverBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="LinkBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+            <SolidColorBrush x:Key="LinkSoftBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="PositiveBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="PositiveSoftBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="ControlSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="ActionRedInkBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
             <SolidColorBrush x:Key="AppBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <Color x:Key="SolarCanvasKeyColor">Transparent</Color>
             <Color x:Key="SolarCanvasMidColor">Transparent</Color>
@@ -448,27 +488,61 @@
     <!-- ============================================================
          2. 字体与平面字阶
          ============================================================ -->
-    <FontFamily x:Key="DisplayFontFamily">Segoe UI Variable Display, Microsoft YaHei UI, Segoe UI</FontFamily>
-    <FontFamily x:Key="BodyFontFamily">Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI</FontFamily>
-    <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Segoe UI Variable Text</FontFamily>
+    <FontFamily x:Key="DisplayFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="BodyFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="CardFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="MonoFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="ContentControlThemeFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="PlayerFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="DanmakuFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <FontFamily x:Key="CaptionFontFamily">ms-appx:///Assets/Fonts/MiSansVF.ttf#MiSans VF</FontFamily>
+    <x:Double x:Key="ControlContentThemeFontSize">16</x:Double>
+    <x:Double x:Key="TypeSize14">14</x:Double>
+    <x:Double x:Key="TypeSize15">15</x:Double>
+    <x:Double x:Key="TypeSize16">16</x:Double>
+    <x:Double x:Key="TypeSize17">17</x:Double>
+    <x:Double x:Key="TypeSize18">18</x:Double>
+    <x:Double x:Key="TypeSize19">19</x:Double>
+    <x:Double x:Key="TypeSize20">20</x:Double>
+    <x:Double x:Key="TypeSize21">21</x:Double>
+    <x:Double x:Key="TypeSize22">22</x:Double>
+    <x:Double x:Key="TypeSize23">23</x:Double>
+    <x:Double x:Key="TypeSize24">24</x:Double>
+    <x:Double x:Key="TypeSize25">25</x:Double>
+    <x:Double x:Key="TypeSize26">26</x:Double>
+    <x:Double x:Key="TypeSize27">27</x:Double>
+    <x:Double x:Key="TypeSize28">28</x:Double>
+    <x:Double x:Key="TypeSize29">29</x:Double>
+    <x:Double x:Key="TypeSize30">30</x:Double>
+    <x:Double x:Key="TypeSize31">31</x:Double>
+    <x:Double x:Key="TypeSize32">32</x:Double>
+    <x:Double x:Key="TypeSize33">33</x:Double>
+    <x:Double x:Key="TypeSize34">34</x:Double>
+    <x:Double x:Key="TypeSize35">35</x:Double>
+    <x:Double x:Key="TypeSize36">36</x:Double>
+    <x:Double x:Key="TypeSize37">37</x:Double>
+    <x:Double x:Key="TypeSize38">38</x:Double>
+    <x:Double x:Key="TypeSize39">39</x:Double>
+    <x:Double x:Key="TypeSize40">40</x:Double>
+    <x:Double x:Key="TypeSize41">41</x:Double>
+    <x:Double x:Key="TypeSize42">42</x:Double>
 
-    <!-- 字阶（px，严格保留 ≥13px 可读底线） -->
-    <x:Double x:Key="FontSizeHero">34</x:Double>
+    <x:Double x:Key="FontSizeHero">36</x:Double>
     <x:Double x:Key="FontSizePageTitle">30</x:Double>
     <x:Double x:Key="FontSizeSection">20</x:Double>
-    <x:Double x:Key="FontSizeCardTitle">16</x:Double>
-    <x:Double x:Key="FontSizeBody">15</x:Double>
-    <x:Double x:Key="FontSizeSecondary">14</x:Double>
-    <x:Double x:Key="FontSizeMeta">13</x:Double>
+    <x:Double x:Key="FontSizeCardTitle">17</x:Double>
+    <x:Double x:Key="FontSizeBody">16</x:Double>
+    <x:Double x:Key="FontSizeSecondary">15</x:Double>
+    <x:Double x:Key="FontSizeMeta">14</x:Double>
 
     <!-- 行高 -->
-    <x:Double x:Key="LineHeightHero">42</x:Double>
-    <x:Double x:Key="LineHeightPageTitle">38</x:Double>
+    <x:Double x:Key="LineHeightHero">48</x:Double>
+    <x:Double x:Key="LineHeightPageTitle">40</x:Double>
     <x:Double x:Key="LineHeightSection">28</x:Double>
-    <x:Double x:Key="LineHeightCardTitle">22</x:Double>
-    <x:Double x:Key="LineHeightBody">22</x:Double>
-    <x:Double x:Key="LineHeightSecondary">20</x:Double>
-    <x:Double x:Key="LineHeightMeta">18</x:Double>
+    <x:Double x:Key="LineHeightCardTitle">24</x:Double>
+    <x:Double x:Key="LineHeightBody">24</x:Double>
+    <x:Double x:Key="LineHeightSecondary">22</x:Double>
+    <x:Double x:Key="LineHeightMeta">20</x:Double>
 
     <!-- ============================================================
          3. 间距（4px 建筑网格）
@@ -481,9 +555,9 @@
     <x:Double x:Key="SpaceXLarge">32</x:Double>
     <x:Double x:Key="SpaceHuge">48</x:Double>
 
-    <Thickness x:Key="PagePaddingWide">36,10,36,28</Thickness>
-    <Thickness x:Key="PagePaddingStandard">28,10,28,24</Thickness>
-    <Thickness x:Key="PagePaddingNarrow">16,8,16,20</Thickness>
+    <Thickness x:Key="PagePaddingWide">30,4,30,22</Thickness>
+    <Thickness x:Key="PagePaddingStandard">26,6,26,20</Thickness>
+    <Thickness x:Key="PagePaddingNarrow">18,4,18,16</Thickness>
     <Thickness x:Key="SectionGap">0,0,0,28</Thickness>
     <Thickness x:Key="GroupGap">0,0,0,16</Thickness>
     <Thickness x:Key="CardPadding">20</Thickness>
@@ -493,37 +567,37 @@
          4. 控件尺寸与克制圆角
          ============================================================ -->
     <x:Double x:Key="NavItemHeight">48</x:Double>
-    <Thickness x:Key="PlayerTopChromePadding">18,14,18,0</Thickness>
-    <Thickness x:Key="PlayerBottomChromeMargin">20,0,20,16</Thickness>
-    <x:Double x:Key="PlayerDockMaxWidth">1120</x:Double>
+    <Thickness x:Key="PlayerTopChromePadding">24,20,24,0</Thickness>
+    <Thickness x:Key="PlayerBottomChromeMargin">24,0,24,18</Thickness>
+    <x:Double x:Key="PlayerDockMaxWidth">1504</x:Double>
     <x:Double x:Key="PrimaryButtonHeight">44</x:Double>
-    <x:Double x:Key="SecondaryButtonHeight">40</x:Double>
-    <x:Double x:Key="IconButtonSize">40</x:Double>
+    <x:Double x:Key="SecondaryButtonHeight">44</x:Double>
+    <x:Double x:Key="IconButtonSize">44</x:Double>
     <x:Double x:Key="InputHeight">44</x:Double>
     <x:Double x:Key="MenuItemHeight">40</x:Double>
     <x:Double x:Key="ListRowHeight">48</x:Double>
 
     <!-- 圆角规范：利落画框与磨砂玻璃 -->
-    <CornerRadius x:Key="RadiusTag">4</CornerRadius>
-    <CornerRadius x:Key="RadiusControl">8</CornerRadius>
+    <CornerRadius x:Key="RadiusTag">7</CornerRadius>
+    <CornerRadius x:Key="RadiusControl">12</CornerRadius>
     <CornerRadius x:Key="RadiusChip">18</CornerRadius>
-    <CornerRadius x:Key="RadiusCard">10</CornerRadius>
-    <CornerRadius x:Key="RadiusPanel">14</CornerRadius>
+    <CornerRadius x:Key="RadiusCard">14</CornerRadius>
+    <CornerRadius x:Key="RadiusPanel">20</CornerRadius>
     <CornerRadius x:Key="RadiusPill">999</CornerRadius>
-    <x:Double x:Key="CardRadius">10</x:Double>
+    <x:Double x:Key="CardRadius">14</x:Double>
 
     <!-- 海报 -->
     <x:Double x:Key="PosterWidth">188</x:Double>
     <x:Double x:Key="PosterHeight">282</x:Double>
     <x:Double x:Key="PosterWidthCompact">168</x:Double>
     <x:Double x:Key="PosterHeightCompact">252</x:Double>
-    <x:Double x:Key="PosterColumnGap">18</x:Double>
-    <x:Double x:Key="PosterRowGap">22</x:Double>
+    <x:Double x:Key="PosterColumnGap">16</x:Double>
+    <x:Double x:Key="PosterRowGap">20</x:Double>
     <x:Double x:Key="PosterMaxWidth">720</x:Double>
 
     <!-- 侧栏 -->
-    <x:Double x:Key="NavPaneWidth">208</x:Double>
-    <x:Double x:Key="NavPaneCompactWidth">76</x:Double>
+    <x:Double x:Key="NavPaneWidth">192</x:Double>
+    <x:Double x:Key="NavPaneCompactWidth">106</x:Double>
     <x:Double x:Key="TitleBarHeight">48</x:Double>
 
     <!-- 正文可读宽度上限 -->
@@ -534,74 +608,74 @@
          5. 现代平面文本样式（全站统一入口）
          ============================================================ -->
     <Style x:Key="DisplayText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource DisplayFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeHero}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightHero}" />
+        <Setter Property="FontFamily" Value="{ThemeResource DisplayFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeHero}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightHero}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CharacterSpacing" Value="-10" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style x:Key="PageTitleText" TargetType="TextBlock" BasedOn="{StaticResource DisplayText}">
-        <Setter Property="FontSize" Value="{StaticResource FontSizePageTitle}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightPageTitle}" />
-        <Setter Property="CharacterSpacing" Value="-8" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizePageTitle}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightPageTitle}" />
+        <Setter Property="CharacterSpacing" Value="4" />
     </Style>
     <Style x:Key="EyebrowText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeMeta}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightMeta}" />
-        <Setter Property="CharacterSpacing" Value="120" />
+        <Setter Property="FontFamily" Value="{ThemeResource MonoFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeMeta}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightMeta}" />
+        <Setter Property="CharacterSpacing" Value="28" />
         <Setter Property="Foreground" Value="{ThemeResource TertiaryTextBrush}" />
     </Style>
     <Style x:Key="SectionTitleText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource DisplayFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSection}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightSection}" />
+        <Setter Property="FontFamily" Value="{ThemeResource DisplayFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSection}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightSection}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style x:Key="CardTitleText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeCardTitle}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightCardTitle}" />
-        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="FontFamily" Value="{ThemeResource CardFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeCardTitle}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightCardTitle}" />
+        <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
         <Setter Property="MaxLines" Value="2" />
         <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     </Style>
     <Style x:Key="BodyText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightBody}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightBody}" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style x:Key="SecondaryText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightSecondary}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightSecondary}" />
         <Setter Property="Foreground" Value="{ThemeResource SecondaryTextBrush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style x:Key="MetaText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeMeta}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightMeta}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeMeta}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightMeta}" />
         <Setter Property="Foreground" Value="{ThemeResource SecondaryTextBrush}" />
     </Style>
     <Style x:Key="MonoMetaText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeMeta}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightMeta}" />
+        <Setter Property="FontFamily" Value="{ThemeResource MonoFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeMeta}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightMeta}" />
         <Setter Property="Foreground" Value="{ThemeResource SecondaryTextBrush}" />
     </Style>
     <Style x:Key="LabelText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
-        <Setter Property="LineHeight" Value="{StaticResource LineHeightSecondary}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
+        <Setter Property="LineHeight" Value="{ThemeResource LineHeightSecondary}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
     </Style>

@@ -7,8 +7,12 @@ public sealed record ImportedRepository(string Url, string Name, ConfigDocument 
 {
     public string AdapterIdentity { get; init; } = string.Empty;
     public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源";
-    /// <summary>备用地址展示文案；未设置时为空，便于 XAML 用 StringToVisibility 控制显隐。</summary>
-    public string BackupDisplay => string.IsNullOrWhiteSpace(BackupUrl) ? string.Empty : "备用：" + BackupUrl;
+    [JsonIgnore]
+    public string Origin => Uri.TryCreate(Url, UriKind.Absolute, out var address) && address.Scheme is "https" or "http"
+        ? address.IdnHost : "本地仓库";
+    [JsonIgnore]
+    public string Description => $"{Origin}   ·   {Document.Sites.Count} 点播   ·   {Document.Lives.Count} 直播"
+        + (string.IsNullOrWhiteSpace(BackupUrl) ? "" : "   ·   已设备用地址");
 }
 
 /// <summary>
@@ -89,6 +93,10 @@ public sealed class SourceSite
         || Services.Vod.Native.HtmlVodProvider.Supports(this)
         || Services.Vod.Native.WoggNativeProvider.Supports(this)
         || Services.Vod.Native.BilibiliVodProvider.Supports(this)
+        || Services.Vod.Native.BilibiliLiveVodProvider.Supports(this)
+        || Services.Vod.Native.LiveDirectoryVodProvider.Supports(this)
+        || Services.Vod.Native.AcFunVodProvider.Supports(this)
+        || Services.Vod.Native.LocalCmsCatalogProvider.Supports(this)
         || Services.Vod.Native.GuaziVodProvider.Supports(this)
         || Services.Vod.Native.ReboVodProvider.Supports(this)
         || Services.Vod.Native.DoubanVodProvider.Supports(this)
@@ -98,6 +106,10 @@ public sealed class SourceSite
         || Services.Vod.Native.ShortDramaVodProvider.Supports(this)
         || Services.Vod.Native.UniversalProtocolVodProvider.Supports(this)
         || Services.Vod.Native.AndroidAppVodProvider.Supports(this)
+        || Services.Vod.Native.AmnsVodProvider.Supports(this)
+        || Services.Vod.Native.JianpianVodProvider.Supports(this)
+        || Services.Vod.Native.TuXiaoBeiVodProvider.Supports(this)
+        || Services.Vod.Native.App99VodProvider.Supports(this)
         || Services.Vod.Native.UniversalAutoHtmlVodProvider.Supports(this)
         || Services.Vod.Native.NativeVodProviderRouter.IsSearchOnly(this)
         || Services.Vod.Native.MyDriveVodProvider.Supports(this)

@@ -27,6 +27,11 @@ public sealed class MediaServerConfig
     public string ServerVersion { get; set; } = string.Empty;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
+    internal bool SameConnection(MediaServerConfig other) => Id == other.Id && Kind == other.Kind &&
+        Address == other.Address && RootPath == other.RootPath && UserId == other.UserId &&
+        Username == other.Username && UseApiKey == other.UseApiKey && ProtectedSecret == other.ProtectedSecret &&
+        ProtectedToken == other.ProtectedToken;
+
     [JsonIgnore]
     public string KindLabel => Kind switch
     {

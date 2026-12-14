@@ -13,12 +13,14 @@ public sealed record RepoPackItemViewModel(
     bool CanDownload,
     RepoPackManifestEntry? Entry)
 {
+    public bool CanCheckUpdate => IsInstalled && Entry is not null && CanDownload;
     public static RepoPackItemViewModel FromManifest(RepoPackManifestEntry entry, InstalledRepoPack? installed)
     {
         if (installed?.Origin == RepoPackInstallOrigin.Local) return FromInstalledOnly(installed);
         var isInstalled = installed is not null;
         var hasUpdate = isInstalled && (RepoPackService.IsNewerVersion(entry.Version, installed!.Definition.Version) ||
-            !installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase));
+            (!installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
+             !RepoPackService.IsNewerVersion(installed.Definition.Version, entry.Version)));
         var versionBadge = isInstalled
             ? (hasUpdate ? $"已安装 v{installed!.Definition.Version} → 可更新 v{entry.Version}" : $"已启用 v{installed!.Definition.Version}")
             : $"v{entry.Version}";

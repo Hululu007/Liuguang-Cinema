@@ -71,6 +71,44 @@ internal sealed partial record WatchedEpisode(
         return -1;
     }
 
+    internal static int EquivalentEpisode(PlaybackRequest request, PlaybackLine next)
+    {
+        if (request.Lines.ElementAtOrDefault(request.LineIndex) is not { } previous ||
+            previous.Episodes.ElementAtOrDefault(request.EpisodeIndex) is not { } selected || next.Episodes.Count == 0)
+            return -1;
+        if (ReferenceEquals(previous, next)) return request.EpisodeIndex;
+
+        static bool Extra(string name) => TV.Services.Playback.MediaMatching.IsSpecialEpisodeTitle(name) ||
+            name.Contains("花絮", StringComparison.Ordinal) || name.Contains("片花", StringComparison.Ordinal) ||
+            name.Contains("相关", StringComparison.Ordinal);
+        if (Extra(previous.Name) != Extra(next.Name)) return -1;
+
+        // Compare the normalized name, season and duplicate occurrence even for a one-item
+        // alternate playlist. Never assume that the same array offset represents the same episode.
+        var index = FindEpisode(next, KeyFor(previous, request.EpisodeIndex));
+        if (index >= 0 && !string.IsNullOrWhiteSpace(selected.Name)) return index;
+        if (request.Kind != PlaybackKind.Vod || request.IsMusic || previous.Episodes.Count != 1 || next.Episodes.Count != 1 ||
+            request.Lines.Any(line => line.Episodes.Count > 1)) return -1;
+
+        // Single-feature sources frequently use a quality in place of the film's name.
+        bool IsFeature(string name) => name.Any(char.IsLetterOrDigit) && !Extra(name) && (FeatureLabel().IsMatch(name.Trim()) ||
+            !string.IsNullOrWhiteSpace(request.Title) && string.Equals(name.Trim(), request.Title.Trim(), StringComparison.OrdinalIgnoreCase));
+        return IsFeature(selected.Name) && IsFeature(next.Episodes[0].Name) ? 0 : -1;
+    }
+
+    [GeneratedRegex(@"^(?:(?:正[片篇]|[高标超]清|蓝光|原画|中字|国语|粤语|双语|中英|完整版|HD|BD|FHD|UHD|4K|8K|DVD|WEB-?DL|(?:480|720|1080|2160)P)|[\s_.-])+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex FeatureLabel();
+
+    internal static Episode? Match(PlaybackLine? previous, Episode? episode, PlaybackLine? available)
+    {
+        if (previous is null || episode is null || available is null ||
+            !string.Equals(previous.Name, available.Name, StringComparison.Ordinal)) return null;
+        var oldIndex = previous.Episodes.IndexOf(episode);
+        if (oldIndex < 0) return null;
+        var found = FindEpisode(available, KeyFor(previous, oldIndex));
+        return found < 0 ? null : available.Episodes[found];
+    }
+
     private static string KeyFor(PlaybackLine line, int index)
     {
         var name = NameKey(line.Episodes[index].Name);

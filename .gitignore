@@ -31,3 +31,5 @@ session_history/
 *.local.props
 src/TV/Secrets.Local.props
 __pycache__/
+/src/TV/Assets/Fonts/MiSansVF.ttf
+/src/TV/Assets/Fonts/MiSans-license.pdf

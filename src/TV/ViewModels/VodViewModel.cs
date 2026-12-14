@@ -19,7 +19,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
     private CancellationTokenSource _cts = new();
     private int _page = 1;
-    private int _pageCount = 1;
     private bool _initialized;
     private bool _disposed;
     private bool _recommendationsDirty;
@@ -54,8 +53,23 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     public ObservableCollection<SourceSite> Sites { get; } = [];
     public ObservableCollection<VodCategory> Categories { get; } = [];
     public ObservableCollection<VodCardViewModel> Items { get; } = [];
-    public ObservableCollection<VodCardViewModel> GalleryItems { get; } = [];
-    public bool ShowGallery => GalleryItems.Count >= 3;
+    public ObservableCollection<VodCardViewModel> ShelfItems { get; } = [];
+    private bool _showSpotlight = true;
+    public bool ShowGallery { get; private set; }
+
+    internal void SetSpotlight(bool show)
+    {
+        if (show == _showSpotlight) return;
+        _showSpotlight = show;
+        RebuildShelf();
+    }
+
+    private void RebuildShelf()
+    {
+        ShowGallery = _showSpotlight && Items.Count >= 7;
+        PageWindow.Reconcile(ShelfItems, Items, ShowGallery ? 3 : 0);
+        OnPropertyChanged(nameof(ShowGallery));
+    }
     public ObservableCollection<PlaybackLine> Lines { get; } = [];
     public EpisodeCollection Episodes { get; } = [];
     public List<string> TypeFilters { get; } = ["全部", "电影", "电视剧", "动漫", "综艺"];
@@ -86,13 +100,16 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     public IReadOnlyList<VodCardViewModel> DetailSources => SelectedCard?.MatchedSources is { Count: > 0 } sources
         ? sources : SelectedCard is { } selected ? [selected] : [];
     public bool HasAlternateSources => DetailSources.Count > 1;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasCredits)), NotifyPropertyChangedFor(nameof(CanExpandIntro)),
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasOverview)),
         NotifyPropertyChangedFor(nameof(DetailMetadata)), NotifyPropertyChangedFor(nameof(IsLocalDetail))]
     private VodItem? _detail;
     public bool IsLocalDetail => Detail?.SiteKey == "local";
-    public IReadOnlyList<string> DetailMetadata => Detail is null ? [] : new string?[] { Detail.Rating, Detail.Year, Detail.TypeName,
-        Detail.Area, Detail.Remarks, Detail.SiteName }.Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value!).ToArray();
-    public bool HasCredits => !string.IsNullOrWhiteSpace(Detail?.Director) || !string.IsNullOrWhiteSpace(Detail?.Actor);
+    public string DetailMetadata => Detail is null ? "" : VodCardViewModel.MetadataLine(Detail);
+    public bool HasOverview => !string.IsNullOrWhiteSpace(Detail?.Description) ||
+        !string.IsNullOrWhiteSpace(Detail?.Director) || !string.IsNullOrWhiteSpace(Detail?.Actor);
+    [ObservableProperty] private bool _reverseEpisodes;
+    partial void OnReverseEpisodesChanged(bool value) => UpdateEpisodes();
+
     [ObservableProperty] private PlaybackLine? _selectedLine;
     [ObservableProperty] private Episode? _currentEpisode;
     [ObservableProperty] private string _primaryPlayText = "播放";
@@ -112,7 +129,18 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     {
         "external-code-disabled" => "需要启用外部适配器",
         "runtime-missing" => "需要补齐运行环境",
-        _ => "此站点暂不可适配"
+        "missing-site-api" => "站点缺少接口",
+        "pack-info-only" => "当前仓库未提供可用接口",
+        "pack-unadaptable" => "该站点无法在桌面端适配",
+        "arm-so-protected" => "站点依赖 Android 原生库",
+        "encrypted-native-ext" => "站点配置已加密",
+        "remote-dex-loader" => "站点依赖远端代码加载",
+        "amns-bddj-session" => "需要百度账号会话",
+        "csharp-playback-unavailable" => "缺少 C# 播放映射",
+        "catalog-init-failed" => "目录适配器初始化失败",
+        "catalog-read-failed" => "读取目录失败",
+        "amns-hxq-signature" or "amns-hema-session" or "amns-tsty-signature" or "native-crypto-unverified" => "站点适配尚未完成",
+        _ => "此站点暂不可用"
     };
     public string SiteUnavailableCause => SiteUnavailable is null ? string.Empty : "原因：" + SiteUnavailable.Cause;
     public string SiteUnavailableMessage => SiteUnavailable?.Message ?? string.Empty;
@@ -192,14 +220,15 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _autoSourceStatus = string.Empty;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(FindSourcesButtonText))]
     private bool _hasAggregatedSources;
-    public string FindSourcesButtonText => IsFindingSources ? "查找中…" : HasAggregatedSources ? "重新查找" : "查找换源";
+    public string FindSourcesButtonText => IsFindingSources ? "查找中…" : HasAggregatedSources ? "重新查找" : "查找片源";
 
     [RelayCommand]
     private Task FindSourcesAsync() => AggregateSourcesCoreAsync(forceRefresh: true);
 
     private void TriggerAutoAggregateSources(VodCardViewModel card, VodItem detail)
     {
-        if (detail.SiteKey == "local" || string.IsNullOrWhiteSpace(detail.Name)) return;
+        if (!Services.Vod.Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(detail.SiteKey, card.SourceSite) ||
+            string.IsNullOrWhiteSpace(detail.Name)) return;
         var workKey = BuildAggregationCacheKey(detail);
         if (workKey.Length == 0) return;
 
@@ -240,7 +269,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _activeAggregationKey = workKey;
         IsFindingSources = true;
         AutoSourceStatus = "正在自动整合其他片源…";
-        if (forceRefresh) DetailStatus = "正在重新查找同名有效片源…";
+        if (forceRefresh) DetailStatus = "";
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ownerToken);
@@ -273,7 +302,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             HasAggregatedSources = true;
             AutoSourceStatus = DetailSources.Count > 1 ? $"已整合 {DetailSources.Count} 个片源" : "暂未发现其他可用片源";
             if (forceRefresh)
-                DetailStatus = candidates.Count > 0 ? $"已刷新并整合 {DetailSources.Count} 个片源，可在“片源”中秒切。" : "暂未找到同名有效片源。";
+                DetailStatus = candidates.Count > 0 ? "" : "未找到其他片源";
         }
         catch (OperationCanceledException)
         {
@@ -503,7 +532,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             {
                 // 启动时先用本地缓存立即出内容（即使已过期），随后网络结果到达再静默替换：
                 // 这样「打开就能用」，避免每次都等远端站点超时。
-                DisplayHome(cachedHome.Site, cachedHome.Response);
+                DisplayHome(cachedHome.Site, cachedHome.Response, provisional: true);
                 IsLoading = false;
                 Diagnostics.Log($"Vod home from cache: {cachedHome.Site.Key}, fresh={cachedHome.IsFresh}, {cachedHome.Response.List.Count} items");
             }
@@ -537,6 +566,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             if (allowFallback && !searchOnly && (response is null || response.List.Count == 0 && response.Categories.Count == 0))
             {
                 var alternate = await FindAvailableHomeAsync(site, token);
+                token.ThrowIfCancellationRequested();
                 if (alternate is { } available)
                 {
                     site = available.Site;
@@ -636,7 +666,15 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             Diagnostics.Log($"读取首页需要验证 ({site.Key}): {ex.Kind}");
             return (null, HttpStatusCode.Forbidden, null, ex);
         }
-        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or InvalidDataException or NotSupportedException)
+        catch (NotSupportedException ex) when (!token.IsCancellationRequested)
+        {
+            // Keep an unsupported adapter on the unified notice page instead of silently
+            // replacing the selected site with Douban recommendations.
+            Diagnostics.Log($"读取首页不支持 ({site.Key}): {ex.GetType().Name} - {ex.Message}");
+            return (null, null, new Services.Vod.SiteUnavailableException(
+                string.IsNullOrWhiteSpace(ex.Message) ? "此站点暂未提供可用的桌面适配。" : ex.Message), null);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or InvalidDataException)
         {
             Diagnostics.Log($"读取首页失败 ({site.Key}): {ex.Message}");
             return (null, (ex as HttpRequestException)?.StatusCode, null, null);
@@ -656,7 +694,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void DisplayHome(SourceSite site, CmsResponse response, bool fromDouban = false)
+    private void DisplayHome(SourceSite site, CmsResponse response, bool fromDouban = false, bool provisional = false)
     {
         _suppressSelection = true;
         try
@@ -670,7 +708,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 Id = string.Empty,
                 Name = fromDouban ? "豆瓣推荐" : response.HomeCategoryName is { Length: > 0 } name ? name : "推荐"
             });
-        nextCategories.AddRange(response.Categories);
+        nextCategories.AddRange(Services.Vod.Native.BilibiliVodProvider.Supports(site)
+                ? response.Categories.Where(category => !Services.Vod.Native.BilibiliVodProvider.IsLoginCategory(category.Id))
+                : response.Categories);
 
         var sameCategories = Categories.Count == nextCategories.Count;
         for (var i = 0; sameCategories && i < nextCategories.Count; i++)
@@ -691,9 +731,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         finally { _suppressSelection = false; }
         ReplaceItems(response.List);
         _page = 1;
-        _pageCount = Math.Max(1, response.PageCount);
-        HasMore = response.PageCount > 1;
-        StatusMessage = Items.Count > 0 ? (fromDouban ? "豆瓣推荐" : site.Name) + $" · {Items.Count} 个结果" : "暂无推荐";
+        // Page two must wait for the definitive first page. A provisional home may even be a fallback site.
+        HasMore = !provisional && response.PageCount > 1;
+        StatusMessage = Items.Count > 0 ? "" : "暂无推荐";
         if (Items.Count > 0) Diagnostics.Log($"Vod home ready: {site.Key}, {Items.Count} items");
     }
 
@@ -815,7 +855,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadMoreAsync()
     {
-        if (IsLoading || !HasMore || SelectedSite is null) return;
+        if (IsLoading || !HasMore || SelectedSite is null || HasPendingVerification || _disposed) return;
         await LoadPageAsync(_page + 1, true);
     }
 
@@ -826,6 +866,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         if (site is null) return;
         var token = _cts.Token;
         IsLoading = true;
+        if (!append) HasMore = false;
         PendingVerification = null;
         SiteUnavailable = null;
         try
@@ -842,21 +883,30 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             var newCards = response.List
                 .Where(item => !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
                 .Select(item => new VodCardViewModel(item, _services)).ToList();
+            if (append)
+                newCards = PageWindow.NewRows(_browseCards, newCards, c =>
+                    (c.Item.SiteKey, string.IsNullOrWhiteSpace(c.Item.Id) ? c.Item.Name : c.Item.Id));
             _browseCards.AddRange(newCards);
             if (append && SortIndex == 0)
+            {
                 AppendBrowseCards(newCards);
+                if (_showSpotlight && !ShowGallery && Items.Count >= 7) RebuildShelf();
+            }
             else
                 ApplyBrowseFilters();
             _page = page;
-            _pageCount = Math.Max(1, response.PageCount);
-            HasMore = response.PageCount > page || (response.PageCount == 0 && response.List.Count > 0);
-            var count = response.Total > 0 ? $"已加载 {_browseCards.Count} / {response.Total} 项" : $"共 {_browseCards.Count} 项";
-            StatusMessage = Items.Count > 0 ? $"第 {_page} / {Math.Max(_page, _pageCount)} 页 · {count}" : "该分类暂时没有内容";
+
+            HasMore = newCards.Count > 0 && (response.PageCount == 0 || response.PageCount > page);
+            StatusMessage = Items.Count > 0 ? "" : "该分类暂时没有内容";
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Services.Vod.SiteUnavailableException ex)
         {
-            if (!token.IsCancellationRequested) DisplayUnavailable(site, ex);
+            if (!token.IsCancellationRequested)
+            {
+                if (append) { HasMore = false; StatusMessage = ex.Message; }
+                else DisplayUnavailable(site, ex);
+            }
         }
         catch (SiteVerificationRequiredException ex)
         {
@@ -907,9 +957,11 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         if (!IsDownloading) DownloadStatus = string.Empty;
         Detail = card.Item.Copy();
         Lines.Clear();
+        SelectedLine = null;
         Episodes.Clear();
         EpisodeFilter = string.Empty;
-        IsIntroExpanded = false;
+        ReverseEpisodes = false;
+        IsFavorite = false;
         CurrentEpisode = null;
         PrimaryPlayText = "播放";
         _resumePositionMs = 0;
@@ -983,7 +1035,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
             ApplyHistoryEntry(historyEntry);
             IsFavorite = isFav;
-            if (Lines.Count == 0) DetailStatus = "详情已加载，但没有可播放的线路。";
+            if (Lines.Count == 0 && Services.Vod.Native.NativeVodProviderRouter.CatalogPage(card.SourceSite, detail) is null)
+                DetailStatus = "本站暂无播放线路";
 
             if (hasUnexpandedCloud)
                 _ = ExpandCloudSharesProgressivelyAsync(card, detail, token);
@@ -1008,13 +1061,22 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private void ApplyParsedLines(IReadOnlyList<PlaybackLine> parsed)
     {
-        var previousLineName = SelectedLine?.Name;
+        var previous = SelectedLine;
+        var previousLineName = previous?.Name;
+        var episode = CurrentEpisode;
         Lines.Clear();
         foreach (var line in parsed) Lines.Add(line);
         _suppressSelection = true;
         try { SelectedLine = (previousLineName is not null ? Lines.FirstOrDefault(l => l.Name == previousLineName) : null) ?? Lines.FirstOrDefault(); }
         finally { _suppressSelection = false; }
         UpdateEpisodes();
+        var matched = WatchedEpisode.Match(previous, episode, SelectedLine);
+        CurrentEpisode = matched ?? SelectedLine?.Episodes.FirstOrDefault();
+        if (matched is null)
+        {
+            _resumePositionMs = 0;
+            PrimaryPlayText = "播放";
+        }
     }
 
     private async Task ExpandCloudSharesProgressivelyAsync(VodCardViewModel card, VodItem detail, CancellationToken token)
@@ -1054,7 +1116,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private void ApplyHistoryEntry(HistoryEntry? entry)
     {
-        CurrentEpisode = Episodes.FirstOrDefault();
+        CurrentEpisode = SelectedLine?.Episodes.FirstOrDefault();
         if (entry is null) return;
         PlaybackRequest? saved;
         try { saved = JsonSerializer.Deserialize<PlaybackRequest>(entry.RequestJson, JsonUtil.Options); }
@@ -1078,7 +1140,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             finally { _suppressSelection = false; }
             UpdateEpisodes();
         }
-        CurrentEpisode = Episodes.ElementAtOrDefault(saved.EpisodeIndex) ?? Episodes.FirstOrDefault();
+        if (SelectedLine?.Episodes.ElementAtOrDefault(saved.EpisodeIndex) is not { } target) return;
+        CurrentEpisode = target;
         _resumePositionMs = HistoryEntry.ResumePosition(entry.PositionMs, entry.DurationMs);
         if (_resumePositionMs > 0) PrimaryPlayText = "继续观看";
     }
@@ -1099,7 +1162,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private async Task<VodItem> ResolveMetaDetailAsync(VodItem source, CancellationToken token)
     {
-        var sites = Sites.Where(site => site.IsSupported && site.Searchable != 0 && !Services.Vod.Native.PushVodProvider.Supports(site) && !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) && !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase))
+        var sites = Sites.Where(site => _services.Vod.CanSearch(site) && !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) && !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(site => site.Key == source.SiteKey).Take(8).ToList();
         var collected = new System.Collections.Concurrent.ConcurrentBag<(VodItem Item, SourceSite Site, double Score)>();
         await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = token }, async (site, cancellationToken) =>
@@ -1174,7 +1237,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         var added = new List<VodCardViewModel>();
         if (HasCategoryFilters)
         {
-            foreach (var card in newCards) { Items.Add(card); added.Add(card); }
+            foreach (var card in newCards) { Items.Add(card); ShelfItems.Add(card); added.Add(card); }
             _services.Images.Prefetch(added.Select(c => c.Item.BestPicture), maxCount: 16);
             return;
         }
@@ -1185,6 +1248,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 (year.Length == 0 || card.Item.Year.Contains(year, StringComparison.Ordinal)))
             {
                 Items.Add(card);
+                ShelfItems.Add(card);
                 added.Add(card);
             }
         }
@@ -1304,20 +1368,13 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         {
             _resumePositionMs = 0;
             PrimaryPlayText = "播放";
+            EpisodeFilter = string.Empty;
             UpdateEpisodes();
-            CurrentEpisode = Episodes.FirstOrDefault();
+            CurrentEpisode = SelectedLine?.Episodes.FirstOrDefault();
         }
     }
 
-    private void UpdateEpisodes()
-    {
-        var filter = EpisodeFilter?.Trim();
-        var episodes = SelectedLine?.Episodes;
-        if (episodes is null) Episodes.Clear();
-        else if (string.IsNullOrEmpty(filter)) Episodes.Replace(episodes);
-        else Episodes.Replace(episodes.Where(episode =>
-            episode.Name.Contains(filter, StringComparison.CurrentCultureIgnoreCase)).ToArray());
-    }
+    private void UpdateEpisodes() => Episodes.Replace(EpisodeCollection.Visible(SelectedLine, EpisodeFilter, ReverseEpisodes));
 
     [RelayCommand]
     private void PlayEpisode(Episode? episode)
@@ -1327,7 +1384,10 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private PlaybackRequest? CreatePlaybackRequest(Episode? episode)
     {
-        if (episode is null || Detail is null) return null;
+        if (episode is null || Detail is null || SelectedLine is null) return null;
+        var lineIndex = Lines.IndexOf(SelectedLine);
+        var episodeIndex = SelectedLine.Episodes.IndexOf(episode);
+        if (lineIndex < 0 || episodeIndex < 0) return null;
         if (Detail.SiteKey == "local")
         {
             if (!File.Exists(Detail.Id)) { DetailStatus = "本地文件已移动或删除。"; return null; }
@@ -1338,11 +1398,10 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             return local;
         }
         var site = _services.Config.FindSite(Detail.SiteKey);
-        var lineIndex = Math.Max(0, Lines.IndexOf(SelectedLine!));
-        var episodeIndex = Math.Max(0, SelectedLine?.Episodes.IndexOf(episode) ?? 0);
         return new PlaybackRequest
         {
-            Kind = PlaybackKind.Vod, Title = Detail.Name, Subtitle = $"{Detail.SiteName} · {SelectedLine?.Name} · {episode.Name}",
+            Kind = Services.Vod.Native.NativeVodProviderRouter.IsLiveRoom(site) ? PlaybackKind.Live : PlaybackKind.Vod,
+            Title = Detail.Name, Subtitle = $"{Detail.SiteName} · {SelectedLine?.Name} · {episode.Name}",
             Url = episode.Url, SiteKey = Detail.SiteKey, VodId = Detail.Id, Picture = Detail.BestPicture,
             StartPositionMs = ReferenceEquals(episode, CurrentEpisode) ? _resumePositionMs : 0,
             Item = Detail, Lines = Lines.ToList(), LineIndex = lineIndex, EpisodeIndex = episodeIndex,
@@ -1504,12 +1563,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
     }
 
-    [ObservableProperty] private bool _isIntroExpanded;
-    public bool CanExpandIntro => (Detail?.Description?.Length ?? 0) > 120;
-
-    [RelayCommand]
-    private void ToggleIntro() => IsIntroExpanded = !IsIntroExpanded;
-
     private static string DatabaseKey(VodItem item) => TV.Services.Persistence.DatabaseService.GetVodId(item.SiteKey, item.Id);
 
     private void OnConfigChanged(object? sender, EventArgs e)
@@ -1574,18 +1627,24 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private void ReplaceItems(IEnumerable<VodItem> items)
     {
+        // Carry only the decoded bitmap across refresh. A new response owns its detail, lines and share state.
+        var cached = _browseCards.Where(card => card.Poster is not null && card.SourceSite is not null && card.Item.Id.Length > 0)
+            .DistinctBy(card => (card.SourceSite, card.Item.Id, card.Item.BestPicture))
+            .ToDictionary(card => (card.SourceSite, card.Item.Id, card.Item.BestPicture), card => card.Poster);
         _browseCards.Clear();
-        _browseCards.AddRange(items.Select(item => new VodCardViewModel(item, _services)));
+        foreach (var item in items)
+        {
+            var card = new VodCardViewModel(item, _services);
+            if (cached.TryGetValue((card.SourceSite, item.Id, item.BestPicture), out var image)) card.Poster = image;
+            _browseCards.Add(card);
+        }
         ApplyBrowseFilters();
     }
 
     private void ReplaceCards(IEnumerable<VodCardViewModel> cards)
     {
-        Items.Clear();
-        GalleryItems.Clear();
-        foreach (var card in cards) Items.Add(card);
-        foreach (var card in Items.Take(8)) GalleryItems.Add(card);
-        OnPropertyChanged(nameof(ShowGallery));
+        PageWindow.Reconcile(Items, cards as IReadOnlyList<VodCardViewModel> ?? cards.ToArray());
+        RebuildShelf();
         OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
         OnPropertyChanged(nameof(ShowEmptyRepositoryState));
         if (Items.Count > 0)
@@ -1594,6 +1653,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private CancellationToken BeginRequest()
     {
+        HasMore = false;
         var previous = _cts;
         _cts = new CancellationTokenSource();
         previous.Cancel();

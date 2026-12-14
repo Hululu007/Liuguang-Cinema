@@ -4,6 +4,10 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(WinUIPlaybackQA)' == 'true'">
     <Compile Include="..\..\scripts\winui-playback-regressions.cs" Link="QA\WinUIPlayback.cs" />
+    <Compile Include="..\..\scripts\winui-bilibili-regressions.cs" Link="QA\WinUIBilibili.cs" />
+    <Compile Include="..\..\scripts\winui-optics-regressions.cs" Link="QA\WinUIOptics.cs" />
+    <Compile Include="..\..\scripts\winui-layout-regressions.cs" Link="QA\WinUILayout.cs" />
+    <Compile Include="..\..\scripts\playback-stability-regressions.cs" Link="QA\PacedMediaOrigin.cs" />
   </ItemGroup>
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -34,12 +38,20 @@
     <DanDanPlayRelayUrl Condition="'$(DanDanPlayRelayUrl)' == ''">https://danmaku.cryoconite.cn</DanDanPlayRelayUrl>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="Assets\Fonts\MiSansVF.ttf;Assets\Fonts\MiSans-license.pdf;Assets\Fonts\NOTICE.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Assets\Scenes\*.svg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\App.ico" CopyToOutputDirectory="PreserveNewest" />
     <!-- Keep a previously bundled runtime from shadowing the freshly built engine. -->
     <Content Include="..\..\engine\catvod\target\catvod-engine-1.0.0.jar"
              Condition="Exists('..\..\engine\catvod\target\catvod-engine-1.0.0.jar')"
              Link="runtime\catvod-engine.jar" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <EmbeddedResource Include="..\..\docs\legal\用户协议.md" LogicalName="TV.Legal.Agreement" />
+    <EmbeddedResource Include="..\..\docs\legal\免责声明.md" LogicalName="TV.Legal.Disclaimer" />
+    <EmbeddedResource Include="..\..\LICENSE" LogicalName="TV.Legal.License" />
     <EmbeddedResource Include="Assets\RepoPacks\manifest.json" LogicalName="TV.RepoPacks.Manifest" />
+    <EmbeddedResource Include="Services\Widgets\WidgetBridge.js" LogicalName="TV.WidgetBridge.js" />
+    <EmbeddedResource Include="Assets\Widgets\*.js" LogicalName="TV.Widgets.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Assets\Shaders\EnhancedVideo.hlsl" LogicalName="TV.Assets.Shaders.EnhancedVideo.hlsl" />
     <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.feimao-desktop" />
     <EmbeddedResource Include="Assets\RepoPacks\moyu-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.moyu-desktop" />
@@ -68,4 +80,10 @@
     <PackageReference Include="TagLibSharp" Version="2.3.0" />
     <PackageReference Include="MonoTorrent" Version="3.0.2" />
    </ItemGroup>
+  <Target Name="PrepareAppTypography" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Condition="!Exists('Assets\Fonts\MiSansVF.ttf') Or !Exists('Assets\Fonts\MiSans-license.pdf')"
+          Command="pwsh -NoProfile -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\Get-MiSans.ps1&quot;" />
+    <VerifyFileHash File="Assets\Fonts\MiSansVF.ttf" Hash="0DDEF90648998900175CFDCA9A6F087A2544C182F130B0AD4F7E94A03A115E79" Algorithm="SHA256" />
+    <VerifyFileHash File="Assets\Fonts\MiSans-license.pdf" Hash="4A93A27CD2BD81B3B5ECFD0A853144A876FA26938A93A68443C67D74172FCB86" Algorithm="SHA256" />
+  </Target>
 </Project>

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string[]]$Profile, [switch]$Hover)
+param([Parameter(Mandatory)][string[]]$Profile, [ValidateRange(0,120)][int]$SteadySeconds = 0, [switch]$Hover, [switch]$LongPause, [switch]$DecodeToMemory, [switch]$InspectPreviewBuffer)
 $ErrorActionPreference = 'Stop'
 $failed = 0
 foreach ($root in $Profile) {
@@ -11,7 +11,9 @@ foreach ($root in $Profile) {
     $phases = @($events | Where-Object phase)
     $info = $events[0]
     $problems = @()
+    if ([bool]$info.memory -ne [bool]$DecodeToMemory) { $problems += 'unexpected audio output method' }
     $expected = if ($Hover) { 'opening,steady,hovered' } else { 'opening,steady,forward,backward,paused,resumed' }
+    if ($LongPause) { $expected = 'opening,steady,paused,resumed' }
     if ($info.PlayerOnly -ne $false -or !$events[-1].completed -or $log -notmatch 'Shutdown completed' -or
         ($phases.phase -join ',') -ne $expected) {
         $problems += 'incomplete main window run'
@@ -25,10 +27,15 @@ foreach ($root in $Profile) {
             $problems += 'missing or unchanged previews'
         }
         foreach ($sample in $samples) {
+            if ([bool]$sample.inspectBuffer -ne [bool]$InspectPreviewBuffer) { $problems += 'unexpected measurement method' }
+            if ($sample.top -lt 0 -or $sample.left -lt 0 -or $sample.bottom -gt $sample.trackTop) { $problems += 'preview bounds' }
             if (!$sample.TestImageVisible -or !$sample.fingerprint -or !$sample.PixelWidth -or !$sample.PixelHeight -or
                 [Math]::Abs($sample.stamp - $sample.target) -gt 2200) { $problems += 'incorrect image' }
             if ($sample.elapsed -gt 1000) { $problems += 'preview latency' }
         }
+    } elseif ($LongPause) {
+        if ($seeks -or ($phases.SeekGeneration -join ',') -ne '0,0,0,0' -or $events[-1].holdMs -lt 20000 -or
+            $null -eq $events[-1].signalMs) { $problems += 'long pause' }
     } elseif (($seeks -join ',') -ne '8,16,17' -or ($phases.SeekGeneration -join ',') -notmatch '^0,0,8,16,1[67],17$') {
         $problems += 'seek sequence'
     }
@@ -44,20 +51,32 @@ foreach ($root in $Profile) {
             $problems += 'audio counters'
         }
         if ($snap.phase -eq 'paused') { continue }
+        if ($DecodeToMemory -and $snap.signalFrames -le [long]$previous.signalFrames) { $problems += 'decoded PCM stalled' }
         if ($snap.AudioTrack -lt 0 -or $snap.PlayedAudioBuffers -le $previous.PlayedAudioBuffers -or
             $snap.DisplayedPictures -le $previous.DisplayedPictures) { $problems += 'output stalled' }
         $previous = $snap
     }
     $steady = $phases | Where-Object phase -eq steady
     if ($steady.LostPictures -gt 0) { $problems += 'initial video drops' }
+    if ($Hover -and $phases[-1].LostPictures -gt $steady.LostPictures) { $problems += 'video drops during previews' }
+    if ($SteadySeconds) {
+        $watch = @($events | Where-Object continuous)
+        if ($watch.Count -ne 1 -or $watch[0].continuous -ne $SteadySeconds -or
+            $steady.TimeMs -lt 1000 * $SteadySeconds -or $steady.SeekGeneration -or
+            $watch[0].checks -lt 6 * $SteadySeconds) { $problems += 'incomplete steady playback' }
+        if ($watch[0].maxUiMs -gt 500) { $problems += 'UI stalled' }
+        if ($watch[0].maxPictureGapMs -gt 500 -or $watch[0].presents -lt 1) { $problems += 'swap chain stalled' }
+    }
     if ($problems.Count) { $failed++ }
     [pscustomobject]@{
         Site = $info.key
+        Audio = if ($DecodeToMemory) { 'PCM memory, no device' } else { 'Device' }
+        Preview = if ($InspectPreviewBuffer) { 'Bound bitmap only' } elseif ($Hover) { 'XAML readback' } else { 'Off' }
         CPUs = $info.processors
         Hardware = $hw
         Frames = $steady.DisplayedPictures
         TransitionLoss = $phases[-1].LostPictures - $steady.LostPictures
-        TimingsMs = if ($Hover) { $samples.elapsed -join '/' } else { ($events | Where-Object target).settleMs -join '/' }
+        TimingsMs = if ($LongPause) { $events[-1].signalMs } elseif ($Hover) { $samples.elapsed -join '/' } else { ($events | Where-Object target).settleMs -join '/' }
         Issues = ($problems | Sort-Object -Unique) -join ', '
     }
 }

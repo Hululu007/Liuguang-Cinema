@@ -9,6 +9,7 @@ namespace TV.Services.Cloud;
 public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
 {
     private const string VirtualDrivePrefix = "__drive__:";
+    private const int MaxMarkers = 512;
 
     private sealed record DriveAccountContext(
         string AccessToken,
@@ -24,7 +25,9 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
     private readonly CloudShareTokenCache _tokens = new();
     private readonly Func<CancellationToken, Task<string>>? _credential;
     private readonly DatabaseService? _database;
-    private readonly ConcurrentDictionary<string, string> _markers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (string Value, long Sequence)> _markers = new(StringComparer.Ordinal);
+    private readonly object _markerSync = new();
+    private long _markerSequence;
     private readonly ConcurrentDictionary<string, (string DriveId, string FileId)> _savedIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _saveDirIds = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _saveLock = new(1, 1);
@@ -120,7 +123,7 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
     {
         Interlocked.Increment(ref _accountEpoch);
         Volatile.Write(ref _account, null);
-        _markers.Clear();
+        ClearAllMarkers();
         _savedIds.Clear();
         _saveDirIds.Clear();
     }
@@ -596,7 +599,8 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
         string? marker = null;
         if (page > 1)
         {
-            if (!_markers.TryGetValue($"{key}/{page}", out marker)) throw new InvalidDataException("请按顺序加载下一页。");
+            if (!_markers.TryGetValue($"{key}/{page}", out var storedMarker)) throw new InvalidDataException("请按顺序加载下一页。");
+            marker = storedMarker.Value;
         }
         var result = await ExecuteDriveRequestAsync(async (ctx, ct) =>
         {
@@ -628,8 +632,40 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
                     isFolder, modified, driveId));
             }
         var next = String(result.Json, "next_marker");
-        if (next.Length > 0) _markers[$"{key}/{page + 1}"] = next;
+        if (page == 1) ClearMarkers(key);
+        if (next.Length > 0) RecordMarker(key, page + 1, next);
         return new CloudDriveListing(entries, next.Length > 0);
+    }
+
+    private void RecordMarker(string key, int page, string marker)
+    {
+        lock (_markerSync)
+        {
+            _markers[$"{key}/{page}"] = (marker, Interlocked.Increment(ref _markerSequence));
+            if (_markers.Count <= MaxMarkers) return;
+            foreach (var stale in _markers.OrderBy(pair => pair.Value.Sequence).Take(_markers.Count - MaxMarkers).ToArray())
+                _markers.TryRemove(stale.Key, out _);
+        }
+    }
+
+    private void ClearMarkers(string key)
+    {
+        var prefix = key + "/";
+        lock (_markerSync)
+        {
+            foreach (var markerKey in _markers.Keys)
+            {
+                if (markerKey.Length > prefix.Length &&
+                    markerKey.StartsWith(prefix, StringComparison.Ordinal) &&
+                    int.TryParse(markerKey.AsSpan(prefix.Length), out _))
+                    _markers.TryRemove(markerKey, out _);
+            }
+        }
+    }
+
+    private void ClearAllMarkers()
+    {
+        lock (_markerSync) _markers.Clear();
     }
 
     private static Dictionary<string, object?> BuildDriveBody(bool openApi, bool isSearch, string driveId, string parentOrQuery, string? marker)

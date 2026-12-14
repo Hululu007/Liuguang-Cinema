@@ -4,15 +4,35 @@ param(
     [string]$OutputDirectory = 'artifacts/qa-release',
     [switch]$VerifyDefaultService,
     [switch]$RepositoryAdaptationOnly,
+    [switch]$DesktopOnly,
+    [switch]$WidgetsOnly,
+    [switch]$VerifyWidgetNetwork,
+    [switch]$VerifyPublishedWidgets,
+    [string]$WidgetPath,
+    [ValidateRange(1, 64)][int]$WidgetModule,
+    [ValidateRange(1, 150)][int]$WidgetCategory,
     [switch]$ShaderOnly,
     [switch]$VerifyPython,
     [switch]$VerifyBundledRuntimes,
+    [switch]$DecodeToMemory,
     [string]$PlaybackStressMedia,
     [switch]$PlaybackStressAutoQuality,
     [ValidateRange(20, 600)][int]$PlaybackStressSeconds = 90
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WidgetCategory -and !$WidgetModule) { throw '-WidgetCategory requires -WidgetModule.' }
+if ($WidgetModule -and !$WidgetPath) { throw '-WidgetModule requires -WidgetPath.' }
+if ($WidgetPath) {
+    if ($VerifyDefaultService -or $RepositoryAdaptationOnly -or $DesktopOnly -or $WidgetsOnly -or
+        $VerifyWidgetNetwork -or $VerifyPublishedWidgets -or $ShaderOnly -or $VerifyPython -or
+        $VerifyBundledRuntimes -or $PlaybackStressMedia -or $DecodeToMemory) {
+        throw 'Run -WidgetPath separately from regression checks.'
+    }
+    $source = Get-Item -LiteralPath $WidgetPath
+    if ($source.PSIsContainer -or $source.Extension -ine '.js') { throw 'Supply one local .js script.' }
+    $WidgetPath = $source.FullName
+}
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $app = (Get-Item -LiteralPath $AppDirectory).FullName
@@ -45,6 +65,8 @@ $regressionExitCode = 1
     $references + $torrentReferences + $shaderReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/widget-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/debug-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/amns-native-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/shader-regressions.cs"' -f $PSScriptRoot) |
@@ -55,10 +77,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 try {
     $launchArgs = @('exec', '--runtimeconfig', (Join-Path $app 'TV.runtimeconfig.json'),
         '--depsfile', (Join-Path $app 'TV.deps.json'), $assembly, $profile)
+    if ($WidgetPath) { $launchArgs += @('--widget-probe', $WidgetPath, [string]$WidgetModule, [string]$WidgetCategory) }
     if ($VerifyDefaultService) { $launchArgs += '--verify-default-service' }
     if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
+    if ($DesktopOnly) { $launchArgs += '--desktop-only' }
+    if ($WidgetsOnly) { $launchArgs += '--widgets-only' }
+    if ($VerifyWidgetNetwork) { $launchArgs += '--widget-network' }
+    if ($VerifyPublishedWidgets) { $launchArgs += '--published-widgets' }
     if ($ShaderOnly) { $launchArgs += '--shader-only' }
     if ($VerifyPython) { $launchArgs += '--verify-python' }
+    if ($DecodeToMemory) { $launchArgs += '--decode-to-memory' }
     if ($VerifyBundledRuntimes) { $launchArgs += '--verify-bundled-runtimes' }
     if ($PlaybackStressMedia) {
         $stressUri = $null

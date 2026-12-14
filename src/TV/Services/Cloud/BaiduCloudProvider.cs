@@ -133,9 +133,6 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 
     private async Task<string> SaveFileAsync(CloudFile file, string credential, CancellationToken cancellationToken)
     {
-        if (!_shareContexts.TryGetValue($"{file.ShareId}/{file.FileId}", out var context))
-            throw new InvalidDataException("百度分享会话已过期，请重新打开详情。");
-        context.LastAccessedTicks = Environment.TickCount64;
         var account = AccountKey(credential);
         var settingKey = $"cloud.saved.Baidu.{account}/{file.ShareId}/{file.FileId}";
         var stored = await _database.GetSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
@@ -145,6 +142,9 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         {
             stored = await _database.GetSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(stored)) return stored;
+            if (!_shareContexts.TryGetValue($"{file.ShareId}/{file.FileId}", out var context))
+                throw new InvalidDataException("百度分享会话已过期，请重新打开详情。");
+            context.LastAccessedTicks = Environment.TickCount64;
             await EnsureSaveDirectoryAsync(credential, cancellationToken).ConfigureAwait(false);
             var transferUrl = "https://pan.baidu.com/share/transfer?shareid=" + Uri.EscapeDataString(context.NumericShareId) +
                 "&from=" + Uri.EscapeDataString(context.Uk) + "&channel=chunlei&web=1&app_id=" + AppId +

@@ -1,0 +1,62 @@
+<UserControl x:Class="TV.Controls.CinemaLandscape"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
+    <Grid>
+        <Grid.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="0.14,1">
+                <GradientStop Color="#1C3046" Offset="0"/>
+                <GradientStop Color="#75939E" Offset="0.48"/>
+                <GradientStop Color="#F8B591" Offset=".69"/>
+                <GradientStop Color="#263449" Offset="1"/>
+            </LinearGradientBrush>
+        </Grid.Background>
+        <Viewbox Stretch="UniformToFill" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Canvas Width="1200" Height="364">
+                <Ellipse Width="750" Height="490" Canvas.Left="490" Canvas.Top="-50">
+                    <Ellipse.Fill>
+                        <RadialGradientBrush>
+                            <GradientStop Color="#F9FFB682" Offset="0"/>
+                            <GradientStop Color="#80FF9C71" Offset=".42"/>
+                            <GradientStop Color="#00FFB088" Offset="1"/>
+                        </RadialGradientBrush>
+                    </Ellipse.Fill>
+                </Ellipse>
+                <Path Fill="#42FEE9D5" Data="M530,96 L815,110 710,110 Z M938,58 L1128,53 1059,59 Z M991,64 L1163,63 1084,67 Z M780,134 L1170,122 980,133 Z"/>
+                <Ellipse Width="106" Height="106" Canvas.Left="823" Canvas.Top="95" Fill="#FFF3C7" />
+                <Path Fill="#77767E" Data="M0,100 L140,140 353,150 447,95 537,147 603,133 732,193 796,153 854,183 941,152 977,160 1081,106 1106,119 1200,67 1200,290 0,290Z"/>
+                <Path Fill="#576375" Data="M0,30 L331,127 436,118 531,171 576,157 680,203 729,191 806,216 904,191 921,194 1013,155 1070,157 1152,114 1200,109 1200,275 0,275Z"/>
+                <Path Fill="#394E61" Data="M0,103 L340,134 481,188 635,173 701,210 755,204 839,237 973,201 1073,190 1200,120 1200,285 0,300Z"/>
+                <Rectangle Canvas.Top="232" Width="1200" Height="132">
+                    <Rectangle.Fill>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,.9">
+                            <GradientStop Color="#DEA697" Offset="0"/>
+                            <GradientStop Color="#7C8593" Offset=".38"/>
+                            <GradientStop Color="#25384E" Offset="1"/>
+                        </LinearGradientBrush>
+                    </Rectangle.Fill>
+                </Rectangle>
+                <Path Fill="#DBFFD49E" Data="M844,234 H913 L889,236 H859 Z M855,239 H896 L919,241 H843 Z M815,245 H936 L880,247 H838 Z M872,251 H915 L881,253 H857 Z M825,256 H890 L877,258 H842 Z M854,267 H920 L902,269 H829 Z M807,276 H912 L852,278 Z M869,289 H928 L890,291 H853 Z"/>
+                <Path Fill="#354456" Data="M1200,152 L1124,187 1060,196 1016,217 966,222 933,235 1200,245Z"/>
+                <Path Fill="#263B4D" Data="M0,180 L431,153 518,169 606,218 706,237 803,243 751,245 833,256 0,260Z"/>
+                <Path Fill="#1A3040" Data="M1200,179 L1124,225 1067,237 988,264 1144,267 945,285 1200,295 Z"/>
+                <Path Fill="#152638" Data="M0,159 L540,230 632,253 765,284 892,312 1200,329 1200,364 0,364Z"/>
+                <Path Fill="#101F30" Data="M1200,231 L1115,277 1016,289 949,318 820,350 1200,364 Z"/>
+                <Path Stroke="#523E47" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      Data="M741,97 Q749,95 754,102 Q756,96 766,94 M715,106 Q721,105 725,110 Q727,105 735,104 M773,85 Q779,84 782,88 Q786,83 791,83"/>
+                <Path Fill="#152335" Data="M563,272 L1098,253 V258 L563,278Z M690,270 L701,270 701,296 690,296Z M756,268 H764 V304 H756Z M820,266 H827 V319 H820Z M884,264 H890 V329 H884Z M947,261 H953 V323 H947Z M1011,259 H1017 V290 H1011Z"/>
+                <Path Fill="#162639" Data="M624,267 L785,261 Q798,260 806,266 L624,273 Z"/>
+                <Path Stroke="#FFCE88" StrokeThickness="3" StrokeDashArray="2,1" Data="M626,269 L793,263"/>
+            </Canvas>
+        </Viewbox>
+        <Rectangle>
+            <Rectangle.Fill>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0.82,0.06">
+                    <GradientStop Color="#F30C192B" Offset="0" />
+                    <GradientStop Color="#CB122239" Offset=".4" />
+                    <GradientStop Color="#0015273C" Offset=".95" />
+                </LinearGradientBrush>
+            </Rectangle.Fill>
+        </Rectangle>
+    </Grid>
+</UserControl>

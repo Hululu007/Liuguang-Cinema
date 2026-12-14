@@ -144,13 +144,20 @@ public sealed class DnsResolverService : IDisposable
 
     internal static async Task<IPAddress[]> QueryDohAsync(HttpClient client, string host, int provider, CancellationToken token = default)
     {
-        var endpoint = provider == 1 ? "https://dns.alidns.com/resolve" : "https://doh.pub/dns-query";
+        var endpoint = provider switch
+        {
+            1 => "https://dns.alidns.com/resolve",
+            WidgetPublicDns => "https://cloudflare-dns.com/dns-query",
+            _ => "https://doh.pub/dns-query"
+        };
         using var request = new HttpRequestMessage(HttpMethod.Get, endpoint + "?name=" + Uri.EscapeDataString(host) + "&type=A");
         request.Headers.TryAddWithoutValidation("Accept", "application/dns-json");
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         return ParseDohResponse(await ReadBoundedBytesAsync(response.Content, 64 * 1024, token).ConfigureAwait(false), host);
     }
+
+    internal const int WidgetPublicDns = 10;
 
     internal static IPAddress[] ParseDohResponse(byte[] content, string host)
     {

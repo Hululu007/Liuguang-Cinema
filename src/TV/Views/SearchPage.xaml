@@ -1,4 +1,5 @@
 <Page
+    FontFamily="{ThemeResource BodyFontFamily}"
     x:Class="TV.Views.SearchPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -17,49 +18,34 @@
             <Setter Property="Margin" Value="0" />
             <Setter Property="MinHeight" Value="{StaticResource ListRowHeight}" />
         </Style>
-        <Style x:Key="SearchSiteContainer" TargetType="ListViewItem" BasedOn="{StaticResource SearchRowContainer}">
-            <Setter Property="Padding" Value="{StaticResource ControlPaddingHorizontal}" />
-            <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        </Style>
     </Page.Resources>
 
-    <Grid Padding="{StaticResource PagePaddingWide}">
+    <Grid Padding="{StaticResource PagePaddingWide}" ColumnSpacing="20" RowSpacing="14" SizeChanged="OnLayoutSizeChanged">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="ScopeColumn" Width="246" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-
-        <!-- 画册级索引报头 -->
-        <StackPanel x:Name="SearchHeader" Spacing="2">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                <TextBlock Text="INDEX · MULTI-SITE" Style="{StaticResource EyebrowText}" />
-            </StackPanel>
-            <TextBlock Text="搜索" Style="{StaticResource PageTitleText}" />
-            <TextBlock Text="跨站点查找片名、年份或类型，逐站显示进度与结果"
-                       Style="{StaticResource SecondaryText}" />
-        </StackPanel>
-
-        <!-- 一体化五层光学磨砂命令搜索条：回车或点按才提交；底部内嵌细丝朱砂搜索进度线 -->
-        <controls:GlassSurface x:Name="SearchCommandBar" Grid.Row="1" Margin="0,20,0,22"
-                               Style="{StaticResource AppBarGlassStyle}" Padding="10,8">
-            <Grid RowSpacing="0">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-                <Grid ColumnSpacing="10">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+        <TextBlock Text="搜索" Style="{StaticResource PageTitleText}" VerticalAlignment="Center" />
+        <controls:GlassSurface x:Name="SearchCommandBar" Grid.Column="1"
+                               Style="{StaticResource AppBarGlassStyle}" Padding="7">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
                     <controls:SearchTextBox x:Name="QueryBox"
-                                            PlaceholderText="片名、年份或类型，输入时显示建议"
+                                            PlaceholderText="搜索片名、年份或类型"
                                             MaxLength="160"
                                             AutomationProperties.Name="搜索关键词"
                                             VerticalAlignment="Center"
-                                            Padding="14,10"
+                              FontSize="{ThemeResource FontSizeCardTitle}" FontFamily="{ThemeResource BodyFontFamily}"
+                              MinHeight="44" Padding="14,8" CornerRadius="{StaticResource RadiusControl}"
+                              VerticalContentAlignment="Center"
                                             Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                             TextChanged="OnSuggestionTextChanged"
                                             TextInputReceived="OnQueryTextInputReceived"
@@ -78,51 +64,28 @@
                             <TextBlock Text="搜索" FontWeight="SemiBold" Foreground="{ThemeResource AccentInkBrush}" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
-                </Grid>
-                <ProgressBar Grid.Row="1" IsIndeterminate="{Binding IsSearching}"
-                             Foreground="{ThemeResource VermilionBrush}"
-                             Height="2" Margin="2,8,2,0"
+                <ProgressBar Grid.ColumnSpan="2" IsIndeterminate="{Binding IsSearching}"
+                             Foreground="{ThemeResource SelectionIndicatorBrush}"
+                             Height="2" Margin="10,0,10,-5" VerticalAlignment="Bottom"
                              Visibility="{Binding IsSearching, Converter={StaticResource BoolToVisibility}}" />
             </Grid>
         </controls:GlassSurface>
 
-        <!-- 主体：左侧一体化磨砂站点遥测面板 + 右侧开放式历史/画框结果流 -->
-        <Grid x:Name="SearchBody" Grid.Row="2"
-              ColumnSpacing="{StaticResource SpaceLarge}"
-              RowSpacing="{StaticResource SpaceSmall}">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-
-            <!-- 左侧五层光学磨砂站点遥测面板（标题与列表完整封装，统一竖向导航 + 弹性朱砂指示条） -->
-            <controls:GlassSurface Grid.Row="0" Grid.RowSpan="2" Width="244"
-                                   CornerRadius="{StaticResource RadiusPanel}" Padding="10,12,6,10">
-                <Grid RowSpacing="8">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-                    <Border BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1"
-                            Padding="6,2,6,10" Margin="0,0,4,0">
-                        <Grid ColumnSpacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="站点" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
-                            <TextBlock Grid.Column="1" Text="SITES" Style="{StaticResource EyebrowText}"
-                                       VerticalAlignment="Center" />
-                        </Grid>
-                    </Border>
+        <controls:GlassSurface Grid.Row="1" Grid.RowSpan="2"
+                               CornerRadius="{StaticResource RadiusPanel}" Padding="10,10,6,10">
+            <Grid RowSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Margin="0,0,4,0">
+                    <TextBlock x:Name="ScopeLabel" Text="站点" Margin="9,5,0,5" Style="{StaticResource SectionTitleText}" />
+                    <TextBox x:Name="SiteQuery" PlaceholderText="查找站点" MaxLength="80" Visibility="Collapsed"
+                             AutomationProperties.Name="查找站点" TextChanged="OnSiteQueryChanged" />
+                </Grid>
                     <Grid x:Name="ScopeRailHost" Grid.Row="1">
                         <ListView x:Name="ScopeList" AutomationProperties.Name="搜索站点"
-                                  ItemsSource="{Binding Scopes}"
-                                  SelectedItem="{Binding Scope, Mode=TwoWay}"
+                                  SelectionChanged="OnScopeSelectionChanged"
                                   SelectionMode="Single"
                                   Background="Transparent"
                                   BorderThickness="0"
@@ -141,8 +104,8 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Name}" Style="{StaticResource NavItemTextStyle}" FontWeight="SemiBold"
-                                                       MaxLines="1" />
+                                                <TextBlock Text="{Binding Name}" Style="{StaticResource NavItemTextStyle}" FontWeight="SemiBold"
+                                                           ToolTipService.ToolTip="{Binding Name}" MaxLines="1" TextTrimming="CharacterEllipsis" />
                                             <TextBlock Text="{Binding Group.Status}" Style="{StaticResource MetaText}"
                                                        MaxLines="1" TextTrimming="CharacterEllipsis"
                                                        Visibility="{Binding Group.Status, Converter={StaticResource StringToVisibility}, FallbackValue=Collapsed}" />
@@ -161,6 +124,7 @@
                                                     DataContext="{Binding Group}"
                                                     Style="{StaticResource GhostButtonStyle}"
                                                     AutomationProperties.Name="重试"
+                                                    Height="32" MinHeight="32" Padding="10,0"
                                                     ToolTipService.ToolTip="重新搜索该站点"
                                                     Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}, FallbackValue=Collapsed}" />
                                         </StackPanel>
@@ -172,23 +136,27 @@
                                 Background="{ThemeResource SelectionIndicatorBrush}"
                                 HorizontalAlignment="Left" VerticalAlignment="Top"
                                 Margin="5,0,0,0" Opacity="0" IsHitTestVisible="False" />
-                    </Grid>
+                    <TextBlock x:Name="NoSiteMatch" Text="未找到站点" Visibility="Collapsed" Margin="8,76,8,0"
+                               VerticalAlignment="Top" HorizontalAlignment="Center" Style="{StaticResource SecondaryText}" />
+                    <Button x:Name="ImportSources" Content="导入仓库" HorizontalAlignment="Center" VerticalAlignment="Top"
+                            Visibility="Collapsed" Click="OnImportSources" Style="{StaticResource SecondaryButtonStyle}" />
+                </Grid>
                 </Grid>
             </controls:GlassSurface>
 
             <!-- 右列头（底部分隔线对齐左侧站点面板，构建清晰双栏基准线） -->
-            <Border Grid.Column="1" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1"
-                    Padding="0,0,0,10">
-                <Grid ColumnSpacing="{StaticResource SpaceSmall}" MinHeight="36">
+        <Border Grid.Row="1" Grid.Column="1" Margin="0,0,4,0">
+                <Grid ColumnSpacing="{StaticResource SpaceSmall}" MinHeight="42">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="搜索历史" Style="{StaticResource SectionTitleText}"
                                VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}}" />
-                    <TextBlock Text="{Binding ResultsHeading}" Style="{StaticResource CardTitleText}"
+                    <TextBlock Text="{Binding ResultsHeading}" Style="{StaticResource SectionTitleText}"
                                VerticalAlignment="Center" MaxLines="1" TextTrimming="CharacterEllipsis"
                                Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center"
@@ -199,7 +167,9 @@
                                 AutomationProperties.Name="清空"
                                 Visibility="{Binding HasHistory, Converter={StaticResource BoolToVisibility}}" />
                     </StackPanel>
-                    <Button x:Name="FilterButton" Grid.Column="2"
+                    <Button x:Name="ClearFilters" Grid.Column="2" Content="重置筛选" Style="{StaticResource GhostButtonStyle}"
+                            Click="OnClearFilters" Visibility="Collapsed" />
+                    <Button x:Name="FilterButton" Grid.Column="3"
                             Style="{StaticResource SecondaryButtonStyle}"
                             AutomationProperties.Name="筛选"
                             VerticalAlignment="Center"
@@ -228,56 +198,46 @@
             </Border>
 
             <!-- 右列：历史态（极简 Hairline 索引列表 / 空态） -->
-            <Grid Grid.Row="1" Grid.Column="1"
-                  Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}}">
-                <ListView ItemsSource="{Binding RecentSearches}"
-                          SelectionMode="None"
-                          Background="Transparent"
-                          BorderThickness="0"
-                          Padding="0,0,12,0"
-                          ScrollViewer.HorizontalScrollMode="Disabled"
-                          ItemContainerStyle="{StaticResource SearchRowContainer}"
+        <Grid Grid.Row="2" Grid.Column="1" Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}}">
+            <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
                           Visibility="{Binding HasHistory, Converter={StaticResource BoolToVisibility}}">
-                    <ListView.ItemTemplate>
+                <ItemsRepeater ItemsSource="{Binding RecentSearches}" Margin="0,0,10,0">
+                    <ItemsRepeater.Layout>
+                        <UniformGridLayout MinItemWidth="254" MinItemHeight="60" MinColumnSpacing="12" MinRowSpacing="12"
+                                           ItemsStretch="Fill" Orientation="Horizontal" />
+                    </ItemsRepeater.Layout>
+                    <ItemsRepeater.ItemTemplate>
                         <DataTemplate>
-                            <Border BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,0,1">
-                                <Grid ColumnSpacing="{StaticResource SpaceMini}">
+                            <Border CornerRadius="{StaticResource RadiusCard}" Background="{ThemeResource GlassPanelBrush}"
+                                    BorderThickness="1" BorderBrush="{ThemeResource GlassEdgeBrush}" Padding="6">
+                                <Grid ColumnSpacing="4">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <Button Click="OnHistoryClick"
-                                            DataContext="{Binding}"
-                                            AutomationProperties.Name="{Binding}"
-                                            HorizontalAlignment="Stretch"
-                                            HorizontalContentAlignment="Left"
-                                            Background="Transparent"
-                                            BorderThickness="0"
-                                            Padding="4,0"
-                                            MinHeight="{StaticResource ListRowHeight}">
-                                        <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}">
-                                            <controls:LineIcon PathData="{StaticResource IconClock}" IconSize="16"
-                                                               Foreground="{ThemeResource TertiaryTextBrush}" />
-                                            <TextBlock Text="{Binding}" Style="{StaticResource BodyText}"
-                                                       VerticalAlignment="Center" />
-                                        </StackPanel>
+                                    <Button Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Stretch"
+                                            HorizontalContentAlignment="Stretch" Click="OnHistoryClick" Padding="8,3"
+                                            ToolTipService.ToolTip="{Binding}" AutomationProperties.Name="{Binding}">
+                                        <Grid ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <controls:LineIcon PathData="{StaticResource IconClock}" IconSize="18" Foreground="{ThemeResource SecondaryTextBrush}" />
+                                            <TextBlock Grid.Column="1" Text="{Binding}" VerticalAlignment="Center" Style="{StaticResource BodyText}"
+                                                       MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                        </Grid>
                                     </Button>
-                                    <Button Grid.Column="1"
-                                            Click="OnRemoveHistoryClick"
-                                            DataContext="{Binding}"
-                                            Style="{StaticResource IconButtonStyle}"
-                                            Background="Transparent" BorderThickness="0"
-                                            ToolTipService.ToolTip="删除此条搜索记录"
-                                            AutomationProperties.Name="删除此条搜索记录">
-                                        <controls:LineIcon PathData="{StaticResource IconTrash}" IconSize="15"
-                                                           Foreground="{ThemeResource SecondaryTextBrush}" />
+                                    <Button Grid.Column="1" Click="OnRemoveHistoryClick" Style="{StaticResource IconButtonStyle}"
+                                            Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="移除" AutomationProperties.Name="移除搜索记录">
+                                        <controls:LineIcon PathData="{StaticResource IconTrash}" IconSize="16" Foreground="{ThemeResource SecondaryTextBrush}" />
                                     </Button>
                                 </Grid>
                             </Border>
                         </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
+            </ScrollViewer>
                 <StackPanel Spacing="{StaticResource SpaceSmall}"
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             MaxWidth="{StaticResource TextParagraphMaxWidth}"
@@ -291,14 +251,11 @@
                     </Border>
                     <TextBlock Text="暂无搜索记录" Style="{StaticResource SectionTitleText}"
                                HorizontalAlignment="Center" Margin="0,8,0,0" />
-                    <TextBlock Text="搜索过的关键词会显示在这里，点一下即可再次搜索。"
-                               Style="{StaticResource SecondaryText}" HorizontalAlignment="Center"
-                               TextAlignment="Center" />
                 </StackPanel>
             </Grid>
 
             <!-- 右列：结果态 -->
-            <Grid Grid.Row="1" Grid.Column="1"
+        <Grid Grid.Row="2" Grid.Column="1" Margin="0,-4,-14,0"
                   Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
                 <Grid>
                     <GridView x:Name="ResultsList"
@@ -322,26 +279,21 @@
                                 <Setter Property="Padding" Value="0" />
                                 <Setter Property="Margin" Value="0" />
                                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                <Setter Property="VerticalContentAlignment" Value="Top" />
+                                    <Setter Property="VerticalContentAlignment" Value="Stretch" />
                             </Style>
                         </GridView.ItemContainerStyle>
                         <GridView.ItemTemplate>
                             <DataTemplate>
-                                <Button Padding="0"
-                                        BorderThickness="0"
-                                        Background="Transparent"
-                                        HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Stretch"
-                                        AutomationProperties.Name="{Binding Item.Name}"
-                                        Margin="0,4,18,18"
+                                    <Button Style="{StaticResource MediaTileStyle}" ToolTipService.ToolTip="{Binding Item.Name}"
+                                            AutomationProperties.Name="{Binding Item.Name}" Margin="0,4,14,16"
                                         Click="OnResultClick"
                                         PointerEntered="OnResultCardIn" PointerExited="OnResultCardOut"
                                         PointerPressed="OnResultCardPressed" PointerReleased="OnResultCardReleased" PointerCanceled="OnResultCardReleased">
-                                    <Grid RowSpacing="{StaticResource SpaceMini}">
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="282" />
-                                            <RowDefinition Height="44" />
-                                            <RowDefinition Height="Auto" />
+                                        <Grid RowSpacing="4">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="*" />
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
 
                                         <Border Grid.Row="0" Style="{StaticResource GlassOpticalPanelBorderStyle}"
@@ -350,9 +302,8 @@
                                                 BorderBrush="{ThemeResource GlassEdgeBrush}"
                                                 Background="{ThemeResource PosterPlaceholderBrush}">
                                             <Grid>
-                                                <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="30"
-                                                                   Foreground="{ThemeResource TertiaryTextBrush}"
-                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
+                                                        Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
                                                 <Image x:Name="ResultArt" Source="{Binding Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
                                                 <Rectangle VerticalAlignment="Bottom" Height="52" IsHitTestVisible="False">
                                                     <Rectangle.Fill>
@@ -362,14 +313,15 @@
                                                         </LinearGradientBrush>
                                                     </Rectangle.Fill>
                                                 </Rectangle>
-                                                <Border Visibility="{Binding Item.Remarks, Converter={StaticResource StringToVisibility}}"
+                                                <Border Visibility="{Binding Badge, Converter={StaticResource StringToVisibility}}"
+                                                        MaxWidth="128"
                                                         Background="{ThemeResource GlassDarkBadgeBrush}"
                                                         BorderBrush="#2EFFFFFF" BorderThickness="1"
                                                         CornerRadius="5" Height="24"
                                                         Padding="8,0"
                                                         HorizontalAlignment="Left" VerticalAlignment="Top"
                                                         Margin="9">
-                                                    <TextBlock Text="{Binding Item.Remarks}"
+                                                    <TextBlock Text="{Binding Badge}"
                                                                Style="{StaticResource MetaText}"
                                                                FontWeight="SemiBold"
                                                                Foreground="{ThemeResource GlassDarkBadgeInkBrush}"
@@ -401,16 +353,19 @@
                                             </Grid>
                                         </Border>
 
-                                        <TextBlock Grid.Row="1" Text="{Binding Item.Name}"
-                                                   Style="{StaticResource CardTitleText}" />
-                                        <StackPanel Grid.Row="2" Orientation="Horizontal"
-                                                    Spacing="{StaticResource SpaceMini}">
-                                            <TextBlock Text="{Binding Item.Year}" Style="{StaticResource MonoMetaText}" />
-                                            <TextBlock Text="·" Style="{StaticResource MetaText}"
-                                                       Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
-                                            <TextBlock Text="{Binding SearchSourceLabel}" Style="{StaticResource MetaText}"
-                                                       TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
+                                            <TextBlock Grid.Row="1" Text="{Binding Item.Name}" Margin="0,4,0,0"
+                                                       MaxLines="1" Style="{StaticResource CardTitleText}" />
+                                            <Grid Grid.Row="2" ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding Item.Year}" Style="{StaticResource MonoMetaText}" MaxWidth="90"
+                                                           MaxLines="1" TextTrimming="CharacterEllipsis"
+                                                           Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
+                                                <TextBlock Grid.Column="1" Text="{Binding SearchSourceLabel}" Style="{StaticResource MetaText}"
+                                                           MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                            </Grid>
                                     </Grid>
                                 </Button>
                             </DataTemplate>
@@ -422,14 +377,11 @@
                                 Spacing="{StaticResource SpaceSmall}"
                                 MaxWidth="{StaticResource TextParagraphMaxWidth}"
                                 HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <ProgressRing Width="40" Height="40" IsActive="True"
+                        <ProgressRing Width="40" Height="40" IsActive="{Binding IsSearching}"
                                       Foreground="{ThemeResource VermilionBrush}"
                                       HorizontalAlignment="Center" />
                         <TextBlock Text="正在搜索…" Style="{StaticResource SectionTitleText}"
                                    HorizontalAlignment="Center" Margin="0,8,0,0" />
-                        <TextBlock Text="正在并发查询各站点，结果会逐个出现。"
-                                   Style="{StaticResource SecondaryText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" />
                     </StackPanel>
 
                     <StackPanel x:Name="EmptyState"
@@ -447,29 +399,26 @@
                         <TextBlock x:Name="EmptyTitle" Text="没有找到匹配的影片"
                                    Style="{StaticResource SectionTitleText}"
                                    HorizontalAlignment="Center" Margin="0,8,0,0" />
-                        <TextBlock x:Name="EmptyDescription"
-                                   Text="换个关键词试试，或清空筛选条件后重新搜索。"
-                                   Style="{StaticResource SecondaryText}"
-                                   HorizontalAlignment="Center" TextAlignment="Center" />
-                        <Button Content="重新搜索"
+                        <Button x:Name="RetrySearch" Content="重新搜索"
                                 Style="{StaticResource PrimaryButtonStyle}"
                                 Command="{Binding SubmitCommand}"
                                 AutomationProperties.Name="重新搜索"
                                 HorizontalAlignment="Center"
                                 Margin="0,8,0,0" />
+                        <Button x:Name="OpenSources" Content="导入仓库" Style="{StaticResource PrimaryButtonStyle}"
+                                Click="OnImportSources" HorizontalAlignment="Center" Visibility="Collapsed" />
                     </StackPanel>
                 </Grid>
             </Grid>
-        </Grid>
 
         <!-- 五层光学磨砂非抢焦搜索预选浮层：以顶部为锚点弹性展开，随时可打断 -->
         <controls:GlassSurface x:Name="SuggestionsOverlay"
-                               Grid.Row="2"
+                               Grid.Row="1" Grid.RowSpan="2" Grid.Column="1"
                                Canvas.ZIndex="40"
                                Visibility="Collapsed"
                                HorizontalAlignment="Left"
                                VerticalAlignment="Top"
-                               Margin="10,-16,0,0"
+                               Margin="0,-10,0,0"
                                Background="{ThemeResource GlassOverlayBrush}"
                                CornerRadius="{StaticResource RadiusPanel}"
                                Padding="6"
@@ -480,7 +429,7 @@
                 <ThemeShadow />
             </controls:GlassSurface.Shadow>
             <ListView x:Name="SuggestionList"
-                      MaxHeight="280"
+                      MaxHeight="266"
                       SelectionMode="Single"
                       IsTabStop="False"
                       AllowFocusOnInteraction="False"

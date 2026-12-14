@@ -41,6 +41,22 @@ public sealed partial class HistoryEntry
         return position >= durationMs && durationMs > 0 ? durationMs - Math.Min(1000, durationMs / 2) : position;
     }
 
+    public string ProgressLabel
+    {
+        get
+        {
+            if (!Id.StartsWith("vod:local:", StringComparison.Ordinal)) return WatchedEpisodeLabel;
+            if (PositionMs <= 0 || IsCompleted) return "";
+            static string Time(long ms)
+            {
+                var seconds = ms / 1000;
+                return seconds >= 3600 ? $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}" :
+                    $"{seconds / 60:00}:{seconds % 60:00}";
+            }
+            return DurationMs > 0 ? $"{Time(PositionMs)} / {Time(DurationMs)}" : Time(PositionMs);
+        }
+    }
+
     public string WatchedEpisodeLabel
     {
         get
@@ -111,7 +127,7 @@ public sealed partial class HistoryEntry
         {
             if (!Id.StartsWith("vod:local:", StringComparison.Ordinal)) return null;
             var path = Id[10..];
-            return Path.IsPathFullyQualified(path) && !new Uri(path).IsUnc ? path : null;
+            return TV.Services.Library.LocalMediaArtwork.IsDiskPath(path) ? path : null;
         }
     }
 }

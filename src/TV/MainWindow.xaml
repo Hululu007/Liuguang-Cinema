@@ -4,216 +4,133 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:TV.Controls">
     <Grid x:Name="ShellRoot" Background="{ThemeResource AppBackgroundBrush}">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition x:Name="PaneColumn" Width="208" />
-            <ColumnDefinition Width="*" />
-        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition x:Name="TitleBarRow" Height="66" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
 
-        <!-- 极克制建筑宣纸/暗室底纹：为全站磨砂玻璃提供柔和透光纵深；进入沉浸播放时自动折叠零开销 -->
-        <controls:LiquidBackdrop x:Name="AppBackdrop" Grid.ColumnSpan="2" />
-        <Canvas x:Name="BackgroundBrowserHost" Grid.ColumnSpan="2" IsHitTestVisible="False"
+        <controls:LiquidBackdrop x:Name="AppBackdrop" Grid.RowSpan="2" />
+        <Canvas x:Name="BackgroundBrowserHost" Grid.RowSpan="2" IsHitTestVisible="False"
                 AutomationProperties.AccessibilityView="Raw" />
 
-        <!-- 五层光学磨砂玻璃导航导轨：光隙品牌 + 键帽搜索 + 画册编号一级导航 + 设置 -->
-        <Border x:Name="NavPane" Grid.Column="0"
-                controls:GlassOpticsEngine.Mode="Interactive"
-                controls:GlassOpticsEngine.Profile="Rail"
-                controls:GlassOpticsEngine.RadiusOverride="0"
-                Background="{ThemeResource GlassRailBrush}"
-                BorderBrush="{ThemeResource GlassEdgeBrush}"
-                BorderThickness="0,0,1,0">
-            <Grid>
-                <Border Background="{ThemeResource GlassVolumeBrush}" Opacity="0.72" IsHitTestVisible="False" />
-                <Border Width="1" HorizontalAlignment="Right" Margin="0,24,0,24"
-                        Background="{ThemeResource GlassRailSeamHighlightBrush}" IsHitTestVisible="False" />
-                <Grid x:Name="NavPaneContent">
+        <Grid x:Name="AppTitleBar" Background="Transparent" Loaded="OnTitleBarLoaded" SizeChanged="OnTitleBarSizeChanged">
+            <Grid x:Name="NavPane" Margin="24,0,0,0">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="64" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
+                    <RowDefinition Height="58" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition x:Name="CaptionGutter" Width="164" />
+                </Grid.ColumnDefinitions>
 
-                <!-- 品牌标识：纯矢量「光隙 · Aperture」+ 画册体字标 -->
-                <StackPanel x:Name="BrandBlock" Grid.Row="0" Orientation="Horizontal" Spacing="12"
-                            Margin="20,4,12,0" VerticalAlignment="Center" IsHitTestVisible="False">
-                    <controls:BrandMark MarkSize="30" VerticalAlignment="Center" />
-                    <StackPanel x:Name="BrandTextGroup" Spacing="0" VerticalAlignment="Center">
-                        <TextBlock x:Name="BrandText" Text="流光影院"
-                                   FontSize="{StaticResource FontSizeCardTitle}" FontWeight="SemiBold"
-                                   FontFamily="{StaticResource DisplayFontFamily}" CharacterSpacing="30"
-                                   Foreground="{ThemeResource PrimaryTextBrush}" />
-                        <TextBlock x:Name="BrandSubText" Text="LIUGUANG"
-                                   FontFamily="{StaticResource MonoFontFamily}" FontSize="12"
-                                   CharacterSpacing="140" Foreground="{ThemeResource TertiaryTextBrush}" />
-                    </StackPanel>
+                <StackPanel x:Name="BrandBlock" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" Margin="0,0,24,0">
+                    <Grid Width="40" Height="44" VerticalAlignment="Center">
+                        <controls:BrandMark x:Name="BrandLogo" MarkSize="36" VerticalAlignment="Center" />
+                        <Button x:Name="BackButton" Style="{StaticResource IconButtonStyle}"
+                                Width="40" Height="40" MinWidth="0" MinHeight="0" CornerRadius="20"
+                                Background="{ThemeResource ControlSurfaceBrush}" BorderBrush="{ThemeResource SubtleBorderBrush}"
+                                BorderThickness="1" Padding="0" Visibility="Collapsed"
+                                Click="OnBackClick" ToolTipService.ToolTip="返回 (Alt+←)" AutomationProperties.Name="返回">
+                            <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="20" />
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="BrandText" Text="流光影院" VerticalAlignment="Center"
+                               FontSize="{ThemeResource TypeSize21}" FontWeight="SemiBold" FontFamily="{ThemeResource DisplayFontFamily}"
+                               CharacterSpacing="12" Foreground="{ThemeResource PrimaryTextBrush}" IsHitTestVisible="False" />
                 </StackPanel>
 
-                <!-- 全局快捷搜索入口（Ctrl+F），窄窗折叠为磨砂图标 -->
-                <Button x:Name="NavSearchButton" Grid.Row="1" Style="{StaticResource SecondaryButtonStyle}"
-                        Margin="12,4,12,10" Height="40" MinHeight="40" Padding="12,0"
-                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                        Click="OnSearchNavClick"
-                        ToolTipService.ToolTip="全站搜索 (Ctrl+F)" AutomationProperties.Name="全站搜索">
+                <ScrollViewer x:Name="TopNavigation" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center"
+                              HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled" IsTabStop="False"
+                              VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Hidden" ZoomMode="Disabled">
+                    <Grid x:Name="NavPaneContent">
+                        <ListView x:Name="NavList" Padding="0" MinWidth="0" MinHeight="0" Background="Transparent"
+                                  BorderThickness="0" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="OnMainTabClick"
+                                  ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.VerticalScrollMode="Disabled"
+                                  ScrollViewer.VerticalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                  ItemContainerStyle="{StaticResource DesktopTabStyle}" SelectionChanged="OnNavSelectionChanged">
+                            <ListView.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                            </ListView.ItemsPanel>
+                            <ListView.ItemContainerTransitions><TransitionCollection /></ListView.ItemContainerTransitions>
+                            <ListViewItem Tag="vod" AutomationProperties.Name="点播" ToolTipService.ToolTip="点播">
+                                <StackPanel x:Name="NavContentVod" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconVod}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelVod" Text="点播" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                            <ListViewItem Tag="live" AutomationProperties.Name="直播" ToolTipService.ToolTip="直播">
+                                <StackPanel x:Name="NavContentLive" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconLive}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelLive" Text="直播" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                            <ListViewItem Tag="library" AutomationProperties.Name="媒体库" ToolTipService.ToolTip="媒体库">
+                                <StackPanel x:Name="NavContentLibrary" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconLibrary}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelLibrary" Text="媒体库" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                            <ListViewItem Tag="cloud" AutomationProperties.Name="云盘" ToolTipService.ToolTip="我的云盘">
+                                <StackPanel x:Name="NavContentCloud" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconCloud}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelCloud" Text="云盘" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                            <ListViewItem Tag="cast" AutomationProperties.Name="投屏" ToolTipService.ToolTip="投屏">
+                                <StackPanel x:Name="NavContentCast" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconCast}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelCast" Text="投屏" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                            <ListViewItem Tag="widgets" AutomationProperties.Name="组件" ToolTipService.ToolTip="组件">
+                                <StackPanel x:Name="NavContentWidgets" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconWidgets}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelWidgets" Text="组件" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
+                        </ListView>
+                        <Border x:Name="FloatingNavIndicator" Width="24" Height="4" CornerRadius="2"
+                                Background="{ThemeResource SelectionIndicatorBrush}" VerticalAlignment="Bottom"
+                                HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False" />
+                    </Grid>
+                </ScrollViewer>
+
+                <Button x:Name="NavSearchButton" Grid.Column="2" Style="{StaticResource SecondaryButtonStyle}"
+                        Margin="12,0,8,0" Height="40" MinHeight="0" MinWidth="0" Padding="14,0" CornerRadius="20"
+                        HorizontalContentAlignment="Stretch" Click="OnSearchNavClick"
+                        ToolTipService.ToolTip="全站搜索 (Ctrl+K)" AutomationProperties.Name="全站搜索">
                     <Grid x:Name="NavSearchContent" ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="15"
-                                           Foreground="{ThemeResource SecondaryTextBrush}" VerticalAlignment="Center" />
-                        <TextBlock x:Name="NavSearchLabel" Grid.Column="1" Text="搜索片库" Style="{StaticResource SecondaryText}"
+                        <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="20" VerticalAlignment="Center" />
+                        <TextBlock x:Name="NavSearchLabel" Grid.Column="1" Text="搜索" Style="{StaticResource BodyText}"
                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                        <Border x:Name="NavSearchHint" Grid.Column="2" CornerRadius="4"
-                                Background="{ThemeResource SurfaceAltBrush}"
-                                BorderBrush="{ThemeResource SubtleBorderBrush}" BorderThickness="1"
-                                Height="22" Padding="6,0" VerticalAlignment="Center">
-                            <TextBlock Text="Ctrl F" FontFamily="{StaticResource MonoFontFamily}"
-                                       FontSize="12" LineHeight="16" VerticalAlignment="Center"
-                                       Foreground="{ThemeResource TertiaryTextBrush}" />
-                        </Border>
+                        <TextBlock x:Name="SearchKeys" Grid.Column="2" Text="Ctrl K" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" />
                     </Grid>
                 </Button>
-
-                <ListView x:Name="NavList" Grid.Row="2" Margin="0,2,0,0" Padding="0,0,0,8"
-                          Background="Transparent" BorderThickness="0"
-                          SelectionMode="Single" IsItemClickEnabled="False"
-                          ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                          SelectionChanged="OnNavSelectionChanged">
-                    <ListView.ItemContainerStyle>
-                        <StaticResource ResourceKey="MainNavRailItemStyle" />
-                    </ListView.ItemContainerStyle>
-                    <ListView.ItemContainerTransitions>
-                        <TransitionCollection />
-                    </ListView.ItemContainerTransitions>
-                    <ListViewItem Tag="vod" AutomationProperties.Name="点播" ToolTipService.ToolTip="点播">
-                        <Grid x:Name="NavContentVod" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <controls:LineIcon PathData="{StaticResource IconVod}" IconSize="19" Width="22" />
-                            <TextBlock x:Name="NavLabelVod" Grid.Column="1" Text="点播" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="NavIdxVod" Grid.Column="2" Text="01" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                        </Grid>
-                    </ListViewItem>
-                    <ListViewItem Tag="live" AutomationProperties.Name="直播" ToolTipService.ToolTip="直播">
-                        <Grid x:Name="NavContentLive" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <controls:LineIcon PathData="{StaticResource IconLive}" IconSize="19" Width="22" />
-                            <TextBlock x:Name="NavLabelLive" Grid.Column="1" Text="直播" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="NavIdxLive" Grid.Column="2" Text="02" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                        </Grid>
-                    </ListViewItem>
-                    <ListViewItem Tag="library" AutomationProperties.Name="媒体库" ToolTipService.ToolTip="媒体库">
-                        <Grid x:Name="NavContentLibrary" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <controls:LineIcon PathData="{StaticResource IconLibrary}" IconSize="19" Width="22" />
-                            <TextBlock x:Name="NavLabelLibrary" Grid.Column="1" Text="媒体库" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="NavIdxLibrary" Grid.Column="2" Text="03" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                        </Grid>
-                    </ListViewItem>
-                    <ListViewItem Tag="cloud" AutomationProperties.Name="云盘" ToolTipService.ToolTip="我的云盘">
-                        <Grid x:Name="NavContentCloud" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <controls:LineIcon PathData="{StaticResource IconCloud}" IconSize="19" Width="22" />
-                            <TextBlock x:Name="NavLabelCloud" Grid.Column="1" Text="云盘" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="NavIdxCloud" Grid.Column="2" Text="04" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                        </Grid>
-                    </ListViewItem>
-                    <ListViewItem Tag="cast" AutomationProperties.Name="投屏" ToolTipService.ToolTip="投屏">
-                        <Grid x:Name="NavContentCast" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <controls:LineIcon PathData="{StaticResource IconCast}" IconSize="19" Width="22" />
-                            <TextBlock x:Name="NavLabelCast" Grid.Column="1" Text="投屏" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="NavIdxCast" Grid.Column="2" Text="05" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                        </Grid>
-                    </ListViewItem>
-                </ListView>
-
-                <StackPanel Grid.Row="3" Margin="0,0,0,14">
-                    <Border Height="1" Background="{ThemeResource DividerBrush}" Margin="16,4,16,10" />
-                    <Grid Margin="10,0,10,0">
-                        <Border x:Name="SettingsSelectionPlate"
-                                Background="{ThemeResource NavActivePlateBrush}"
-                                BorderBrush="{ThemeResource NavActiveBorderBrush}"
-                                BorderThickness="1" CornerRadius="8"
-                                Opacity="0" IsHitTestVisible="False" />
-                        <Button x:Name="SettingsButton" Style="{StaticResource GhostButtonStyle}"
-                                Height="{StaticResource NavItemHeight}" Padding="17,0,14,0"
-                                Foreground="{ThemeResource NavItemForegroundBrush}"
-                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                Click="OnSettingsClick" AutomationProperties.Name="设置" ToolTipService.ToolTip="设置">
-                            <Grid x:Name="NavContentSettings" ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <controls:LineIcon PathData="{StaticResource IconSettings}" IconSize="19" Width="22" />
-                                <TextBlock x:Name="NavLabelSettings" Grid.Column="1" Text="设置" Style="{StaticResource NavItemTextStyle}" VerticalAlignment="Center" />
-                                <TextBlock x:Name="NavIdxSettings" Grid.Column="2" Text="06" Style="{StaticResource MonoMetaText}" Opacity="0.45" VerticalAlignment="Center" />
-                            </Grid>
-                        </Button>
-                    </Grid>
-                </StackPanel>
-
-                <!-- 物理弹性变形朱砂导航滑轨（内嵌 5px 避开圆角描边，随跳转距离轻微拉伸并丝滑落定） -->
-                <Border x:Name="FloatingNavIndicator" Grid.RowSpan="4"
-                        Width="3" Height="20" CornerRadius="1.5"
-                        Background="{ThemeResource SelectionIndicatorBrush}"
-                        HorizontalAlignment="Left" VerticalAlignment="Top"
-                        Margin="15,0,0,0" Opacity="0" IsHitTestVisible="False" />
+                <Grid Grid.Column="3" Width="42" Height="42" VerticalAlignment="Center">
+                    <Border x:Name="SettingsSelectionPlate" Background="{ThemeResource NavActivePlateBrush}"
+                            BorderBrush="{ThemeResource NavActiveBorderBrush}" BorderThickness="1"
+                            CornerRadius="21" Opacity="0" IsHitTestVisible="False" />
+                    <Button x:Name="SettingsButton" Style="{StaticResource IconButtonStyle}" Width="42" Height="42"
+                            MinWidth="0" MinHeight="0" Padding="0" CornerRadius="21"
+                            Foreground="{ThemeResource NavItemForegroundBrush}"
+                            Click="OnSettingsClick" AutomationProperties.Name="设置" ToolTipService.ToolTip="设置">
+                        <controls:LineIcon PathData="{StaticResource IconSettings}" Foreground="{Binding Foreground, ElementName=SettingsButton}" IconSize="23" VerticalAlignment="Center" />
+                    </Button>
                 </Grid>
             </Grid>
-        </Border>
-
-        <!-- 右侧：标题栏操作区 + 页面内容 -->
-        <Grid Grid.Column="1">
-            <Grid.RowDefinitions>
-                <RowDefinition x:Name="TitleBarRow" Height="48" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-
-            <Grid x:Name="AppTitleBar" Grid.Row="0" Height="48" Background="Transparent"
-                  Loaded="OnTitleBarLoaded" SizeChanged="OnTitleBarSizeChanged">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-
-                <Button x:Name="BackButton" Grid.Column="0" Style="{StaticResource IconButtonStyle}"
-                        Background="{ThemeResource GlassChipBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}"
-                        BorderThickness="1" CornerRadius="20" Opacity="0" IsHitTestVisible="False"
-                        Margin="16,0,0,0" Click="OnBackClick"
-                        ToolTipService.ToolTip="返回 (Alt+←)" AutomationProperties.Name="返回">
-                    <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="17" />
-                </Button>
-            </Grid>
-
-            <Frame x:Name="ContentFrame" Grid.Row="1" Background="Transparent" CacheSize="3" />
         </Grid>
 
-        <!-- 关闭行为面板锚点（贴在标题栏右上，系统按钮下方） -->
-        <Border x:Name="ClosePromptAnchor" Grid.Column="1" Width="46" Height="32" HorizontalAlignment="Right"
+        <Frame x:Name="ContentFrame" Grid.Row="1" Background="Transparent" CacheSize="3" />
+        <Border x:Name="ClosePromptAnchor" Width="46" Height="32" HorizontalAlignment="Right"
                 VerticalAlignment="Top" IsHitTestVisible="False" />
     </Grid>
 </Window>

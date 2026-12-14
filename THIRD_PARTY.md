@@ -12,7 +12,7 @@
 | AndroidCatVodSpider | 夸克、UC、Libvio、ChangZhang 等实现参考与工具类 | [lushunming/AndroidCatVodSpider](https://github.com/lushunming/AndroidCatVodSpider)，固定提交 [8415d16](https://github.com/lushunming/AndroidCatVodSpider/commit/8415d161e217118e5560d2e608df9948dfbc417e)，快照位于 `third_party/quark`（上游当前分支提供 MIT） |
 | bizhangjie/CatVodSpider | 公开 Spider 实现参考 | [bizhangjie/CatVodSpider](https://github.com/bizhangjie/CatVodSpider)，MIT（原文留存 `third_party/bizhangjie/CatVodSpider-main/LICENSE`） |
 | CatVodTVSpider | CatVod 架构与接口来源 | [CatVodTVOfficial/CatVodTVSpider](https://github.com/CatVodTVOfficial/CatVodTVSpider) |
-| Jint & Acornima | C# 托管 JavaScript 沙盒（`drpy2 js:` / `CatVod-JS` 规则执行） | [sebastienros/jint](https://github.com/sebastienros/jint) 4.18.1（BSD-2-Clause）、Acornima 1.9.1（BSD-3-Clause） |
+| Jint & Acornima | C# 托管 JavaScript 组件数据源与目录规则（`drpy2 js:` / `CatVod-JS` 规则执行） | [sebastienros/jint](https://github.com/sebastienros/jint) 4.18.1（BSD-2-Clause）、Acornima 1.9.1（BSD-3-Clause） |
 | dex2jar (`dex-translator`) | Java 引擎将外部安卓 DEX 字节码实时转换为 JVM 类文件 | [dex2jar](https://github.com/pxb1988/dex2jar) 2.4.37，Apache-2.0 |
 | JSON-java (`org.json`) | JVM JSON 解析；仅对 `JSONObject.getString`、`JSONArray.getString` 做 Android 数字与布尔标量兼容，其余实现沿用上游 | [JSON-java](https://github.com/stleary/JSON-java) 20260719，Public Domain；保留源码中的许可声明 |
 | BouncyCastle (`bcprov-jdk18on`) | 外部安卓爬虫加密与签名兼容 | [Bouncy Castle](https://www.bouncycastle.org/) 1.87，MIT 兼容许可 |
@@ -24,6 +24,7 @@
 | Microsoft Edge WebView2 Evergreen 引导程序 | 缺少 WebView2 时按需安装浏览器运行时 | 微软签名的可再分发引导程序。[Microsoft Learn](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) |
 | TagLibSharp 2.3.0 | 读取音频自带的歌词、封面与曲目信息 | LGPL-2.1-only。[对应源码](https://github.com/mono/taglib-sharp/tree/TaglibSharp-2.3.0.0)，[NuGet 包](https://www.nuget.org/packages/TagLibSharp/2.3.0) |
 | MonoTorrent 3.0.2 | 分片校验、磁力元数据与可拖动的媒体流 | MIT。[对应源码](https://github.com/alanmcgovern/monotorrent/tree/e78faebd0aec117146cffccaaea987ab0629eec0)，[NuGet 包](https://www.nuget.org/packages/MonoTorrent/3.0.2) |
+| MiSans VF 4.009 | 桌面界面默认字体，应用私有加载 | [小米字体](https://hyperos.mi.com/font/download) · [使用说明](https://hyperos.mi.com/font/zh/faq/)。完整字体、版权声明及授权文件随安装包的 `Assets/Fonts` 分发，源码仓库保留[版权说明](src/TV/Assets/Fonts/NOTICE.txt)和[获取脚本](scripts/Get-MiSans.ps1) |
 | Inno Setup 简体中文翻译 | 安装器与增量更新器简体中文界面 | [Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation)，MIT（留存 `installer/Languages`） |
 
 `engine/catvod/src` 另含桌面 JSON IPC 桥接、Android 兼容垫片与项目维护补丁（启用 JVM 默认 TLS 校验并限制跨域凭据转发）。实际编入依赖以 `engine/catvod/pom.xml` 与 `src/TV/TV.csproj` 为准。

@@ -21,6 +21,7 @@ public sealed partial class KanqiuVodProvider(SourceHttpClient http) : INativePl
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_Kanqiu", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_KanqiuGuard", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_SportAiKanqiuGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Alllive", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_AllliveGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Sir88", StringComparison.OrdinalIgnoreCase) ||

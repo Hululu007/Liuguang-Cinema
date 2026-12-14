@@ -297,6 +297,26 @@ public sealed partial class DatabaseService : IDisposable
         return _settings.Keys.Count(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
+    internal async Task<HistoryEntry?> GetLatestResumeAsync(CancellationToken token)
+    {
+        await InitializeAsync(token).ConfigureAwait(false);
+        await using var connection = await OpenAsync(token).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id,title,picture,kind,subtitle,position,duration,updated,request FROM history
+            WHERE position>0 AND duration>position AND length(request)>2 ORDER BY updated DESC LIMIT 12
+            """;
+        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        while (await reader.ReadAsync(token).ConfigureAwait(false))
+        {
+            var entry = ReadHistoryEntry(reader);
+            if (entry.IsCompleted) continue;
+            try { if (entry.ReadRequest() != null) return entry; }
+            catch (System.Text.Json.JsonException) { Diagnostics.Log("跳过无法还原的播放记录"); }
+        }
+        return null;
+    }
+
     public async Task<List<HistoryEntry>> GetHistoryAsync(CancellationToken cancellationToken = default)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);

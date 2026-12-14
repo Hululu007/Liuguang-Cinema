@@ -57,11 +57,28 @@ async Task CheckThrows<T>(Func<Task> action, string label) where T : Exception
     throw new InvalidOperationException(label);
 }
 
+if (args.Length == 5 && args[1] == "--widget-probe")
+{
+    try
+    {
+        await WidgetRegressions.ProbeAsync(args[2], int.Parse(args[3], CultureInfo.InvariantCulture),
+            int.Parse(args[4], CultureInfo.InvariantCulture));
+    }
+    catch (Exception ex) when (ex is InvalidDataException or OperationCanceledException or
+        TimeoutException or ArgumentOutOfRangeException)
+    {
+        var message = new string(ex.Message.Where(c => !char.IsControl(c)).Take(200).ToArray());
+        Console.Error.WriteLine("Widget probe failed: " + message);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+var decodeToMemory = args.Contains("--decode-to-memory", StringComparer.Ordinal);
 var stressIndex = Array.IndexOf(args, "--playback-stress");
 if (stressIndex >= 0)
 {
     await PlaybackStabilityRegressions.RunAsync(args[stressIndex + 1], args[0], int.Parse(args[stressIndex + 2], CultureInfo.InvariantCulture), Check,
-        args.Contains("--playback-stress-auto-quality", StringComparer.Ordinal));
+        args.Contains("--playback-stress-auto-quality", StringComparer.Ordinal), decodeToMemory: decodeToMemory);
     Console.WriteLine($"{checks} playback stress checks passed");
     return;
 }
@@ -76,6 +93,22 @@ if (args.Contains("--repository-adaptation-only", StringComparer.Ordinal))
 {
     await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     Console.WriteLine($"{checks} repository adaptation checks passed");
+    return;
+}
+if (!args.Contains("--widgets-only", StringComparer.Ordinal))
+{
+    DesktopRegressions.Run(Check);
+    if (args.Contains("--desktop-only", StringComparer.Ordinal))
+    {
+        Console.WriteLine($"{checks} desktop checks passed");
+        return;
+    }
+}
+await WidgetRegressions.RunAsync(Check, args.Contains("--widget-network", StringComparer.Ordinal),
+    args.Contains("--published-widgets", StringComparer.Ordinal));
+if (args.Contains("--widgets-only", StringComparer.Ordinal))
+{
+    Console.WriteLine($"{checks} widget checks passed");
     return;
 }
 {
@@ -938,6 +971,21 @@ Check(!pausedHold.EffectivePlaying && !pausedHold.ShouldUpdatePosition && paused
 seekCoord.SyncPauseIntent(false);
 {
     var input = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "http://127.0.0.1/media/test.mp4?x=y" };
+    Check(PlayerService.NeedsResumeClock(8000, 3, 3, 1, 1) && !PlayerService.NeedsResumeClock(7999, 3, 3, 1, 1),
+        "Standard resolution keeps the long pause threshold");
+    Check(PlayerService.NeedsResumeClock(984, 3, 3, 1, 1, 2160) &&
+        !PlayerService.NeedsResumeClock(799, 3, 3, 1, 1, 1440) &&
+        !PlayerService.NeedsResumeClock(984, 3, 4, 1, 1, 2160) &&
+        !PlayerService.NeedsResumeClock(984, 3, 3, 1, 1, 1080),
+        "High resolution short pauses prepare once after settling and respect manual seek");
+    Check(SeekThumbnailService.ReopenForRemoteRewind(7593000, 3443000) &&
+        SeekThumbnailService.ReopenForRemoteRewind(-1, 3443000) &&
+        !SeekThumbnailService.ReopenForRemoteRewind(5940000, 7593000) &&
+        !SeekThumbnailService.ReopenForRemoteRewind(3443000, 3440000),
+        "Heavy progressive previews reopen on a distant rewind or lost clock and reuse nearby seeks");
+    Check(!PlayerService.NeedsResumeClock(20000, 3, 4, 1, 1) &&
+        !PlayerService.NeedsResumeClock(20000, 3, 3, -1, 1) && !PlayerService.NeedsResumeClock(20000, 3, 3, 1, 1.5f),
+        "A seek during pause, missing audio or non-unit rate prevents an implicit clock seek");
     Check(!PlayerService.PreferMp4ResumeDemuxer(input) && !PlayerService.DeferPausedSeek(input),
         "Fresh MP4 playback and paused MP4 seeks retain the normal path");
     input.StartPositionMs = 14000;
@@ -1799,7 +1847,7 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     }, 55_000, 120_000);
     await dataDb.SetFavoriteAsync("vod:s1:v9", "备份测试剧", "", "Vod", "第03集", "{}", true);
 
-    var backupPath = Path.Combine(Path.GetTempPath(), $"tv-backup-test-{Guid.NewGuid():N}.json");
+    var backupPath = Path.Combine(args[0], $"tv-backup-test-{Guid.NewGuid():N}.json");
     try
     {
         var exported = await dataDb.ExportUserDataBackupAsync(backupPath);
@@ -2181,6 +2229,10 @@ var renamedInstalled = packSvc.FindInstalledForCatalog(renamedCatalog.Packs[0], 
 Check(packSvc.GetAvailableOnlineUpdates(renamedCatalog).Count == 1 && renamedInstalled?.Definition.Id == "demo" &&
     TV.ViewModels.RepoPackItemViewModel.FromManifest(renamedCatalog.Packs[0], renamedInstalled) is { ActionLabel: "更新", Id: "demo", Entry.Id: "replacement" },
     "An online legacy identifier is recognized as an installed update after catalog deduplication");
+var olderAlias = new RepoPackManifest { Packs = [new() { Id = "replacement", Version = "0.8.0" }], Aliases = renamedCatalog.Aliases };
+Check(packSvc.GetAvailableOnlineUpdates(olderAlias).Count == 0 &&
+    TV.ViewModels.RepoPackItemViewModel.FromManifest(olderAlias.Packs[0], onlinePack) is { CanCheckUpdate: true, ActionLabel: not "更新" },
+    "A renamed online pack remains individually checkable but cannot downgrade its existing installation");
 using (var family = new RepoPackService(packFixtureHttp, packDns, Path.Combine(args[0], "mixed-origin-pack-family"),
     RepoPackService.DefaultManifestUrl, packFixtureHandler))
 {
@@ -2211,6 +2263,10 @@ using (var localCopy = new RepoPackService(packFixtureHttp, packDns, Path.Combin
         localRow.MetaSummary.Contains("不检查升级"), "Local import never compares catalog versions or offers an online update");
     Check(localPack.Origin == RepoPackInstallOrigin.Local && localPack.ManifestUrl is null,
         "A local ZIP cannot spoof online provenance using bundled installation metadata");
+    Check(!localRow.CanCheckUpdate, "Individual update checks stay hidden for a local ZIP");
+    var staleEntry = (await packSvc.GetManifestAsync()).Packs.Single(x => x.Id == "demo");
+    await CheckThrows<InvalidOperationException>(() => localCopy.InstallPackAsync(staleEntry),
+        "Stale online actions cannot replace a later local import");
     var replacementEntry = new RepoPackManifestEntry { Id = "replacement", Version = "3.0.0" };
     Check(localCopy.IsLocalImport(replacementEntry, new RepoPackManifest { Packs = [replacementEntry], Aliases = new() { ["demo"] = "replacement" } }),
         "A renamed catalog entry cannot auto-upgrade the locally imported legacy ID");
@@ -2250,6 +2306,23 @@ using (var alternatePack = new RepoPackService(packFixtureHttp, packDns, Path.Co
     var offlineInstall = await offline.AutoInstallForRepositoryAsync("http://www.y456y.com", null);
     Check(offlineInstall.Installed && offline.TryGetInstalled("moyu-desktop", out _) && offlineInstall.RouteLabel == "客户端自带资源包",
         "A verified bundled ZIP can activate the matching repository without downloading");
+    const string verifiedKey = "packs.lastVerifiedUpgradeVersion";
+    var oldPackPath = Path.Combine(restartRoot, "moyu-desktop", "pack.json");
+    var stalePack = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(oldPackPath))!;
+    stalePack["version"] = "0.1.0";
+    await File.WriteAllTextAsync(oldPackPath, stalePack.ToJsonString());
+    offline.ReloadInstalledPacks();
+    var offlineSummary = await offline.AutoUpgradeOnAppUpdateAsync(customDb, "2.2.2-test");
+    var bundledMoyu = bundled.Manifest.Packs.Single(pack => pack.Id == "moyu-desktop");
+    Check(offlineSummary.UpgradedCount == 1 && offline.InstalledPacks.Count == 1 &&
+        offline.TryGetInstalled("moyu-desktop", out var refreshedMoyu) && refreshedMoyu.Definition.Version == bundledMoyu.Version &&
+        await customDb.GetSettingAsync(verifiedKey) != "2.2.2-test",
+        "Offline upgrade installs only the previously installed bundled pack and leaves network verification pending");
+    packFixtureHandler.RawUnavailable = packFixtureHandler.ApiUnavailable = packFixtureHandler.CancelManifest = false;
+    packFixtureHandler.UseApiEnvelope = false;
+    var retried = await offline.AutoUpgradeOnAppUpdateAsync(customDb, "2.2.2-test");
+    Check(retried.UpgradedCount == 0 && await customDb.GetSettingAsync(verifiedKey) == "2.2.2-test",
+        "Reconnect verifies the catalog once without reinstalling an up-to-date bundle");
     using var explicitCancellation = new CancellationTokenSource();
     explicitCancellation.Cancel();
     await CheckThrows<OperationCanceledException>(() => offline.GetCatalogAsync(true, explicitCancellation.Token),
@@ -2272,6 +2345,27 @@ await CheckThrows<SiteUnavailableException>(() => packVod.GetHomeAsync(new Sourc
 using var fallbackRuntime = new SpiderRuntime(customDb);
 var routed = new VodClientRouter(new CmsClient(discoveryHttp), new SpiderVodClient(fallbackRuntime), packNative,
     autoHtml: autodetect, repoPack: packVod);
+var infoOnlySite = new SourceSite { Key = "d1", Name = "演示", Type = 3, Api = "csp_DemoInfo" };
+Check(!routed.CanSearch(infoOnlySite) && routed.DescribeCatalog(infoOnlySite) == "InfoOnly",
+    "A pure info rule has no search endpoint, while remaining visible in the repository");
+infoOnlySite.Jar = "https://example.invalid/reference.jar";
+Check(routed.CanSearch(infoOnlySite) && routed.DescribeCatalog(infoOnlySite) == "Java CatVod",
+    "A real directory declared alongside an info rule remains searchable without executing its JAR");
+infoOnlySite.Jar = "";
+infoOnlySite.DesktopApi = "https://example.invalid/catalog";
+Check(routed.CanSearch(infoOnlySite) && routed.DescribeCatalog(infoOnlySite) == nameof(HttpSpiderProvider),
+    "A new desktop endpoint takes effect without waiting for an unsupported cache to expire");
+Check(!routed.CanSearch(new SourceSite { Type = 3, Api = "csp_Notice" }) &&
+      !routed.CanSearch(new SourceSite { Type = 1, Api = "" }) &&
+      !routed.CanSearch(new SourceSite { Type = 1, Api = "https://example.invalid/", Searchable = 0 }),
+    "Notices, missing APIs and disabled sources never enter search or suggestions");
+foreach (var key in new[] { "Hxq", "Hema", "TSty" })
+{
+    var mapped = new SourceSite { Key = key, Type = 3, Api = "csp_" + key + "Amns",
+        Ext = JsonSerializer.SerializeToElement("https://archive.example.invalid/provide/vod/") };
+    Check(routed.DescribeCatalog(mapped) == nameof(UniversalAutoHtmlVodProvider) && routed.CanSearch(mapped),
+        key + " can use a repository-provided CMS address without assuming a native signature");
+}
 if (args.Contains("--verify-bundled-runtimes", StringComparer.Ordinal))
 {
     await CheckThrows<NotSupportedException>(() => routed.GetHomeAsync(new SourceSite
@@ -2546,6 +2640,15 @@ using (var wave = new BinaryWriter(File.Create(syncWave)))
     const int frameSize = 6;
     const int rate = 48000;
     var payload = new byte[frameSize * rate * 12];
+    if (decodeToMemory)
+    {
+        for (int frame = 0; frame < rate * 12; frame++)
+        {
+            short value = (short)(1000 * Math.Sin(frame * 2 * Math.PI * 440 / rate));
+            payload[frame * frameSize + 1] = payload[frame * frameSize + 4] = (byte)value;
+            payload[frame * frameSize + 2] = payload[frame * frameSize + 5] = (byte)(value >> 8);
+        }
+    }
     wave.Write("RIFF"u8);
     wave.Write(payload.Length + 36);
     wave.Write("WAVEfmt "u8);
@@ -2560,7 +2663,8 @@ using (var wave = new BinaryWriter(File.Create(syncWave)))
     wave.Write(payload.Length);
     wave.Write(payload);
 }
-using (var nativePlayer = new PlayerService())
+var wavePcm = new PlaybackStabilityRegressions.PcmMeter();
+using (var nativePlayer = wavePcm.CreatePlayer(decodeToMemory))
 using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
 {
     async Task<PlayerSnapshot> WaitForPlaybackAsync(Func<PlayerSnapshot, bool> ready)
@@ -2573,13 +2677,17 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
         }
     }
 
-    nativePlayer.SetVolume(0);
     var media = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "同步验证", Url = new Uri(syncWave).AbsoluteUri, IsMusic = true };
     await nativePlayer.PlayAsync(media, deadline.Token);
     var before = await WaitForPlaybackAsync(sample => sample.State == VLCState.Playing &&
         sample.CanSeek && sample.AudioTrack >= 0 && sample.AudioInfo.Length > 0);
     Check(before.AudioInfo.Contains("48 kHz", StringComparison.Ordinal) && before.AudioInfo.Contains("2 声道", StringComparison.Ordinal),
         "The bundled decoder opens native 24-bit stereo PCM and reports actual source metadata");
+    if (decodeToMemory)
+    {
+        await WaitForPlaybackAsync(_ => wavePcm.Frames >= 4800);
+        Check(wavePcm.HasSignal, "24-bit stereo PCM is converted to non-silent 16-bit output samples in memory");
+    }
     nativePlayer.SetAudioDelayMs(80);
     _ = nativePlayer.Seek(9_000);
     var lastSeek = nativePlayer.Seek(6_000);
@@ -3293,6 +3401,40 @@ using (var segmentServer = new SegmentFixture())
 using (var liveProxy = new CloudMediaProxy())
 using (var liveHttp = new HttpClient())
 {
+    var goneSource = new CloudPlayResult(segmentServer.BaseUrl + "gone.m3u8", new Dictionary<string, string>());
+    var gone = liveProxy.Register(goneSource, null, 1, 1);
+    var unrelated = liveProxy.Register(goneSource, null, 1, 1);
+    using (var request = new HttpRequestMessage(HttpMethod.Head, gone))
+    using (var response = await liveHttp.SendAsync(request))
+        Check((int)response.StatusCode == 410 && liveProxy.GetOpeningFailure(gone) == 0,
+            "A failed HEAD is not an opening decision");
+    using (var request = new HttpRequestMessage(HttpMethod.Get, gone))
+    {
+        request.Headers.TryAddWithoutValidation("User-Agent", SeekThumbnailService.PreviewUserAgent);
+        using var response = await liveHttp.SendAsync(request);
+        Check((int)response.StatusCode == 410 && liveProxy.GetOpeningFailure(gone) == 0,
+            "Preview failure never switches playback lines");
+    }
+    using (var response = await liveHttp.GetAsync(gone))
+        Check((int)response.StatusCode == 410 && liveProxy.GetOpeningFailure(gone) == 410 &&
+            liveProxy.GetOpeningFailure(unrelated) == 0 && liveProxy.GetOpeningFailure(goneSource.Url) == 0,
+            "A definitive opening error belongs to just the matching proxy session");
+    var expiredLive = liveProxy.Register(goneSource, null, 1, 1, isLive: true);
+    using (var response = await liveHttp.GetAsync(expiredLive))
+        Check((int)response.StatusCode == 410 && liveProxy.GetOpeningFailure(expiredLive) == 0,
+            "Do not shortcut live reconnection on a transient empty window");
+    liveProxy.ReleaseAddress(gone);
+    Check(liveProxy.GetOpeningFailure(gone) == 0, "Releasing a media address erases its opening error");
+    var radio = liveProxy.Register(new CloudPlayResult(segmentServer.BaseUrl + "radio.mp3",
+        new Dictionary<string, string>(), "audio/mpeg"), null, 1, 1, isLive: true);
+    using (var request = new HttpRequestMessage(HttpMethod.Get, radio))
+    {
+        request.Headers.Range = new RangeHeaderValue(0, null);
+        using var response = await liveHttp.SendAsync(request);
+        Check(response.StatusCode == HttpStatusCode.OK && response.Headers.AcceptRanges.Contains("none") &&
+            (await response.Content.ReadAsByteArrayAsync()).Length == 1024,
+            "Continuous live radio is sequential on both sides of the proxy even when the player sends bytes=0-");
+    }
     var liveManifest = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n" + string.Concat(Enumerable.Range(0, 5)
         .Select(index => $"#EXTINF:2,\n{segmentServer.BaseUrl}segment/{index}.ts\n"));
     var liveAddress = liveProxy.Register(new CloudPlayResult(segmentServer.BaseUrl + "live.m3u8", new Dictionary<string, string>()),
@@ -3437,9 +3579,9 @@ if (verifyBundled)
     var cacheSettings = new EngineSettingsBuilder(MagnetPlayback.Settings(cache)) { DhtEndPoint = null }.ToSettings();
     await using var magnet = await MagnetPlayback.OpenFileAsync(torrent, cache, cacheSettings,
         Factories.Default, magnetDeadline.Token, new Uri($"ipv4://127.0.0.1:{port}"));
-    using (var player = new PlayerService())
+    var streamPcm = new PlaybackStabilityRegressions.PcmMeter();
+    using (var player = streamPcm.CreatePlayer(decodeToMemory))
     {
-        player.SetVolume(0);
         await player.PlayAsync(new PlaybackRequest
         {
             Kind = PlaybackKind.Vod, Title = "测试音轨", Url = sampleMagnet, IsMusic = true, Magnet = magnet
@@ -3453,6 +3595,7 @@ if (verifyBundled)
         }
         Check(playing.TimeMs >= 450 && playing.LengthMs >= 14000 && playing.CanSeek && playing.AudioOnly,
             "LibVLC decodes a peer-streamed audio file in the packaged player");
+        if (decodeToMemory) Check(streamPcm.Frames > 0, "Peer-streamed audio produced actual PCM frames");
         player.Seek(8000);
         var seekBy = DateTime.UtcNow.AddSeconds(6);
         while (playing.TimeMs < 7900 && DateTime.UtcNow < seekBy)
@@ -4132,10 +4275,10 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         "PlayerService.IsAudioResampleDriftLog identifies stuck resampler drift warnings accurately");
 
     // 2. Real LibVLC in-place audio track teardown + restore preserves playback and timeline without reload
-    using (var resyncPlayer = new PlayerService())
+    var resyncPcm = new PlaybackStabilityRegressions.PcmMeter();
+    using (var resyncPlayer = resyncPcm.CreatePlayer(decodeToMemory))
     using (var resyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
     {
-        resyncPlayer.SetVolume(0);
         var nativeSeeks = 0;
         resyncPlayer.LibVLC.Log += (_, e) =>
         {
@@ -4167,6 +4310,8 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
               afterSnap.AudioTrack == originalTrack && afterSnap.MediaGeneration == originalGen &&
               afterSnap.TimeMs > timeBefore,
             "In-place audio track toggle resets LibVLC audio output while continuing avformat playback without reload");
+        if (decodeToMemory)
+            Check(resyncPcm.Frames > 0 && resyncPcm.HasSignal, "Native avformat resume renders non-silent PCM");
         await resyncPlayer.StopAsync();
     }
 
@@ -4780,11 +4925,13 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         new SourceSite { Key = "cur", Name = "当前", Type = 1, Api = "https://a.invalid", Searchable = 1 },
         new SourceSite { Key = "push", Name = "推送", Type = 3, Api = "csp_Push", Searchable = 1 },
         new SourceSite { Key = "douban", Name = "豆瓣", Type = 3, Api = "csp_Douban", Searchable = 1 },
+        new SourceSite { Key = "chart", Name = "音乐", Type = 3, Api = "csp_KuwoAmns", Searchable = 1 },
+        new SourceSite { Key = "dance", Name = "教学", Type = 3, Api = "csp_MusicAiTangDouGuard", Searchable = 1 },
         new SourceSite { Key = "ok1", Name = "主站1", Type = 1, Api = "https://ok1.invalid", Searchable = 1 },
         new SourceSite { Key = "nosearch", Name = "禁搜", Type = 1, Api = "https://no.invalid", Searchable = 0 }
     ], "cur", 12);
     Check(filteredSites.Count == 1 && filteredSites[0].Key == "ok1",
-        "SourceRecoveryService filters out current, push, douban, and non-searchable sites up front");
+        "SourceRecoveryService excludes the current site, tools, metadata, non-film catalogs, and disabled search sites");
 
     var srcShow = new VodItem { Id = "1", Name = "慶餘年 第二季", Year = "2024", TypeName = "国产剧", Area = "中国大陆", Director = "孙皓" };
     var candSame = new VodItem { Id = "2", Name = "庆余年 第2季", Year = "", TypeName = "电视剧", Area = "内地", Director = "孙皓 / 李明" };
@@ -5198,6 +5345,256 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     }
 }
 
+// --- Step 6b targeted coverage: proxy caches, persisted cloud state and provider retry contracts ---
+{
+    using var hlsSessionOrigin = new SegmentFixture();
+    using var hlsSessionProxy = new CloudMediaProxy(cleanHls: () => false);
+    using var hlsSessionClient = new HttpClient();
+    const string hlsSessionPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n0.ts\n#EXTINF:2,\n1.ts\n#EXTINF:2,\n2.ts\n#EXT-X-ENDLIST\n";
+    var hlsSessionAddress = hlsSessionProxy.Register(
+        new CloudPlayResult(hlsSessionOrigin.BaseUrl + "sessions.m3u8", new Dictionary<string, string>(), "application/vnd.apple.mpegurl"),
+        null, 1, 1, hlsSessionPlaylist);
+    var hlsSessionBody = await hlsSessionClient.GetStringAsync(hlsSessionAddress);
+    var hlsSessionSegment = hlsSessionBody.Split('\n').First(line => line.StartsWith("http", StringComparison.Ordinal)).Trim();
+    var hlsSessionId = new Uri(hlsSessionSegment).AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Last().Split('.', 2)[0];
+    var hlsSessionSessions = typeof(CloudMediaProxy).GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(hlsSessionProxy)!;
+    object?[] hlsSessionArgs = [hlsSessionId, null];
+    var hlsSessionFound = (bool)hlsSessionSessions.GetType().GetMethod("TryGetValue")!.Invoke(hlsSessionSessions, hlsSessionArgs)!;
+    var hlsSession = hlsSessionArgs[1]!;
+    var hlsSessionOwner = hlsSession.GetType().GetProperty("PlaylistOwnerId")!.GetValue(hlsSession) as string;
+    using (var hlsSessionRequest = new HttpRequestMessage(HttpMethod.Get, hlsSessionSegment))
+    {
+        hlsSessionRequest.Headers.TryAddWithoutValidation("Range", "bytes=0-");
+        using var hlsSessionResponse = await hlsSessionClient.SendAsync(hlsSessionRequest);
+        var hlsSessionBytes = await hlsSessionResponse.Content.ReadAsByteArrayAsync();
+        var hlsSessionCache = hlsSession.GetType().GetProperty("BlockCache")!.GetValue(hlsSession);
+        Check(hlsSessionFound && hlsSessionOwner is not null && hlsSessionBytes.Length == 32 * 1024 && hlsSessionCache is null,
+            "An HLS segment Range bytes=0- request is served by the prefetch path without allocating CloudBlockCache");
+    }
+    hlsSessionProxy.ReleaseAddress(hlsSessionAddress);
+}
+
+{
+    using var refreshOrigin = new WeakNetworkFixture();
+    using var refreshProxy = new CloudMediaProxy();
+    using var refreshClient = new HttpClient();
+    var refreshCalls = 0;
+    var refreshAddress = refreshProxy.Register(
+        new CloudPlayResult(refreshOrigin.BaseUrl + "range-video.mp4", new Dictionary<string, string>(), "video/mp4", ".mp4")
+            { UseBoundedRanges = true },
+        null, 1, 1,
+        refresh: _ =>
+        {
+            Interlocked.Increment(ref refreshCalls);
+            return Task.FromResult(new CloudPlayResult(refreshOrigin.BaseUrl + "range-video.mp4", new Dictionary<string, string>(), "video/mp4", ".mp4")
+                { UseBoundedRanges = true });
+        });
+    async Task<byte[]> ReadRefreshHeadAsync()
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, refreshAddress);
+        request.Headers.Range = new RangeHeaderValue(0, 4095);
+        using var response = await refreshClient.SendAsync(request);
+        return await response.Content.ReadAsByteArrayAsync();
+    }
+    var firstHead = await ReadRefreshHeadAsync();
+    var refreshId = new Uri(refreshAddress).AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Last().Split('.', 2)[0];
+    var refreshSessions = typeof(CloudMediaProxy).GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(refreshProxy)!;
+    object?[] refreshSessionArgs = [refreshId, null];
+    var refreshFound = (bool)refreshSessions.GetType().GetMethod("TryGetValue")!.Invoke(refreshSessions, refreshSessionArgs)!;
+    var refreshSession = refreshSessionArgs[1]!;
+    var refreshResultProperty = refreshSession.GetType().GetProperty("Result")!;
+    var refreshCacheProperty = refreshSession.GetType().GetProperty("BlockCache")!;
+    var refreshRetiredProperty = refreshSession.GetType().GetProperty("RetiredCaches")!;
+    var activeCache = refreshCacheProperty.GetValue(refreshSession) as CloudBlockCache;
+    var firstResult = (CloudPlayResult)refreshResultProperty.GetValue(refreshSession)!;
+    refreshResultProperty.SetValue(refreshSession, firstResult with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1) });
+    byte[] inFlightBytes = new byte[4096];
+    await using (var inFlightReader = activeCache!.OpenRangeStream(0, 4095))
+    {
+        using var headRequest = new HttpRequestMessage(HttpMethod.Head, refreshAddress);
+        using var headResponse = await refreshClient.SendAsync(headRequest);
+        headResponse.EnsureSuccessStatusCode();
+        var readOffset = 0;
+        while (readOffset < inFlightBytes.Length)
+        {
+            var n = await inFlightReader.ReadAsync(inFlightBytes.AsMemory(readOffset));
+            if (n <= 0) break;
+            readOffset += n;
+        }
+        Check(readOffset == 4096 && inFlightBytes.SequenceEqual(firstHead),
+            "An in-flight OpenRangeStream reader finishes cleanly after session refresh retires its CloudBlockCache");
+    }
+    var secondHead = await ReadRefreshHeadAsync();
+    var refreshedCache = refreshCacheProperty.GetValue(refreshSession) as CloudBlockCache;
+    var retired = refreshRetiredProperty.GetValue(refreshSession) as System.Collections.IList;
+    var retiredCache = retired is { Count: 1 } ? retired[0] as CloudBlockCache : null;
+    Check(refreshFound && firstHead.Length == 4096 && secondHead.Length == 4096 && refreshCalls == 1 &&
+          activeCache is { IsDisposed: false } && retiredCache == activeCache &&
+          refreshedCache is { IsDisposed: false } && !ReferenceEquals(refreshedCache, activeCache),
+        "A direct-stream refresh retires the previous CloudBlockCache instead of disposing it while readers may still use it");
+    refreshProxy.ReleaseAddress(refreshAddress);
+    Check(activeCache is { IsDisposed: true } && refreshedCache is { IsDisposed: true } && retiredCache is { IsDisposed: true },
+        "Releasing a refreshed proxy session disposes both the active and retired CloudBlockCache instances");
+}
+
+{
+    using var savedBaiduHttp = new CloudHttpClient(new BaiduDriveApiFixture(), allowAutoRedirect: true);
+    using var savedBaidu = new BaiduCloudProvider(savedBaiduHttp, _ => Task.FromResult("BDUSS=owned-fixture"), database);
+    const string savedCredential = "BDUSS=owned-fixture";
+    var savedAccount = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(savedCredential)))[..12];
+    const string savedShareId = "1saved-share";
+    const string savedFileId = "456";
+    await database.SetSettingAsync($"cloud.saved.Baidu.{savedAccount}/{savedShareId}/{savedFileId}", "saved-fs-456");
+    savedBaidu.ClearShareCache();
+    var savedPlayback = await savedBaidu.PlayAsync(
+        new CloudFile(CloudProviderKind.Baidu, savedShareId, savedFileId, "", "saved.mp4", 100), "原画");
+    var savedContexts = typeof(BaiduCloudProvider).GetField("_shareContexts", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(savedBaidu)!;
+    var savedContextCount = (int)savedContexts.GetType().GetProperty("Count")!.GetValue(savedContexts)!;
+    Check(savedPlayback.Url == "https://download.example.invalid/media.mp4" && savedContextCount == 0,
+        "A persisted Baidu saved-file mapping resolves playback without a live share context");
+}
+
+{
+    using var markerHttp = new CloudHttpClient(new StaticTextFixture("{}"), allowAutoRedirect: true);
+    using var markerProvider = new AliCloudProvider(markerHttp);
+    var recordMarker = typeof(AliCloudProvider).GetMethod("RecordMarker", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var clearMarkers = typeof(AliCloudProvider).GetMethod("ClearMarkers", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    for (var markerIndex = 0; markerIndex < 600; markerIndex++)
+        recordMarker.Invoke(markerProvider, new object?[] { $"bulk/{markerIndex}", 2, $"marker-{markerIndex}" });
+    var markersField = typeof(AliCloudProvider).GetField("_markers", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    var markers = markersField.GetValue(markerProvider)!;
+    var markerCount = (int)markers.GetType().GetProperty("Count")!.GetValue(markers)!;
+    recordMarker.Invoke(markerProvider, new object?[] { "list/drive/root", 2, "stale-page-2" });
+    recordMarker.Invoke(markerProvider, new object?[] { "list/drive/root", 3, "stale-page-3" });
+    recordMarker.Invoke(markerProvider, new object?[] { "search/drive/term", 2, "keep-search" });
+    recordMarker.Invoke(markerProvider, new object?[] { "list/drive/root/last", 2, "keep-nonnumeric" });
+    clearMarkers.Invoke(markerProvider, new object?[] { "list/drive/root" });
+    var markerKeys = ((System.Collections.IEnumerable)markers.GetType().GetProperty("Keys")!.GetValue(markers)!)
+        .Cast<string>().ToHashSet(StringComparer.Ordinal);
+    Check(markerCount <= 512 && markerKeys.Count <= 512 &&
+          !markerKeys.Contains("list/drive/root/2") && !markerKeys.Contains("list/drive/root/3") &&
+          markerKeys.Contains("search/drive/term/2") && markerKeys.Contains("list/drive/root/last/2"),
+        "AliCloudProvider bounds marker retention and page 1 clears only stale numeric markers for its own key");
+}
+
+{
+    using var toggleService = new AggregateDanmakuService([
+        new FakeAggregateDanmakuSource("toggle-a", "并发 A", () => new AggregateDanmakuResult("并发 A", "三体", "第1集", [])),
+        new FakeAggregateDanmakuSource("toggle-b", "并发 B", () => new AggregateDanmakuResult("并发 B", "三体", "第1集", []))], database);
+    await Task.WhenAll(toggleService.SetSourceEnabledAsync("toggle-a", false), toggleService.SetSourceEnabledAsync("toggle-b", false));
+    var persistedToggles = await database.GetSettingAsync(AggregateDanmakuService.DisabledSourcesSettingKey) ?? string.Empty;
+    var disabledToggles = await toggleService.GetDisabledSourcesAsync();
+    Check(persistedToggles.Split(',').Contains("toggle-a") && persistedToggles.Split(',').Contains("toggle-b") &&
+          disabledToggles.Contains("toggle-a") && disabledToggles.Contains("toggle-b"),
+        "Concurrent AggregateDanmakuService source toggles persist both disabled flags without lost updates");
+}
+
+{
+    var wbiStateField = typeof(BilibiliVodProvider).GetField("_wbiState", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var wbiStateType = wbiStateField.FieldType;
+    void ResetWbiState() => wbiStateField.SetValue(null, Activator.CreateInstance(wbiStateType,
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
+        new object?[] { "", "", "", DateTimeOffset.MinValue }, null));
+    (string Buvid3, string Img, DateTimeOffset ExpiresAt) ReadWbiState()
+    {
+        var state = wbiStateField.GetValue(null)!;
+        var type = state.GetType();
+        return ((string)type.GetProperty("Buvid3")!.GetValue(state)!,
+            (string)type.GetProperty("Img")!.GetValue(state)!,
+            (DateTimeOffset)type.GetProperty("ExpiresAt")!.GetValue(state)!);
+    }
+
+    using (var ttlFixture = new BilibiliWbiFixture { ProvideBuvid3 = false })
+    using (var ttlHttp = new SourceHttpClient(ttlFixture))
+    {
+        ResetWbiState();
+        var ttlProvider = new BilibiliVodProvider(ttlHttp, null);
+        await ttlProvider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1);
+        var (buvid3, _, expiresAt) = ReadWbiState();
+        Check(buvid3.Length == 0 && expiresAt > DateTimeOffset.UtcNow && expiresAt - DateTimeOffset.UtcNow <= TimeSpan.FromSeconds(60),
+            "Bilibili WBI context without buvid3 uses a short 45-second TTL instead of caching for 30 minutes");
+    }
+
+    using (var noKeyFixture = new BilibiliWbiFixture { ProvideWbiKeys = false })
+    using (var noKeyHttp = new SourceHttpClient(noKeyFixture))
+    {
+        ResetWbiState();
+        var noKeyProvider = new BilibiliVodProvider(noKeyHttp, null);
+        await CheckThrows<InvalidDataException>(() => noKeyProvider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1),
+            "Bilibili refuses an unsigned WBI search when the signature keys are unavailable");
+        Check(noKeyFixture.SearchCalls == 0,
+            "An unavailable WBI key set never sends an unsigned /x/web-interface/wbi/search/type request");
+    }
+
+    using (var favoriteFixture = new BilibiliWbiFixture())
+    using (var favoriteHttp = new SourceHttpClient(favoriteFixture))
+    {
+        ResetWbiState();
+        var favoriteProvider = new BilibiliVodProvider(favoriteHttp, null);
+        var personal = BilibiliVodProvider.NewLibrarySite();
+        var item = await favoriteProvider.GetDetailAsync(personal, "1234");
+        Check(item.PlayFrom == "B站" && item.PlayUrl == "上$1234+56#下$1234+57" &&
+              item.Picture == "https://i0.hdslb.com/a.jpg",
+            "Favorites use the selected upload parts only, with no related-feed request or fallback");
+        await CheckThrows<InvalidDataException>(() => favoriteProvider.GetDetailAsync(personal, "1235"),
+            "A favorite must not silently play another upload");
+    }
+
+    using (var json412Fixture = new BilibiliWbiFixture { RejectSearchWithJson412First = true })
+    using (var json412Http = new SourceHttpClient(json412Fixture))
+    {
+        ResetWbiState();
+        var json412Provider = new BilibiliVodProvider(json412Http, null);
+        var json412Result = await json412Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1);
+        var (_, _, json412ExpiresAt) = ReadWbiState();
+        Check(json412Result.List.Count == 0 && json412Fixture.SearchCalls == 2 && json412Fixture.NavCalls >= 2 &&
+              json412Fixture.SpiCalls >= 2 &&
+              json412Fixture.LastSearchQuery?.Contains("w_rid=", StringComparison.Ordinal) == true &&
+              json412ExpiresAt - DateTimeOffset.UtcNow > TimeSpan.FromMinutes(20),
+            "A JSON -412 WBI rejection clears the cached keys, refreshes them and succeeds on the single retry");
+    }
+
+    using (var http412Fixture = new BilibiliWbiFixture { RejectSearchWithHttp412First = true })
+    using (var http412Http = new SourceHttpClient(http412Fixture))
+    {
+        ResetWbiState();
+        var http412Provider = new BilibiliVodProvider(http412Http, null);
+        var http412Result = await http412Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1);
+        Check(http412Result.List.Count == 0 && http412Fixture.SearchCalls == 2 && http412Fixture.NavCalls >= 2,
+            "An HTTP 412 WBI rejection also refreshes the keys and retries once");
+    }
+
+    using (var always412Fixture = new BilibiliWbiFixture { AlwaysRejectSearch412 = true })
+    using (var always412Http = new SourceHttpClient(always412Fixture))
+    {
+        ResetWbiState();
+        var always412Provider = new BilibiliVodProvider(always412Http, null);
+        await CheckThrows<HttpRequestException>(() => always412Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1),
+            "Bilibili stops after one WBI refresh when the rejection persists");
+        Check(always412Fixture.SearchCalls == 2,
+            "A persistent WBI 412 performs exactly one retry instead of looping");
+    }
+
+    using (var loginFixture = new BilibiliWbiFixture { RejectSearchWithLogin101First = true })
+    using (var loginHttp = new SourceHttpClient(loginFixture))
+    {
+        ResetWbiState();
+        var loginProvider = new BilibiliVodProvider(loginHttp, null);
+        var loginSite = new SourceSite
+        {
+            Type = 3, Api = "csp_Bili",
+            Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["Cookie"] = "SESSDATA=private; bili_jct=secret" })
+        };
+        var loginResult = await loginProvider.SearchAsync(loginSite, "测试", 1);
+        Check(loginResult.List.Count == 0 && loginFixture.SearchCalls == 2 &&
+              loginFixture.SearchCookies.Count == 2 &&
+              loginFixture.SearchCookies[0].Contains("SESSDATA=private", StringComparison.Ordinal) &&
+              loginFixture.SearchCookies[1] == "buvid3=fixture-buvid3",
+            "A Bilibili -101 login rejection retries once with only the buvid3 cookie and succeeds");
+    }
+    ResetWbiState();
+}
+
 await DebugRegressions.RunAsync(args[0], Check);
 ShaderRegressions.Run(Check);
 Console.WriteLine($"{checks} checks passed");
@@ -5328,8 +5725,22 @@ sealed class SegmentFixture : IDisposable
                 using var reader = new StreamReader(stream, Encoding.Latin1, false, 1024, leaveOpen: true);
                 var request = await reader.ReadLineAsync(_cts.Token);
                 if (request is null) return;
-                while (!string.IsNullOrEmpty(await reader.ReadLineAsync(_cts.Token))) { }
+                var hasRange = false;
+                while (await reader.ReadLineAsync(_cts.Token) is { Length: > 0 } line)
+                    hasRange |= line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase);
                 var parts = request.Split(' ');
+                if (parts.Length >= 2 && parts[1] == "/gone.m3u8")
+                {
+                    await stream.WriteAsync("HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), _cts.Token);
+                    return;
+                }
+                if (parts.Length >= 2 && parts[1] == "/radio.mp3")
+                {
+                    if (hasRange) return;
+                    await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n"u8.ToArray(), _cts.Token);
+                    if (parts[0] != "HEAD") await stream.WriteAsync(new byte[1024], _cts.Token);
+                    return;
+                }
                 if (_playlist is not null && parts.Length >= 2 && parts[1] == "/child.m3u8")
                 {
                     var manifest = Encoding.UTF8.GetBytes(_playlist);
@@ -6339,4 +6750,63 @@ sealed class FakeAggregateDanmakuSource(string id, string displayName, Func<Aggr
         Calls++;
         return Task.FromResult(handler());
     }
+}
+
+sealed class BilibiliWbiFixture : HttpMessageHandler
+{
+    internal bool ProvideBuvid3 = true;
+    internal bool ProvideWbiKeys = true;
+    internal bool RejectSearchWithJson412First;
+    internal bool RejectSearchWithHttp412First;
+    internal bool AlwaysRejectSearch412;
+    internal bool RejectSearchWithLogin101First;
+    internal int SpiCalls;
+    internal int NavCalls;
+    internal int SearchCalls;
+    internal string? LastSearchQuery;
+    internal List<string> SearchCookies { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var uri = request.RequestUri!;
+        if (uri.Host != "api.bilibili.com") throw new InvalidOperationException("Unexpected Bilibili host " + uri.Host);
+        if (uri.AbsolutePath == "/x/frontend/finger/spi")
+        {
+            SpiCalls++;
+            return Json(ProvideBuvid3
+                ? """{"code":0,"data":{"b_3":"fixture-buvid3"}}"""
+                : """{"code":0,"data":{}}""");
+        }
+        if (uri.AbsolutePath == "/x/web-interface/nav")
+        {
+            NavCalls++;
+            return Json(ProvideWbiKeys
+                ? """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"""
+                : """{"code":0,"data":{}}""");
+        }
+        if (uri.AbsolutePath == "/x/web-interface/view")
+            return Json("""{"code":0,"data":{"aid":1234,"title":"示例","pic":"http://i0.hdslb.com/a.jpg","pages":[{"cid":56,"part":"上"},{"cid":57,"part":"下"}]}}""");
+        if (uri.AbsolutePath == "/x/web-interface/wbi/search/type")
+        {
+            SearchCalls++;
+            LastSearchQuery = uri.Query;
+            SearchCookies.Add(request.Headers.TryGetValues("Cookie", out var cookies) ? string.Join(';', cookies) : string.Empty);
+            if (AlwaysRejectSearch412 || SearchCalls == 1 && RejectSearchWithJson412First)
+                return Json("""{"code":-412}""");
+            if (SearchCalls == 1 && RejectSearchWithHttp412First)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PreconditionFailed)
+                {
+                    Content = new StringContent("""{"code":-412}""", Encoding.UTF8, "application/json")
+                });
+            if (SearchCalls == 1 && RejectSearchWithLogin101First)
+                return Json("""{"code":-101}""");
+            return Json("""{"code":0,"data":{"result":[],"numPages":0,"numResults":0}}""");
+        }
+        throw new InvalidOperationException("Unexpected Bilibili endpoint " + uri.AbsolutePath);
+    }
+
+    private static Task<HttpResponseMessage> Json(string json) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StringContent(json, Encoding.UTF8, "application/json")
+    });
 }

@@ -65,11 +65,13 @@ internal static class AmnsNativeRegressions
             }
             if (api == "Bddj")
             {
+                check(search.List.Count == 2 && search.List[0].Id == "bd" && search.List[1].Id == "18446744073709551612",
+                    "Baidu search preserves legacy identifiers and reads sv_ nid as an opaque string");
                 check(lines[0].Episodes.Count == 21 && fixture.BaiduPages.SequenceEqual(new[] { 0, 10, 20 }) &&
                     detail.Name == "拜拜详情" && detail.Picture.EndsWith("/cover.jpg", StringComparison.Ordinal),
                     "Baidu follows cmd=451 offsets, including a short last page, and maps collection metadata");
                 var lastEpisode = await router.ResolvePlayAsync(site, lines[0].Name, lines[0].Episodes[^1].Url);
-                check(lastEpisode.Url.EndsWith("/bd-21.mp4", StringComparison.Ordinal) && !lastEpisode.Headers.ContainsKey("Cookie"),
+                check(lastEpisode.Url.EndsWith("/bd-21.mp4", StringComparison.Ordinal) && lastEpisode.ReplaceHeaders && !lastEpisode.Headers.ContainsKey("Cookie"),
                     "Baidu last episode resolves in C# without sending the catalog cookie to the CDN");
                 check(await Throws<SiteUnavailableException>(() => provider.GetDetailAsync(new SourceSite { Api = site.Api, Type = 3 }, "bd")),
                     "Baidu details without the issued cookie surface a scoped session failure");
@@ -90,18 +92,40 @@ internal static class AmnsNativeRegressions
         check(PlaybackParsing.ParseLines(optionalDetail).Count == 2, "An unavailable optional ad-metadata endpoint cannot discard Aigua's valid source lines");
         fixture.RequireFeiqLogin = true;
         var feiq = new SourceSite { Key = "login-only-event", Type = 3, Api = "csp_FeiqLive" };
+        var fixtures = await provider.GetCategoryAsync(feiq, "1", 1);
+        check(fixtures.List.Select(entry => entry.Id).SequenceEqual(["1@event", "1@later1", "1@later2"]) &&
+            fixtures.List[1].Remarks.Contains("待开赛") && (await provider.GetDetailAsync(feiq, "0")).PlayUrl == "",
+            "Feiq upcoming matches have stable individual IDs and do not collapse into the legacy zero placeholder");
         var loginDetail = await provider.GetDetailAsync(feiq, "1@event");
         check(await Throws<InvalidOperationException>(() => router.ResolvePlayAsync(feiq, "FeiLive", PlaybackParsing.ParseLines(loginDetail)[0].Episodes[0].Url)), "Feiq login-only flows fail explicitly instead of bypassing authentication");
         fixture.RequireFeiqLogin = false; fixture.FeiqRtmp = true;
         var rtmp = await router.ResolvePlayAsync(feiq, "FeiLive", PlaybackParsing.ParseLines(loginDetail)[0].Episodes[0].Url);
         check(rtmp.Url.StartsWith("rtmp://live.example.invalid/", StringComparison.Ordinal) && !rtmp.UseHttpProxy && AudioMedia.IsAudioType(rtmp.ContentType), "Feiq original-audio RTMP streams use the retained decoder directly after C# parsing and decryption");
-        foreach (var api in new[] { "Hxq", "Hema", "TSty" })
+        foreach (var api in new[] { "Bddj", "Hxq", "Hema", "TSty" })
         {
-            var site = new SourceSite { Key = api, Type = 3, Api = "csp_" + api + "Amns" };
+            var site = new SourceSite { Key = api, Type = 3, Api = "csp_" + api + "Amns",
+                Header = JsonSerializer.SerializeToElement(new { Cookie = "private", Authorization = "private" }) };
+            const string mediaUrl = "https://media.example.invalid/saved.m3u8?segment=1";
+            var saved = await router.ResolvePlayAsync(site, "line", mediaUrl);
+            check(saved.Url == mediaUrl && saved.UseHttpProxy && saved.ReplaceHeaders && saved.Parse == 0 &&
+                !saved.Headers.ContainsKey("Cookie") && !saved.Headers.ContainsKey("Authorization"),
+                api + " accepts saved public media in C# without forwarding catalog credentials");
+            check(await Throws<InvalidDataException>(() => router.ResolvePlayAsync(site, "line", "http://127.0.0.1/private.mp4")),
+                api + " rejects loopback in a saved URL");
+            check(site.IsSupported && router.CanSearch(site), api + " keeps incomplete protocols distinct from a site without a catalog");
+            if (api == "Bddj")
+            {
+                check(await Throws<InvalidDataException>(() => router.ResolvePlayAsync(site, "line", "malformed!")),
+                    "Baidu malformed episode data reports a media error");
+                continue;
+            }
             SiteUnavailableException? failure = null;
             try { await router.ResolvePlayAsync(site, "line", "opaque-episode"); } catch (SiteUnavailableException ex) { failure = ex; }
             check(failure is not null && failure.Cause.Contains("awSign", StringComparison.Ordinal), api + " states the concrete unverified signature/session boundary before external execution");
         }
+        var otherHanquan = new SourceSite { Key = "韩圈", Api = "csp_Hxq", Type = 3, Jar = "https://example.invalid/catalog.jar" };
+        check(!provider.CanHandle(otherHanquan) && router.DescribeCatalog(otherHanquan) == "Java CatVod",
+            "An independent Hanquan catalog is not captured by the AMNS boundary");
         var direct = new SourceSite { Type = 3, Api = "csp_Qmdj" };
         check(await Throws<InvalidDataException>(() => router.ResolvePlayAsync(direct, "line", "http://127.0.0.1:9978/proxy/media.m3u8")), "Native protocol mappings reject Android-owned loopback media proxies");
         fixture.BadDiscovery = true;
@@ -234,7 +258,14 @@ internal static class AmnsNativeRegressions
                 using var body = JsonDocument.Parse(aes.DecryptCbc(Convert.FromBase64String(cipher), aes.Key, PaddingMode.PKCS7));
                 SawFeiqCipher = body.RootElement.ValueKind == JsonValueKind.Object;
                 var match = new { sport_id = "1", match_id = "event", id = "event", home_name = "甲队", away_name = "乙队", match_status = 2 };
-                if (path.EndsWith("schedule", StringComparison.Ordinal)) return Json(new { data = new { list = new[] { new { tab = "matching", list = new[] { match } } } } });
+                if (path.EndsWith("schedule", StringComparison.Ordinal))
+                {
+                    var next = new[] { "later1", "later2" }.Select(value => new
+                    {
+                        sport_id = "1", match_id = value, id = value, home_name = "乙队", away_name = "甲队", match_status = 1
+                    }).ToArray();
+                    return Json(new { data = new { list = new[] { new { tab = "notStarted", list = next }, new { tab = "matching", list = new[] { match } } } } });
+                }
                 if (path.EndsWith("getlist", StringComparison.Ordinal)) return Json(new { data = new { matches = new[] { new { list = new[] { match } } } } }, true);
                 if (path.EndsWith("matchs_live", StringComparison.Ordinal)) return Json(new { data = new[] { new { chatroom_id = "888888888", user_nickname = "原声" } } }, true);
                 if (path.EndsWith("room", StringComparison.Ordinal)) return Json(new { data = new { play_flow = new[] { new { login_status = RequireFeiqLogin ? 1 : 0, code_id = "HD" } } } }, true);
@@ -246,7 +277,8 @@ internal static class AmnsNativeRegressions
                 if (path.EndsWith("/search", StringComparison.Ordinal))
                 {
                     if (packet.RootElement.GetProperty("query").GetString() != "测试 & ?") throw new InvalidDataException("Baidu search query was not preserved");
-                    var result = Json(new { data = new { itemList = new[] { new { collId = "bd", title = "拜拜搜索" } } } });
+                    var result = Json(new { data = new { itemList = new object[] { new { collId = "bd", title = "拜拜搜索" },
+                        new { nid = "sv_18446744073709551612", title = "新格式" }, new { nid = "sv_bd", title = "重复" } } } });
                     result.Headers.TryAddWithoutValidation("Set-Cookie", "BAIDUCUID=fixture; Path=/searchbox; Secure");
                     return result;
                 }
@@ -258,7 +290,8 @@ internal static class AmnsNativeRegressions
                     if (!request.Headers.TryGetValues("Cookie", out var cookies) || cookies.Single() != "BAIDUCUID=fixture")
                         return Json(new { errno = -1, data = new { } });
                     var items = Enumerable.Range(page + 1, Math.Min(10, 21 - page)).Select(n => new { data = new {
-                        title = "第" + n + "集", prefetch = new { videoPrefetch = new { prefetchInfo = new[] { new { url = "https://media.example.invalid/bd-" + n + ".mp4" } } } }
+                        title = "第" + n + "集", playUrl = n == 21 ? "https://media.example.invalid/bd-21.mp4" : "",
+                        prefetch = new { videoPrefetch = new { prefetchInfo = new[] { new { url = n == 21 ? "http://127.0.0.1/no.mp4" : "https://media.example.invalid/bd-" + n + ".mp4" } } } }
                     } });
                     return Json(new { data = new Dictionary<string, object> { ["451"] = new {
                         collNum = 21, resourceTitle = "拜拜详情", cover = "https://media.example.invalid/cover.jpg",

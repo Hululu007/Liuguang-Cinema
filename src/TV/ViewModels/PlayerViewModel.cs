@@ -55,6 +55,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         try { _loadCts.Cancel(); } catch (ObjectDisposedException) { }
         try { Interlocked.Exchange(ref _qualityCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
         try { Interlocked.Exchange(ref _cloudSubtitleCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        Interlocked.Increment(ref _aiSubtitleGeneration);
         try { Interlocked.Exchange(ref _aiSubtitleCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
         try { Interlocked.Exchange(ref _subtitleSpeedDebounceCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
         try { Interlocked.Exchange(ref _castingOperation, null)?.Cancel(); } catch (ObjectDisposedException) { }
@@ -67,6 +68,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private bool _hlsCleanupShown;
     private long _lastConfirmedPositionMs;
     private long _lastConfirmedDurationMs;
+    private int _pendingLineIndex = -1;
+    private int _pendingEpisodeIndex = -1;
     private int _recoveryRunning;
     private readonly PlaybackRecoveryPolicy _recovery = new();
     private bool _endHandled;
@@ -100,6 +103,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private PlaybackRequest? _resolvedMedia;
     private Uri? _selectedCloudSubtitleAddress;
     private CancellationTokenSource? _aiSubtitleCts;
+    private long _aiSubtitleGeneration;
     private string? _activeExternalSubtitlePath;
     private List<SubtitleCue>? _activeExternalSubtitleCues;
     private string? _lastGeneratedAiSubtitlePath;
@@ -141,6 +145,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _durationText = "00:00";
     [ObservableProperty, NotifyPropertyChangedFor(nameof(IsMuted))] private int _volume = 85;
     public bool IsMuted => Volume == 0;
+    [ObservableProperty] private bool _audioOutputUnavailable;
     [ObservableProperty] private double _rate = 1;
     [ObservableProperty] private string _rateText = "1.0x";
     [ObservableProperty] private PlaybackLine? _selectedLine;
@@ -162,8 +167,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _resolvedMedia is { UsesProviderVideoHeights: true, AvailableVideoHeights: { Count: > 0 } heights }
             ? DefaultQualityOptions.Take(2).Concat(heights.OrderDescending().Select(height => new QualityOption($"{height}p", height))).ToArray()
             : _request?.Kind == PlaybackKind.Live ? [DefaultQualityOptions[0]] : [DefaultQualityOptions[0], DefaultQualityOptions[1]];
+    internal bool IsPersonalBilibili => _request?.SiteKey == BilibiliVodProvider.LibraryKey;
     internal bool IsBilibiliPlayback => !_services.PlayerOnly && _request is { Kind: PlaybackKind.Vod } request &&
-        _services.Config.Current?.Sites.Any(site => site.Key == request.SiteKey && BilibiliVodProvider.Supports(site)) == true;
+        _services.Config.FindSite(request.SiteKey) is { } site && BilibiliVodProvider.Supports(site);
     [ObservableProperty] private string _qualityMessage = string.Empty;
     private CancellationTokenSource? _qualityCts;
     private bool _settingQuality;
@@ -394,6 +400,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasMedia));
         _resolvedMedia = null;
         _isLive = request.Kind == PlaybackKind.Live;
+        AudioOutputUnavailable = false;
         _isLocalFile = false;
         _liveWindowStart = null;
         _usingArchiveClock = false;
@@ -468,6 +475,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             SelectedLine = request.Lines.ElementAtOrDefault(request.LineIndex) ?? request.Lines.FirstOrDefault();
             Episodes.Replace(SelectedLine?.Episodes ?? []);
             SelectedEpisode = SelectedLine?.Episodes.ElementAtOrDefault(request.EpisodeIndex) ?? SelectedLine?.Episodes.FirstOrDefault();
+            if (_pendingLineIndex == request.LineIndex && _pendingEpisodeIndex == request.EpisodeIndex)
+                _pendingLineIndex = _pendingEpisodeIndex = -1;
             }
             finally { _suppressSelection = false; }
             UpdateNavigationState();
@@ -728,6 +737,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     : _services.StopPlayerAsync();
                 await Task.WhenAll(save, saveVolume, stopTask)
                     .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                if (!stopTask.IsCompletedSuccessfully)
+                {
+                    Diagnostics.Log("解码线程未确认停止，保留视频输出和媒体输入");
+                    return;
+                }
                 CustomVideoOutputDetached?.Invoke();
                 ReleaseMedia(_resolvedMedia);
                 _resolvedMedia = null;
@@ -781,10 +795,22 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private void StepEpisode(int delta, bool automatically = false)
     {
-        if (SelectedLine is null || _request is null) return;
-        var next = _request.EpisodeIndex + delta;
-        if (next < 0 || next >= SelectedLine.Episodes.Count) return;
-        PlaySelection(_request.LineIndex, next, SelectedLine, SelectedLine.Episodes[next], preserveStart: automatically);
+        if (SelectedLine is not { } line || _request is null) return;
+        var lineIndex = Lines.IndexOf(line);
+        if (lineIndex < 0) lineIndex = _request.LineIndex;
+        var current = _request.EpisodeIndex;
+        // Rapid next/previous clicks must keep stepping from the last requested target
+        // instead of from the still-loading snapshot in _request.
+        if (_pendingLineIndex == lineIndex && _pendingEpisodeIndex >= 0 && _pendingEpisodeIndex < line.Episodes.Count)
+            current = _pendingEpisodeIndex;
+        else if (SelectedEpisode is { } selected)
+        {
+            var selectedIndex = line.Episodes.IndexOf(selected);
+            if (selectedIndex >= 0) current = selectedIndex;
+        }
+        var next = current + delta;
+        if (next < 0 || next >= line.Episodes.Count) return;
+        PlaySelection(lineIndex, next, line, line.Episodes[next], preserveStart: automatically);
     }
 
     public void SeekBy(double seconds)
@@ -987,7 +1013,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (_suppressSelection || value is null || _request is null || SelectedLine is null) return;
         var index = SelectedLine.Episodes.IndexOf(value);
         if (index < 0 || index == _request.EpisodeIndex && _request.Url == value.Url) return;
-        PlaySelection(_request.LineIndex, index, SelectedLine, value);
+        // The active line can differ from the request that is still loading.
+        var lineIndex = Lines.IndexOf(SelectedLine);
+        if (lineIndex < 0) lineIndex = _request.LineIndex;
+        PlaySelection(lineIndex, index, SelectedLine, value);
     }
 
     partial void OnSelectedLineChanged(PlaybackLine? value)
@@ -995,7 +1024,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (_suppressSelection || value is null || _request is null) return;
         _suppressSelection = true;
         Episodes.Replace(value.Episodes);
-        var currentIndex = WatchedEpisode.FindEpisode(value, WatchedEpisode.GetKey(_request));
+        var currentIndex = WatchedEpisode.EquivalentEpisode(_request, value);
         var jumpIndex = Math.Max(0, currentIndex);
         SelectedEpisode = value.Episodes.ElementAtOrDefault(jumpIndex);
         _suppressSelection = false;
@@ -1010,12 +1039,21 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (_request is not { } current) return;
         SeekPreviewResetRequested?.Invoke(this, EventArgs.Empty);
         var next = current.Copy();
+        // Copy the live playlist so later line switches do not mutate the loading request.
+        next.Lines = Lines.Count > 0 ? [.. Lines] : [.. current.Lines];
         next.LineIndex = lineIndex;
         next.EpisodeIndex = episodeIndex;
+        _pendingLineIndex = lineIndex;
+        _pendingEpisodeIndex = episodeIndex;
         next.Notice = null;
         if (!string.Equals(next.Url, episode.Url, StringComparison.Ordinal))
         {
-            next.KnownDurationMs = 0;
+            // Only an explicit same-episode transfer may hint the demuxer to start directly
+            // at the old position. Never carry timing across episodes or near the old tail.
+            var hint = _lastConfirmedDurationMs > 0 ? _lastConfirmedDurationMs : current.KnownDurationMs;
+            next.KnownDurationMs = preserveStart && startPositionMs > 0 && current.Kind == PlaybackKind.Vod &&
+                lineIndex != current.LineIndex && startPositionMs < hint - 15000 &&
+                WatchedEpisode.EquivalentEpisode(current, line) == episodeIndex ? hint : 0;
             next.Subtitles.Clear();
             next.AudioTracks.Clear();
             next.Danmaku = null;
@@ -1479,7 +1517,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (_request is not { } request) throw new InvalidOperationException("当前没有可匹配的视频。");
         var title = request.Item?.Name ?? request.Title;
         var episode = SelectedEpisode?.Name ?? request.Subtitle;
-        if (IsBilibiliPlayback && request.Url.Split('+', 2) is { Length: 2 } ids &&
+        if (IsBilibiliPlayback && request.Url.Split('+', 3) is { Length: >= 2 } ids &&
             long.TryParse(ids[0], out var aid) && long.TryParse(ids[1], out var cid))
             return new OnlineMediaMatch(title, episode, aid, cid);
         var match = await _services.OnlineMedia.MatchAsync(title, episode, request.EpisodeIndex, request.Item?.Year, request.Item?.TypeName, bypassCache, token);
@@ -1535,8 +1573,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         var cts = Interlocked.Exchange(ref _aiSubtitleCts, null);
         if (cts is null) return;
-        cts.Cancel();
-        cts.Dispose();
+        // Invalidate callbacks/status of the cancelled task, but never dispose its CTS:
+        // the worker may still be observing the token. Only the owning finally disposes it.
+        Interlocked.Increment(ref _aiSubtitleGeneration);
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
         IsAiSubtitleBusy = false;
         AiSubtitleStatus = string.Empty;
     }
@@ -1550,24 +1590,34 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
         if (IsAiSubtitleBusy) return false;
 
+        var generation = Interlocked.Increment(ref _aiSubtitleGeneration);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
         var prev = Interlocked.Exchange(ref _aiSubtitleCts, cts);
-        prev?.Cancel();
-        prev?.Dispose();
+        if (prev is not null)
+        {
+            // Retire the previous job without disposing its CTS; its owning finally does that.
+            try { prev.Cancel(); } catch (ObjectDisposedException) { }
+        }
 
+        bool IsCurrent() => generation == Volatile.Read(ref _aiSubtitleGeneration);
         IsAiSubtitleBusy = true;
         AiSubtitleStatus = "正在准备 AI 字幕生成任务…";
         try
         {
-            var progress = new Progress<AiSubtitleProgress>(p => _dispatcher.TryEnqueue(() => AiSubtitleStatus = p.Stage));
+            var progress = new Progress<AiSubtitleProgress>(p => _dispatcher.TryEnqueue(() =>
+            {
+                if (generation == Volatile.Read(ref _aiSubtitleGeneration))
+                    AiSubtitleStatus = p.Stage;
+            }));
             TimeSpan? videoDuration = DurationMs > 1000 ? TimeSpan.FromMilliseconds(DurationMs) : null;
             var result = await _services.BailianSubtitle.GenerateSubtitleAsync(
                 mediaUrl, _resolvedMedia.Headers, Title, translateAfter, progress, cts.Token, videoDuration);
-            if (cts.IsCancellationRequested) return false;
+            if (!IsCurrent() || cts.IsCancellationRequested) return false;
 
             _lastGeneratedAiSubtitlePath = result.FilePath;
             if (!await AddSubtitleAsync(new Uri(result.FilePath)))
                 throw new InvalidOperationException("AI 字幕已生成，但播放器加载字幕轨失败。");
+            if (!IsCurrent()) return false;
 
             QualityMessage = result.IsTranslated
                 ? $"AI 双语/翻译字幕已生成并对齐时间轴（{result.CueCount} 条）"
@@ -1576,13 +1626,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            QualityMessage = "已取消 AI 字幕任务";
+            if (IsCurrent()) QualityMessage = "已取消 AI 字幕任务";
             return false;
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"AI subtitle generation failed: {ex.GetType().Name} {ex.Message}");
-            QualityMessage = "AI 字幕生成失败：" + ex.Message;
+            if (IsCurrent()) QualityMessage = "AI 字幕生成失败：" + ex.Message;
             return false;
         }
         finally
@@ -1590,8 +1640,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (ReferenceEquals(_aiSubtitleCts, cts))
                 Interlocked.CompareExchange(ref _aiSubtitleCts, null, cts);
             cts.Dispose();
-            IsAiSubtitleBusy = false;
-            AiSubtitleStatus = string.Empty;
+            if (IsCurrent())
+            {
+                IsAiSubtitleBusy = false;
+                AiSubtitleStatus = string.Empty;
+            }
         }
     }
 
@@ -1605,35 +1658,45 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
         if (IsAiSubtitleBusy) return false;
 
+        var generation = Interlocked.Increment(ref _aiSubtitleGeneration);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
         var prev = Interlocked.Exchange(ref _aiSubtitleCts, cts);
-        prev?.Cancel();
-        prev?.Dispose();
+        if (prev is not null)
+        {
+            // Retire the previous job without disposing its CTS; its owning finally does that.
+            try { prev.Cancel(); } catch (ObjectDisposedException) { }
+        }
 
+        bool IsCurrent() => generation == Volatile.Read(ref _aiSubtitleGeneration);
         IsAiSubtitleBusy = true;
         AiSubtitleStatus = "正在准备 AI 字幕翻译任务…";
         try
         {
-            var progress = new Progress<AiSubtitleProgress>(p => _dispatcher.TryEnqueue(() => AiSubtitleStatus = p.Stage));
+            var progress = new Progress<AiSubtitleProgress>(p => _dispatcher.TryEnqueue(() =>
+            {
+                if (generation == Volatile.Read(ref _aiSubtitleGeneration))
+                    AiSubtitleStatus = p.Stage;
+            }));
             var result = await _services.BailianSubtitle.TranslateSubtitleFileAsync(targetPath, progress, cts.Token);
-            if (cts.IsCancellationRequested) return false;
+            if (!IsCurrent() || cts.IsCancellationRequested) return false;
 
             _lastGeneratedAiSubtitlePath = result.FilePath;
             if (!await AddSubtitleAsync(new Uri(result.FilePath)))
                 throw new InvalidOperationException("翻译字幕已生成，但播放器加载失败。");
+            if (!IsCurrent()) return false;
 
             QualityMessage = $"AI 字幕翻译完成并已加载（{result.CueCount} 条 · {result.ModelUsed}）";
             return true;
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            QualityMessage = "已取消字幕翻译";
+            if (IsCurrent()) QualityMessage = "已取消字幕翻译";
             return false;
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"AI subtitle translation failed: {ex.GetType().Name} {ex.Message}");
-            QualityMessage = "AI 字幕翻译失败：" + ex.Message;
+            if (IsCurrent()) QualityMessage = "AI 字幕翻译失败：" + ex.Message;
             return false;
         }
         finally
@@ -1641,8 +1704,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (ReferenceEquals(_aiSubtitleCts, cts))
                 Interlocked.CompareExchange(ref _aiSubtitleCts, null, cts);
             cts.Dispose();
-            IsAiSubtitleBusy = false;
-            AiSubtitleStatus = string.Empty;
+            if (IsCurrent())
+            {
+                IsAiSubtitleBusy = false;
+                AiSubtitleStatus = string.Empty;
+            }
         }
     }
 
@@ -2003,6 +2069,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (!IsCurrentLoad(generation, deadline.Token) || clockEpoch != _clockEpoch ||
                 !ReferenceEquals(request, _request) || _services.Player.IsStopping) return;
             var nowMs = PlaybackSeekCoordinator.NowMs();
+            if (snapshot.AudioOutputUnavailable != AudioOutputUnavailable)
+            {
+                AudioOutputUnavailable = snapshot.AudioOutputUnavailable;
+                if (AudioOutputUnavailable) QualityMessage = "音频输出暂不可用，正在仅播放画面";
+            }
             _services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing;
             _services.Thumbnails.AudioPipelineUnderPressure = _services.Player.IsAudioPipelineUnderPressure;
             var mainHeight = snapshot.VideoFormat?.Height ?? _services.Player.CurrentVideoHeight;
@@ -2137,6 +2208,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 return;
             }
             var remote = !_isLocalFile && !IsCasting && !request.IsIncomingCast && _resolvedMedia is { Magnet: null };
+            // A terminal response on the first media GET cannot settle a resume seek.
+            // Only waive its grace period for an unopened, non-refreshable VOD session.
+            if (seekGrace && remote && snapshot.State is VLCState.Ended or VLCState.Error &&
+                !_seek.IsDragging && !_seek.ManualPaused && OpeningRejection(request) > 0)
+                seekGrace = false;
             if (snapshot.State == VLCState.Error && !seekGrace && !_seek.ManualPaused)
             {
                 if (_resolvedMedia?.ColorKind is VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5)
@@ -2421,6 +2497,50 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             automaticNotice: AdaptiveNoticeKind.QualityRestored);
     }
 
+    [RelayCommand]
+    private async Task RetryAudioOutputAsync()
+    {
+        if (_disposed || !AudioOutputUnavailable || IsCasting || _seek.IsDragging || _resolvedMedia is not { } media) return;
+        var generation = _loadGeneration;
+        var token = _loadCts.Token;
+        var entered = false;
+        try
+        {
+            var player = _services.Player;
+            var state = await AudioEndpoint.WaitAsync(player.PrepareAudioOutputAsync(media), TimeSpan.FromMilliseconds(2400), token);
+            if (!IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, media)) return;
+            if (state is AudioEndpoint.Readiness.Unavailable or AudioEndpoint.Readiness.Timeout)
+            {
+                QualityMessage = "音频设备仍不可用";
+                return;
+            }
+            await _loadGate.WaitAsync(token);
+            entered = true;
+            if (!IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, media) ||
+                IsCasting || _seek.IsDragging || !player.LastSnapshot.AudioOutputUnavailable) return;
+            var tracks = await player.CaptureTrackSelectionAsync(token);
+            if (!IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, media)) return;
+            var retry = media.Copy();
+            retry.StartPositionMs = _isLive ? 0 : ResumeCurrentPositionMs();
+            retry.KnownDurationMs = Math.Max(retry.KnownDurationMs, (long)DurationMs);
+            retry.PreserveRequestedPosition = true;
+            await RestartMediaForRecoveryAsync(retry, tracks with { Audio = null }, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!IsCurrentLoad(generation, token)) return;
+            Diagnostics.Log($"重试音频输出失败: {ex.GetType().Name}");
+            QualityMessage = "音频输出未恢复，请检查设备";
+        }
+        finally { if (entered) _loadGate.Release(); }
+    }
+
+    private int OpeningRejection(PlaybackRequest request) =>
+        !_hasPlayedMedia && _autoSwitchLine && !_isLocalFile && request.Kind == PlaybackKind.Vod &&
+        !request.IsMusic && request.Item is not null && _resolvedMedia is { Magnet: null } initial &&
+        _services.HasCloud ? _services.Cloud.GetOpeningFailure(initial.Url) : 0;
+
     private async Task RecoverPlaybackAsync(PlaybackRecoveryReason reason, long? mediaGeneration = null)
     {
         if (_request is not { } request || Interlocked.CompareExchange(ref _recoveryRunning, 1, 0) != 0) return;
@@ -2435,6 +2555,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _seek.IsDragging || _seek.ManualPaused ||
                 mediaGeneration is { } expected && _services.Player.LastSnapshot.MediaGeneration != expected)
                 return;
+            if (reason is PlaybackRecoveryReason.MediaError or PlaybackRecoveryReason.PrematureEnd &&
+                OpeningRejection(request) is > 0 and var failure && TryNextLine())
+            {
+                Diagnostics.Log($"媒体首个请求返回 HTTP {failure}，切换同一集的可用线路。");
+                return;
+            }
             if (_recovery.IsExhausted)
             {
                 StatusMessage = "当前来源多次中断，播放进度已保留。可重试或更换线路。";
@@ -2515,6 +2641,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
             if (!IsCurrentLoad(generation, token)) return;
             if (_autoSwitchLine && TryNextLine()) return;
+            if (!NativeVodProviderRouter.AllowsAutomaticTitleSearch(request.SiteKey,
+                    _services.PlayerOnly ? null : _services.Config.FindSite(request.SiteKey)))
+            {
+                StatusMessage = "当前来源暂时不可用，进度已保留。请稍后重试。";
+                return;
+            }
             StatusMessage = request.RecoverMissingSource ? "历史来源失效，正在自动获取最新资源…" : "当前来源可能失效，正在查找可用来源…";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(24));
@@ -2631,10 +2763,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         for (var nextIndex = index + 1; nextIndex < Lines.Count; nextIndex++)
         {
             var line = Lines[nextIndex];
-            var episodeIndex = WatchedEpisode.FindEpisode(line, WatchedEpisode.GetKey(_request));
-            if (episodeIndex < 0 && SelectedEpisode is { } selected)
-                episodeIndex = line.Episodes.FindIndex(episode => episode.Name == selected.Name);
-            if (episodeIndex < 0) episodeIndex = _request.EpisodeIndex;
+            var episodeIndex = WatchedEpisode.EquivalentEpisode(_request, line);
+            if (episodeIndex < 0 && _request.Kind == PlaybackKind.Live) episodeIndex = _request.EpisodeIndex;
             if (line.Episodes.ElementAtOrDefault(episodeIndex) is not { } episode) continue;
             QualityMessage = "正在从下一线路恢复当前剧集";
             PlaySelection(nextIndex, episodeIndex, line, episode, ResumeCurrentPositionMs(), preserveStart: true);
@@ -2689,12 +2819,60 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private void OnCloudAuthenticationRequired(object? sender, CloudProviderKind provider)
     {
+        var generation = Interlocked.Read(ref _loadGeneration);
         _dispatcher.TryEnqueue(() =>
         {
-            if (_request is null) return;
+            if (_disposed || generation != Interlocked.Read(ref _loadGeneration)) return;
+            if (_request is not { } request) return;
+            // A released proxy session can report an old provider after the user has
+            // switched media. Only surface the login prompt when the active request
+            // (or its resolved media) actually targets the failing provider.
+            if (!RequestUsesCloudProvider(request, provider) &&
+                !(_resolvedMedia is { } resolved && RequestUsesCloudProvider(resolved, provider)))
+                return;
             RequiredLoginProvider = provider;
             StatusMessage = $"{CloudAccountInfo.DisplayName(provider)}登录已过期，重新登录后将继续播放。";
         });
+    }
+
+    private static bool RequestUsesCloudProvider(PlaybackRequest request, CloudProviderKind provider)
+    {
+        if (TryParseCloudProvider(request.Item?.CloudProvider, out var advertised))
+            return advertised == provider;
+        if (TryResolveCloudProvider(request.Url, out var direct))
+            return direct == provider;
+        // The resolver replaces cloud:// with the loopback media proxy URL; the
+        // playlist lines still carry the original cloud address of this episode.
+        return request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes
+                   .ElementAtOrDefault(request.EpisodeIndex)?.Url is { } episodeUrl &&
+               TryResolveCloudProvider(episodeUrl, out var episodeProvider) && episodeProvider == provider;
+    }
+
+    private static bool TryResolveCloudProvider(string? value, out CloudProviderKind provider)
+    {
+        if (CloudShareLink.TryParse(value ?? string.Empty, out var share))
+        {
+            provider = share.Provider;
+            return true;
+        }
+        if (Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+            uri.Scheme.Equals("cloud", StringComparison.OrdinalIgnoreCase) &&
+            Enum.TryParse<CloudProviderKind>(uri.Host, true, out provider) && Enum.IsDefined(provider))
+            return true;
+        provider = default;
+        return false;
+    }
+
+    private static bool TryParseCloudProvider(string? value, out CloudProviderKind provider)
+    {
+        provider = default;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        // Spider routes advertise providers as csp_Quark / csp_UC / csp_Ali.
+        if (value.Contains("Quark", StringComparison.OrdinalIgnoreCase)) { provider = CloudProviderKind.Quark; return true; }
+        if (value.Contains("Baidu", StringComparison.OrdinalIgnoreCase)) { provider = CloudProviderKind.Baidu; return true; }
+        if (value.Contains("Ali", StringComparison.OrdinalIgnoreCase)) { provider = CloudProviderKind.Ali; return true; }
+        if (value.Contains("UC", StringComparison.OrdinalIgnoreCase)) { provider = CloudProviderKind.UC; return true; }
+        return Enum.TryParse(value, true, out provider) && Enum.IsDefined(provider);
     }
 
     private static string Format(long milliseconds)

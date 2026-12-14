@@ -48,6 +48,8 @@ public sealed class CloudDriveService : IDisposable
 
     public CloudLoginService Login { get; }
     public event EventHandler<CloudProviderKind>? AccountChanged;
+    private readonly ConcurrentDictionary<CloudProviderKind, int> _credentialRevisions = new();
+    internal int CredentialRevision(CloudProviderKind provider) => _credentialRevisions.GetValueOrDefault(provider);
     public event EventHandler<CloudProviderKind>? AuthenticationRequired;
 
     public async Task<CloudShare> GetShareAsync(string url, CancellationToken cancellationToken = default)
@@ -168,6 +170,9 @@ public sealed class CloudDriveService : IDisposable
         bool isLive = false, bool preserveTimeline = false) =>
         _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4,
             manifest, refresh, preserveTimeline: preserveTimeline, isLive: isLive);
+
+    internal int GetOpeningFailure(string address) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetOpeningFailure(address) : 0;
 
     internal HlsCleanupReport? GetHlsCleanupReport(string address) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetCleanupReport(address) : null;
@@ -325,6 +330,7 @@ public sealed class CloudDriveService : IDisposable
             if (_providers[provider] is AliCloudProvider ali) ali.InvalidateAccountCache();
             else if (_providers[provider] is BaiduCloudProvider baidu) baidu.ClearShareCache();
         }
+        _credentialRevisions.AddOrUpdate(provider, 1, static (_, old) => unchecked(old + 1));
         ClearShareCache();
         AccountChanged?.Invoke(this, provider);
     }

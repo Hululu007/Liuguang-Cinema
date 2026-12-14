@@ -105,7 +105,7 @@ public sealed class SourceHttpClient : IDisposable
         TimeSpan? requestTimeout = null,
         Func<string, bool>? skipBodyForContentType = null)
     {
-        if (Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
+        if (!_publicOnly && Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
             return new HttpExchangeResult(new HttpPayload(await Configuration.LocalRepositoryStorage.ReadAsync(local, maxBytes, cancellationToken).ConfigureAwait(false),
                 "application/octet-stream", local), HttpStatusCode.OK, [], false);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
@@ -340,6 +340,19 @@ public sealed class SourceHttpClient : IDisposable
         return new HttpExchangeResult(payload, response.StatusCode, [], false);
     }
 
+    // Inspect a public embed endpoint without following its redirect, requesting repository
+    // credentials or downloading the body. The provider must validate the target before use.
+    internal async Task<Uri?> ReadPublicMediaRedirectAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token)
+    {
+        if (uri.Scheme != "https" || !uri.IsDefaultPort || !IsPublicHttpAddress(uri)) throw new InvalidDataException("无效的媒体接口。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(9));
+        using var response = await SendWithSessionAsync(_client, HttpMethod.Get, uri, headers, null, deadline.Token,
+            addDefaultReferer: false, allowSession: false).ConfigureAwait(false);
+        return MediaRequestHeaders.IsRedirect(response.StatusCode) &&
+            response.Headers.Location is { IsAbsoluteUri: true } location && IsPublicHttpAddress(location) ? location : null;
+    }
+
     internal static bool IsPublicHttpAddress(Uri uri) =>
         MediaRequestHeaders.IsHttpAddress(uri) && string.IsNullOrEmpty(uri.UserInfo) &&
         (!IPAddress.TryParse(uri.Host, out var literal) || IsPublicAddress(literal));
@@ -358,6 +371,7 @@ public sealed class SourceHttpClient : IDisposable
                 !(bytes[0] == 169 && bytes[1] == 254) &&
                 !(bytes[0] == 172 && bytes[1] is >= 16 and <= 31) &&
                 !(bytes[0] == 192 && bytes[1] == 168) &&
+                !(bytes[0] == 192 && bytes[1] == 88 && bytes[2] == 99) &&
                 !(bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0) &&
                 !(bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2) &&
                 !(bytes[0] == 198 && bytes[1] is 18 or 19) &&
@@ -365,11 +379,18 @@ public sealed class SourceHttpClient : IDisposable
                 !(bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113);
         }
         if (address.AddressFamily != AddressFamily.InterNetworkV6) return false;
-        return (bytes[0] & 0xFE) != 0xFC &&
-            !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8);
+        // Only native global unicast. Reject scoped, NAT64, Teredo, 6to4 and documentation ranges.
+        return address.ScopeId == 0 && (bytes[0] & 0xE0) == 0x20 &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] < 2) &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x02) &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8) &&
+            !(bytes[0] == 0x3F && bytes[1] == 0xFF && (bytes[2] & 0xF0) == 0);
     }
 
-    internal static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken token)
+    internal static ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken token) =>
+        ConnectPublicAsync(context, 1, token);
+
+    internal static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, int fallbackResolver, CancellationToken token)
     {
         var host = context.DnsEndPoint.Host;
         if (DnsResolverService.IsLocalOrLanHost(host) && !IPAddress.TryParse(host, out _)) throw new HttpRequestException("禁止访问本地网络地址。");
@@ -377,7 +398,7 @@ public sealed class SourceHttpClient : IDisposable
             ? [literal]
             : await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
         if (NeedsPublicDnsFallback(host, addresses))
-            addresses = await ResolvePublicDnsAsync(host, token).ConfigureAwait(false);
+            addresses = await ResolvePublicDnsAsync(host, fallbackResolver, token).ConfigureAwait(false);
         if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
             throw new HttpRequestException("目标地址未通过公网安全校验。");
         Exception? last = null;
@@ -421,17 +442,18 @@ public sealed class SourceHttpClient : IDisposable
         return bytes.Length == 4 && bytes[0] == 198 && bytes[1] is 18 or 19;
     }
 
-    private static async Task<IPAddress[]> ResolvePublicDnsAsync(string host, CancellationToken token)
+    private static async Task<IPAddress[]> ResolvePublicDnsAsync(string host, int provider, CancellationToken token)
     {
-        if (PublicDnsCache.TryGetValue(host, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Addresses;
+        var cacheKey = $"{provider}/{host}";
+        if (PublicDnsCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Addresses;
         // A VPN's synthetic DNS address is never connected to. Resolve the hostname through
         // the fixed HTTPS resolver, validate every result, then pin the actual socket to that IP.
-        var addresses = await DnsResolverService.QueryDohAsync(PublicDnsHttp, host, 1, token).ConfigureAwait(false);
+        var addresses = await DnsResolverService.QueryDohAsync(PublicDnsHttp, host, provider, token).ConfigureAwait(false);
         if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
             throw new HttpRequestException("加密 DNS 未返回可验证的公网地址。");
         if (PublicDnsCache.Count >= 128)
             foreach (var entry in PublicDnsCache.OrderBy(item => item.Value.Expires).Take(32)) PublicDnsCache.TryRemove(entry.Key, out _);
-        PublicDnsCache[host] = (DateTimeOffset.UtcNow.AddMinutes(1), addresses);
+        PublicDnsCache[cacheKey] = (DateTimeOffset.UtcNow.AddMinutes(1), addresses);
         return addresses;
     }
 

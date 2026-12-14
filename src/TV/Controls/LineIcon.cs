@@ -7,15 +7,15 @@ using Microsoft.UI.Xaml.Shapes;
 namespace TV.Controls;
 
 /// <summary>
-/// Architectural 24x24 geometric vector icon control inspired by Kenya Hara / Swiss graphic minimalism.
-/// Safely instantiates fresh Geometry per instance so it works reliably inside virtualized DataTemplates
-/// and automatically tracks Foreground changes across Dark, Light, HighContrast, and VisualState transitions.
+/// A 24-unit outline or filled icon with a private geometry and a live foreground.
 /// </summary>
 public sealed class LineIcon : UserControl
 {
     private readonly Viewbox _viewbox;
     private readonly Canvas _canvas;
     private Microsoft.UI.Xaml.Shapes.Path? _path;
+    private ContentPresenter? _presenter;
+    private long _presenterToken;
 
     public LineIcon()
     {
@@ -33,8 +33,29 @@ public sealed class LineIcon : UserControl
         };
         Content = _viewbox;
         RegisterPropertyChangedCallback(ForegroundProperty, (_, _) => ApplyBrush());
-        Loaded += (_, _) => ApplyBrush();
+        Loaded += (_, _) => AttachPresenter();
+        Unloaded += (_, _) => DetachPresenter();
         ActualThemeChanged += (_, _) => ApplyBrush();
+    }
+
+    private void AttachPresenter()
+    {
+        // The navigation templates change the presenter's foreground in their visual states.
+        // Inherited property changes do not reliably raise a UserControl DP callback.
+        DetachPresenter();
+        if (ReadLocalValue(ForegroundProperty) == DependencyProperty.UnsetValue &&
+            VisualTreeHelpers.FindAncestor<ContentPresenter>(VisualTreeHelper.GetParent(this)) is { Name: "Presenter" or "ContentPresenter" } presenter)
+        {
+            _presenter = presenter;
+            _presenterToken = presenter.RegisterPropertyChangedCallback(ContentPresenter.ForegroundProperty, (_, _) => ApplyBrush());
+        }
+        ApplyBrush();
+    }
+
+    private void DetachPresenter()
+    {
+        _presenter?.UnregisterPropertyChangedCallback(ContentPresenter.ForegroundProperty, _presenterToken);
+        _presenter = null;
     }
 
     public static readonly DependencyProperty PathDataProperty = DependencyProperty.Register(
@@ -125,7 +146,8 @@ public sealed class LineIcon : UserControl
     private void ApplyBrush()
     {
         if (_path is null) return;
-        var brush = Foreground;
+        var brush = _presenter is not null && ReadLocalValue(ForegroundProperty) == DependencyProperty.UnsetValue
+            ? _presenter.Foreground : Foreground;
         if (IsFilled)
         {
             _path.Fill = brush;

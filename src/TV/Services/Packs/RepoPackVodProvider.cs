@@ -54,6 +54,19 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     public bool CanHandle(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: false, out _, out _);
     public bool IsInfoOnly(SourceSite site) => _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>True only when the matched rule explicitly marks an info boundary as unadaptable.</summary>
+    public bool IsConfirmedUnadaptable(SourceSite site, out SiteUnavailableException unavailable)
+    {
+        if (_packs.TryFindRule(site, false, out _, out var rule) &&
+            rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase) && rule.Unadaptable)
+        {
+            unavailable = CreateInfoException(rule);
+            return true;
+        }
+        unavailable = null!;
+        return false;
+    }
+
     internal bool CanResolvePlayNatively(SourceSite site)
     {
         if (!_packs.TryFindRule(site, false, out _, out var rule)) return false;
@@ -113,7 +126,7 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
             "js" => await _js.ExecuteInlineSearchAsync(site, ReadBundledScript(pack, rule), keyword, page, cancellationToken).ConfigureAwait(false),
             "cms" => await _cms.SearchAsync(CreateCmsAlias(site, rule), keyword, page, cancellationToken).ConfigureAwait(false),
             "bili-preset" => await _bilibili.SearchAsync(site, keyword, page, cancellationToken).ConfigureAwait(false),
-            "info" => new CmsResponse { Page = page, PageCount = 1 },
+            "info" => throw CreateInfoException(rule),
             _ => new CmsResponse { Page = page, PageCount = 1 }
         };
     }
@@ -369,7 +382,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     }
 
     private static SiteUnavailableException CreateInfoException(RepoPackSiteRule rule) => new(
-        string.IsNullOrWhiteSpace(rule.Message) ? "此站点暂未提供可用的桌面适配。请切换站点，或更新对应仓库与适配包后重试。" : rule.Message);
+        string.IsNullOrWhiteSpace(rule.Message) ? "此站点暂未提供可用的桌面适配。请切换站点，或更新对应仓库与适配包后重试。" : rule.Message,
+        !string.IsNullOrWhiteSpace(rule.Reason) ? rule.Reason : (rule.Unadaptable ? "pack-unadaptable" : "pack-info-only"));
 
     private static CmsResponse CreateInfoResponse(SourceSite site, RepoPackSiteRule rule) => throw CreateInfoException(rule);
 }

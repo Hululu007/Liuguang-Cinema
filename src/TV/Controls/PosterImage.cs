@@ -22,6 +22,64 @@ public static class PosterImage
 
     private static readonly ConditionalWeakTable<Image, LoadState> LoadStates = new();
 
+    // One small local illustration per palette, shared by all realized cards on
+    // this UI thread. No request, per-card bitmap or timer when a cover is absent.
+    private static readonly string[] Scenes = ["ridge", "lagoon", "metro", "coast", "orbit", "grove"];
+    [ThreadStatic] private static ImageBrush?[]? _sceneBrushes;
+
+    public static readonly DependencyProperty SceneTitleProperty = DependencyProperty.RegisterAttached(
+        "SceneTitle", typeof(string), typeof(PosterImage), new PropertyMetadata(null, OnSceneTitleChanged));
+
+    public static string? GetSceneTitle(Border backdrop) => (string?)backdrop.GetValue(SceneTitleProperty);
+    public static void SetSceneTitle(Border backdrop, string? value) => backdrop.SetValue(SceneTitleProperty, value);
+
+    private static void OnSceneTitleChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+    {
+        if (sender is not Border backdrop) return;
+        if (args.NewValue is not string { Length: > 0 } title)
+        {
+            backdrop.Background = null;
+            return;
+        }
+        // Stable across runs and container recycling, including local files and Bilibili.
+        var key = 17u;
+        foreach (var c in title) key = unchecked(key * 31 + c);
+        var slot = (int)(key % (uint)Scenes.Length);
+        backdrop.Background = SceneBrush(slot);
+        if (backdrop.IsLoaded) Views.MotionService.RevealPlaceholder(backdrop);
+        else
+        {
+            backdrop.Loaded -= OnSceneLoaded;
+            backdrop.Loaded += OnSceneLoaded;
+        }
+    }
+
+    internal static ImageBrush SceneBrush(string name)
+    {
+        var slot = Array.IndexOf(Scenes, name);
+        return SceneBrush(slot < 0 ? 0 : slot);
+    }
+
+    private static ImageBrush SceneBrush(int slot)
+    {
+        var brushes = _sceneBrushes ??= new ImageBrush?[Scenes.Length];
+        return brushes[slot] ??= new ImageBrush
+        {
+            Stretch = Stretch.UniformToFill,
+            ImageSource = new SvgImageSource(new Uri($"ms-appx:///Assets/Scenes/{Scenes[slot]}.svg"))
+            {
+                RasterizePixelWidth = 720, RasterizePixelHeight = 540
+            }
+        };
+    }
+
+    private static void OnSceneLoaded(object sender, RoutedEventArgs args)
+    {
+        if (sender is not Border backdrop) return;
+        backdrop.Loaded -= OnSceneLoaded;
+        if (backdrop.Background != null) Views.MotionService.RevealPlaceholder(backdrop);
+    }
+
     public static readonly DependencyProperty AutoFitProperty = DependencyProperty.RegisterAttached(
         "AutoFit", typeof(bool), typeof(PosterImage), new PropertyMetadata(false, OnAutoFitChanged));
 

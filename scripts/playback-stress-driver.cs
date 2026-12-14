@@ -11,5 +11,6 @@ await PlaybackStabilityRegressions.RunAsync(args[1], args[0], int.Parse(args[2],
     if (!condition) throw new InvalidOperationException(label);
     Console.WriteLine("PASS " + label);
     checks++;
-}, args.Contains("automatic"), hardwareDecoding: args.Contains("hardware") && !args.Contains("software"));
+}, args.Contains("automatic"), hardwareDecoding: args.Contains("hardware") && !args.Contains("software"),
+    decodeToMemory: args.Contains("decode-to-memory"));
 Console.WriteLine($"{checks} playback stress checks passed");

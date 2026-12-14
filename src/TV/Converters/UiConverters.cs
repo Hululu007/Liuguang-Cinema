@@ -30,15 +30,3 @@ public sealed class BoolToFavoriteConverter : IValueConverter
     public object Convert(object value, Type targetType, object parameter, string language) => value is true ? "已收藏" : "收藏";
     public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
 }
-
-public sealed class IntroMaxLinesConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, string language) => value is true ? 0 : 5;
-    public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
-}
-
-public sealed class IntroToggleTextConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, string language) => value is true ? "收起 ▲" : "查看全部 ▼";
-    public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
-}

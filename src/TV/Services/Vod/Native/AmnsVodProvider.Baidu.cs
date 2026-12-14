@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TV.Models;
+using TV.Services.Spider;
 
 namespace TV.Services.Vod.Native;
 
@@ -91,7 +92,18 @@ public sealed partial class AmnsVodProvider
             query = keyword, page, attribute = BaiduSearchAttributes, fe_page_type = "search",
             extra = new { tab_id = "216", flow_tabid = "13", shortplay_source = "feed", from = "feed", tab_type = "搜索", sub_template = "playlet_search_result" }
         }, token).ConfigureAwait(false);
-        return Page(BaiduCards(site, data), page, 12);
+        var results = Child(data, "itemList");
+        if (results.ValueKind != JsonValueKind.Array) return Page(BaiduCards(site, data), page, 12);
+        var cards = new List<VodItem>();
+        foreach (var entry in Items(results))
+        {
+            var id = Text(entry, "collId", "collection_id", "res_id", "nid");
+            if (id.StartsWith("sv_", StringComparison.Ordinal)) id = id[(id.LastIndexOf('_') + 1)..];
+            var title = Text(entry, "title");
+            if (id.Length == 0 || title.Length == 0) continue;
+            cards.Add(Card(site, id, title, Text(entry, "img"), Text(entry, "updateStatus", "label")));
+        }
+        return Page(cards.DistinctBy(c => c.Id, StringComparer.Ordinal).ToList(), page, 12);
     }
     private async Task<JsonElement> BaiduDetailPageAsync(SourceSite site, string id, int page, CancellationToken token)
     {
@@ -108,6 +120,19 @@ public sealed partial class AmnsVodProvider
             throw new InvalidDataException("百度详情接口未返回 collNum/items（cmd=451），当前上游响应无法提供剧集列表。");
         return data;
     }
+    private static SpiderPlayResult BaiduMedia(SourceSite site, string id)
+    {
+        if (id.Length is 0 or > 32768) throw new InvalidDataException("百度短剧的剧集地址无效，请重新打开详情。");
+        try
+        {
+            var url = Utf8(Convert.FromBase64String(id));
+            return Direct(site, url, new Dictionary<string, string> { ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent });
+        }
+        catch (Exception ex) when (ex is FormatException or DecoderFallbackException)
+        {
+            throw new InvalidDataException("百度短剧的剧集地址格式已变更，请重新打开详情。", ex);
+        }
+    }
     private static List<(string Name, string Id)> BaiduEpisodes(JsonElement data, int offset)
     {
         var episodes = new List<(string, string)>();
@@ -115,7 +140,14 @@ public sealed partial class AmnsVodProvider
         {
             var item = Child(entry, "data");
             var info = Child(Child(Child(item, "prefetch"), "videoPrefetch"), "prefetchInfo");
-            var address = Items(info).Select(v => Text(v, "url")).LastOrDefault(v => Uri.TryCreate(v, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https");
+            var address = Items(info).Select(v => Text(v, "url")).LastOrDefault(v =>
+                Uri.TryCreate(v, UriKind.Absolute, out var uri) && Public(uri));
+            if (address is null)
+            {
+                var direct = Text(item, "playUrl", "play_url", "videoUrl", "video_url");
+                if (Uri.TryCreate(direct, UriKind.Absolute, out var uri) && Public(uri) &&
+                    PlayUrlResolver.IsDirectMediaUrl(direct)) address = direct;
+            }
             if (address is not null) episodes.Add((Text(item, "title", "position") is { Length: > 0 } title ? title : (offset + episodes.Count + 1).ToString(CultureInfo.InvariantCulture), Convert.ToBase64String(Encoding.UTF8.GetBytes(address))));
         }
         return episodes;

@@ -41,6 +41,7 @@ var dns = services.Dns;
 var http = services.Http;
 var config = services.Config;
 var repoPacks = services.RepoPacks;
+var routesOnly = args.Contains("--routes-only", StringComparer.Ordinal);
 foreach (var option in args.Where(a => a.StartsWith("--pack=", StringComparison.Ordinal)))
 {
     var pack = await repoPacks.ImportPackAsync(option[7..]);
@@ -60,6 +61,7 @@ var searchTerms = string.IsNullOrWhiteSpace(searchTerm) ? new[] { "山海", "庆
 foreach (var local in args.Where(a => a.StartsWith("--local=", StringComparison.Ordinal)))
 {
     await config.ImportLocalAsync(local[8..]);
+    if (routesOnly) continue;
     var installed = await repoPacks.AutoInstallForRepositoryAsync(config.ActiveUrl, config.Current);
     Console.Error.WriteLine($"Local repository: {config.Current?.Sites.Count} sites; {installed.Message}");
 }
@@ -114,13 +116,6 @@ if (sites.Length + lives.Length == 0) return 3;
 // Starting a JVM for every site repeatedly exercises cold initialization and discards
 // shared adapter state before later requests can use it.
 var cloud = services.Cloud;
-var bilibiliProvider = services.Bilibili;
-var native = services.NativeVod;
-var cms = new CmsClient(http);
-var jsSpider = new JsSpiderClient(http);
-var pySpider = new PySpiderClient(http);
-var autoHtml = new UniversalAutoHtmlVodProvider(http, cloud);
-var repoPackVod = new RepoPackVodProvider(repoPacks, native, bilibiliProvider, jsSpider, cms, http);
 var router = services.Vod;
 var writeLock = new object();
 void Write(Row row)
@@ -133,25 +128,24 @@ void Write(Row row)
 
 await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = decode ? 1 : 3 },
     async (site, _) => Write(await ProbeSiteAsync(site)));
-foreach (var entry in lives) Write(await ProbeLiveAsync(entry.Source, entry.Key));
+if (!routesOnly)
+    foreach (var entry in lives) Write(await ProbeLiveAsync(entry.Source, entry.Key));
 return 0;
 
 async Task<Row> ProbeSiteAsync(SourceSite site)
 {
-    var implementation = native.TryGet(site, out var provider)
-            ? (provider is UniversalProtocolVodProvider && repoPackVod.CanOverrideUniversal(site) ? "RepoPackVodProvider" : provider.GetType().Name)
-        : JsSpiderClient.Supports(site) ? "JsSpiderClient"
-        : PySpiderClient.Supports(site) ? "PySpiderClient"
-        : repoPackVod.CanOverrideUniversal(site) ? "RepoPackVodProvider"
-        : autoHtml.CanHandle(site) ? "UniversalAutoHtmlVodProvider"
-        : repoPackVod.CanHandle(site) ? "RepoPackVodProvider"
-        : !site.IsSupported ? "无公开实现" : site.Type == 3 ? "Java CatVod" : "CMS";
-    var row = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), implementation);
-    if (!site.IsSupported)
+    string implementation;
+    try { implementation = router.DescribeCatalog(site); }
+    catch (SiteUnavailableException ex)
     {
-        row.Home = row.Category = row.Search = row.Detail = row.Play = new("BLOCKED", "无可用适配器");
-        return row;
+        var unavailable = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), "NoRoute");
+        unavailable.Home = unavailable.Category = unavailable.Search = unavailable.Detail = unavailable.Play =
+            new("BLOCKED", ex.Cause, new { ex.Reason });
+        return unavailable;
     }
+    var row = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), implementation)
+        { SearchEligible = router.CanSearch(site) };
+    if (routesOnly) return row;
 
     var searchOnly = NativeVodProviderRouter.IsSearchOnly(site);
     var (home, homeError) = searchOnly ? (null, null) : await TryAsync(ct => router.GetHomeAsync(site, ct));
@@ -171,7 +165,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         row.Home = row.Category = row.Search = row.Detail = row.Play = new("INCOMPLETE", "仅有状态说明，尚未实现播放适配");
         return row;
     }
-    var isBilibili = provider is BilibiliVodProvider;
+    var isBilibili = implementation == nameof(BilibiliVodProvider);
     var category = home?.Categories.FirstOrDefault(item => !string.IsNullOrWhiteSpace(item.Id) &&
         (!isBilibili || !BilibiliVodProvider.IsLoginCategory(item.Id)));
     row.Category = searchOnly ? Unavailable("搜索专用站") : new("PENDING", "首页未返回可抽样分类");
@@ -240,14 +234,15 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         {
             var request = new PlaybackRequest
             {
-                Kind = PlaybackKind.Vod, Title = detail.Name, Url = address,
+                Kind = NativeVodProviderRouter.IsLiveRoom(site) ? PlaybackKind.Live : PlaybackKind.Vod,
+                Title = detail.Name, Url = address,
                 SiteKey = site.Key, VodId = sampleId, Item = detail, Lines = lines.ToList(),
                 LineIndex = lines.ToList().IndexOf(line), EpisodeIndex = episodeIndex,
                 Headers = site.GetHeaders().ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
             };
             var (media, mediaError) = await TryAsync(ct => services.Playback.ResolveAsync(request, new QualityOption("自动", 0), ct));
             var proof = mediaError ?? await DecodeAsync(decoder, media!.Url, media.Headers,
-                audioTracks: media.AudioTracks, audioOnly: media.IsMusic);
+                live: request.Kind == PlaybackKind.Live, audioTracks: media.AudioTracks, audioOnly: media.IsMusic);
             if (media is not null && proof.Status != "SAMPLE" && Uri.TryCreate(media.Url, UriKind.Absolute, out var failedMedia) && failedMedia.Scheme is "http" or "https")
             {
                 var head = await http.ReadHeadBytesAsync(failedMedia, media.Headers, maxBytes: 4096,
@@ -507,6 +502,7 @@ sealed record Evidence(string Status, string Summary, object? Data = null);
 
 sealed record Row(string Key, string Name, string Type, string Api, string Implementation)
 {
+    public bool SearchEligible { get; set; }
     public string RepositoryFingerprint { get; set; } = string.Empty;
     public string RepositoryId { get; set; } = string.Empty;
     public string Repository { get; set; } = string.Empty;

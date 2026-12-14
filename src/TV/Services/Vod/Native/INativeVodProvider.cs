@@ -50,9 +50,23 @@ public sealed class NativeVodProviderRouter : IDisposable
         BilibiliVodProvider bilibili,
         Playback.SniffService? browser = null) =>
         new([
+            new ZhinanVodProvider(http, cloud),
             new WoggNativeProvider(http, cloud),
             new HtmlVodProvider(http),
+            new DubokuVodProvider(http),
             bilibili,
+            new BilibiliLiveVodProvider(http),
+            new QingtingRadioProvider(http),
+            new NetEaseMusicProvider(http),
+            new MusicChartCatalogProvider(http),
+            new TangDouVodProvider(http),
+            new WweHighlightsProvider(http),
+            new LiveDirectoryVodProvider(http),
+            new AcFunVodProvider(http),
+            new FirstAidVodProvider(http),
+            new XifanCatalogProvider(http),
+            new AkiAnimeVodProvider(http),
+            new LocalCmsCatalogProvider(),
             new ChangZhangVodProvider(http, browser is null ? null : browser.ReadPageHtmlAsync),
             new DoubanVodProvider(http),
             new YgpVodProvider(http),
@@ -74,10 +88,31 @@ public sealed class NativeVodProviderRouter : IDisposable
             new HttpSpiderProvider(http),
             new AmnsVodProvider(http),
             new JianpianVodProvider(http),
+            new TuXiaoBeiVodProvider(http),
+            new App99VodProvider(http),
             new XbpqVodProvider(http, cloud),
             new AndroidAppVodProvider(http),
             new UniversalProtocolVodProvider(http, cloud)
         ]);
+
+    public static bool IsLiveRoom(SourceSite? site) =>
+        site is not null && (BilibiliLiveVodProvider.Supports(site) || LiveDirectoryVodProvider.Supports(site) ||
+            QingtingRadioProvider.Supports(site) || AmnsVodProvider.IsFeiqLive(site));
+
+    // A personal library title, radio show, first-aid lesson or creator video
+    // is not a movie lookup. An explicit cross-site search remains available.
+    internal static bool AllowsAutomaticTitleSearch(string key, SourceSite? site) =>
+        key is not ("local" or BilibiliVodProvider.LibraryKey) &&
+        (site is null || site.Key != BilibiliVodProvider.LibraryKey && !IsLiveRoom(site) &&
+            !FirstAidVodProvider.Supports(site) && !TangDouVodProvider.Supports(site) && !WweHighlightsProvider.Supports(site) &&
+            !MusicChartCatalogProvider.Supports(site) && !NetEaseMusicProvider.Supports(site) && !AcFunVodProvider.Supports(site));
+
+    internal static Uri? CatalogPage(SourceSite? site, VodItem? item)
+    {
+        if (site == null || item == null || site.Key != item.SiteKey || !string.IsNullOrEmpty(item.PlayUrl)) return null;
+        // Build from a validated ID and a fixed official origin. Do not launch repository URLs.
+        return MusicChartCatalogProvider.SongPage(site, item.Id) ?? XifanCatalogProvider.TitlePage(site, item.Id);
+    }
 
     public static bool IsSearchOnly(SourceSite site) =>
         PanSouVodProvider.Supports(site) || PanTaVodProvider.Supports(site) || PanSearchVodProvider.Supports(site);

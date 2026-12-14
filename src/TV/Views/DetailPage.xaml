@@ -1,4 +1,5 @@
 <Page
+    FontFamily="{ThemeResource BodyFontFamily}"
     x:Class="TV.Views.DetailPage"
     x:Name="PageRoot"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -13,175 +14,176 @@
         <local:BoolToFavoriteConverter x:Key="FavoriteText" />
         <local:BoolToVisibilityConverter x:Key="BoolToVisibility" />
         <local:StringToVisibilityConverter x:Key="StringToVisibility" />
-        <local:IntroMaxLinesConverter x:Key="IntroMaxLines" />
-        <local:IntroToggleTextConverter x:Key="IntroToggleText" />
-        <x:Double x:Key="DetailCoverWidth">240</x:Double>
-        <x:Double x:Key="DetailCoverHeight">360</x:Double>
-        <x:Double x:Key="EpisodePanelMaxHeight">430</x:Double>
-        <x:Double x:Key="DetailActionIconSize">18</x:Double>
-        <Style x:Key="DetailActionButtonStyle" TargetType="Button" BasedOn="{StaticResource SecondaryButtonStyle}">
-            <Setter Property="HorizontalAlignment" Value="Stretch" />
-            <Setter Property="Height" Value="{StaticResource PrimaryButtonHeight}" />
-            <Setter Property="MinHeight" Value="{StaticResource PrimaryButtonHeight}" />
-            <Setter Property="Padding" Value="10,0" />
-            <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
-            <Setter Property="FontWeight" Value="Medium" />
+        <Style x:Key="DetailTool" TargetType="Button" BasedOn="{StaticResource PlayerIconButtonStyle}">
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="23" />
+            <Setter Property="Background" Value="#C01E3048" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderBrush" Value="#50FFFFFF" />
+            <Setter Property="CornerRadius" Value="24" />
+            <Setter Property="Width" Value="46" />
+            <Setter Property="Height" Value="46" />
         </Style>
-        <Style x:Key="DetailPrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource PrimaryButtonStyle}">
-            <Setter Property="HorizontalAlignment" Value="Stretch" />
-            <Setter Property="Padding" Value="10,0" />
-            <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Style x:Key="ChapterCell" TargetType="GridViewItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+            <Setter Property="Margin" Value="0,0,8,8" />
+            <Setter Property="Padding" Value="8,0" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="UseSystemFocusVisuals" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="GridViewItem">
+                        <Border x:Name="Cell" CornerRadius="12" Background="{ThemeResource ButtonBackground}"
+                                BorderThickness="1" BorderBrush="{ThemeResource SubtleBorderBrush}" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter x:Name="Label" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                              VerticalAlignment="Center" HorizontalContentAlignment="Center" Foreground="{ThemeResource PrimaryTextBrush}" />
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver">
+                                        <VisualState.Setters><Setter Target="Cell.Background" Value="{ThemeResource SurfaceHoverBrush}" />
+                                            <Setter Target="Cell.BorderBrush" Value="{ThemeResource LinkBrush}" /></VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Pressed">
+                                        <VisualState.Setters><Setter Target="Cell.Background" Value="{ThemeResource ButtonBackgroundPressed}" /></VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Selected">
+                                        <VisualState.Setters>
+                                            <Setter Target="Cell.Background" Value="{ThemeResource NavChipSelectedBackgroundBrush}" />
+                                            <Setter Target="Label.Foreground" Value="{ThemeResource NavChipSelectedForegroundBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="SelectedUnfocused">
+                                        <VisualState.Setters>
+                                            <Setter Target="Cell.Background" Value="{ThemeResource NavChipSelectedBackgroundBrush}" />
+                                            <Setter Target="Label.Foreground" Value="{ThemeResource NavChipSelectedForegroundBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="PointerOverSelected">
+                                        <VisualState.Setters>
+                                            <Setter Target="Cell.Background" Value="{ThemeResource NavChipSelectedBackgroundBrush}" />
+                                            <Setter Target="Label.Foreground" Value="{ThemeResource NavChipSelectedForegroundBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="PressedSelected">
+                                        <VisualState.Setters>
+                                            <Setter Target="Cell.Background" Value="{ThemeResource NavChipSelectedBackgroundBrush}" />
+                                            <Setter Target="Label.Foreground" Value="{ThemeResource NavChipSelectedForegroundBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Page.Resources>
-
-    <ScrollViewer x:Name="DetailScroller" VerticalScrollBarVisibility="Auto">
-        <StackPanel Padding="{StaticResource PagePaddingWide}" Spacing="28">
-
-            <!-- 美术馆全出血环境柔光磨砂画报区：GPU 视差底纹 + 建筑画框封面 + 朱砂引线简介 + 墨白高反差主操作 -->
-            <Border Style="{StaticResource GlassOpticalPanelBorderStyle}" x:Name="HeroBanner" CornerRadius="{StaticResource RadiusPanel}"
-                    BorderThickness="1" BorderBrush="{ThemeResource GlassEdgeBrush}"
-                    Background="{ThemeResource GlassPanelBrush}">
-                <Grid>
-                    <!-- 视差海报氛围底纹 + 顶部光学焦散与内倒角高光（与下方 GlassSurface 保持统一光学质感） -->
-                    <Border x:Name="HeroBackdropLayer" IsHitTestVisible="False" Margin="-24">
-                        <Border.Background>
-                            <ImageBrush ImageSource="{Binding SelectedCard.Poster}" Stretch="UniformToFill" Opacity="0.22" />
-                        </Border.Background>
-                    </Border>
-                    <Rectangle Fill="{ThemeResource HeroScrimBrush}" IsHitTestVisible="False" />
-                    <Border CornerRadius="13" BorderThickness="1" BorderBrush="{ThemeResource GlassInnerBevelBrush}"
-                            Margin="1" IsHitTestVisible="False" />
-                    <Border Height="1" VerticalAlignment="Top" Margin="18,0"
-                            Background="{ThemeResource GlassCausticBrush}" IsHitTestVisible="False" />
-
-                    <Grid x:Name="HeroGrid" Padding="28" ColumnSpacing="{StaticResource SpaceXLarge}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition x:Name="CoverColumn" Width="Auto" />
-                            <ColumnDefinition x:Name="InfoColumn" Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-
-                        <Border x:Name="CoverFrame" Width="{StaticResource DetailCoverWidth}"
-                                Height="{StaticResource DetailCoverHeight}"
-                                CornerRadius="{StaticResource RadiusCard}"
-                                BorderThickness="1"
-                                BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                Background="{ThemeResource PosterPlaceholderBrush}"
-                                VerticalAlignment="Top">
-                            <Grid>
-                                <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="40"
-                                                   Foreground="{ThemeResource TertiaryTextBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                <Image Source="{Binding SelectedCard.Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
-                            </Grid>
+    <ScrollViewer x:Name="DetailScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+        <StackPanel x:Name="PageBody" Spacing="22" Padding="30,6,30,22">
+            <Grid x:Name="Stage" ColumnSpacing="20" RowSpacing="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="SourceWidth" Width="408" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                <Border x:Name="HeroBanner" Background="#0A1426" CornerRadius="24" MinHeight="356" SizeChanged="OnHeroSizeChanged">
+                    <Grid>
+                        <Border controls:PosterImage.SceneTitle="{Binding SelectedCard.Item.Name}" IsHitTestVisible="False"
+                                Visibility="{Binding SelectedCard.Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                        <Border x:Name="HeroBackdropLayer" IsHitTestVisible="False" Margin="-22">
+                            <Border.Background>
+                                <ImageBrush ImageSource="{Binding SelectedCard.Poster}" Stretch="UniformToFill" Opacity=".16" />
+                            </Border.Background>
                         </Border>
-
-                        <StackPanel x:Name="DetailInfo" Grid.Column="1" Spacing="18" VerticalAlignment="Top">
-                            <StackPanel Spacing="10">
-                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                    <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                                    <TextBlock Text="DOSSIER · ARCHIVE" Style="{StaticResource EyebrowText}" />
+                        <Border x:Name="FeatureArt" HorizontalAlignment="Right" IsHitTestVisible="False"
+                                Visibility="{Binding SelectedCard.Poster, Converter={StaticResource StringToVisibility}}">
+                            <Border.Background>
+                                <ImageBrush x:Name="FeatureBrush" ImageSource="{Binding SelectedCard.Poster}" Stretch="UniformToFill" ImageOpened="OnFeatureOpened" />
+                            </Border.Background>
+                            <Rectangle>
+                                <Rectangle.Fill>
+                                    <LinearGradientBrush StartPoint="0,.5" EndPoint="1,.5">
+                                        <GradientStop Color="#FF0C172A" Offset="0" />
+                                        <GradientStop Color="#940C172A" Offset=".13" />
+                                        <GradientStop Color="#000C172A" Offset=".36" />
+                                    </LinearGradientBrush>
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Border>
+                        <Rectangle IsHitTestVisible="False">
+                            <Rectangle.Fill>
+                                <LinearGradientBrush StartPoint="0,.5" EndPoint="1,.5">
+                                    <GradientStop Color="#F50C172A" Offset="0" />
+                                    <GradientStop Color="#E70C172A" Offset=".27" />
+                                    <GradientStop x:Name="EdgeShade" Color="#DB0C172A" Offset=".45" />
+                                    <GradientStop x:Name="TextShade" Color="#A60C172A" Offset=".58" />
+                                    <GradientStop x:Name="EdgeClear" Color="#000C172A" Offset=".78" />
+                                </LinearGradientBrush>
+                            </Rectangle.Fill>
+                        </Rectangle>
+                        <Rectangle IsHitTestVisible="False">
+                            <Rectangle.Fill>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                    <GradientStop Color="#000B1428" Offset=".48" />
+                                    <GradientStop Color="#990B1428" Offset="1" />
+                                </LinearGradientBrush>
+                            </Rectangle.Fill>
+                        </Rectangle>
+                        <StackPanel x:Name="DetailInfo" Margin="30,28" MaxWidth="520" HorizontalAlignment="Left" VerticalAlignment="Center" Spacing="13">
+                            <TextBlock x:Name="FilmTitle" FontFamily="{ThemeResource DisplayFontFamily}" Text="{Binding Detail.Name}" Foreground="White" FontSize="{ThemeResource TypeSize36}"
+                                       ToolTipService.ToolTip="{Binding Detail.Name}" FontWeight="Bold" TextWrapping="Wrap"
+                                       MaxLines="3" TextTrimming="CharacterEllipsis" />
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <StackPanel Orientation="Horizontal" Spacing="5" Visibility="{Binding Detail.Rating, Converter={StaticResource StringToVisibility}}">
+                                    <controls:LineIcon PathData="{StaticResource IconStar}" IconSize="17" Foreground="#80F4CD" IsFilled="True" />
+                                    <TextBlock Text="{Binding Detail.Rating}" Foreground="#80F4CD" FontWeight="Bold" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
                                 </StackPanel>
-                                <TextBlock Text="{Binding Detail.Name}" Style="{StaticResource DisplayText}" />
-                                <ItemsControl ItemsSource="{Binding DetailMetadata}">
-                                    <ItemsControl.ItemsPanel>
-                                        <ItemsPanelTemplate>
-                                            <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="8" />
-                                        </ItemsPanelTemplate>
-                                    </ItemsControl.ItemsPanel>
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Style="{StaticResource GlassOpticalChipBorderStyle}" Padding="11,4" Background="{ThemeResource GlassChipBrush}"
-                                                    BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
-                                                    CornerRadius="6">
-                                                <TextBlock Text="{Binding}" Style="{StaticResource MetaText}"
-                                                           Foreground="{ThemeResource PrimaryTextBrush}" />
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <TextBlock x:Name="Byline" Text="{Binding DetailMetadata}" ToolTipService.ToolTip="{Binding DetailMetadata}" Foreground="#D6E6FF" FontSize="{ThemeResource TypeSize16}" VerticalAlignment="Center"
+                                           MaxLines="1" TextTrimming="CharacterEllipsis" Visibility="{Binding DetailMetadata, Converter={StaticResource StringToVisibility}}" />
                             </StackPanel>
-
-                            <!-- 简介：左侧 2px 朱砂垂直引线，克制画册排版 -->
-                            <Grid ColumnSpacing="14"
-                                  Visibility="{Binding Detail.Description, Converter={StaticResource StringToVisibility}}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Border Width="2" CornerRadius="1" Background="{ThemeResource VermilionBrush}" Opacity="0.7" Margin="0,3,0,3" />
-                                <StackPanel Grid.Column="1" Spacing="{StaticResource SpaceMini}">
-                                    <TextBlock Text="SYNOPSIS · 简介" Style="{StaticResource EyebrowText}" />
-                                    <TextBlock Text="{Binding Detail.Description}" Style="{StaticResource BodyText}"
-                                               MaxLines="5" TextTrimming="CharacterEllipsis"
-                                               Visibility="{Binding IsIntroExpanded, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                    <TextBlock Text="{Binding Detail.Description}" Style="{StaticResource BodyText}"
-                                               Visibility="{Binding IsIntroExpanded, Converter={StaticResource BoolToVisibility}}" />
-                                    <HyperlinkButton Content="{Binding IsIntroExpanded, Converter={StaticResource IntroToggleText}}"
-                                                     Command="{Binding ToggleIntroCommand}"
-                                                     Visibility="{Binding CanExpandIntro, Converter={StaticResource BoolToVisibility}}"
-                                                     HorizontalAlignment="Left" Padding="0" />
+                            <TextBlock x:Name="Synopsis" Text="{Binding Detail.Description}" Foreground="#ECF4FF" MaxLines="3" FontSize="{ThemeResource TypeSize16}" LineHeight="25"
+                                       TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                       Visibility="{Binding Detail.Description, Converter={StaticResource StringToVisibility}}" />
+                            <Button x:Name="OverviewAction" Style="{StaticResource MediaTileStyle}" HorizontalAlignment="Left" Click="OnShowOverview"
+                                    Visibility="{Binding HasOverview, Converter={StaticResource BoolToVisibility}}" AutomationProperties.Name="简介与演职员">
+                                <StackPanel Orientation="Horizontal" Spacing="6" Padding="0,4">
+                                    <TextBlock x:Name="OverviewText" Text="简介与演职员" FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold" Foreground="#A7C9FF" />
+                                    <controls:LineIcon PathData="{StaticResource IconChevronRight}" IconSize="15" Foreground="#A7C9FF" />
                                 </StackPanel>
-                            </Grid>
-
-                            <!-- 主操作「播放」墨白高反差，收藏 / 下载 / 投屏为轻透磨砂次操作 -->
-                            <Grid x:Name="ActionButtons" ColumnSpacing="12" RowSpacing="12" Margin="0,4,0,0"
-                                  HorizontalAlignment="Left" Width="300">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition x:Name="ActionSecondRow" Height="0" />
-                                </Grid.RowDefinitions>
-                                <Button x:Name="PlayAction"
-                                        Style="{StaticResource DetailPrimaryButtonStyle}"
-                                        Click="OnPlayFirstClick"
-                                        AutomationProperties.Name="播放">
-                                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                                        <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="{StaticResource DetailActionIconSize}" IsFilled="True"
-                                                           Foreground="{ThemeResource AccentInkBrush}" />
-                                        <TextBlock Text="{Binding PrimaryPlayText}" FontWeight="SemiBold"
-                                                   Foreground="{ThemeResource AccentInkBrush}" VerticalAlignment="Center" />
+                            </Button>
+                            <controls:WrapPanel HorizontalSpacing="10" VerticalSpacing="10" Margin="0,7,0,0">
+                                <Button x:Name="PlayAction" Style="{StaticResource PrimaryButtonStyle}" Click="OnPlayFirstClick"
+                                        CornerRadius="24" Padding="23,0" AutomationProperties.Name="播放">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <controls:LineIcon x:Name="PlayGlyph" PathData="{StaticResource IconPlaySolid}" IsFilled="True" IconSize="20" />
+                                        <TextBlock x:Name="PlayText" FontSize="{ThemeResource TypeSize17}" FontWeight="SemiBold" VerticalAlignment="Center" Text="播放" />
                                     </StackPanel>
                                 </Button>
-                                <Button x:Name="FavoriteAction" Grid.Column="1"
-                                        Command="{Binding ToggleFavoriteCommand}"
-                                        Click="OnFavoriteVisualClick"
-                                        Style="{StaticResource DetailActionButtonStyle}"
-                                        AutomationProperties.Name="收藏">
-                                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                                        <controls:LineIcon PathData="{StaticResource IconStar}" IconSize="{StaticResource DetailActionIconSize}" />
-                                        <TextBlock Text="{Binding IsFavorite, Converter={StaticResource FavoriteText}}" VerticalAlignment="Center" />
-                                    </StackPanel>
+                                <Button x:Name="FavoriteAction" Style="{StaticResource DetailTool}" Command="{Binding ToggleFavoriteCommand}"
+                                        Click="OnFavoriteVisualClick" ToolTipService.ToolTip="{Binding IsFavorite, Converter={StaticResource FavoriteText}}"
+                                        AutomationProperties.Name="{Binding IsFavorite, Converter={StaticResource FavoriteText}}">
+                                    <controls:LineIcon PathData="{StaticResource IconStar}" IconSize="21" IsFilled="{Binding IsFavorite}" />
                                 </Button>
-                                <Button x:Name="DownloadAction" Grid.Column="2" Style="{StaticResource DetailActionButtonStyle}"
-                                        Visibility="{Binding IsLocalDetail, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
-                                        AutomationProperties.Name="下载"
-                                        ToolTipService.ToolTip="选择集数并另存为本地文件">
-                                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                                        <controls:LineIcon PathData="{StaticResource IconDownload}" IconSize="{StaticResource DetailActionIconSize}"
+                                <Button x:Name="DownloadAction" Style="{StaticResource DetailTool}" AutomationProperties.Name="下载" ToolTipService.ToolTip="下载">
+                                    <Grid>
+                                        <controls:LineIcon PathData="{StaticResource IconDownload}" IconSize="21"
                                                            Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                        <ProgressRing Width="{StaticResource DetailActionIconSize}" Height="{StaticResource DetailActionIconSize}" IsActive="{Binding IsDownloading}"
+                                        <ProgressRing Width="22" Height="22" IsActive="{Binding IsDownloading}"
                                                       Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}}" />
-                                        <TextBlock Text="下载" VerticalAlignment="Center" />
-                                    </StackPanel>
+                                    </Grid>
                                     <Button.Flyout>
-                                        <Flyout Placement="BottomEdgeAlignedLeft">
-                                            <StackPanel Width="320" Spacing="{StaticResource SpaceSmall}">
-                                                <TextBlock Text="选择一集或多集，批量下载会保存到设置中的默认目录。"
-                                                           Style="{StaticResource SecondaryText}" TextWrapping="Wrap" />
-                                                <ListView x:Name="EpisodeToSave" ItemsSource="{Binding Episodes}"
-                                                          SelectionMode="Multiple" MaxHeight="220" Padding="0,0,8,0"
+                                        <Flyout Opened="OnDownloadOpened" Placement="BottomEdgeAlignedLeft">
+                                            <StackPanel x:Name="SavePanel" Width="340" Spacing="{StaticResource SpaceSmall}">
+                                                <ListView x:Name="EpisodeToSave" SelectionChanged="OnDownloadSelection" ItemsSource="{Binding SelectedLine.Episodes}"
+                                                          SelectionMode="Multiple" MaxHeight="250" Padding="0,0,8,0"
                                                           ScrollViewer.HorizontalScrollMode="Disabled"
                                                           ScrollViewer.IsVerticalScrollChainingEnabled="True"
                                                           AutomationProperties.Name="下载集数">
                                                     <ListView.ItemTemplate>
-                                                        <DataTemplate><TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" /></DataTemplate>
+                                                        <DataTemplate><TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
                                                     </ListView.ItemTemplate>
                                                 </ListView>
                                                 <TextBlock Text="{Binding DownloadStatus}" Style="{StaticResource SecondaryText}"
@@ -189,14 +191,14 @@
                                                 <ProgressBar Value="{Binding DownloadProgress}"
                                                              Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}}" />
                                                 <StackPanel Spacing="{StaticResource SpaceMini}">
-                                                    <Button Content="下载选中" Click="OnSaveClick" HorizontalAlignment="Stretch"
+                                                    <Button x:Name="SaveSelected" Content="下载选中" IsEnabled="False" Click="OnSaveClick" HorizontalAlignment="Stretch"
                                                             Style="{StaticResource PrimaryButtonStyle}"
                                                             Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                                     <Grid ColumnSpacing="{StaticResource SpaceMini}">
                                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                                        <Button Content="全选 / 取消全选" Click="OnSelectAllEpisodesClick" Style="{StaticResource GhostButtonStyle}"
+                                                        <Button x:Name="SelectEveryEpisode" Content="全选" Click="OnSelectAllEpisodesClick" Style="{StaticResource GhostButtonStyle}"
                                                                 Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                                        <Button Grid.Column="1" Content="单集另存" Click="OnSaveAsClick" Style="{StaticResource GhostButtonStyle}"
+                                                        <Button Grid.Column="1" x:Name="SaveSingle" Content="单集另存" IsEnabled="False" Click="OnSaveAsClick" Style="{StaticResource GhostButtonStyle}"
                                                                 Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                                     </Grid>
                                                     <Button Content="取消下载" Command="{Binding CancelDownloadCommand}" HorizontalAlignment="Stretch"
@@ -207,183 +209,130 @@
                                         </Flyout>
                                     </Button.Flyout>
                                 </Button>
-                                <Button x:Name="CastAction" Grid.Column="3"
-                                        Style="{StaticResource DetailActionButtonStyle}"
-                                        Click="OnCastClick"
-                                        ToolTipService.ToolTip="打开投屏页"
-                                        AutomationProperties.Name="投屏">
-                                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}" VerticalAlignment="Center">
-                                        <controls:LineIcon PathData="{StaticResource IconCast}" IconSize="{StaticResource DetailActionIconSize}" />
-                                        <TextBlock Text="投屏" VerticalAlignment="Center" />
-                                    </StackPanel>
+                                <Button x:Name="SearchAction" Style="{StaticResource DetailTool}" Click="OnSearchTitleClick"
+                                        AutomationProperties.Name="全站搜索片名" ToolTipService.ToolTip="全站搜索片名">
+                                    <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="21" />
                                 </Button>
-                            </Grid>
-
-                            <TextBlock Text="{Binding DetailStatus}" Style="{StaticResource SecondaryText}"
-                                       Visibility="{Binding DetailStatus, Converter={StaticResource StringToVisibility}}" />
+                            </controls:WrapPanel>
                         </StackPanel>
+                        <ProgressBar VerticalAlignment="Bottom" IsIndeterminate="{Binding IsDetailLoading}" Height="4"
+                                     Visibility="{Binding IsDetailLoading, Converter={StaticResource BoolToVisibility}}" />
                     </Grid>
-                </Grid>
-            </Border>
-
-            <!-- 非对称磨砂工作台：左侧片源检视器 + 右侧编号选集矩阵 -->
-            <Grid x:Name="ContentColumns" ColumnSpacing="24">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition x:Name="SourceColumn" Width="2*" />
-                    <ColumnDefinition x:Name="EpisodeColumn" Width="3*" />
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-
-                <controls:GlassSurface x:Name="SourcePane" Style="{StaticResource AppPanelGlassStyle}" VerticalAlignment="Top">
-                    <StackPanel Spacing="{StaticResource SpaceMedium}">
-                        <Grid ColumnSpacing="{StaticResource SpaceSmall}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Spacing="2" VerticalAlignment="Center">
-                                <TextBlock Text="01 · SOURCES" Style="{StaticResource EyebrowText}" />
-                                <TextBlock Text="来源与线路" Style="{StaticResource SectionTitleText}" />
-                            </StackPanel>
-                            <Button x:Name="FindSourcesButton" Grid.Column="1" Content="{Binding FindSourcesButtonText}" Style="{StaticResource SecondaryButtonStyle}"
-                                    Command="{Binding FindSourcesCommand}" VerticalAlignment="Center"
-                                    AutomationProperties.Name="查找换源" ToolTipService.ToolTip="重新搜索并刷新同名有效片源（进入详情页已自动后台整合）" />
-                        </Grid>
-                        <Border Height="1" Background="{ThemeResource DividerBrush}" />
-                        <Grid ColumnSpacing="{StaticResource SpaceMini}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <controls:AnchoredChoice Header="片源"
-                                                     ItemsSource="{Binding DetailSources}"
-                                                     DisplayMemberPath="SourceName"
-                                                     SelectedItem="{Binding SelectedCard, Mode=TwoWay}"
-                                                     MinWidth="0" HorizontalAlignment="Stretch" />
-                            <controls:AnchoredChoice Grid.Column="1" Header="线路"
-                                                     ItemsSource="{Binding Lines}"
-                                                     DisplayMemberPath="Name"
-                                                     SelectedItem="{Binding SelectedLine, Mode=TwoWay}"
-                                                     MinWidth="0" HorizontalAlignment="Stretch" />
-                        </Grid>
-                        <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}"
-                                    Visibility="{Binding AutoSourceStatus, Converter={StaticResource StringToVisibility}}">
-                            <ProgressRing Width="16" Height="16" IsActive="{Binding IsFindingSources}"
+                </Border>
+                <Border x:Name="ContentColumns" Grid.Column="1" CornerRadius="24" BorderBrush="{ThemeResource SubtleBorderBrush}"
+                        BorderThickness="1" Background="{ThemeResource SettingsCardBackgroundBrush}" Padding="20,16">
+                    <Grid x:Name="PlaybackPanel" RowSpacing="12" SizeChanged="OnPlaylistResize">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" /><RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBlock x:Name="PlaylistTitle" Style="{StaticResource SectionTitleText}" Text="播放来源" VerticalAlignment="Center" />
+                            <ProgressRing Grid.Column="1" Width="18" Height="18" IsActive="{Binding IsFindingSources}"
                                           Visibility="{Binding IsFindingSources, Converter={StaticResource BoolToVisibility}}" />
-                            <TextBlock Text="{Binding AutoSourceStatus}" Style="{StaticResource MetaText}"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-                        <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}"
-                                    Visibility="{Binding IsDetailLoading, Converter={StaticResource BoolToVisibility}}">
-                            <ProgressRing Width="20" Height="20" IsActive="{Binding IsDetailLoading}" />
-                            <TextBlock Text="正在载入线路…" Style="{StaticResource SecondaryText}"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-
-                        <Expander Header="演职员"
-                                  Visibility="{Binding HasCredits, Converter={StaticResource BoolToVisibility}}"
-                                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                            <StackPanel Spacing="{StaticResource SpaceSmall}">
-                                <StackPanel Spacing="{StaticResource SpaceTiny}"
-                                            Visibility="{Binding Detail.Director, Converter={StaticResource StringToVisibility}}">
-                                    <TextBlock Text="导演" Style="{StaticResource LabelText}" />
-                                    <TextBlock Text="{Binding Detail.Director}" Style="{StaticResource SecondaryText}" />
-                                </StackPanel>
-                                <StackPanel Spacing="{StaticResource SpaceTiny}"
-                                            Visibility="{Binding Detail.Actor, Converter={StaticResource StringToVisibility}}">
-                                    <TextBlock Text="主演" Style="{StaticResource LabelText}" />
-                                    <TextBlock Text="{Binding Detail.Actor}" Style="{StaticResource SecondaryText}" />
-                                </StackPanel>
-                            </StackPanel>
-                        </Expander>
-
-                        <Button Content="原站分享"
-                                Style="{StaticResource SecondaryButtonStyle}"
-                                HorizontalAlignment="Left"
-                                Visibility="{Binding Detail.HasSourceShares, Converter={StaticResource BoolToVisibility}}">
-                            <Button.Flyout>
-                                <Flyout Placement="BottomEdgeAlignedLeft"
-                                        FlyoutPresenterStyle="{StaticResource StaticListFlyoutPresenterStyle}">
-                                    <ListView MaxHeight="320" MinWidth="208" Padding="0,0,8,0"
-                                              ScrollViewer.HorizontalScrollMode="Disabled"
-                                              ItemsSource="{Binding Detail.SourceShares}"
-                                              SelectionMode="None">
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate>
-                                                <HyperlinkButton NavigateUri="{Binding Address}">
-                                                    <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}">
-                                                        <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" />
-                                                        <TextBlock Text="{Binding Status}" Style="{StaticResource MetaText}"
-                                                                   VerticalAlignment="Center" />
-                                                    </StackPanel>
-                                                </HyperlinkButton>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
-                                </Flyout>
-                            </Button.Flyout>
-                        </Button>
-                    </StackPanel>
-                </controls:GlassSurface>
-
-                <controls:GlassSurface x:Name="EpisodePane" Grid.Column="1" Style="{StaticResource AppPanelGlassStyle}" VerticalAlignment="Top">
-                    <StackPanel Spacing="{StaticResource SpaceMedium}">
-                        <Grid ColumnSpacing="{StaticResource SpaceMini}">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Spacing="2" VerticalAlignment="Center">
-                                <TextBlock Text="02 · EPISODES" Style="{StaticResource EyebrowText}" />
-                                <TextBlock Text="选集" Style="{StaticResource SectionTitleText}" />
-                            </StackPanel>
-                            <TextBox Grid.Column="1" Width="184" MinHeight="40" Padding="12,8"
-                                     PlaceholderText="搜索集数" AutomationProperties.Name="搜索集数" VerticalAlignment="Center"
-                                     Text="{Binding EpisodeFilter, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <Button x:Name="FindSourcesButton" Grid.Column="2" Content="{Binding FindSourcesButtonText}" Style="{StaticResource GhostButtonStyle}"
+                                    Command="{Binding FindSourcesCommand}" AutomationProperties.Name="查找换源" ToolTipService.ToolTip="{Binding AutoSourceStatus}" />
                         </Grid>
-                        <Border Height="1" Background="{ThemeResource DividerBrush}" />
-                        <GridView x:Name="EpisodeGrid" ItemsSource="{Binding Episodes}"
-                                  SelectionMode="None"
-                                  MaxHeight="{StaticResource EpisodePanelMaxHeight}"
-                                  Background="Transparent"
-                                  BorderThickness="0"
-                                  Padding="0,0,8,0"
-                                  ContainerContentChanging="OnEpisodeContainerChanging"
-                                  ScrollViewer.HorizontalScrollMode="Disabled"
-                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
-                                  ScrollViewer.IsVerticalScrollChainingEnabled="True">
+                        <Grid x:Name="PickerRow" Grid.Row="1" ColumnSpacing="10">
+                            <Grid.ColumnDefinitions><ColumnDefinition x:Name="SiteWidth" Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <controls:AnchoredChoice x:Name="SitePicker" Header="片源" MinWidth="0" HorizontalAlignment="Stretch"
+                                                     ItemsSource="{Binding DetailSources}" DisplayMemberPath="SourceName"
+                                                     SelectedItem="{Binding SelectedCard, Mode=TwoWay}" />
+                            <controls:AnchoredChoice x:Name="LinePicker" Grid.Column="1" Header="线路" MinWidth="0" HorizontalAlignment="Stretch"
+                                                     ItemsSource="{Binding Lines}" DisplayMemberPath="Name"
+                                                     SelectedItem="{Binding SelectedLine, Mode=TwoWay}" />
+                        </Grid>
+                        <Grid x:Name="EpisodeTools" Grid.Row="2" ColumnSpacing="8" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBox x:Name="EpisodeQuery" Text="{Binding EpisodeFilter, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     PlaceholderText="搜索集数" AutomationProperties.Name="搜索集数" MinWidth="0" MaxLength="120" />
+                            <DropDownButton x:Name="SectionPicker" Grid.Column="1" Style="{StaticResource GlassDropDownButtonStyle}" Content="跳转"
+                                            AutomationProperties.Name="跳转分集" Visibility="Collapsed">
+                                <DropDownButton.Flyout><MenuFlyout x:Name="SectionMenu" Opening="OnSectionsOpening" /></DropDownButton.Flyout>
+                            </DropDownButton>
+                            <ToggleButton x:Name="Reverse" Grid.Column="2" IsChecked="{Binding ReverseEpisodes, Mode=TwoWay}"
+                                          Content="倒序" MinWidth="68" AutomationProperties.Name="倒序显示分集" />
+                        </Grid>
+                        <GridView x:Name="EpisodeGrid" Grid.Row="3" ItemsSource="{Binding Episodes}" SelectedItem="{Binding CurrentEpisode, Mode=OneWay}"
+                                  Visibility="Collapsed" ItemContainerStyle="{StaticResource ChapterCell}" IsItemClickEnabled="True" ItemClick="OnPlayEpisodeClick"
+                                  Background="Transparent" SelectionMode="Single" MinHeight="0" Padding="0" MaxHeight="300"
+                                  Loaded="OnEpisodeGridLoaded" ContainerContentChanging="OnEpisodeContainerChanging"
+                                  ScrollViewer.IsVerticalScrollChainingEnabled="True" ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <GridView.ItemsPanel>
+                                <ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal" ItemHeight="52" ItemWidth="88" /></ItemsPanelTemplate>
+                            </GridView.ItemsPanel>
                             <GridView.ItemTemplate>
                                 <DataTemplate>
-                                    <Button Content="{Binding Name}"
-                                            Tag="{Binding}"
-                                            Click="OnPlayEpisodeClick"
-                                            Style="{StaticResource SecondaryButtonStyle}"
-                                            MinWidth="74"
-                                            Margin="0,0,8,8" />
+                                    <TextBlock FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold" Text="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                               MaxLines="1" ToolTipService.ToolTip="{Binding Name}" HorizontalAlignment="Center" />
                                 </DataTemplate>
                             </GridView.ItemTemplate>
                         </GridView>
-                    </StackPanel>
-                </controls:GlassSurface>
-            </Grid>
-
-            <!-- 相关推荐：画册横排陈列 -->
-            <StackPanel x:Name="RelatedSection" Spacing="{StaticResource SpaceMedium}">
-                <StackPanel Spacing="6">
-                    <TextBlock Text="03 · RELATED" Style="{StaticResource EyebrowText}" />
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="相关推荐" Style="{StaticResource SectionTitleText}" Margin="0,0,16,0" />
-                        <Border Grid.Column="1" Height="1" Background="{ThemeResource DividerBrush}" VerticalAlignment="Center" />
+                        <TextBlock x:Name="NothingFound" Grid.Row="3" Text="没有匹配的分集" Visibility="Collapsed" Style="{StaticResource SecondaryText}" />
+                        <ListView x:Name="SourceList" Grid.Row="3" SelectionMode="Single" IsItemClickEnabled="True"
+                                  ItemsSource="{Binding DetailSources}" ItemClick="OnSourcePicked"
+                                  MinHeight="0" MaxHeight="280" Background="Transparent" ScrollViewer.IsVerticalScrollChainingEnabled="True"
+                                  AutomationProperties.Name="切换片源">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid MinHeight="50" ColumnSpacing="12" Padding="4,0">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <controls:LineIcon PathData="{StaticResource IconGlobe}" IconSize="18" />
+                                        <TextBlock Grid.Column="1" Text="{Binding SourceName}" FontWeight="SemiBold" FontSize="{ThemeResource TypeSize16}" VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding SourceName}" />
+                                        <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="15" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                        <StackPanel Grid.Row="4" Spacing="6">
+                            <TextBlock Text="{Binding DetailStatus}" Style="{StaticResource BodyText}" MaxLines="3" TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{Binding DetailStatus}" TextWrapping="Wrap" Visibility="{Binding DetailStatus, Converter={StaticResource StringToVisibility}}" />
+                            <Button Content="原站分享"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    HorizontalAlignment="Left"
+                                    Visibility="{Binding Detail.HasSourceShares, Converter={StaticResource BoolToVisibility}}">
+                                <Button.Flyout>
+                                    <Flyout Placement="BottomEdgeAlignedLeft"
+                                            FlyoutPresenterStyle="{StaticResource StaticListFlyoutPresenterStyle}">
+                                        <ListView MaxHeight="320" MinWidth="208" Padding="0,0,8,0"
+                                                  ScrollViewer.HorizontalScrollMode="Disabled"
+                                                  ItemsSource="{Binding Detail.SourceShares}"
+                                                  SelectionMode="None">
+                                            <ListView.ItemTemplate>
+                                                <DataTemplate>
+                                                    <HyperlinkButton NavigateUri="{Binding Address}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}">
+                                                            <TextBlock Text="{Binding Name}" Style="{StaticResource BodyText}" />
+                                                            <TextBlock Text="{Binding Status}" Style="{StaticResource MetaText}"
+                                                                       VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </HyperlinkButton>
+                                                </DataTemplate>
+                                            </ListView.ItemTemplate>
+                                        </ListView>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+                        </StackPanel>
                     </Grid>
-                </StackPanel>
+                </Border>
+            </Grid>
+            <StackPanel x:Name="RelatedSection" Spacing="12">
+                <Grid>
+                    <TextBlock Text="同站推荐" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button x:Name="PrevBatch" Click="OnRelatedScroll" Style="{StaticResource IconButtonStyle}" AutomationProperties.Name="向左翻页">
+                            <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="18" />
+                        </Button>
+                        <Button x:Name="NextBatch" Click="OnRelatedScroll" Style="{StaticResource IconButtonStyle}" AutomationProperties.Name="向右翻页">
+                            <controls:LineIcon PathData="{StaticResource IconForward}" IconSize="18" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
                 <ListView x:Name="RelatedList"
-                          ItemsSource="{Binding Items}"
+
                           SelectionMode="None"
                           Background="Transparent"
                           BorderThickness="0"
@@ -409,7 +358,7 @@
                     </ListView.ItemContainerStyle>
                     <ListView.ItemTemplate>
                         <DataTemplate>
-                            <Button Width="{StaticResource PosterWidthCompact}"
+                            <Button Style="{StaticResource MediaTileStyle}" Width="{StaticResource PosterWidthCompact}"
                                     Padding="0" Margin="0,4,0,4"
                                     BorderThickness="0"
                                     Background="Transparent"
@@ -425,10 +374,9 @@
                                             BorderBrush="{ThemeResource GlassEdgeBrush}"
                                             Background="{ThemeResource PosterPlaceholderBrush}">
                                         <Grid>
-                                            <controls:LineIcon PathData="{StaticResource IconFilm}" IconSize="28"
-                                                               Foreground="{ThemeResource TertiaryTextBrush}"
-                                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
+                                            <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
+                                                    Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
+                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" Stretch="UniformToFill" />
                                             <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
                                                     Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#2EFFFFFF" BorderThickness="1"
                                                     CornerRadius="5" Padding="7,3"
@@ -442,15 +390,7 @@
                                             </Border>
                                         </Grid>
                                     </Border>
-                                    <TextBlock Text="{Binding Item.Name}" Style="{StaticResource CardTitleText}" MaxLines="1" />
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <TextBlock Text="{Binding Item.Year}" Style="{StaticResource MonoMetaText}"
-                                                   Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
-                                        <TextBlock Text="·" Style="{StaticResource MetaText}"
-                                                   Visibility="{Binding Item.Year, Converter={StaticResource StringToVisibility}}" />
-                                        <TextBlock Text="{Binding Item.SiteName}" Style="{StaticResource MetaText}"
-                                                   TextTrimming="CharacterEllipsis" />
-                                    </StackPanel>
+                                    <TextBlock Text="{Binding Item.Name}" Style="{StaticResource CardTitleText}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
                             </Button>
                         </DataTemplate>

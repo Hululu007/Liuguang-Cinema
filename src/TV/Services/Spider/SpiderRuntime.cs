@@ -37,13 +37,14 @@ public sealed class SpiderRuntime : IDisposable
         // Catalog compatibility is optional; playback must never start or reuse the Java bridge.
         if (action.Equals("play", StringComparison.OrdinalIgnoreCase) || action.Equals("proxy", StringComparison.OrdinalIgnoreCase))
             throw new TV.Services.Vod.SiteUnavailableException("此播放请求尚未映射到 C#。", "csharp-playback-unavailable");
-        var jar = site.EffectiveJar;
+        var alias = SpiderCatalog.BuiltInAlias(site.Api, site.Ext);
+        var jar = alias is null ? site.EffectiveJar : string.Empty;
         var externalAllowed = jar.Length > 0 &&
             ExternalSpiderPolicy.TryExecutableUri(jar.Split(';', 2)[0].Trim(), out _) &&
             await _externalCode.IsEnabledAsync(cancellationToken).ConfigureAwait(false);
         var request = new Dictionary<string, object?>(parameters, StringComparer.OrdinalIgnoreCase)
         {
-            ["api"] = site.Api,
+            ["api"] = alias ?? site.Api,
             ["key"] = site.Key,
             ["action"] = action,
             ["jar"] = externalAllowed ? jar : string.Empty,
@@ -208,6 +209,12 @@ public sealed class SpiderRuntime : IDisposable
                         Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"} {errorType} {errorSymbol} {errorMember} {errorSite}");
                         Exception failure = kind switch
                         {
+                            "adapter-error" when errorType == "IOException" && errorSite?.Split(':')[0] is
+                                "com.github.catvod.spider.AppUn.init" or "com.github.catvod.spider.NiuLai.r" =>
+                                new Vod.SiteUnavailableException("请稍后重试，并检查仓库资源是否可读。", "catalog-read-failed"),
+                            "adapter-error" when errorType == "IllegalArgumentException" &&
+                                errorSite?.Split(':')[0].EndsWith(".init", StringComparison.Ordinal) == true =>
+                                new Vod.SiteUnavailableException("请更新仓库和对应适配包后重试，或切换其他站点。", "catalog-init-failed"),
                             "android-native-library" => new Vod.SiteUnavailableException("此站点依赖 Android 原生组件，当前桌面运行时无法执行。请切换站点，或使用站点提供的桌面接口。", "android-native-library"),
                             "native-crypto-unverified" => new Vod.SiteUnavailableException("当前站点调用了尚未移植或验证的原生解密函数。为避免返回错误内容，当前运行时不会执行该函数；请更新对应仓库与适配包，或切换站点。", "native-crypto-unverified"),
                             "external-code-disabled" => new Vod.SiteUnavailableException("此站点需要受信任的外部 Java 适配器。可在「设置 → 片源」查看外部适配器选项。", "external-code-disabled"),

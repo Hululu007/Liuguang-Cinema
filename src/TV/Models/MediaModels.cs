@@ -16,6 +16,8 @@ public sealed class VodItem
     [JsonPropertyName("vod_id"), JsonConverter(typeof(FlexibleStringConverter))] public string Id { get; set; } = string.Empty;
     [JsonPropertyName("vod_name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("vod_pic")] public string Picture { get; set; } = string.Empty;
+    [JsonPropertyName("vod_pic_slide"), JsonConverter(typeof(FlexibleStringConverter))]
+    public string WidePicture { get; set; } = string.Empty;
     [JsonPropertyName("vod_remarks")] public string Remarks { get; set; } = string.Empty;
     [JsonPropertyName("vod_year")] public string Year { get; set; } = string.Empty;
     [JsonPropertyName("vod_area")] public string Area { get; set; } = string.Empty;

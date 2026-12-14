@@ -244,9 +244,13 @@ public sealed partial class SourceConfigService : IDisposable
     /// Looks up a site by key in the active repository first, then across all other repositories
     /// so favorites and watch history from inactive repositories remain playable.
     /// </summary>
+    // The personal library has a private identity across imports and is never part of repository search.
+    private readonly SourceSite _personalBilibili = Vod.Native.BilibiliVodProvider.NewLibrarySite();
+
     public SourceSite? FindSite(string? siteKey)
     {
         if (string.IsNullOrWhiteSpace(siteKey)) return null;
+        if (siteKey == Vod.Native.BilibiliVodProvider.LibraryKey) return _personalBilibili;
         var current = Current?.Sites.FirstOrDefault(s => s.Key == siteKey);
         if (current is not null) return current;
         foreach (var repo in Repositories)
@@ -259,6 +263,7 @@ public sealed partial class SourceConfigService : IDisposable
 
     public IReadOnlyList<ParseSource> FindParsesForSite(string? siteKey)
     {
+        if (siteKey == Vod.Native.BilibiliVodProvider.LibraryKey) return [];
         if (!string.IsNullOrWhiteSpace(siteKey))
         {
             if (Current?.Sites.Any(site => site.Key == siteKey) == true) return Current.Parses;

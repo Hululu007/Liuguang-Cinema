@@ -22,6 +22,7 @@
                     Background="{ThemeResource BackdropGlowSecondaryBrush}" />
             <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                     Background="{ThemeResource BackdropGlowAccentBrush}" />
+            <Grid x:Name="IncidentLayer" IsHitTestVisible="False" />
         </Grid>
     </Grid>
 </UserControl>

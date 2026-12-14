@@ -40,11 +40,30 @@ public sealed partial class AmnsVodProvider : IQualityVodProvider, ICategoryFilt
     private static string Name(SourceSite site)
     {
         if (!site.Api.StartsWith("csp_", StringComparison.OrdinalIgnoreCase)) return "";
+        // These adapters share a public catalogue. The generic sports hub also serves
+        // several unrelated apps, so require the specific site declaration.
+        if (site.Api.Equals("csp_SportAiFeiQiuGuard", StringComparison.OrdinalIgnoreCase) ||
+            site.Api.Equals("csp_HBSportAiCAT", StringComparison.OrdinalIgnoreCase) &&
+            site.Key.Equals("feiqiu", StringComparison.OrdinalIgnoreCase) && site.Name.Contains("飞球", StringComparison.Ordinal) &&
+            site.Ext.ValueKind == JsonValueKind.String && site.Ext.GetString() is { Length: 32 } selector &&
+            selector.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '='))
+            return "feiqlive";
+        if (site.Api.Equals("csp_HBQimaoCAT", StringComparison.OrdinalIgnoreCase) &&
+            site.Key.Equals("qimao", StringComparison.OrdinalIgnoreCase) && site.Name.Contains("七猫", StringComparison.Ordinal) &&
+            !site.Name.Contains('漫')) return "qmdj";
         var name = site.Api[4..];
         if (name.EndsWith("Amns", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
         return name.ToLowerInvariant();
     }
-    public bool CanHandle(SourceSite site) => site.Type == 3 && Names.Contains(Name(site));
+    internal static bool IsFeiqLive(SourceSite site) => site.Type == 3 && Name(site) == "feiqlive";
+    internal static bool NeedsCatalogMapping(SourceSite site) => Name(site) is "hxq" or "hema" or "tsty";
+    internal static bool CanUseCatalogRule(SourceSite site) => NeedsCatalogMapping(site) || Name(site) == "bddj";
+    internal static bool Supports(SourceSite site) => site.Type == 3 && Names.Contains(Name(site)) &&
+        // A different repository's csp_Hxq is not csp_HxqAmns. Do not
+        // replace its own catalog with the AMNS unavailable notice.
+        (!NeedsCatalogMapping(site) || site.Api.EndsWith("Amns", StringComparison.OrdinalIgnoreCase) ||
+         string.IsNullOrWhiteSpace(site.EffectiveJar));
+    public bool CanHandle(SourceSite site) => Supports(site);
     private Session State(SourceSite site) => _sessions.GetValue(site, _ => new());
     private static SiteUnavailableException Boundary(SourceSite site) => Name(site) switch
     {
@@ -83,9 +102,14 @@ public sealed partial class AmnsVodProvider : IQualityVodProvider, ICategoryFilt
     public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        // A saved episode can already contain a public media URL. Do not send
+        // catalog credentials to that URL or treat an opaque ID as a web page.
+        if (CanUseCatalogRule(site) &&
+            Uri.TryCreate(id, UriKind.Absolute, out var media) && PlayUrlResolver.IsDirectMediaUrl(id))
+            return Direct(site, media.AbsoluteUri, new Dictionary<string, string> { ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent });
         return Name(site) switch
         {
-            "bddj" => Direct(site, Utf8(Convert.FromBase64String(id)), new Dictionary<string, string> { ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent }),
+            "bddj" => BaiduMedia(site, id),
             "qmdj" => Direct(site, id, new Dictionary<string, string> { ["User-Agent"] = "Mozilla/5.0" }),
             "aiyf" => await YifanPlayAsync(site, id, token).ConfigureAwait(false),
             "aigua" => Direct(site, id, new Dictionary<string, string> { ["Referer"] = flag.Contains('超') ? "https://aigua8.com/" : State(site).AiguaOrigin }),
@@ -98,7 +122,8 @@ public sealed partial class AmnsVodProvider : IQualityVodProvider, ICategoryFilt
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || !Public(uri))
             throw new InvalidDataException("站点未返回可用的公共媒体地址，外部本机代理不能用于 C# 播放。");
-        return new SpiderPlayResult(uri.AbsoluteUri, headers ?? site.GetHeaders(), 0, 0) { UseHttpProxy = true };
+        return new SpiderPlayResult(uri.AbsoluteUri, headers ?? site.GetHeaders(), 0, 0)
+            { UseHttpProxy = true, ReplaceHeaders = CanUseCatalogRule(site) };
     }
     private static Dictionary<string, string> Fields(params string[] pairs)
     {

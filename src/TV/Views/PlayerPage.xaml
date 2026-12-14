@@ -1,4 +1,5 @@
 <Page
+    FontFamily="{ThemeResource PlayerFontFamily}"
     x:Class="TV.Views.PlayerPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -97,14 +98,14 @@
         </Grid>
 
         <!-- 自适应画质与无极码率克制轻提示（右上角非核心观影区，不遮挡字幕与主画面） -->
-        <Grid x:Name="AdaptiveToast" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,68,20,0"
+        <Grid x:Name="AdaptiveToast" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,90,24,0"
               IsHitTestVisible="False" Opacity="0" Visibility="Collapsed"
               AutomationProperties.Name="播放轻提示" AutomationProperties.LiveSetting="Polite">
             <controls:GlassSurface x:Name="AdaptiveToastSurface" Style="{StaticResource PlayerPillGlassStyle}" CornerRadius="16" Padding="14,7">
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Ellipse x:Name="AdaptiveToastDot" Width="6" Height="6" Fill="#FFF5B942" VerticalAlignment="Center" />
-                    <TextBlock x:Name="AdaptiveToastText" FontSize="12.5" FontWeight="Medium"
-                               Foreground="#ECF8F7F2" MaxWidth="360" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="AdaptiveToastText" FontSize="{ThemeResource TypeSize14}" FontWeight="Medium"
+                               Foreground="#FFF8F7F2" TextWrapping="Wrap" MaxLines="3" MaxWidth="444" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
             </controls:GlassSurface>
         </Grid>
@@ -130,10 +131,10 @@
               Opacity="0" Visibility="Collapsed">
             <controls:GlassSurface x:Name="LiveSubtitleGlassSurface" Style="{StaticResource PlayerPillGlassStyle}" CornerRadius="14" Padding="20,10">
                 <StackPanel Spacing="4" HorizontalAlignment="Center">
-                    <TextBlock Text="{Binding LiveCaptionTranslated}" FontSize="22" FontWeight="SemiBold"
+                    <TextBlock FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionTranslated}" FontSize="{ThemeResource TypeSize22}" FontWeight="SemiBold"
                                Foreground="#FFF8F7F2" TextAlignment="Center" TextWrapping="Wrap"
                                Visibility="{Binding LiveCaptionTranslated, Converter={StaticResource StringToVisibility}}" />
-                    <TextBlock Text="{Binding LiveCaptionOriginal}" FontSize="18" FontWeight="Medium"
+                    <TextBlock FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionOriginal}" FontSize="{ThemeResource TypeSize18}" FontWeight="Medium"
                                Foreground="#D4F8F7F2" TextAlignment="Center" TextWrapping="Wrap"
                                Visibility="{Binding LiveCaptionOriginal, Converter={StaticResource StringToVisibility}}" />
                 </StackPanel>
@@ -184,8 +185,6 @@
                                            Foreground="#C8F8F7F2" HorizontalAlignment="Center" />
                         <TextBlock Text="尚未播放" Style="{StaticResource SectionTitleText}"
                                    Foreground="#FFF8F7F2" TextAlignment="Center" HorizontalAlignment="Center" />
-                        <TextBlock Text="从点播或直播中选择影片，即可在此沉浸观看。" Style="{StaticResource SecondaryText}"
-                                   Foreground="#C0F8F7F2" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="420" HorizontalAlignment="Center" />
                         <Button Content="返回" Style="{StaticResource PrimaryButtonStyle}" Click="OnBackClick"
                                 HorizontalAlignment="Center" Margin="0,4,0,0" AutomationProperties.Name="返回" />
                     </StackPanel>
@@ -264,7 +263,7 @@
                 </Grid.ColumnDefinitions>
 
                 <controls:GlassSurface x:Name="TopGlassSurface" Style="{StaticResource PlayerDockGlassStyle}"
-                                       HorizontalAlignment="Left" MaxWidth="680" CornerRadius="23" Padding="5,4,18,4"
+                                       HorizontalAlignment="Left" MaxWidth="760" CornerRadius="21" Padding="6,6,20,6"
                                        PointerEntered="OnControlPointerEntered" PointerExited="OnControlPointerExited">
                     <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
@@ -275,13 +274,13 @@
                         <Button x:Name="PlayerBackButton" Style="{StaticResource PlayerIconButtonStyle}"
                                 Click="OnBackClick"
                                 ToolTipService.ToolTip="返回 (Esc)" AutomationProperties.Name="返回">
-                            <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="17" Foreground="#FFF8F7F2" />
+                            <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="22" Foreground="#FFF8F7F2" />
                         </Button>
                         <Border Grid.Column="1" Width="1" Height="16" Background="#32FFFFFF" VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
-                            <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold"
+                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="0">
+                            <TextBlock x:Name="PlayingTitle" ToolTipService.ToolTip="{Binding Title}" FontFamily="{ThemeResource PlayerFontFamily}" Text="{Binding Title}" FontSize="{ThemeResource TypeSize17}" FontWeight="SemiBold"
                                        Foreground="#FFF8F7F2" MaxLines="1" TextTrimming="CharacterEllipsis" />
-                            <TextBlock Text="{Binding Subtitle}" FontSize="12"
+                            <TextBlock FontFamily="{ThemeResource PlayerFontFamily}" Text="{Binding Subtitle}" FontSize="{ThemeResource TypeSize14}"
                                        Foreground="#D0F8F7F2" MaxLines="1" TextTrimming="CharacterEllipsis"
                                        Visibility="{Binding Subtitle, Converter={StaticResource StringToVisibility}}" />
                         </StackPanel>
@@ -289,9 +288,21 @@
                 </controls:GlassSurface>
 
                 <controls:GlassSurface x:Name="TopActionsGlassSurface" Grid.Column="1" Style="{StaticResource PlayerDockGlassStyle}"
-                                       HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="23" Padding="4"
+                                       HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="21" Padding="6"
                                        PointerEntered="OnControlPointerEntered" PointerExited="OnControlPointerExited">
                     <StackPanel x:Name="TopActions" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                            <Button Content="重试声音" Style="{StaticResource PlayerIconButtonStyle}" Width="Auto" Padding="14,0"
+                                    Visibility="{Binding AudioOutputUnavailable, Converter={StaticResource BoolToVisibility}}"
+                                    Command="{Binding RetryAudioOutputCommand}" ToolTipService.ToolTip="从当前位置重新连接音频输出" />
+                            <Button x:Name="CastButton" Style="{StaticResource PlayerIconButtonStyle}" Click="OnCastClick"
+                                    ToolTipService.ToolTip="投屏" AutomationProperties.Name="投屏">
+                                <controls:LineIcon PathData="{StaticResource IconCast}" IconSize="21" Foreground="#FFF8F7F2" />
+                            </Button>
+                            <Button x:Name="PiPButton" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding CompactOverlayCommand}"
+                                    ToolTipService.ToolTip="画中画 (Shift+P)" AutomationProperties.Name="画中画">
+                                <controls:LineIcon PathData="{StaticResource IconPip}" IconSize="22" Foreground="#FFF8F7F2" />
+                            </Button>
+                            <Border Width="1" Height="20" Background="#36FFFFFF" VerticalAlignment="Center" />
                         <Button x:Name="PlaybackOptionsButton" Style="{StaticResource PlayerIconButtonStyle}"
                                 ToolTipService.ToolTip="更多播放选项" AutomationProperties.Name="播放选项">
                             <controls:LineIcon PathData="{StaticResource IconMore}" IconSize="17" Foreground="#FFF8F7F2" />
@@ -329,8 +340,6 @@
                                                           Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                     <MenuFlyoutItem Text="视频截图" Click="OnSnapshotClick" />
                                     <ToggleMenuFlyoutItem x:Name="MediaInfoToggleItem" Text="显示媒体信息 (I)" Click="OnMediaInfoToggleClick" />
-                                    <MenuFlyoutItem Text="画中画 (Shift+P)" AutomationProperties.Name="画中画"
-                                                    Command="{Binding CompactOverlayCommand}" />
                                     <MenuFlyoutSeparator x:Name="PlayerOnlySeparator" Visibility="Collapsed" />
                                     <MenuFlyoutItem x:Name="PlayerOnlySettingsItem" Text="播放器偏好设置…" Click="OnOpenPlayerOnlySettingsClick" Visibility="Collapsed" />
                                     <MenuFlyoutItem x:Name="OpenMainAppItem" Text="打开流光影院主界面" Click="OnOpenMainAppClick" Visibility="Collapsed" />
@@ -344,20 +353,14 @@
             <!-- 底部悬浮五层光学磨砂玻璃控制坞：柔和真磨砂 + 体积透视 + 顶部焦散高光丝 + 菲涅尔描边 -->
             <Grid x:Name="BottomChromeBar" Grid.Row="2" VerticalAlignment="Bottom" Margin="{StaticResource PlayerBottomChromeMargin}">
                 <controls:GlassSurface x:Name="BottomGlassSurface" Style="{StaticResource PlayerDockGlassStyle}"
-                                       MaxWidth="{StaticResource PlayerDockMaxWidth}" HorizontalAlignment="Stretch" CornerRadius="20" Padding="16,8,16,9"
+                                       MaxWidth="{StaticResource PlayerDockMaxWidth}" HorizontalAlignment="Stretch" CornerRadius="24" Padding="18,9,18,13"
                                        PointerEntered="OnControlPointerEntered" PointerExited="OnControlPointerExited">
                     <StackPanel Spacing="4">
-                            <TextBlock Text="{Binding QualityMessage}" Style="{StaticResource MetaText}"
-                                       Foreground="{ThemeResource VermilionBrush}" MaxLines="1" TextTrimming="CharacterEllipsis"
-                                       Visibility="{Binding QualityMessage, Converter={StaticResource StringToVisibility}}" />
-
                             <controls:PlayerSeekBar x:Name="ProgressRow" Position="{Binding PositionMs}" Duration="{Binding DurationMs}" CanSeek="{Binding CanSeekTimeline}"
                                                     ScrubStarted="OnScrubStarted" ScrubMoved="OnScrubMoved" ScrubCanceled="OnScrubCanceled" SeekRequested="OnSeekRequested"
                                                     Visibility="{Binding DurationText, Converter={StaticResource StringToVisibility}}" />
 
-                            <!-- 底部第二行：播放/选集/倍速/音量 ； 画质/跳过/字幕/弹幕/投屏/全屏 -->
-                            <Grid x:Name="BottomChrome" ColumnSpacing="{StaticResource SpaceSmall}"
-                                  RowSpacing="{StaticResource SpaceMini}" SizeChanged="OnBottomChromeSizeChanged">
+                            <Grid x:Name="BottomChrome" ColumnSpacing="12" RowSpacing="6" SizeChanged="OnBottomChromeSizeChanged">
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition x:Name="BottomChromeExtraRow" Height="0" />
@@ -365,122 +368,106 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-
-                                <Border x:Name="TransportControls" Style="{StaticResource PlayerControlGroupStyle}" VerticalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="4">
-                                        <Button x:Name="PlayPauseButton" Style="{StaticResource PlayerPrimaryTransportStyle}"
-                                                Content="{Binding IsPlaying}" ContentTemplate="{StaticResource PlayerPlayPauseGlyphTemplate}"
-                                                Click="OnPlayPauseClick"
-                                                ToolTipService.ToolTip="播放 / 暂停 (空格)" AutomationProperties.Name="播放暂停" />
+                                <StackPanel x:Name="SoundControls" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Button x:Name="VolumeButton" Style="{StaticResource PlayerIconButtonStyle}"
+                                            ToolTipService.ToolTip="音量 (↑↓ 调节)" AutomationProperties.Name="音量">
+                                        <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="22" Foreground="#FFF8F7F2"
+                                                               Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                            <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="22" Foreground="#CCF8F7F2"
+                                                               Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
+                                        </Grid>
+                                        <Button.Flyout>
+                                            <Flyout x:Name="VolumeFlyout" Placement="Top"
+                                                    FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
+                                                    Opening="OnMenuFlyoutOpening" Closed="OnMenuFlyoutClosed">
+                                                <Grid ColumnSpacing="{StaticResource SpaceSmall}">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Button Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick"
+                                                            ToolTipService.ToolTip="静音 (M)" AutomationProperties.Name="静音">
+                                                        <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                            <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="22" Foreground="#FFF8F7F2"
+                                                                               Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                                            <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="22" Foreground="#CCF8F7F2"
+                                                                               Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
+                                                        </Grid>
+                                                    </Button>
+                                                    <Slider Grid.Column="1" Width="140" Minimum="0" Maximum="100"
+                                                            Style="{StaticResource GlassSliderStyle}"
+                                                            Value="{Binding Volume, Mode=TwoWay}"
+                                                            VerticalAlignment="Center" AutomationProperties.Name="音量滑块" />
+                                                </Grid>
+                                            </Flyout>
+                                        </Button.Flyout>
+                                    </Button>
+                                    <StackPanel x:Name="InlineSound" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Margin="0,0,8,0">
+                                        <Button x:Name="InlineMute" Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick" ToolTipService.ToolTip="静音 / 恢复音量 (M)" AutomationProperties.Name="静音或恢复音量">
+                                            <Grid>
+                                                <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="22" Foreground="White" Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
+                                                <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="22" Foreground="White" Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
+                                            </Grid>
+                                        </Button>
+                                        <Slider x:Name="InlineVolume" Width="104" Minimum="0" Maximum="100" Style="{StaticResource GlassSliderStyle}" Foreground="#FFF8F7F2"
+                                                IsThumbToolTipEnabled="True" Value="{Binding Volume, Mode=TwoWay}" AutomationProperties.Name="音量" />
+                                    </StackPanel>
+                                    <DropDownButton x:Name="RateButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding RateText}"
+                                                    Margin="4,0,0,0" ToolTipService.ToolTip="倍速">
+                                        <DropDownButton.Flyout>
+                                            <MenuFlyout x:Name="RateFlyout" Placement="TopEdgeAlignedLeft"
+                                                        MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
+                                                        Opening="OnMenuFlyoutOpening" Closed="OnMenuFlyoutClosed" />
+                                        </DropDownButton.Flyout>
+                                    </DropDownButton>
+                                    <DropDownButton x:Name="QualityButton" MaxWidth="124" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding QualityButtonText}"
+                                                    Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
+                                                    ToolTipService.ToolTip="{Binding SelectedQuality.Name}" AutomationProperties.Name="清晰度">
+                                        <DropDownButton.Flyout>
+                                            <MenuFlyout x:Name="QualityFlyout" Placement="TopEdgeAlignedLeft"
+                                                        MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
+                                                        Opening="OnQualityMenuOpening" Closed="OnMenuFlyoutClosed" />
+                                        </DropDownButton.Flyout>
+                                    </DropDownButton>
+                                    <DropDownButton x:Name="LiveLineButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="线路"
+                                                    Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}"
+                                                    ToolTipService.ToolTip="切换直播线路" AutomationProperties.Name="直播线路">
+                                        <DropDownButton.Flyout>
+                                            <MenuFlyout x:Name="LiveLineFlyout" Placement="TopEdgeAlignedLeft"
+                                                        MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
+                                                        Opening="OnLiveLineOpening" Closed="OnMenuFlyoutClosed" />
+                                        </DropDownButton.Flyout>
+                                    </DropDownButton>
+                                </StackPanel>
+                                <Border Grid.Column="1" x:Name="TransportControls" Style="{StaticResource PlayerControlGroupStyle}" VerticalAlignment="Center" HorizontalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                                         <Button x:Name="PreviousEpisodeButton" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding PreviousEpisodeCommand}"
                                                 IsEnabled="{Binding CanPrevious}"
                                                 Visibility="{Binding HasPlaylist, Converter={StaticResource BoolToVisibility}}"
                                                 ToolTipService.ToolTip="上一集" AutomationProperties.Name="上一集">
-                                            <controls:LineIcon PathData="{StaticResource IconPrevious}" IconSize="17" Foreground="#FFF8F7F2" />
+                                            <controls:LineIcon PathData="{StaticResource IconPrevious}" IconSize="22" Foreground="#FFF8F7F2" />
                                         </Button>
+                                        <Button x:Name="PlayPauseButton" Style="{StaticResource PlayerPrimaryTransportStyle}"
+                                                Content="{Binding IsPlaying}" ContentTemplate="{StaticResource PlayerPlayPauseGlyphTemplate}"
+                                                Click="OnPlayPauseClick"
+                                                ToolTipService.ToolTip="播放 / 暂停 (空格)" AutomationProperties.Name="播放暂停" />
                                         <Button x:Name="NextEpisodeButton" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding NextEpisodeCommand}"
                                                 IsEnabled="{Binding CanNext}"
                                                 Visibility="{Binding HasPlaylist, Converter={StaticResource BoolToVisibility}}"
                                                 ToolTipService.ToolTip="下一集" AutomationProperties.Name="下一集">
-                                            <controls:LineIcon PathData="{StaticResource IconNext}" IconSize="17" Foreground="#FFF8F7F2" />
-                                        </Button>
-                                        <Button x:Name="PlaylistButton" Style="{StaticResource PlayerIconButtonStyle}"
-                                                Visibility="{Binding HasPlaylist, Converter={StaticResource BoolToVisibility}}"
-                                                ToolTipService.ToolTip="选集 (P)" AutomationProperties.Name="选集">
-                                            <controls:LineIcon PathData="{StaticResource IconPlaylist}" IconSize="18" Foreground="#FFF8F7F2" />
-                                            <Button.Flyout>
-                                                <Flyout x:Name="PlaylistFlyout" Placement="TopEdgeAlignedLeft"
-                                                        FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
-                                                        Opening="OnPlaylistOpening" Closed="OnPlaylistClosed">
-                                                    <StackPanel Width="256" Spacing="{StaticResource SpaceSmall}">
-                                                        <controls:AnchoredChoice Header="线路" ItemsSource="{Binding Lines}" DisplayMemberPath="Name"
-                                                                                 SelectedItem="{Binding SelectedLine, Mode=TwoWay}"
-                                                                                 HorizontalAlignment="Stretch" PlaceholderText="选择线路"/>
-                                                        <ListView x:Name="PlaylistEpisodes" ItemsSource="{Binding Episodes}" SelectedItem="{Binding SelectedEpisode, Mode=TwoWay}"
-                                                                  SelectionMode="Single" Padding="0,0,8,0"
-                                                                  ScrollViewer.HorizontalScrollMode="Disabled"
-                                                                  AutomationProperties.Name="集数列表">
-                                                            <ListView.ItemTemplate>
-                                                                <DataTemplate>
-                                                                    <TextBlock Text="{Binding Name}" Padding="6,8" TextTrimming="CharacterEllipsis"/>
-                                                                </DataTemplate>
-                                                            </ListView.ItemTemplate>
-                                                        </ListView>
-                                                    </StackPanel>
-                                                </Flyout>
-                                            </Button.Flyout>
-                                        </Button>
-                                        <DropDownButton x:Name="RateButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding RateText}"
-                                                        Margin="4,0,0,0" ToolTipService.ToolTip="倍速">
-                                            <DropDownButton.Flyout>
-                                                <MenuFlyout x:Name="RateFlyout" Placement="TopEdgeAlignedLeft"
-                                                            MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
-                                                            Opening="OnMenuFlyoutOpening" Closed="OnMenuFlyoutClosed" />
-                                            </DropDownButton.Flyout>
-                                        </DropDownButton>
-                                        <Button x:Name="VolumeButton" Style="{StaticResource PlayerIconButtonStyle}"
-                                                ToolTipService.ToolTip="音量 (↑↓ 调节)" AutomationProperties.Name="音量">
-                                            <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="17" Foreground="#FFF8F7F2"
-                                                                   Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                                <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="17" Foreground="#CCF8F7F2"
-                                                                   Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
-                                            </Grid>
-                                            <Button.Flyout>
-                                                <Flyout x:Name="VolumeFlyout" Placement="Top"
-                                                        FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
-                                                        Opening="OnMenuFlyoutOpening" Closed="OnMenuFlyoutClosed">
-                                                    <Grid ColumnSpacing="{StaticResource SpaceSmall}">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto" />
-                                                            <ColumnDefinition Width="*" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <Button Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick"
-                                                                ToolTipService.ToolTip="静音 (M)" AutomationProperties.Name="静音">
-                                                            <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                                <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="17" Foreground="#FFF8F7F2"
-                                                                                   Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                                                                <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="17" Foreground="#CCF8F7F2"
-                                                                                   Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
-                                                            </Grid>
-                                                        </Button>
-                                                        <Slider Grid.Column="1" Width="140" Minimum="0" Maximum="100"
-                                                                Style="{StaticResource GlassSliderStyle}"
-                                                                Value="{Binding Volume, Mode=TwoWay}"
-                                                                VerticalAlignment="Center" AutomationProperties.Name="音量滑块" />
-                                                    </Grid>
-                                                </Flyout>
-                                            </Button.Flyout>
+                                            <controls:LineIcon PathData="{StaticResource IconNext}" IconSize="22" Foreground="#FFF8F7F2" />
                                         </Button>
                                     </StackPanel>
                                 </Border>
-
-                                <Border x:Name="MediaControls" Grid.Column="1" Style="{StaticResource PlayerControlGroupStyle}"
-                                        VerticalAlignment="Center" HorizontalAlignment="Right">
-                                    <StackPanel Orientation="Horizontal" Spacing="4">
-                                        <DropDownButton x:Name="QualityButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding QualityButtonText}"
-                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
-                                                        ToolTipService.ToolTip="{Binding SelectedQuality.Name}" AutomationProperties.Name="清晰度">
-                                            <DropDownButton.Flyout>
-                                                <MenuFlyout x:Name="QualityFlyout" Placement="TopEdgeAlignedRight"
-                                                            MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
-                                                            Opening="OnQualityMenuOpening" Closed="OnMenuFlyoutClosed" />
-                                            </DropDownButton.Flyout>
-                                        </DropDownButton>
-                                        <DropDownButton x:Name="LiveLineButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="线路"
-                                                        Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}"
-                                                        ToolTipService.ToolTip="切换直播线路" AutomationProperties.Name="直播线路">
-                                            <DropDownButton.Flyout>
-                                                <MenuFlyout x:Name="LiveLineFlyout" Placement="TopEdgeAlignedRight"
-                                                            MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
-                                                            Opening="OnLiveLineOpening" Closed="OnMenuFlyoutClosed" />
-                                            </DropDownButton.Flyout>
-                                        </DropDownButton>
+                                <Border x:Name="MediaControls" Grid.Column="2" Style="{StaticResource PlayerControlGroupStyle}" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="5">
                                         <Button x:Name="LiveGuideButton" Style="{StaticResource PlayerIconButtonStyle}" Click="OnLiveGuideClick"
                                                 Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}}"
                                                 ToolTipService.ToolTip="查看直播节目单" AutomationProperties.Name="直播节目单">
-                                            <controls:LineIcon PathData="{StaticResource IconClock}" IconSize="17" Foreground="#FFF8F7F2" />
+                                            <controls:LineIcon PathData="{StaticResource IconClock}" IconSize="22" Foreground="#FFF8F7F2" />
                                         </Button>
                                         <Button x:Name="GoLiveButton" Style="{StaticResource PlayerIconButtonStyle}" Width="80" Content="回到直播" Click="OnGoLiveClick"
                                                 Visibility="{Binding CanReturnToLive, Converter={StaticResource BoolToVisibility}}"
@@ -499,13 +486,50 @@
                                                 </MenuFlyout>
                                             </DropDownButton.Flyout>
                                         </DropDownButton>
+                                        <Button x:Name="PlaylistButton" Style="{StaticResource PlayerIconButtonStyle}"
+                                                Visibility="{Binding HasPlaylist, Converter={StaticResource BoolToVisibility}}"
+                                                ToolTipService.ToolTip="选集 (P)" AutomationProperties.Name="选集">
+                                            <controls:LineIcon PathData="{StaticResource IconPlaylist}" IconSize="22" Foreground="#FFF8F7F2" />
+                                            <Button.Flyout>
+                                                <Flyout x:Name="PlaylistFlyout" Placement="TopEdgeAlignedRight"
+                                                        FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
+                                                        Opening="OnPlaylistOpening" Opened="OnPlaylistOpened" Closed="OnPlaylistClosed">
+                                                    <StackPanel x:Name="PlayerPlaylistPanel" Width="328" Spacing="10">
+                                                        <controls:AnchoredChoice x:Name="PlaylistLineChoice" Header="线路" ItemsSource="{Binding Lines}" DisplayMemberPath="Name"
+                                                                                 SelectedItem="{Binding SelectedLine, Mode=TwoWay}" HorizontalAlignment="Stretch" PlaceholderText="选择线路" />
+                                                        <Grid x:Name="PlaylistTools" ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBox x:Name="PlaylistQuery" MaxLength="64" PlaceholderText="查找分集" TextChanged="OnPlaylistFilter" KeyDown="OnPlaylistKey"
+                                                                     AutomationProperties.Name="查找分集" />
+                                                            <Button x:Name="PlaylistSort" Grid.Column="1" Content="倒序" Style="{StaticResource SecondaryButtonStyle}" Click="OnPlaylistSort" />
+                                                        </Grid>
+                                                        <Grid x:Name="PlaylistRangeSlot" MinHeight="40">
+                                                            <controls:AnchoredChoice x:Name="PlaylistRange" Header="分段" HorizontalAlignment="Stretch" AutomationProperties.Name="分集范围" />
+                                                            <TextBlock x:Name="PlaylistMatches" VerticalAlignment="Center" Style="{StaticResource SecondaryText}" />
+                                                        </Grid>
+                                                        <Grid x:Name="PlaylistListSlot">
+                                                        <ListView x:Name="PlaylistEpisodes" SelectionMode="Single" Padding="0,0,8,0" IsItemClickEnabled="True" ItemClick="OnPlaylistItem"
+                                                                  ScrollViewer.HorizontalScrollMode="Disabled" AutomationProperties.Name="集数列表">
+                                                            <ListView.ItemTemplate>
+                                                                <DataTemplate>
+                                                                    <TextBlock Text="{Binding Name}" Padding="4,10" FontFamily="{ThemeResource PlayerFontFamily}" FontSize="{ThemeResource TypeSize15}"
+                                                                               TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Name}" />
+                                                                </DataTemplate>
+                                                            </ListView.ItemTemplate>
+                                                        </ListView>
+                                                        <TextBlock Text="未找到分集" x:Name="PlaylistEmpty" VerticalAlignment="Center" TextAlignment="Center" Visibility="Collapsed" Foreground="#D6FFFFFF" />
+                                                        </Grid>
+                                                    </StackPanel>
+                                                </Flyout>
+                                            </Button.Flyout>
+                                        </Button>
                                         <Button x:Name="SubtitleSettingsButton" Style="{StaticResource PlayerIconButtonStyle}"
                                                 HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
                                                 Click="OnSubtitleSettingsClick"
                                                 ToolTipService.ToolTip="字幕设置 / AI 字幕"
                                                 AutomationProperties.Name="字幕设置">
                                             <Grid>
-                                                <controls:LineIcon PathData="{StaticResource IconSubtitle}" IconSize="17" Foreground="#FFF8F7F2" />
+                                                <controls:LineIcon PathData="{StaticResource IconSubtitle}" IconSize="22" Foreground="#FFF8F7F2" />
                                                 <Border x:Name="SubtitleActiveIndicator" Width="12" Height="2"
                                                         CornerRadius="1"
                                                         Background="{ThemeResource VermilionBrush}"
@@ -519,7 +543,7 @@
                                                 ToolTipService.ToolTip="显示弹幕 (D · 右键设置)"
                                                 AutomationProperties.Name="弹幕开关">
                                             <Grid>
-                                                <controls:LineIcon PathData="{StaticResource IconDanmaku}" IconSize="17" Foreground="#FFF8F7F2" />
+                                                <controls:LineIcon PathData="{StaticResource IconDanmaku}" IconSize="22" Foreground="#FFF8F7F2" />
                                                 <Border x:Name="DanmakuOnIndicator" Width="12" Height="2"
                                                         CornerRadius="1"
                                                         Background="{ThemeResource VermilionBrush}"
@@ -527,13 +551,9 @@
                                                         Margin="0,0,0,4" Visibility="Collapsed" />
                                             </Grid>
                                         </Button>
-                                        <Button x:Name="CastButton" Style="{StaticResource PlayerIconButtonStyle}" Click="OnCastClick"
-                                                ToolTipService.ToolTip="投屏" AutomationProperties.Name="投屏">
-                                            <controls:LineIcon PathData="{StaticResource IconCast}" IconSize="17" Foreground="#FFF8F7F2" />
-                                        </Button>
-                                        <Button x:Name="FullScreenButton" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding FullScreenCommand}"
+                                        <Button x:Name="FullScreenButton" Margin="4,0,0,0" Style="{StaticResource PlayerIconButtonStyle}" Command="{Binding FullScreenCommand}"
                                                 ToolTipService.ToolTip="全屏 (F)" AutomationProperties.Name="全屏">
-                                            <controls:LineIcon PathData="{StaticResource IconFullscreen}" IconSize="17" Foreground="#FFF8F7F2" />
+                                            <controls:LineIcon x:Name="FullScreenGlyph" PathData="{StaticResource IconFullscreen}" IconSize="22" Foreground="#FFF8F7F2" />
                                         </Button>
                                     </StackPanel>
                                 </Border>
@@ -541,6 +561,7 @@
                         </StackPanel>
                 </controls:GlassSurface>
             </Grid>
+            <Canvas x:Name="SeekPreviewLayer" Grid.RowSpan="3" IsHitTestVisible="False" />
         </Grid>
     </Grid>
 </Page>

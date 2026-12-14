@@ -39,11 +39,16 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
 
     private static readonly HashSet<string> Kan360ApiNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "csp_Kan360", "csp_Kan360Guard", "csp_360", "csp_SP360", "csp_360kan"
+        "csp_Kan360", "csp_Kan360Guard", "csp_Y360Amns", "csp_360", "csp_SP360", "csp_360kan"
+    };
+
+    private static readonly HashSet<string> M3UApiNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "csp_HBOttLiveCAT"
     };
 
     public static bool Supports(SourceSite site) =>
-        IsAppApiSite(site) || IsAListSite(site) || IsCloudCatalogSite(site) || IsKan360Site(site);
+        IsM3USite(site) || IsAppApiSite(site) || IsAListSite(site) || IsCloudCatalogSite(site) || IsKan360Site(site);
 
     public bool CanHandle(SourceSite site) => Supports(site);
 
@@ -55,6 +60,31 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
 
     private static bool IsKan360Site(SourceSite site) =>
         site.Type == 3 && Kan360ApiNames.Contains(site.Api);
+
+    // A live repository may publish its channel list as a plain M3U/M3U8 file. The whole
+    // catalog and playback path stays in C#: fetch the playlist, parse EXTINF metadata and
+    // return the validated stream URL without any external player script.
+    private static bool IsM3USite(SourceSite site) =>
+        site.Type == 3 && M3UApiNames.Contains(site.Api) && TryM3UAddress(site.Ext, out _);
+
+    private static bool TryM3UAddress(JsonElement ext, out Uri address)
+    {
+        address = null!;
+        var raw = ext.ValueKind switch
+        {
+            JsonValueKind.String => ext.GetString(),
+            JsonValueKind.Object => NativeSiteToolkit.ReadJsonStringAny(ext, "url", "siteUrl", "api", "host"),
+            _ => null
+        };
+        if (string.IsNullOrWhiteSpace(raw) ||
+            !Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0 ||
+            !SourceHttpClient.IsPublicHttpAddress(uri)) return false;
+        if (!uri.AbsolutePath.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) &&
+            !uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)) return false;
+        address = uri;
+        return true;
+    }
 
     public static bool IsCloudCatalogSite(SourceSite site)
     {
@@ -75,31 +105,36 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
     }
 
     public Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default) =>
-        IsAListSite(site) ? AListHomeAsync(site, cancellationToken)
+        IsM3USite(site) ? M3UHomeAsync(site, cancellationToken)
+        : IsAListSite(site) ? AListHomeAsync(site, cancellationToken)
         : IsCloudCatalogSite(site) ? CloudCatalogHomeAsync(site, cancellationToken)
         : IsKan360Site(site) ? Kan360HomeAsync(site, cancellationToken)
         : AppHomeAsync(site, cancellationToken);
 
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) =>
-        IsAListSite(site) ? AListCategoryAsync(site, categoryId, page, cancellationToken)
+        IsM3USite(site) ? M3UCategoryAsync(site, categoryId, page, cancellationToken)
+        : IsAListSite(site) ? AListCategoryAsync(site, categoryId, page, cancellationToken)
         : IsCloudCatalogSite(site) ? CloudCatalogCategoryAsync(site, categoryId, page, cancellationToken)
         : IsKan360Site(site) ? Kan360CategoryAsync(site, categoryId, page, cancellationToken)
         : AppCategoryAsync(site, categoryId, page, cancellationToken);
 
     public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default) =>
-        IsAListSite(site) ? AListSearchAsync(site, keyword, page, cancellationToken)
+        IsM3USite(site) ? M3USearchAsync(site, keyword, page, cancellationToken)
+        : IsAListSite(site) ? AListSearchAsync(site, keyword, page, cancellationToken)
         : IsCloudCatalogSite(site) ? CloudCatalogSearchAsync(site, keyword, page, cancellationToken)
         : IsKan360Site(site) ? Kan360SearchAsync(site, keyword, page, cancellationToken)
         : AppSearchAsync(site, keyword, page, cancellationToken);
 
     public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default) =>
-        IsAListSite(site) ? AListDetailAsync(site, id, cancellationToken)
+        IsM3USite(site) ? M3UDetailAsync(site, id, cancellationToken)
+        : IsAListSite(site) ? AListDetailAsync(site, id, cancellationToken)
         : IsCloudCatalogSite(site) ? CloudCatalogDetailAsync(site, id, cancellationToken)
         : IsKan360Site(site) ? Kan360DetailAsync(site, id, cancellationToken)
         : AppDetailAsync(site, id, cancellationToken);
 
     public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token) =>
-        IsAListSite(site) ? AListPlayAsync(site, id, token)
+        IsM3USite(site) ? M3UPlayAsync(site, id, token)
+        : IsAListSite(site) ? AListPlayAsync(site, id, token)
         : IsCloudCatalogSite(site) ? CloudCatalogPlayAsync(site, id, token)
         : IsKan360Site(site) ? Kan360PlayAsync(site, flag, id, token)
         : AppPlayAsync(site, flag, id, token);
@@ -741,6 +776,162 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
 
     #endregion
 
+    #region M3U Live Catalog (csp_HBOttLiveCAT)
+
+    private sealed record M3UChannel(string Name, Uri Stream, string Group, string Logo);
+    private sealed record M3UCatalog(List<M3UChannel> Channels, DateTimeOffset ExpiresAt);
+    private readonly ConditionalWeakTable<SourceSite, M3UCatalog> _m3uCatalogs = new();
+
+    private async Task<List<M3UChannel>> LoadM3UAsync(SourceSite site, CancellationToken token)
+    {
+        if (!TryM3UAddress(site.Ext, out var address))
+            throw new InvalidDataException("M3U 直播地址无效。");
+        if (_m3uCatalogs.TryGetValue(site, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow)
+            return cached.Channels;
+        var headers = NativeSiteToolkit.CreateBrowserHeaders(address, site.GetHeaders());
+        var raw = await http.GetStringAsync(address.AbsoluteUri, headers, token).ConfigureAwait(false);
+        var channels = ParseM3U(raw);
+        if (channels.Count == 0)
+            throw new InvalidDataException("M3U 播放列表未提供可用频道。");
+        _m3uCatalogs.AddOrUpdate(site, new M3UCatalog(channels, DateTimeOffset.UtcNow.AddMinutes(5)));
+        return channels;
+    }
+
+    private static List<M3UChannel> ParseM3U(string raw)
+    {
+        var channels = new List<M3UChannel>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string? title = null, group = null, logo = null, extendedGroup = null;
+        foreach (var rawLine in raw.Split('\n'))
+        {
+            var line = rawLine.Trim().TrimEnd('\r');
+            if (line.Length == 0) continue;
+            if (line.StartsWith("#EXTINF", StringComparison.OrdinalIgnoreCase))
+            {
+                group = ReadM3UAttribute(line, "group-title");
+                logo = ReadM3UAttribute(line, "tvg-logo");
+                var comma = line.LastIndexOf(',');
+                title = comma >= 0 && comma + 1 < line.Length ? line[(comma + 1)..].Trim() : string.Empty;
+                if (title.Length == 0) title = ReadM3UAttribute(line, "tvg-name");
+                continue;
+            }
+            if (line.StartsWith("#EXTGRP", StringComparison.OrdinalIgnoreCase))
+            {
+                var colon = line.IndexOf(':');
+                if (colon >= 0 && colon + 1 < line.Length) extendedGroup = line[(colon + 1)..].Trim();
+                continue;
+            }
+            if (line.StartsWith('#')) continue;
+            if (title is null) continue;
+            if (!Uri.TryCreate(line, UriKind.Absolute, out var stream) ||
+                stream.Scheme is not ("http" or "https") || stream.UserInfo.Length != 0) { title = null; continue; }
+            var name = NativeSiteToolkit.SanitizeLabel(title);
+            if (name.Length == 0) name = stream.Host;
+            var channelGroup = !string.IsNullOrWhiteSpace(group) ? group : !string.IsNullOrWhiteSpace(extendedGroup) ? extendedGroup : "直播";
+            if (seen.Add(stream.AbsoluteUri))
+                channels.Add(new M3UChannel(name, stream, NativeSiteToolkit.SanitizeLabel(channelGroup), logo ?? string.Empty));
+            title = null;
+        }
+        return channels;
+    }
+
+    private static string ReadM3UAttribute(string line, string name)
+    {
+        var marker = name + "=";
+        var index = line.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (index < 0) return string.Empty;
+        var start = index + marker.Length;
+        if (start >= line.Length) return string.Empty;
+        if (line[start] is '"' or '\'')
+        {
+            var quote = line[start];
+            var end = line.IndexOf(quote, start + 1);
+            return end > start ? line[(start + 1)..end].Trim() : string.Empty;
+        }
+        var finish = line.IndexOfAny([' ', ','], start);
+        return (finish < 0 ? line[start..] : line[start..finish]).Trim();
+    }
+
+    private static VodItem ToM3UVod(SourceSite site, M3UChannel channel) => new()
+    {
+        Id = channel.Stream.AbsoluteUri,
+        SiteKey = site.Key,
+        SiteName = site.Name,
+        Name = channel.Name,
+        Picture = channel.Logo,
+        TypeName = channel.Group,
+        Remarks = "直播"
+    };
+
+    private async Task<CmsResponse> M3UHomeAsync(SourceSite site, CancellationToken token)
+    {
+        var channels = await LoadM3UAsync(site, token).ConfigureAwait(false);
+        var categories = channels.Select(channel => channel.Group)
+            .Where(group => group.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(group => new VodCategory { Id = group, Name = group })
+            .ToList();
+        var items = channels.Select(channel => ToM3UVod(site, channel)).ToList();
+        return new CmsResponse
+        {
+            HomeCategoryName = "直播频道",
+            Categories = categories,
+            List = items,
+            Page = 1,
+            PageCount = 1,
+            Total = items.Count
+        };
+    }
+
+    private async Task<CmsResponse> M3UCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken token)
+    {
+        if (page > 1) return new CmsResponse { Page = page, PageCount = 1 };
+        var channels = await LoadM3UAsync(site, token).ConfigureAwait(false);
+        var items = channels
+            .Where(channel => channel.Group.Equals(categoryId, StringComparison.OrdinalIgnoreCase))
+            .Select(channel => ToM3UVod(site, channel)).ToList();
+        return new CmsResponse { List = items, Page = 1, PageCount = 1, Total = items.Count };
+    }
+
+    private async Task<CmsResponse> M3USearchAsync(SourceSite site, string keyword, int page, CancellationToken token)
+    {
+        if (page > 1 || string.IsNullOrWhiteSpace(keyword)) return new CmsResponse { Page = page, PageCount = 1 };
+        var channels = await LoadM3UAsync(site, token).ConfigureAwait(false);
+        var query = keyword.Trim();
+        var items = channels
+            .Where(channel => channel.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                channel.Group.Contains(query, StringComparison.OrdinalIgnoreCase))
+            .Select(channel => ToM3UVod(site, channel)).ToList();
+        return new CmsResponse { List = items, Page = 1, PageCount = 1, Total = items.Count };
+    }
+
+    private async Task<VodItem> M3UDetailAsync(SourceSite site, string id, CancellationToken token)
+    {
+        if (!Uri.TryCreate(id, UriKind.Absolute, out var stream) ||
+            stream.Scheme is not ("http" or "https") || stream.UserInfo.Length != 0 ||
+            !SourceHttpClient.IsPublicHttpAddress(stream))
+            throw new InvalidDataException("直播频道地址无效。");
+        var channels = await LoadM3UAsync(site, token).ConfigureAwait(false);
+        var channel = channels.FirstOrDefault(item => item.Stream.AbsoluteUri.Equals(stream.AbsoluteUri, StringComparison.Ordinal));
+        var item = ToM3UVod(site, channel ?? new M3UChannel(stream.Host, stream, "直播", string.Empty));
+        item.PlayFrom = "直播";
+        item.PlayUrl = $"{NativeSiteToolkit.SanitizeLabel(item.Name)}${stream.AbsoluteUri}";
+        return item;
+    }
+
+    private static Task<SpiderPlayResult> M3UPlayAsync(SourceSite site, string id, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!Uri.TryCreate(id, UriKind.Absolute, out var stream) ||
+            stream.Scheme is not ("http" or "https") || stream.UserInfo.Length != 0 ||
+            !SourceHttpClient.IsPublicHttpAddress(stream))
+            throw new InvalidDataException("直播流地址未通过公网校验。");
+        var headers = NativeSiteToolkit.CreateBrowserHeaders(stream, site.GetHeaders());
+        return Task.FromResult(new SpiderPlayResult(stream.AbsoluteUri, headers, 0, 0));
+    }
+
+    #endregion
+
     #region 360Kan Public Video API (csp_Kan360 / csp_SP360)
 
     private static readonly VodCategory[] Kan360Categories =
@@ -792,6 +983,12 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                         NativeSiteToolkit.ReadJsonString(m, "cover"));
                     if (pic.StartsWith("//", StringComparison.Ordinal)) pic = "https:" + pic;
                     var score = NativeSiteToolkit.ReadJsonString(m, "doubanscore");
+                    if (!double.TryParse(score, NumberStyles.Float, CultureInfo.InvariantCulture, out var points) ||
+                        points is not (> 0 and <= 10)) score = "";
+                    string Names(string field, int max) => m.TryGetProperty(field, out var values) && values.ValueKind == JsonValueKind.Array
+                        ? string.Join(" / ", values.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String)
+                            .Select(v => v.GetString()?.Trim()).Where(v => !string.IsNullOrEmpty(v)).Take(max))
+                        : NativeSiteToolkit.ReadJsonString(m, field);
                     var upinfo = NativeSiteToolkit.ReadJsonString(m, "upinfo");
                     var remark = upinfo.Length > 0 ? upinfo : (score.Length > 0 && score != "0.00" ? $"豆瓣 {score}" : NativeSiteToolkit.ReadJsonString(m, "pubdate"));
                     items.Add(new VodItem
@@ -802,6 +999,11 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                         Name = title,
                         Picture = pic,
                         Remarks = remark,
+                        Area = Names("area", 2),
+                        TypeName = Names("moviecategory", 3),
+                        Actor = Names("actor", 8),
+                        Director = Names("director", 3),
+                        SiteRating = score,
                         Year = NativeSiteToolkit.ReadJsonString(m, "pubdate") is { Length: >= 4 } pd ? pd[..4] : string.Empty,
                         Content = NativeSiteToolkit.ReadJsonString(m, "description")
                     });

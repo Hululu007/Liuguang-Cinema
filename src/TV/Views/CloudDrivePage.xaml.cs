@@ -13,42 +13,28 @@ public sealed partial class CloudDrivePage : Page
     private CloudDriveViewModel? _observed;
     private readonly NavigationRailController _accountNav;
     private int _lastAccountIndex = -1;
-    private bool _hasStaggered;
     private double _pendingOffsetX;
-    private double _pendingOffsetY;
     private bool _hasPendingTransition;
 
     public CloudDrivePage()
     {
         InitializeComponent();
-        _accountNav = NavigationMotion.AttachHorizontalList(
-            AccountStrip,
-            AccountTrackHost,
-            AccountGlideBar,
-            HorizontalIndicatorMode.BottomAccentBar,
-            AccountScroller);
-        MotionService.AttachTactile(CloudRefreshButton, 1.04f, 0.94f, -1f);
-        MotionService.AttachTactile(GoUpButton, 1.02f, 0.96f, -1f);
-        MotionService.AttachTactile(CloudSearchButton, 1.02f, 0.96f, -1f);
-        MotionService.AttachTactile(CloudLoginButton, 1.025f, 0.96f, -1.5f);
+        _accountNav = NavigationMotion.AttachVerticalList(AccountStrip, AccountTrackHost, AccountGlideBar);
     }
     private CloudDriveViewModel ViewModel => (CloudDriveViewModel)DataContext;
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (!_hasStaggered)
-        {
-            _hasStaggered = true;
-            MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, CloudHeader, AccountScroller, PathBar, EntriesHost);
-        }
         if (_observed is not null) _observed.PropertyChanged -= OnViewModelPropertyChanged;
         _observed = ViewModel;
         _observed.PropertyChanged += OnViewModelPropertyChanged;
-        try { await ViewModel.InitializeAsync(); }
-        catch (Exception ex) { ViewModel.StatusMessage = ex.Message; }
-        if (IsLoaded)
+        var vm = _observed;
+        try { await vm.InitializeAsync(); }
+        catch (Exception ex) { if (IsLoaded && ReferenceEquals(vm, _observed)) vm.StatusMessage = ex.Message; }
+        if (IsLoaded && ReferenceEquals(_observed, vm))
         {
-            _lastAccountIndex = _observed.SelectedAccount is { } acc ? _observed.Accounts.IndexOf(acc) : -1;
+            _lastAccountIndex = DestinationIndex(vm);
+            UpdateBiliGrid();
             _accountNav.Sync(animate: false);
         }
     }
@@ -58,6 +44,7 @@ public sealed partial class CloudDrivePage : Page
         if (_observed is not null)
         {
             _observed.PropertyChanged -= OnViewModelPropertyChanged;
+            _observed.Suspend();
             _observed = null;
         }
         if (_loginDialog is not null)
@@ -71,41 +58,39 @@ public sealed partial class CloudDrivePage : Page
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(CloudDriveViewModel.SelectedAccount) && _observed is not null)
+        if (e.PropertyName == nameof(CloudDriveViewModel.Destination) && _observed is { } vm)
         {
-            var nextIndex = _observed.SelectedAccount is { } acc ? _observed.Accounts.IndexOf(acc) : -1;
-            if (_lastAccountIndex >= 0 && nextIndex >= 0 && nextIndex != _lastAccountIndex)
+            var next = DestinationIndex(vm);
+            _hasPendingTransition = false;
+            if (_lastAccountIndex >= 0 && next >= 0 && next != _lastAccountIndex)
             {
-                _pendingOffsetX = nextIndex > _lastAccountIndex ? 16 : -16;
-                _pendingOffsetY = 0;
+                var offset = next > _lastAccountIndex ? 10 : -10;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!IsLoaded || _lastAccountIndex != next) return;
+                    if (vm.InBilibili) UpdateBiliGrid();
+                    MotionService.SlideAcross(vm.InBilibili ? BiliHost : DriveHost, offset);
+                });
             }
-            else
-            {
-                _pendingOffsetX = 0;
-                _pendingOffsetY = 10;
-            }
-            _lastAccountIndex = nextIndex;
-            _hasPendingTransition = true;
+            _lastAccountIndex = next;
             _accountNav.Sync(animate: true, bringIntoView: true);
         }
         else if (e.PropertyName == nameof(CloudDriveViewModel.IsLoading) && _observed is { IsLoading: false } && _hasPendingTransition)
         {
             _hasPendingTransition = false;
-            MotionService.EnterSection(EntriesHost, offsetY: _pendingOffsetY, offsetX: _pendingOffsetX);
+            MotionService.SlideAcross(EntriesHost, _pendingOffsetX);
         }
     }
 
     private void OnGoUpVisualClick(object sender, RoutedEventArgs e)
     {
         _pendingOffsetX = -18;
-        _pendingOffsetY = 0;
         _hasPendingTransition = true;
     }
 
     private void OnBreadcrumbVisualClick(object sender, RoutedEventArgs e)
     {
         _pendingOffsetX = -14;
-        _pendingOffsetY = 0;
         _hasPendingTransition = true;
     }
 
@@ -114,7 +99,6 @@ public sealed partial class CloudDrivePage : Page
         if (e.ClickedItem is CloudDriveItem { IsFolder: true })
         {
             _pendingOffsetX = 18;
-            _pendingOffsetY = 0;
             _hasPendingTransition = true;
         }
         ViewModel.OpenEntryCommand.Execute(e.ClickedItem as CloudDriveItem);
@@ -123,8 +107,8 @@ public sealed partial class CloudDrivePage : Page
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
     private void OnAccountContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
-        if (!e.InRecycleQueue && e.Item is CloudAccountInfo account)
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(e.ItemContainer, account.Name);
+        if (!e.InRecycleQueue && e.Item is CloudDestination account)
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(e.ItemContainer, account.Title);
     }
 
     private void OnSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
@@ -137,12 +121,66 @@ public sealed partial class CloudDrivePage : Page
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         var width = e.NewSize.Width;
-        CloudRoot.Padding = width < 760
-            ? (Thickness)Application.Current.Resources["PagePaddingNarrow"]
-            : width < 1080
-                ? (Thickness)Application.Current.Resources["PagePaddingStandard"]
-                : (Thickness)Application.Current.Resources["PagePaddingWide"];
-        SearchBox.Width = width < 760 ? 164 : width < 1000 ? 196 : 232;
+        var edge = width < 800 ? 15 : width < 1080 ? 22 : 30;
+        CloudRoot.Padding = new Thickness(edge, 12, edge, 22);
+        CloudRoot.ColumnSpacing = width < 900 ? 12 : 20;
+        AccountColumn.Width = new GridLength(width < 860 ? 170 : width < 1100 ? 196 : 224);
+        SearchBox.Width = width < 760 ? 150 : width < 1000 ? 192 : 236;
+        var stack = width < 920 + 240 * Math.Max(0, AppTypography.Scale - 1);
+        Grid.SetRow(BiliSearchGroup, stack ? 1 : 0);
+        Grid.SetColumn(BiliSearchGroup, stack ? 0 : 1);
+        BiliSearchGroup.Margin = new Thickness(0, stack ? 10 : 0, 0, 0);
+        BiliQuery.Width = stack ? double.NaN : width < 1100 ? 190 : 236;
+    }
+
+    private static int DestinationIndex(CloudDriveViewModel vm)
+    {
+        for (var i = 0; i < vm.Destinations.Count; i++)
+            if (ReferenceEquals(vm.Destinations[i], vm.Destination)) return i;
+        return -1;
+    }
+
+    private void OnBiliGridLoaded(object sender, RoutedEventArgs e) => UpdateBiliGrid();
+    private void OnBiliGridSizeChanged(object sender, SizeChangedEventArgs e) => UpdateBiliGrid();
+
+    private void UpdateBiliGrid()
+    {
+        if (BiliGrid.ItemsPanelRoot is not ItemsWrapGrid panel || BiliGrid.ActualWidth < 32 || _observed is not { InBilibili: true } vm) return;
+        var layout = CoverLayout.Measure(BiliGrid.ActualWidth, vm.Bilibili.IsFavorites, 0, XamlRoot?.RasterizationScale ?? 1);
+        var height = layout.CellHeight + Math.Ceiling(47 * Math.Max(0, AppTypography.Scale - 1));
+        if (double.IsNaN(panel.ItemWidth) || Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
+        if (double.IsNaN(panel.ItemHeight) || Math.Abs(panel.ItemHeight - height) > .01) panel.ItemHeight = height;
+    }
+
+    private void OnBiliSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter) return;
+        ViewModel.Bilibili.SearchCommand.Execute(null);
+        e.Handled = true;
+    }
+
+    private void OnBiliClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is VodCardViewModel card) ViewModel.Bilibili.Open(card);
+    }
+
+    private async void OnRefreshClick(object sender, RoutedEventArgs e)
+    {
+        try { await ViewModel.RefreshCurrentAsync(); }
+        catch (Exception ex) { if (_observed is { } vm) vm.StatusMessage = ex.Message; }
+    }
+
+    private async void OnBiliLogin(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is null || !IsLoaded || sender is not Button button) return;
+        button.IsEnabled = false;
+        try
+        {
+            using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
+            await DialogKit.ShowAsync(dialog);
+        }
+        catch (Exception) { if (_observed is { } vm) vm.Bilibili.Notice = "暂时无法打开 B 站登录"; }
+        finally { button.IsEnabled = true; }
     }
 
     private void OnCloudLoginClick(object sender, RoutedEventArgs e) => _ = ShowCloudLoginAsync();
@@ -154,7 +192,7 @@ public sealed partial class CloudDrivePage : Page
         var panel = new CloudLoginPanel { DataContext = coordinator };
         var dialog = DialogKit.Configure(new ContentDialog
         {
-            Title = DialogKit.BuildHeader($"{CloudAccountInfo.DisplayName(provider)}登录", "CLOUD · 账号认证"),
+            Title = $"{CloudAccountInfo.DisplayName(provider)}登录",
             Content = panel,
             CloseButtonText = "稍后",
             DefaultButton = ContentDialogButton.Close
@@ -184,10 +222,10 @@ public sealed partial class CloudDrivePage : Page
 
     private async void OnCloudLoginSucceeded(object? sender, CloudProviderKind provider)
     {
-        if (ViewModel.RequiredLoginProvider != provider) return;
+        if (!IsLoaded || _loginDialog is null || ViewModel.Destination?.Provider != provider) return;
         _loginDialog?.Hide();
         ViewModel.RequiredLoginProvider = null;
-        await ViewModel.RefreshAccountsAsync();
-        await ViewModel.LoadFolderCommand.ExecuteAsync(null);
+        try { await ViewModel.RefreshAccountsAsync(); }
+        catch (Exception ex) { if (IsLoaded) ViewModel.StatusMessage = ex.Message; }
     }
 }

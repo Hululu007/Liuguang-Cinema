@@ -16,6 +16,7 @@ public sealed partial class SearchPage : Page
     private SearchViewModel? _observed;
     private readonly Controls.NavigationRailController _scopeNav;
     private bool _firstVisit = true;
+    private bool _syncingScopes;
     private CancellationTokenSource? _suggestions;
     private bool _suggestionsFromKeyboard;
     private bool _pointerOverSuggestions;
@@ -25,7 +26,7 @@ public sealed partial class SearchPage : Page
     private void ShowSuggestions()
     {
         var width = QueryBox.ActualWidth;
-        if (width > 0) SuggestionsOverlay.Width = Math.Max(220, width);
+        if (width > 0) SuggestionsOverlay.Width = Math.Max(220, width + 8);
         if (!AreSuggestionsOpen)
             MotionService.SetOverlayVisible(SuggestionsOverlay, true);
     }
@@ -54,11 +55,11 @@ public sealed partial class SearchPage : Page
         model.PropertyChanged += OnSearchChanged;
         model.Rows.CollectionChanged += OnRowsChanged;
         _observed = model;
+        model.ScopesChanged += OnScopesChanged;
         await model.PrepareAsync();
-        if (!IsLoaded) return;
+        if (!IsLoaded || _observed != model) return;
+        FilterSites();
 
-        if (_firstVisit)
-            MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, SearchHeader, SearchCommandBar, SearchBody);
         if (_firstVisit || ViewModel.ShowsHistory) FocusQuery(false);
         _firstVisit = false;
         UpdateResultStates();
@@ -87,6 +88,7 @@ public sealed partial class SearchPage : Page
         {
             model.PropertyChanged -= OnSearchChanged;
             model.Rows.CollectionChanged -= OnRowsChanged;
+            model.ScopesChanged -= OnScopesChanged;
         }
         _observed = null;
         HideSuggestions();
@@ -106,7 +108,7 @@ public sealed partial class SearchPage : Page
 
     private void ApplySuggestions(string expectedQuery, IReadOnlyList<string> suggestions)
     {
-        if (!IsLoaded || QueryBox.IsComposing || QueryBox.Text.Trim() != expectedQuery) return;
+        if (!IsLoaded || QueryBox.IsComposing || !_suggestionsFromKeyboard || QueryBox.Text.Trim() != expectedQuery) return;
         if (QueryBox.FocusState == FocusState.Unfocused)
         {
             HideSuggestions();
@@ -211,7 +213,7 @@ public sealed partial class SearchPage : Page
 
     private void OnQuerySizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (e.NewSize.Width > 0) SuggestionsOverlay.Width = Math.Max(220, e.NewSize.Width);
+        if (e.NewSize.Width > 0) SuggestionsOverlay.Width = Math.Max(220, e.NewSize.Width + 8);
     }
 
     private void OnSuggestionsPointerEntered(object sender, PointerRoutedEventArgs e) => _pointerOverSuggestions = true;
@@ -224,7 +226,7 @@ public sealed partial class SearchPage : Page
 
     private void OnSearchChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(SearchViewModel.SubmittedQuery))
+        if (e.PropertyName is nameof(SearchViewModel.SubmittedQuery) or nameof(SearchViewModel.Scope))
         {
             _suggestionsFromKeyboard = false;
             _suggestions?.Cancel();
@@ -234,13 +236,9 @@ public sealed partial class SearchPage : Page
         {
             _scrollOffset = 0;
             _resultScroll?.ChangeView(null, 0, null, true);
+            if (_observed is { } model && ScopeList.SelectedItem != model.Scope)
+                ScopeList.SelectedItem = model.Scope;
             _scopeNav.Sync(animate: e.PropertyName == nameof(SearchViewModel.Scope));
-            if (_observed is { ShowsHistory: false })
-                MotionService.EnterSection(ResultsList, offsetY: 10);
-        }
-        else if (e.PropertyName == nameof(SearchViewModel.ShowsHistory) && _observed is { ShowsHistory: false })
-        {
-            MotionService.EnterSection(ResultsList, offsetY: 10);
         }
         UpdateResultStates();
     }
@@ -252,31 +250,78 @@ public sealed partial class SearchPage : Page
         if (_observed is not { } model) return;
         var resultsMode = !model.ShowsHistory;
         var hasRows = model.Rows.Count > 0;
-        var failed = model.Scopes.Any(scope => scope.Group?.CanRetry == true || scope.Group?.CanVerify == true);
-        var needsVerify = model.Scopes.Any(scope => scope.Group?.CanVerify == true);
-
-        LoadingState.Visibility = resultsMode && model.IsSearching && !hasRows
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
+        var filtered = model.SelectedType != "全部" || !string.IsNullOrWhiteSpace(model.Year) || model.SortIndex != 0;
+        ClearFilters.Visibility = resultsMode && filtered ? Visibility.Visible : Visibility.Collapsed;
+        LoadingState.Visibility = resultsMode && model.IsSearching && !hasRows ? Visibility.Visible : Visibility.Collapsed;
         if (!resultsMode || model.IsSearching || hasRows)
         {
             EmptyState.Visibility = Visibility.Collapsed;
             return;
         }
 
+        var scopes = model.Scopes.Where(scope => model.Scope?.Site is null || scope == model.Scope);
+        var failed = scopes.Any(scope => scope.Group?.CanRetry == true || scope.Group?.CanVerify == true);
+        var needsVerify = scopes.Any(scope => scope.Group?.CanVerify == true);
+        var noSites = model.Scopes.Count <= 1;
         EmptyIcon.PathData = Application.Current.Resources[failed ? "IconAlert" : "IconSearch"] as string ?? "";
-        EmptyTitle.Text = needsVerify ? "部分站点需要安全验证" : failed ? "部分站点搜索未完成" : "没有找到匹配的影片";
-        EmptyDescription.Text = needsVerify
-            ? "请在左侧站点列表点击「验证」完成验证码后自动恢复搜索。"
-            : failed
-            ? (string.IsNullOrWhiteSpace(model.Status)
-                ? "可在左侧站点列表点击「重试」重新搜索失败的站点。"
-                : $"{model.Status} · 可在左侧站点列表点击「重试」重新搜索失败的站点。")
-            : "换个关键词试试，或清空筛选条件后重新搜索。";
-        var wasEmptyHidden = EmptyState.Visibility != Visibility.Visible;
+        EmptyTitle.Text = noSites ? "暂无可搜索站点" : needsVerify ? "站点需要安全验证" :
+            failed ? "站点搜索未完成" : filtered ? "筛选后暂无结果" : "没有找到匹配的影片";
+        RetrySearch.Visibility = noSites ? Visibility.Collapsed : Visibility.Visible;
+        OpenSources.Visibility = noSites ? Visibility.Visible : Visibility.Collapsed;
         EmptyState.Visibility = Visibility.Visible;
-        if (wasEmptyHidden) MotionService.EnterSection(EmptyState, offsetY: 8);
+    }
+
+    private void OnClearFilters(object sender, RoutedEventArgs e)
+    {
+        ViewModel.ResetFilters();
+    }
+
+    private void OnImportSources(object sender, RoutedEventArgs e) => App.Window.OpenSourceSettings();
+
+    private void OnScopesChanged(object? sender, EventArgs e)
+    {
+        CloseTransientUI();
+        if (SiteQuery.Text.Length != 0) SiteQuery.Text = "";
+        else FilterSites();
+        UpdateResultStates();
+    }
+
+    private void OnSiteQueryChanged(object sender, TextChangedEventArgs e) => FilterSites();
+
+    private void FilterSites()
+    {
+        if (_observed is not { } model) return;
+        var searchable = model.Scopes.Count > 9;
+        var hasSites = model.Scopes.Count > 1;
+        SiteQuery.Visibility = searchable ? Visibility.Visible : Visibility.Collapsed;
+        ScopeLabel.Visibility = searchable ? Visibility.Collapsed : Visibility.Visible;
+        ScopeList.Visibility = hasSites ? Visibility.Visible : Visibility.Collapsed;
+        ImportSources.Visibility = hasSites ? Visibility.Collapsed : Visibility.Visible;
+        var term = searchable ? SiteQuery.Text.Trim() : "";
+        var visible = model.Scopes.Where(s => s.Site is null || s.Name.Contains(term, StringComparison.CurrentCultureIgnoreCase)
+                || s.Site.Key.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+        NoSiteMatch.Visibility = hasSites && visible.Length == 1 ? Visibility.Visible : Visibility.Collapsed;
+        _syncingScopes = true;
+        try
+        {
+            ScopeList.ItemsSource = visible;
+            if (model.Scope is { } selected && visible.Contains(selected)) ScopeList.SelectedItem = selected;
+        }
+        finally { _syncingScopes = false; }
+        _scopeNav.Sync(animate: false);
+    }
+
+    private void OnScopeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingScopes || _observed is not { } model || ScopeList.SelectedItem is not SearchScope selected) return;
+        model.Scope = selected;
+    }
+
+    private void OnLayoutSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Width < 1) return;
+        var width = Math.Round(Math.Clamp(e.NewSize.Width * .195, 208, 308));
+        if (Math.Abs(ScopeColumn.Width.Value - width) > .5) ScopeColumn.Width = new GridLength(width);
     }
 
     internal void FocusQuery(bool resetSuggestions = true)
@@ -299,6 +344,8 @@ public sealed partial class SearchPage : Page
         _suggestionsFromKeyboard = (!ctrl && !alt) || isPaste;
         if (e.Key == VirtualKey.Escape && AreSuggestionsOpen)
         {
+            _suggestionsFromKeyboard = false;
+            _suggestions?.Cancel();
             HideSuggestions();
             e.Handled = true;
             return;
@@ -311,7 +358,7 @@ public sealed partial class SearchPage : Page
             e.Handled = true;
             return;
         }
-        if (e.Key != VirtualKey.Enter) return;
+        if (e.Key != VirtualKey.Enter || QueryBox.IsComposing) return;
         _suggestionsFromKeyboard = false;
         if (AreSuggestionsOpen && SuggestionList.SelectedItem is string title) ViewModel.Query = title;
         else ViewModel.Query = QueryBox.Text;
@@ -332,12 +379,15 @@ public sealed partial class SearchPage : Page
         if (ResultsList?.ItemsPanelRoot is ItemsWrapGrid panel) ConfigurePanel(panel);
     }
 
-    private static void ConfigurePanel(ItemsWrapGrid panel)
+    private void ConfigurePanel(ItemsWrapGrid panel)
     {
-        // 与 Tokens.xaml 的海报令牌保持一致：封面 188 宽 + 列间距 18；行高 = 封面 282 + 标题 44 + 元数据 18 + 间距 8×2 + 行间距 22。
-        const double posterWidth = 188, columnGap = 18, itemHeight = 382;
-        panel.ItemWidth = posterWidth + columnGap;
-        panel.ItemHeight = itemHeight;
+        if (ResultsList.ActualWidth < 1) return;
+        var viewport = _resultScroll?.ViewportWidth ?? 0;
+        var width = viewport > 0 ? Math.Min(ResultsList.ActualWidth, viewport) : ResultsList.ActualWidth;
+        var layout = Models.CoverLayout.Measure(width, false, 0, XamlRoot?.RasterizationScale ?? 1);
+        var height = layout.CellHeight + Math.Ceiling(46 * (Controls.AppTypography.Scale - 1));
+        if (Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
+        if (Math.Abs(panel.ItemHeight - height) > .01) panel.ItemHeight = height;
     }
 
     private void OnRetryClick(object sender, RoutedEventArgs e)

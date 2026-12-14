@@ -21,14 +21,15 @@ public sealed class JpysVodProvider(SourceHttpClient http) : INativePlaybackProv
         new("https://www.hellorlgzf7sn.com/"),
         new("https://www.cfkj86.com/")
     ];
+    private static readonly HashSet<string> ApiNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "csp_Jpys", "csp_JpysGuard", "csp_WenCai", "csp_WenCaiGuard",
+        "csp_WcaiCAT", "csp_WexAiWenCaiGuard", "csp_JinPaiAmns"
+    };
 
     private readonly string _deviceId = Guid.NewGuid().ToString();
 
-    public static bool Supports(SourceSite site) => site.Type == 3 &&
-        (site.Api.Equals("csp_JpysGuard", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_Jpys", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_WenCai", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_WenCaiGuard", StringComparison.OrdinalIgnoreCase));
+    public static bool Supports(SourceSite site) => site.Type == 3 && ApiNames.Contains(site.Api);
 
     public bool CanHandle(SourceSite site) => Supports(site);
 
@@ -204,6 +205,8 @@ public sealed class JpysVodProvider(SourceHttpClient http) : INativePlaybackProv
 #pragma warning restore CA5351, CA5350
 
         Exception? lastError = null;
+        // Repository-supplied public origins (site.Ext) are always attempted before the
+        // hardcoded fallbacks, matching an updated repository address without a client build.
         foreach (var origin in NativeSiteToolkit.MergeConfiguredOrigins(site, Origins))
         {
             var url = new Uri(origin, path + (encodedQs.Length > 0 ? "?" + encodedQs : string.Empty)).AbsoluteUri;

@@ -1,6 +1,6 @@
 #define MyAppName "流光影院"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.2.2"
+  #define MyAppVersion "3.0.0"
 #endif
 #ifndef MyBaseVersion
   #define MyBaseVersion ""
@@ -63,7 +63,11 @@ SignTool=signtool
 Name: "chinesesimp"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [Files]
-Source: "{#PublishRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Already-compressed payloads are stored without re-compression. Incremental
+; patches may omit unchanged files, so the explicit entries are optional.
+Source: "{#PublishRoot}\runtime\catvod-engine.jar"; DestDir: "{app}\runtime"; Flags: ignoreversion nocompression skipifsourcedoesntexist
+Source: "{#PublishRoot}\runtime\java\lib\modules"; DestDir: "{app}\runtime\java\lib"; Flags: ignoreversion nocompression skipifsourcedoesntexist
+Source: "{#PublishRoot}\*"; DestDir: "{app}"; Excludes: "runtime\catvod-engine.jar,runtime\java\lib\modules"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 #ifdef DeleteInclude
 #include DeleteInclude
@@ -169,8 +173,16 @@ begin
   if HasDirCommandLineSwitch then exit;
   CurrentDir := RemoveBackslash(Trim(WizardForm.DirEdit.Text));
   DefaultDir := RemoveBackslash(ExpandConstant('{localappdata}\Programs\{#MyAppName}'));
-  if IsPollutedOrTempInstallDir(CurrentDir) or
-     ((CompareText(CurrentDir, DefaultDir) <> 0) and (not FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}'))) then
+  { Skip remote/mapped paths before any filesystem probe: a disconnected
+    mapped drive can block the wizard for seconds. Installation still checks
+    the selected directory and every lock before changing the payload. }
+  if IsNetworkDir(CurrentDir) and (not IsPollutedOrTempInstallDir(CurrentDir)) then exit;
+  { A default-looking path is only safe to keep when the app is still there.
+    If the user moved a default install, shortcut recovery must run or
+    CheckInstallDirectory will reject the stale default directory later. }
+  if (CompareText(CurrentDir, DefaultDir) = 0) and
+     FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}') then exit;
+  if IsPollutedOrTempInstallDir(CurrentDir) or (not FileExists(AddBackslash(CurrentDir) + '{#MyAppExeName}')) then
   begin
     RecoveredDir := '';
     if not TryResolveInstallDirFromShortcut(ExpandConstant('{userprograms}\{#MyAppName}\{#MyAppName}.lnk'), RecoveredDir) then

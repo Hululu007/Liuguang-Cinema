@@ -23,10 +23,6 @@ public sealed partial class VodPage : Page
     private bool _syncingCategory;
     private bool _browseLayoutReady;
     private bool _backToTopVisible;
-    private bool _topHidden;
-    private double _collapseDistance;
-    private bool _reducedCompact;
-    private readonly PointerEventHandler _overlayWheelHandler;
 
     public VodPage()
     {
@@ -39,15 +35,10 @@ public sealed partial class VodPage : Page
             HorizontalIndicatorMode.PillMatchWidth,
             CategoryScroller);
         MotionService.AttachTactile(RepoSwitcherButton, 1.02f, 0.96f, -1f);
-        MotionService.AttachTactile(HeaderSearchButton, 1.02f, 0.96f, -1f);
+        MotionService.AttachTactile(ShelfMenu);
         MotionService.AttachTactile(HeaderReloadButton, 1.04f, 0.94f, -1f);
         MotionService.AttachTactile(FilterButton, 1.02f, 0.96f, -1f);
         MotionService.AttachTactile(BackToTop, 1.06f, 0.93f, -2f);
-        _overlayWheelHandler = OnOverlayPointerWheelChanged;
-        TopCollapsibleBand.AddHandler(PointerWheelChangedEvent, _overlayWheelHandler, handledEventsToo: true);
-        StickyDockBand.AddHandler(PointerWheelChangedEvent, _overlayWheelHandler, handledEventsToo: true);
-        FilterDockGlass.Translation = new System.Numerics.Vector3(0f, 0f, 12f);
-        FilterDockShadow.Receivers.Add(Posters);
         Unloaded += OnPageUnloaded;
     }
 
@@ -57,13 +48,111 @@ public sealed partial class VodPage : Page
     {
         Diagnostics.Log("VodPage loaded");
         AttachCategoryObserver(ViewModel);
+        AppTypography.Changed += RefreshFeatureTypography;
+        UpdateWelcome();
+        _ = LoadShelfPreferencesAsync();
+        SyncShowcase();
+        _ = LoadResumeAsync();
         SyncCategorySelection(animate: false);
         try { await ViewModel.InitializeAsync(); Diagnostics.Log("VodPage initialized"); }
         catch (Exception ex) { ViewModel.StatusMessage = "加载失败：" + ex.Message; }
         if (IsLoaded) SyncCategorySelection(animate: false);
     }
 
-    private void OnPageUnloaded(object sender, RoutedEventArgs e) => AttachCategoryObserver(null);
+    private CancellationTokenSource? _resumeRead;
+    private HistoryEntry? _recent;
+
+    private void OnPageUnloaded(object sender, RoutedEventArgs e)
+    {
+        _resumeRead?.Cancel();
+        AppTypography.Changed -= RefreshFeatureTypography;
+        AttachCategoryObserver(null);
+    }
+
+    private void OnVodResize(object sender, SizeChangedEventArgs e)
+    {
+        var narrow = e.NewSize.Width < 760;
+        VodRoot.Padding = narrow ? new Thickness(16, 4, 6, 6) : new Thickness(30, 4, 16, 6);
+        WelcomeCopy.Padding = new Thickness(narrow ? 22 : 36);
+        WelcomeCopy.MaxWidth = Math.Max(250, Math.Min(520, e.NewSize.Width - 58));
+        WelcomeFrame.Height = Math.Clamp(e.NewSize.Width * 0.295, 288, 390);
+        for (var i = 0; i < WelcomeLinks.Children.Count; i++)
+        {
+            var item = (Button)WelcomeLinks.Children[i];
+            Grid.SetColumn(item, narrow ? 0 : i);
+            Grid.SetRow(item, narrow ? i : 0);
+            Grid.SetColumnSpan(item, narrow ? 3 : 1);
+            item.MinHeight = narrow ? 74 : 106;
+        }
+        var width = e.NewSize.Width;
+        var slim = width < 630;
+        var stacked = width < 1110;
+        var tiny = width < 510;
+        RepoSwitcherButton.MaxWidth = Math.Clamp(width * (stacked ? .19 : .135), 94, 215);
+        SiteChoice.MaxWidth = Math.Clamp(width * (stacked ? .32 : .165), 128, 248);
+        Grid.SetColumnSpan(SourcePath, slim ? 3 : stacked ? 2 : 1);
+        Grid.SetColumn(CategoryScroller, stacked ? 0 : 1);
+        Grid.SetRow(CategoryScroller, stacked ? 1 : 0);
+        Grid.SetColumnSpan(CategoryScroller, tiny ? 3 : slim ? 2 : stacked ? 3 : 1);
+        CategoryScroller.Margin = new Thickness(0, stacked ? 8 : 0, 0, 0);
+        Grid.SetRow(ShelfTools, tiny ? 2 : slim ? 1 : 0);
+        Grid.SetColumn(ShelfTools, tiny ? 0 : 2);
+        Grid.SetColumnSpan(ShelfTools, tiny ? 3 : 1);
+        ShelfTools.Margin = new Thickness(0, slim ? 8 : 0, 0, 0);
+        LayoutLabel.Visibility = FilterLabel.Visibility = slim ? Visibility.Collapsed : Visibility.Visible;
+        HeaderReloadButton.Visibility = slim && !tiny ? Visibility.Collapsed : Visibility.Visible;
+        ShelfMenu.Padding = FilterButton.Padding = slim ? new Thickness(10, 0, 10, 0) : new Thickness(14, 0, 14, 0);
+        UpdateResumeVisibility();
+        if (DataContext is VodViewModel) ApplyShelf();
+    }
+
+    private void UpdateWelcome()
+    {
+        var welcome = ViewModel.ShowEmptyRepositoryState && !ViewModel.ShowSiteUnavailablePage;
+        WelcomeScroll.Visibility = welcome ? Visibility.Visible : Visibility.Collapsed;
+        VodStage.Visibility = welcome ? Visibility.Collapsed : Visibility.Visible;
+        var alert = !ViewModel.IsLoading && !string.IsNullOrWhiteSpace(ViewModel.StatusMessage);
+        BrowseFooter.Visibility = !welcome && !ViewModel.ShowSpecialSiteJumpPage && !ViewModel.ShowSiteUnavailablePage &&
+            (alert || ViewModel.HasSiteTool || ViewModel.IsPushSite || ViewModel.HasPendingVerification)
+                ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task LoadResumeAsync()
+    {
+        _resumeRead?.Cancel();
+        using var read = new CancellationTokenSource();
+        _resumeRead = read;
+        try
+        {
+            var entry = await Task.Run(() => App.Services.Database.GetLatestResumeAsync(read.Token), read.Token);
+            if (read.IsCancellationRequested || !IsLoaded) return;
+            _recent = entry;
+            WelcomeTitle.Text = entry?.Title ?? "今天看什么？";
+            WelcomeHint.Visibility = entry is null ? Visibility.Collapsed : Visibility.Visible;
+            WelcomeHint.Text = entry == null ? "" :
+                $"{entry.Subtitle}   已观看 {entry.Progress:0}%".Trim();
+            ResumeMeter.Value = entry?.Progress ?? 0;
+            ResumeMeter.Visibility = entry != null ? Visibility.Visible : Visibility.Collapsed;
+            UpdateResumeVisibility();
+            ToolTipService.SetToolTip(ResumeButton, entry?.Title);
+            StartLabel.Text = entry == null ? "播放本地视频" : "继续观看";
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(StartFilm, StartLabel.Text);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Diagnostics.Log("读取最近播放失败 " + ex.GetType().Name); }
+        finally { if (ReferenceEquals(read, _resumeRead)) _resumeRead = null; }
+    }
+
+    private void OnStartFilm(object sender, RoutedEventArgs e)
+    {
+        if (_recent == null) { OnEmptyOpenLocalVideoClick(sender, e); return; }
+        App.Window.ViewModel.Library.OpenHistoryCommand.Execute(_recent);
+    }
+
+    private void OnWelcomeLink(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag }) App.Window.Navigate(tag);
+    }
 
     private void AttachCategoryObserver(VodViewModel? model)
     {
@@ -93,6 +182,10 @@ public sealed partial class VodPage : Page
 
     private void OnVodViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(VodViewModel.ShowEmptyRepositoryState) or nameof(VodViewModel.ShowSiteUnavailablePage)
+            or nameof(VodViewModel.IsLoading) or nameof(VodViewModel.HasSiteTool) or nameof(VodViewModel.HasPendingVerification)
+            or nameof(VodViewModel.StatusMessage) or nameof(VodViewModel.ShowSpecialSiteJumpPage)) UpdateWelcome();
+        if (e.PropertyName == nameof(VodViewModel.ShowGallery)) SyncShowcase();
         if (e.PropertyName == nameof(VodViewModel.SelectedCategory))
         {
             // 若 ListView 已指向同一选中项（由用户直接点击触发），保留正在滑行的弹簧动画不被 animate:false 覆盖
@@ -115,7 +208,72 @@ public sealed partial class VodPage : Page
         _categoryNav.Sync(animate);
     }
 
-    private void OnSearchClick(object sender, RoutedEventArgs e) => App.Window.OpenSearch();
+    private void UpdateResumeVisibility() =>
+        ResumeButton.Visibility = _recent != null && ActualWidth >= 820 ? Visibility.Visible : Visibility.Collapsed;
+
+    private bool _shelfLoaded;
+    private bool _loadingShelf;
+    private const string ShelfSetting = "vod.coverLayout";
+    private static readonly SemaphoreSlim PreferenceWrite = new(1, 1);
+
+    private async Task LoadShelfPreferencesAsync()
+    {
+        if (_shelfLoaded || _loadingShelf) return;
+        _loadingShelf = true;
+        try
+        {
+            var raw = await App.Services.Database.GetSettingAsync(ShelfSetting);
+            var parts = raw?.Split('|') ?? [];
+            ShowSpotlight.IsOn = parts.ElementAtOrDefault(0) != "0";
+            CoverStyle.SelectedIndex = int.TryParse(parts.ElementAtOrDefault(1), out var style) ? Math.Clamp(style, 0, 2) : 0;
+            CoverSize.SelectedIndex = int.TryParse(parts.ElementAtOrDefault(2), out var size) ? Math.Clamp(size, 0, 2) : 0;
+            _shelfLoaded = true;
+            if (IsLoaded) ApplyShelf();
+        }
+        catch (Exception ex) { Diagnostics.Log("读取点播布局失败 " + ex.GetType().Name); }
+        finally { _loadingShelf = false; }
+    }
+
+    private async void OnShelfPreference(object sender, RoutedEventArgs e)
+    {
+        if (_loadingShelf || !_shelfLoaded || !IsLoaded) return;
+        ApplyShelf();
+        var value = $"{(ShowSpotlight.IsOn ? 1 : 0)}|{CoverStyle.SelectedIndex}|{CoverSize.SelectedIndex}";
+        await PreferenceWrite.WaitAsync();
+        try { await App.Services.Database.SetSettingAsync(ShelfSetting, value); }
+        catch (Exception ex) { Diagnostics.Log("保存点播布局失败 " + ex.GetType().Name); }
+        finally { PreferenceWrite.Release(); }
+    }
+
+    private void ApplyShelf()
+    {
+        if (DataContext is not VodViewModel vm) return;
+        vm.SetSpotlight(ShowSpotlight.IsOn && ActualWidth >= 870 && ActualHeight >= 490);
+        ResizeShelf();
+    }
+
+    private void SyncShowcase()
+    {
+        if (DataContext is not VodViewModel vm) return;
+        var cards = new[] { Headliner, SecondFeature, ThirdFeature };
+        GalleryHost.Visibility = vm.ShowGallery ? Visibility.Visible : Visibility.Collapsed;
+        for (int i = 0; i < cards.Length; i++)
+        {
+            _galleryCards.Reset(cards[i]);
+            var card = vm.ShowGallery ? vm.Items.ElementAtOrDefault(i) : null;
+            cards[i].DataContext = card;
+            if (card != null) _ = card.LoadVisualAsync(largeArtwork: true);
+            if (card != null && i == 0) _ = card.LoadFeatureAsync();
+        }
+        ResizeShelf();
+        var shelf = (vm.SelectedSite, vm.SelectedCategory?.Id);
+        if (_savedShelf != shelf)
+        {
+            _savedShelf = shelf;
+            _savedOffset = 0;
+            _postersScroll?.ChangeView(null, 0, null, true);
+        }
+    }
 
     private void OnSiteCastClick(object sender, RoutedEventArgs e) => App.Window.Navigate("cast");
 
@@ -203,135 +361,50 @@ public sealed partial class VodPage : Page
         catch (Exception ex) { ViewModel.StatusMessage = "验证面板打开失败：" + ex.Message; }
     }
 
+    private (SourceSite? Site, string? Category) _savedShelf;
+    private double _savedOffset;
+
     private void OnPostersLoaded(object sender, RoutedEventArgs e)
     {
         _browseLayoutReady = false;
         _backToTopVisible = false;
-        _topHidden = false;
-        _reducedCompact = false;
-        TopCollapsibleBand.Visibility = Visibility.Visible;
-        TopCollapsibleBand.IsHitTestVisible = true;
         BackToTop.Visibility = Visibility.Collapsed;
-
-        MotionService.Changed -= OnMotionPreferenceChanged;
-        MotionService.Changed += OnMotionPreferenceChanged;
-
         _postersScroll = VisualTreeHelpers.FindDescendant<ScrollViewer>(Posters);
         if (_postersScroll is not null)
         {
             _postersScroll.ViewChanged -= OnBrowseScroll;
             _postersScroll.ViewChanged += OnBrowseScroll;
-            _postersScroll.ChangeView(null, 0, null, true);
+            ResizeShelf();
         }
 
-        SyncCollapsibleHeaderMetrics(forceRebind: true);
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (!IsLoaded) return;
             _browseLayoutReady = true;
-            SyncCollapsibleHeaderMetrics(forceRebind: true);
+            ResizeShelf();
+            if (_savedOffset > 0 && _savedShelf == (ViewModel.SelectedSite, ViewModel.SelectedCategory?.Id))
+                _postersScroll?.ChangeView(null, _savedOffset, null, true);
         });
     }
 
     private void OnPostersUnloaded(object sender, RoutedEventArgs e)
     {
         _browseLayoutReady = false;
-        MotionService.Changed -= OnMotionPreferenceChanged;
-        if (_postersScroll is not null) _postersScroll.ViewChanged -= OnBrowseScroll;
+        if (_postersScroll is not null)
+        {
+            _postersScroll.ViewChanged -= OnBrowseScroll;
+            _savedOffset = _postersScroll.VerticalOffset;
+        }
         _postersScroll = null;
-        MotionService.UnbindCollapsibleHeader(TopCollapsibleBand, StickyDockBand, FilterDockGlass, FilterDockDivider);
     }
 
-    private void OnMotionPreferenceChanged(object? sender, EventArgs e)
-    {
-        if (!IsLoaded) return;
-        SyncCollapsibleHeaderMetrics(forceRebind: true);
-    }
-
-    private void OnHeaderBandSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (!IsLoaded) return;
-        SyncCollapsibleHeaderMetrics(forceRebind: false);
-    }
-
-    private void SyncCollapsibleHeaderMetrics(bool forceRebind)
-    {
-        var topHeight = TopCollapsibleBand.Visibility == Visibility.Visible ? TopCollapsibleBand.ActualHeight : _collapseDistance;
-        var dockHeight = StickyDockBand.ActualHeight;
-        if (topHeight <= 0 || dockHeight <= 0) return;
-
-        var changed = Math.Abs(topHeight - _collapseDistance) > 0.5;
-        if (changed) _collapseDistance = topHeight;
-
-        if (!MotionService.CanAnimate)
-        {
-            MotionService.UnbindCollapsibleHeader(TopCollapsibleBand, StickyDockBand, FilterDockGlass, FilterDockDivider);
-            ApplyReducedMotionState(_postersScroll?.VerticalOffset ?? 0);
-            return;
-        }
-
-        TopCollapsibleBand.Visibility = Visibility.Visible;
-        var targetSpacer = topHeight + dockHeight + 6;
-        if (Math.Abs(ScrollTopSpacer.Height - targetSpacer) > 0.5)
-            ScrollTopSpacer.Height = targetSpacer;
-
-        if ((changed || forceRebind) && _postersScroll is not null)
-        {
-            MotionService.BindCollapsibleHeader(
-                _postersScroll,
-                TopCollapsibleBand,
-                StickyDockBand,
-                FilterDockGlass,
-                FilterDockDivider,
-                (float)topHeight);
-        }
-    }
-
-    private void ApplyReducedMotionState(double offset)
-    {
-        var compact = offset >= 40;
-        _reducedCompact = compact;
-        TopCollapsibleBand.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-        TopCollapsibleBand.IsHitTestVisible = !compact;
-        FilterDockGlass.Opacity = compact ? 1.0 : 0.0;
-        FilterDockDivider.Opacity = compact ? 0.0 : 1.0;
-        var dockHeight = Math.Max(56, StickyDockBand.ActualHeight);
-        ScrollTopSpacer.Height = compact ? dockHeight + 6 : _collapseDistance + dockHeight + 6;
-    }
-
-    private void OnOverlayPointerWheelChanged(object sender, PointerRoutedEventArgs e)
-    {
-        if (e.Handled || _postersScroll is null) return;
-        if (ScrollWheelBehavior.ForwardVerticalWheel(_postersScroll, e, this))
-            e.Handled = true;
-    }
-
-    private void OnTopClick(object sender, RoutedEventArgs e) => _postersScroll?.ChangeView(null, 0, null, disableAnimation: false);
+    private void OnTopClick(object sender, RoutedEventArgs e) =>
+        _postersScroll?.ChangeView(null, 0, null, disableAnimation: !MotionService.CanAnimate);
 
     private void OnBrowseScroll(object? sender, ScrollViewerViewChangedEventArgs e)
     {
         if (!_browseLayoutReady || _postersScroll is null) return;
-        var offset = _postersScroll.VerticalOffset;
-
-        if (!MotionService.CanAnimate)
-        {
-            if (offset > 0 && offset < 40) return;
-            var compact = offset >= 40;
-            if (compact != _reducedCompact) ApplyReducedMotionState(offset);
-            UpdateBackToTop(compact);
-            return;
-        }
-
-        var hideThreshold = Math.Max(36, _collapseDistance * 0.58);
-        var hideTop = offset >= hideThreshold;
-        if (hideTop != _topHidden)
-        {
-            _topHidden = hideTop;
-            TopCollapsibleBand.IsHitTestVisible = !hideTop;
-        }
-
-        var showFab = offset >= Math.Max(80, _collapseDistance * 0.85);
-        UpdateBackToTop(showFab);
+        UpdateBackToTop(_postersScroll.VerticalOffset > Math.Max(200, _postersScroll.ViewportHeight * .65));
     }
 
     private void UpdateBackToTop(bool visible)
@@ -341,7 +414,7 @@ public sealed partial class VodPage : Page
         MotionService.SetFloatingVisible(BackToTop, visible, offsetY: 16, hiddenScale: 0.84f);
     }
 
-    private void OnEmptyImportRepositoryClick(object sender, RoutedEventArgs e) => App.Window.Navigate("settings");
+    private void OnEmptyImportRepositoryClick(object sender, RoutedEventArgs e) => App.Window.OpenSourceSettings();
 
     private async void OnEmptyOpenLocalVideoClick(object sender, RoutedEventArgs e)
     {
@@ -353,10 +426,10 @@ public sealed partial class VodPage : Page
             var file = await picker.PickSingleFileAsync();
             if (file is not null) App.Window.OpenLocal(file.Path);
         }
-        catch (Exception ex) { ViewModel.StatusMessage = "打开本地视频失败：" + ex.Message; }
+        catch (Exception ex) { WelcomeStatus.Text = ViewModel.StatusMessage = "打开本地视频失败：" + ex.Message; }
     }
 
-    private async void OnCategorySelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void OnCategorySelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingCategory) return;
         if (CategoryNavList.SelectedItem is not VodCategory category) return;
@@ -367,10 +440,7 @@ public sealed partial class VodPage : Page
             try { CategoryNavList.SelectedItem = ViewModel.SelectedCategory; }
             finally { _syncingCategory = false; }
             _categoryNav.Sync(animate: false);
-            if (XamlRoot is null) return;
-            using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
-            try { await DialogKit.ShowAsync(dialog); }
-            catch (Exception) { ViewModel.StatusMessage = "B 站账号面板无法打开，请重试。"; }
+            App.Window.OpenBilibiliLibrary();
             return;
         }
 
@@ -398,19 +468,153 @@ public sealed partial class VodPage : Page
         if (!args.InRecycleQueue && args.Item is VodCardViewModel vm) _ = vm.LoadVisualAsync();
     }
 
-    private void OnPosterViewportChanged(object sender, SizeChangedEventArgs args)
+    private void OnPosterViewportChanged(object sender, SizeChangedEventArgs args) => ResizeShelf();
+
+    private void OnSpotlightSizeChanged(object sender, SizeChangedEventArgs args)
     {
-        if (sender is not GridView { ItemsPanelRoot: ItemsWrapGrid panel }) return;
-        const double posterWidth = 188, columnGap = 18;
-        var width = Math.Max(1, args.NewSize.Width);
-        var columns = Math.Max(1, (int)((width + columnGap) / (posterWidth + columnGap)));
-        panel.ItemWidth = Math.Floor(width / columns);
-        panel.ItemHeight = 356;
+        if (sender is Grid grid) LayoutFeature(grid);
     }
 
-    private void OnFeaturedLoaded(object sender, RoutedEventArgs e)
+    private sealed record FeatureParts(
+        Border Art, ImageBrush Image, Grid? Wash, Microsoft.UI.Xaml.Shapes.Rectangle? Floor,
+        LinearGradientBrush? Edge, StackPanel? Caption, TextBlock? Title, long Subscription, long? CaptionSubscription);
+
+    private readonly Dictionary<Grid, FeatureParts> _features = [];
+
+    private void OnFeatureLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: VodCardViewModel card }) _ = card.LoadVisualAsync();
+        if (sender is not Grid grid || _features.ContainsKey(grid)) return;
+        FrameworkElement? Part(string name) => VisualTreeHelpers.FindDescendantByName(grid, name);
+        if (Part("GalleryArt") is not Border { Background: ImageBrush brush } art) return;
+        // Cached bitmaps can already be decoded by the time they are assigned. ImageOpened alone
+        // misses those swaps, leaving a landscape still in the narrow portrait frame.
+        var token = brush.RegisterPropertyChangedCallback(ImageBrush.ImageSourceProperty, (_, _) => LayoutFeature(grid));
+        var heading = Part("FeatureTitle") as TextBlock;
+        var caption = Part("CaptionInfo") as StackPanel;
+        var captionToken = caption == null ? heading?.RegisterPropertyChangedCallback(TagProperty, (_, _) => LayoutFeature(grid)) : null;
+        _features.Add(grid, new(art, brush, Part("Wash") as Grid, Part("GlassFloor") as Microsoft.UI.Xaml.Shapes.Rectangle,
+            (Part("FeatureEdge") as Microsoft.UI.Xaml.Shapes.Rectangle)?.Fill as LinearGradientBrush,
+            caption, heading, token, captionToken));
+        brush.ImageOpened += OnFeatureImageOpened;
+        grid.DataContextChanged += OnFeatureContextChanged;
+        grid.Unloaded += OnFeatureUnloaded;
+        LayoutFeature(grid);
+    }
+
+    private void OnFeatureUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Grid grid || !_features.Remove(grid, out var parts)) return;
+        grid.Unloaded -= OnFeatureUnloaded;
+        grid.DataContextChanged -= OnFeatureContextChanged;
+        if (parts.CaptionSubscription is { } captionToken)
+            parts.Title?.UnregisterPropertyChangedCallback(TagProperty, captionToken);
+        parts.Image.ImageOpened -= OnFeatureImageOpened;
+        parts.Image.UnregisterPropertyChangedCallback(ImageBrush.ImageSourceProperty, parts.Subscription);
+    }
+
+    private void OnFeatureContextChanged(FrameworkElement sender, DataContextChangedEventArgs e)
+    {
+        if (sender is Grid grid) LayoutFeature(grid);
+    }
+
+    private void OnFeatureImageOpened(object sender, RoutedEventArgs e)
+    {
+        foreach (var (grid, parts) in _features)
+            if (ReferenceEquals(parts.Image, sender)) LayoutFeature(grid);
+    }
+
+    private void RefreshFeatureTypography(object? sender, EventArgs e)
+    {
+        foreach (var grid in _features.Keys) LayoutFeature(grid);
+    }
+
+    // When a subtitle fits on its own line, keep it together instead of
+    // stranding the last glyph. Measure the selected typeface at its actual size.
+    private readonly TextBlock _headingMeasure = new();
+    private string PosterTitle(TextBlock label, double width)
+    {
+        var value = label.Tag as string ?? "";
+        if (value.Length is < 4 or > 100 || width < 1) return value;
+        var split = value.IndexOfAny(['：', ':', '·', '—']);
+        if (split < 1 || split > value.Length - 3) return value;
+        _headingMeasure.FontFamily = label.FontFamily;
+        _headingMeasure.FontWeight = label.FontWeight;
+        _headingMeasure.FontSize = label.FontSize;
+        bool Fits(string text)
+        {
+            _headingMeasure.Text = text;
+            _headingMeasure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return _headingMeasure.DesiredSize.Width <= width - 1;
+        }
+        if (Fits(value)) return value;
+        var first = value[..(split + 1)].TrimEnd();
+        var second = value[(split + 1)..].TrimStart();
+        return Fits(first) && Fits(second) ? first + "\n" + second : value;
+    }
+
+    private void LayoutFeature(Grid grid)
+    {
+        var width = grid.ActualWidth;
+        var height = grid.ActualHeight;
+        if (width <= 0 || height <= 0 || !_features.TryGetValue(grid, out var parts)) return;
+        var lead = parts.Edge is not null;
+        if (parts.Floor is { } floor)
+            floor.Height = Math.Min(height, Math.Max(height * (lead ? .77 : .51), (lead ? 182 : 146) * AppTypography.Scale));
+        var ratio = parts.Image.ImageSource is Microsoft.UI.Xaml.Media.Imaging.BitmapSource { PixelHeight: > 0, PixelWidth: > 0 } bitmap
+            ? bitmap.PixelWidth / (double)bitmap.PixelHeight : .68;
+        var portrait = ratio < 1.12;
+        var target = lead && portrait ? Math.Min(width, Math.Max(width * .615, height * ratio)) : width;
+        parts.Art.Width = target;
+        parts.Image.Stretch = lead ? Stretch.UniformToFill : Stretch.Uniform;
+        if (parts.Wash is { } wash) wash.Visibility = !lead || portrait ? Visibility.Visible : Visibility.Collapsed;
+        if (parts.Edge is not { } tint)
+        {
+            if (parts.Title is { } label)
+            {
+                var text = PosterTitle(label, width - 32);
+                if (label.Text != text) label.Text = text;
+            }
+            return;
+        }
+
+        var edge = 1 - target / width;
+        if (parts.Caption is { } content && parts.Title is { } title)
+        {
+            content.MaxWidth = Math.Max(128, width * (portrait ? .565 : .91) - 36);
+            content.Margin = new Thickness(0, 0, 0, portrait && height >= 284 ? Math.Round(height * .116) : 0);
+            var compact = height < 252 * AppTypography.Scale || width < 505;
+            if (grid.DataContext is VodCardViewModel card)
+                card.SetCompactFeature(compact || content.MaxWidth < 285 * AppTypography.Scale);
+            title.FontSize = AppTypography.Scale * (compact ? 25 : 36);
+            title.MaxLines = height < 165 * AppTypography.Scale ? 1 : 2;
+        }
+        tint.GradientStops[2].Offset = Math.Max(.17, edge);
+        tint.GradientStops[2].Color = Windows.UI.Color.FromArgb(portrait ? (byte)255 : (byte)62, 12, 24, 47);
+        tint.GradientStops[3].Offset = Math.Max(.52, edge + .26);
+    }
+
+    private void ResizeShelf()
+    {
+        if (Posters.ItemsPanelRoot is not ItemsWrapGrid panel || DataContext is not VodViewModel vm ||
+            Posters.ActualWidth < 1) return;
+        var site = vm.SelectedSite;
+        var video = site != null && (BilibiliVodProvider.Supports(site) || NativeVodProviderRouter.IsLiveRoom(site) ||
+            AcFunVodProvider.Supports(site) || TangDouVodProvider.Supports(site) || WweHighlightsProvider.Supports(site) ||
+            KanqiuVodProvider.Supports(site) || TuXiaoBeiVodProvider.Supports(site));
+        var wide = CoverStyle.SelectedIndex switch { 1 => true, 2 => false, _ => video };
+        var viewport = _postersScroll?.ViewportWidth ?? 0;
+        var available = viewport > 0 ? Math.Min(Posters.ActualWidth, viewport) : Posters.ActualWidth;
+        var layout = CoverLayout.Measure(available, wide, CoverSize.SelectedIndex, XamlRoot?.RasterizationScale ?? 1);
+        var strip = Math.Max(1, layout.CellWidth * layout.Columns - 14);
+        GalleryHost.Width = strip;
+        var height = wide
+            ? Math.Clamp(Math.Min(ActualHeight * .39, strip * .185), 172, 346)
+            : Math.Clamp(Math.Min(ActualHeight * .475, strip * .315), 215, 388);
+        GalleryHost.Height = height;
+        var side = wide ? (strip - 28) * .273 : Math.Clamp(height * .692, strip * .182, strip * .255);
+        SideColumnA.Width = SideColumnB.Width = new GridLength(Math.Max(1, Math.Floor(side)));
+        if (Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
+        if (Math.Abs(panel.ItemHeight - layout.CellHeight) > .01) panel.ItemHeight = layout.CellHeight;
     }
 
     private void OnCardClick(object sender, RoutedEventArgs e)

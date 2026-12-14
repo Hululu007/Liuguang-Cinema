@@ -29,10 +29,10 @@ public sealed partial class MainWindow
             var work = display.WorkArea;
             if (work.Width <= 0 || work.Height <= 0) return;
 
-            var ratioW = saved is { Width: > 0.1 and <= 1.0 } ? saved.Width : 0.62;
-            var ratioH = saved is { Height: > 0.1 and <= 1.0 } ? saved.Height : 0.68;
-            int width = Math.Clamp((int)Math.Round(work.Width * ratioW), Math.Min(saved is null ? 920 : 360, work.Width), work.Width);
-            int height = Math.Clamp((int)Math.Round(work.Height * ratioH), Math.Min(saved is null ? 640 : 280, work.Height), work.Height);
+            var ratioW = saved is { Width: > 0.1 and <= 1.0 } ? saved.Width : 0.75;
+            var ratioH = saved is { Height: > 0.1 and <= 1.0 } ? saved.Height : 0.75;
+            int width = Math.Clamp((int)Math.Round(work.Width * ratioW), Math.Min(360, work.Width), work.Width);
+            int height = Math.Clamp((int)Math.Round(work.Height * ratioH), Math.Min(280, work.Height), work.Height);
             int left = saved is null ? (work.Width - width) / 2 : Math.Clamp((int)Math.Round(saved.Left * work.Width), 0, Math.Max(0, work.Width - width));
             int top = saved is null ? (work.Height - height) / 2 : Math.Clamp((int)Math.Round(saved.Top * work.Height), 0, Math.Max(0, work.Height - height));
 

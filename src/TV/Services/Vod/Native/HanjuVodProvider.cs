@@ -158,14 +158,16 @@ public sealed partial class HanjuVodProvider(SourceHttpClient http) : INativePla
 
         var encrypted = Encoding.UTF8.GetString(exchange.Payload.Content).Trim();
         var streamUrl = DecryptMediaUrl(encrypted);
-        if (!streamUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        if (!Uri.TryCreate(streamUrl, UriKind.Absolute, out var media) || !SourceHttpClient.IsPublicHttpAddress(media) ||
+            DnsResolverService.IsLocalOrLanHost(media.Host))
             throw new InvalidDataException("韩迷解密后的播放地址无效。");
 
         var playHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["User-Agent"] = BrowserUa
+            ["User-Agent"] = BrowserUa,
+            ["Referer"] = Origin.AbsoluteUri
         };
-        return new SpiderPlayResult(streamUrl, playHeaders, 0, 0);
+        return new SpiderPlayResult(media.AbsoluteUri, playHeaders, 0, 0) { ReplaceHeaders = true };
     }
 
     private async Task<(IDocument Document, Uri FinalUri)> FetchHtmlAsync(string relativePath, CancellationToken token)

@@ -124,6 +124,8 @@ public sealed class PlaybackResolver(AppServices services)
 
         if (site?.Type is 3 or 4)
         {
+            if (forDownload && NetEaseMusicProvider.Supports(site))
+                throw new NotSupportedException("站点仅提供在线试听。");
             var isBilibili = BilibiliVodProvider.Supports(site);
             var nativeAdvanced = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
             var colorRestoration = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.ColorRestorationKey, token);
@@ -324,7 +326,6 @@ public sealed class PlaybackResolver(AppServices services)
                             await TryProbeHlsMediaInfoAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
                         }
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod &&
-                            selection.Playlist is not null &&
                             !string.IsNullOrWhiteSpace(selection.PreviewVariantUri) &&
                             Uri.TryCreate(payload.FinalUri, selection.PreviewVariantUri, out var previewUri) &&
                             MediaRequestHeaders.IsHttpAddress(previewUri))
@@ -586,7 +587,8 @@ public sealed class PlaybackResolver(AppServices services)
                 await ApplyProbedColorAsync(request, info, getHdrOutput, token);
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException or InvalidDataException)
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException or InvalidDataException)
         {
             Diagnostics.Log($"HLS 切片色彩探测跳过: {ex.GetType().Name}");
         }

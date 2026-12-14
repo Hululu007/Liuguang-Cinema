@@ -65,16 +65,22 @@ public sealed partial class AmnsVodProvider
     private static VodItem FeiqCard(SourceSite site, JsonElement item, string sport, bool playing)
     {
         var title = Text(item, "home_name") + " VS " + Text(item, "away_name");
-        var id = playing ? sport + "@" + Text(item, "match_id", "id") : "0";
-        return Card(site, id, title, Text(item, "home_logo", "away_logo"), Text(item, "alias_name") + " " + Text(item, "match_date", "date"));
+        var match = Text(item, "match_id", "id");
+        var id = match.Length == 0 || sport.Length == 0 ? "" : sport + "@" + match;
+        var info = (Text(item, "alias_name") + " " + Text(item, "match_date", "date")).Trim();
+        return Card(site, id, title, Text(item, "home_logo", "away_logo"),
+            playing ? info : ("待开赛 " + info).TrimEnd());
     }
     private async Task<CmsResponse> FeiqCategoryAsync(SourceSite site, string category, int page, CancellationToken token)
     {
         if (page > 1) return new CmsResponse { Page = page, PageCount = 1 };
         var root = await FeiqRequestAsync(site, "/v220/schedule", Fields("sport_id", category, "tab", "0", "hot", "0"), token, plaintext: true).ConfigureAwait(false);
         var groups = Items(Required(Required(root, "data", JsonValueKind.Object), "list", JsonValueKind.Array));
-        return new CmsResponse { PageCount = 1, List = groups.Where(v => Text(v, "tab") is "matching" or "notStarted")
-            .SelectMany(v => Items(Child(v, "list")).Select(e => FeiqCard(site, e, category, Text(v, "tab") == "matching"))).ToList() };
+        var result = groups.Where(v => Text(v, "tab") is "matching" or "notStarted")
+            .OrderByDescending(v => Text(v, "tab") == "matching")
+            .SelectMany(v => Items(Child(v, "list")).Select(e => FeiqCard(site, e, category, Text(v, "tab") == "matching")))
+            .Where(card => card.Id.Length > 0).DistinctBy(card => card.Id).ToList();
+        return new CmsResponse { Page = 1, PageCount = 1, List = result, Total = result.Count };
     }
     private async Task<CmsResponse> FeiqSearchAsync(SourceSite site, string keyword, int page, CancellationToken token)
     {
@@ -84,16 +90,20 @@ public sealed partial class AmnsVodProvider
             foreach (var item in Items(Child(group, "list")))
                 if (int.TryParse(Text(item, "match_status"), out var status) && status is >= 1 and < 8)
                     result.Add(FeiqCard(site, item, Text(item, "sport_id"), status > 1));
-        return Page(result, Math.Max(1, page), 18);
+        return Page(result.Where(card => card.Id.Length > 0).DistinctBy(card => card.Id).ToList(), Math.Max(1, page), 18);
     }
     private async Task<VodItem> FeiqDetailAsync(SourceSite site, string id, CancellationToken token)
     {
         var parts = id.Split('@', 2);
-        if (id == "0") throw new InvalidOperationException("飞球该场赛事尚未开赛，站点未提供直播间。");
-        if (parts.Length != 2) throw new InvalidDataException("飞球赛事标识无效。");
+        if (id == "0") return Card(site, id, "", remarks: "待开赛");
+        if (parts.Length != 2 || parts.Any(p => p.Length is < 1 or > 64 || p.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-'))))
+            throw new InvalidDataException("飞球赛事标识无效。");
         var root = await FeiqRequestAsync(site, "/v171/matchs_live", Fields("sport_id", parts[0], "match_id", parts[1], "page", "0", "page_size", "18"), token).ConfigureAwait(false);
-        var rooms = Items(Required(root, "data", JsonValueKind.Array)).Reverse();
-        var item = Card(site, id, "飞球直播");
+        var rooms = Items(Required(root, "data", JsonValueKind.Array)).Where(v => Text(v, "chatroom_id").Length != 0)
+            .Reverse().DistinctBy(v => Text(v, "chatroom_id"));
+        // Preserve the match title and teams from this source's schedule. An empty room list
+        // is a legitimate pre-match state, and will be checked again when the card is opened.
+        var item = Card(site, id, "");
         Lines(item, [("FeiLive", rooms.Select(v => (Text(v, "chatroom_id") == "888888888" ? "赛事原声" : Text(v, "user_nickname"), Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { room_id = Text(v, "chatroom_id"), sport_id = parts[0], match_id = parts[1] }))))))]);
         return item;
     }

@@ -29,8 +29,12 @@ $artifactsRoot = [IO.Path]::GetFullPath($artifacts).TrimEnd('\') + '\'
 if (-not ($release + '\').StartsWith($artifactsRoot, [StringComparison]::OrdinalIgnoreCase)) {
     throw "ReleaseDirectory must be a child of $artifacts; refusing to write or clean an arbitrary output directory."
 }
-if ((Test-Path -LiteralPath $release) -and ((Get-Item -LiteralPath $release).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw "ReleaseDirectory must not be a reparse point: $release"
+$candidate = [IO.DirectoryInfo]::new($release)
+while ($candidate -and ($candidate.FullName.TrimEnd('\') + '\').StartsWith($artifactsRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($candidate.Exists -and ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "ReleaseDirectory must not cross a reparse point: $($candidate.FullName)"
+    }
+    $candidate = $candidate.Parent
 }
 $release = (New-Item -ItemType Directory -Force -Path $release).FullName
 if (-not ('TV.InstallerBuild.InstallerOutputIntegrity' -as [type])) {
@@ -293,6 +297,8 @@ foreach ($native in "libvlc.dll", "libvlccore.dll", "plugins", "TV.exe", "vcrunt
     if (-not (Test-Path $path)) { throw "Publish asset is missing: $path" }
 }
 
+& (Join-Path $PSScriptRoot 'Test-PublishedAssets.ps1') -AppDirectory $publish
+
 $builtXbf = Join-Path $currentOutput "Views/VodPage.xbf"
 $publishedXbf = Join-Path $publish "Views/VodPage.xbf"
 if (-not (Test-Path $builtXbf)) { throw "Current XAML output is missing: $builtXbf" }
@@ -415,13 +421,16 @@ Get-ChildItem -LiteralPath $publish -Recurse -File |
 [IO.File]::WriteAllLines($manifestPath, $manifestLines, [Text.UTF8Encoding]::new($false))
 Write-Host ("Generated install-manifest.txt ({0} tracked files)" -f ($manifestLines.Count - 1)) -ForegroundColor Cyan
 
-$setupStage = Join-Path $root "artifacts/installer-$publishId"
+# A same-volume move preserves the integrity label of the file. Generate both
+# installers under the verified release root, including for -ReleaseDirectory.
+$setupStage = Join-Path $release "installer-$publishId"
 New-Item -ItemType Directory -Path $setupStage | Out-Null
-$setupOutput = Join-Path $setupStage "$installerName.exe"
-$isccArgs = @("/DMyAppVersion=$version", "/DPublishRoot=$publish", "/O$setupStage", "/F$installerName") + $isccSignArgs + @($issPath)
-& $iscc @isccArgs
-if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
 try {
+    Assert-ReleaseIntegrity $setupStage
+    $setupOutput = Join-Path $setupStage "$installerName.exe"
+    $isccArgs = @("/DMyAppVersion=$version", "/DPublishRoot=$publish", "/O$setupStage", "/F$installerName") + $isccSignArgs + @($issPath)
+    & $iscc @isccArgs
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
     Assert-ReleaseIntegrity $setupOutput
     Move-Item -LiteralPath $setupOutput -Destination $installer -Force
     Assert-ReleaseIntegrity $installer
@@ -500,10 +509,11 @@ if ($ForceFullUpdate) {
         }
         $baseExtract = (Resolve-Path -LiteralPath $IncrementalBaseDir).Path
         $patchPublish = Join-Path $root "artifacts/update-patch-$publishId"
-        $patchStage = Join-Path $root "artifacts/update-installer-$publishId"
+        $patchStage = Join-Path $release "update-installer-$publishId"
         New-Item -ItemType Directory -Path $patchStage | Out-Null
         $deleteInclude = Join-Path $root "artifacts/update-delete-$publishId.inc"
         try {
+            Assert-ReleaseIntegrity $patchStage
             $changedFiles = 0
             $changedBytes = 0L
             $currentRelSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)

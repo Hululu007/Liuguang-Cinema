@@ -71,12 +71,13 @@ public static class MotionService
     public static bool Enabled
     {
         get => _enabled;
-        set { _enabled = value; Changed?.Invoke(null, EventArgs.Empty); }
+        set { if (_enabled == value) return; _enabled = value; Changed?.Invoke(null, EventArgs.Empty); }
     }
 
     public static event EventHandler? Changed;
-    public static bool CanAnimate => Enabled && UiSettings.AnimationsEnabled;
-    public static bool CanRunAmbientLoops => CanAnimate && !_windowMinimized;
+    internal static void RefreshSystemPreferences() => Changed?.Invoke(null, EventArgs.Empty);
+    public static bool CanAnimate => Enabled && !_windowMinimized && UiSettings.AnimationsEnabled;
+    public static bool CanRunAmbientLoops => CanAnimate;
 
     /// <summary>
     /// Suspends decorative infinite compositor loops (beacons, radar waves) while the window is minimized to taskbar/tray
@@ -90,6 +91,22 @@ public static class MotionService
     }
 
     private static MotionState GetState(UIElement element) => States.GetOrCreateValue(element);
+
+    internal static void ReleasePointer(XamlRoot? root)
+    {
+        if (root is null) return;
+        foreach (var (element, state) in States)
+        {
+            if (!state.TactileWired || !(state.IsPressed || state.IsHovered) ||
+                !element.DispatcherQueue.HasThreadAccess || !ReferenceEquals(element.XamlRoot, root)) continue;
+            state.IsPressed = state.IsHovered = false;
+            var visual = ElementCompositionPreview.GetElementVisual(element);
+            visual.StopAnimation(nameof(Visual.Scale));
+            visual.StopAnimation("Translation");
+            visual.Scale = Vector3.One;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        }
+    }
 
     private static CompositorCache GetCache(Compositor compositor) =>
         CompositorCaches.GetValue(compositor, static c => new CompositorCache(c));
@@ -187,6 +204,17 @@ public static class MotionService
         return anim;
     }
 
+    internal static void RevealPlaceholder(FrameworkElement element)
+    {
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        visual.StopAnimation(nameof(Visual.Opacity));
+        visual.Opacity = 1;
+        // Keep fast memory/disk cache hits from flashing alternate art.
+        if (CanAnimate && element.Visibility == Visibility.Visible)
+            visual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(visual.Compositor,
+                1, 170, EaseOutQuint(visual.Compositor), from: 0, delayMs: 210));
+    }
+
     public static void AnimateFullscreenTransition(FrameworkElement element, bool entering)
     {
         var visual = PrepareVisual(element, centerPivot: true);
@@ -204,262 +232,92 @@ public static class MotionService
         visual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(compositor, Vector3.One, 220, EaseOutQuint(compositor), new Vector3(scale, scale, 1f)));
     }
 
-    /// <summary>
-    /// Choreography for page navigation transitions.
-    /// Completely interruptible if the user rapidly clicks across navigation tabs.
-    /// </summary>
-    public static void EnterPage(FrameworkElement element, PageTransitionKind kind)
+    public static void EnterPage(FrameworkElement page, PageTransitionKind kind)
     {
-        var state = GetState(element);
-        state.Token++;
-        var visual = PrepareVisual(element, centerPivot: true);
-        visual.Clip = null;
-
-        if (!CanAnimate)
-        {
-            visual.StopAnimation(nameof(Visual.Opacity));
-            visual.StopAnimation("Translation");
-            visual.StopAnimation(nameof(Visual.Scale));
-            visual.Opacity = 1f;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-            visual.Scale = Vector3.One;
-            return;
-        }
-
-        var c = visual.Compositor;
-        Vector3 startOffset;
-        Vector3 startScale;
-        int opacityMs;
-        int springPeriodMs;
-        float damping;
-
-        switch (kind)
-        {
-            case PageTransitionKind.DrillIn:
-                startOffset = new Vector3(30f, 0f, 0f);
-                startScale = new Vector3(0.984f, 0.984f, 1f);
-                opacityMs = 220;
-                springPeriodMs = 44;
-                damping = 0.88f;
-                break;
-            case PageTransitionKind.DrillOut:
-                startOffset = new Vector3(-24f, 0f, 0f);
-                startScale = new Vector3(1.012f, 1.012f, 1f);
-                opacityMs = 200;
-                springPeriodMs = 42;
-                damping = 0.90f;
-                break;
-            case PageTransitionKind.Immersive:
-                startOffset = Vector3.Zero;
-                startScale = new Vector3(0.968f, 0.968f, 1f);
-                opacityMs = 250;
-                springPeriodMs = 50;
-                damping = 0.92f;
-                break;
-            default: // TopLevel
-                startOffset = new Vector3(0f, 14f, 0f);
-                startScale = new Vector3(0.992f, 0.992f, 1f);
-                opacityMs = 210;
-                springPeriodMs = 44;
-                damping = 0.90f;
-                break;
-        }
-
-        visual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(c, 1f, opacityMs, EaseOutQuint(c), from: 0f));
-        visual.StartAnimation("Translation", CreateSpringVector3(c, Vector3.Zero, damping, springPeriodMs, startOffset));
-        visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, Vector3.One, damping, springPeriodMs, startScale));
+        // Top-level navigation, player startup and refresh are immediate. Only a change
+        // of hierarchy has a direction. Keep the first frame opaque, at native scale.
+        SlideAcross(page, kind switch { PageTransitionKind.DrillIn => 12, PageTransitionKind.DrillOut => -9, _ => 0 });
     }
 
-    /// <summary>
-    /// Subtle, crisp section switch entrance (Settings sections, Library tabs, Detail switch).
-    /// Supports optional horizontal direction for lateral tab switches.
-    /// </summary>
-    public static void EnterSection(FrameworkElement element, double offsetY = 12, double offsetX = 0)
+    public static void SlideAcross(FrameworkElement element, double distance)
     {
-        var state = GetState(element);
-        state.Token++;
         var visual = PrepareVisual(element);
-        visual.Clip = null;
-
-        if (!CanAnimate)
-        {
-            visual.StopAnimation(nameof(Visual.Opacity));
-            visual.StopAnimation("Translation");
-            visual.Opacity = 1f;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-            return;
-        }
-
+        visual.StopAnimation("Translation");
+        visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        if (!CanAnimate || distance == 0) return;
         var c = visual.Compositor;
-        visual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(c, 1f, 195, EaseOutQuint(c), from: 0f));
-        visual.StartAnimation("Translation",
-            CreateSpringVector3(c, Vector3.Zero, 0.89f, 40, new Vector3((float)offsetX, (float)offsetY, 0f)));
+        var from = new Vector3((float)Math.Clamp(distance, -14, 14), 0, 0);
+        visual.StartAnimation("Translation", CreateVector3KeyFrame(c, Vector3.Zero, 158, EaseOutQuint(c), from));
     }
 
-    /// <summary>
-    /// Choreographed editorial cascade across major page bands (e.g., Masthead -> Filter Dock -> Main Grid).
-    /// Runs natively on the Compositor via DelayTime with tight cap (<= 105ms) so it feels instantaneous yet layered.
-    /// </summary>
-    public static void StaggerEntrance(double offsetY = 12, int stepMs = 35, params FrameworkElement?[] elements)
-    {
-        var idx = 0;
-        foreach (var element in elements)
-        {
-            if (element is null || element.Visibility != Visibility.Visible) continue;
-            var state = GetState(element);
-            state.Token++;
-            var visual = PrepareVisual(element);
-            visual.Clip = null;
+    public static void GlideVerticalIndicator(FrameworkElement indicator, double targetY, bool animate) =>
+        PlaceIndicator(indicator, targetY, vertical: true, pill: false, animate);
 
-            if (!CanAnimate)
-            {
-                visual.StopAnimation(nameof(Visual.Opacity));
-                visual.StopAnimation("Translation");
-                visual.Opacity = 1f;
-                visual.Properties.InsertVector3("Translation", Vector3.Zero);
-                continue;
-            }
-
-            var delay = Math.Min(idx * stepMs, 105);
-            var c = visual.Compositor;
-            visual.StartAnimation(nameof(Visual.Opacity),
-                CreateScalarKeyFrame(c, 1f, 210, EaseOutQuint(c), from: 0f, delayMs: delay));
-            visual.StartAnimation("Translation",
-                CreateSpringVector3(c, Vector3.Zero, 0.90f, 42, new Vector3(0f, (float)offsetY, 0f), delayMs: delay));
-            idx++;
-        }
-    }
-
-    /// <summary>
-    /// Elastic spring-physics vertical rail indicator glide (Main sidebar + Settings section rail).
-    /// Velocity-inheriting & mid-flight interruptible with subtle travel-proportional stretch pulse.
-    /// </summary>
-    public static void GlideVerticalIndicator(FrameworkElement indicator, double targetY, bool animate)
-    {
-        var state = GetState(indicator);
-        var visual = PrepareVisual(indicator, centerPivot: true);
-        var target = new Vector3(0f, (float)targetY, 0f);
-        var prevY = state.LastIndicatorPos;
-        state.LastIndicatorPos = targetY;
-        indicator.Opacity = 1.0;
-
-        if (!animate || !CanAnimate)
-        {
-            visual.StopAnimation("Translation");
-            visual.StopAnimation(nameof(Visual.Scale));
-            visual.StopAnimation(nameof(Visual.Opacity));
-            visual.Properties.InsertVector3("Translation", target);
-            visual.Scale = Vector3.One;
-            visual.Opacity = 1f;
-            return;
-        }
-
-        var c = visual.Compositor;
-        visual.StopAnimation(nameof(Visual.Opacity));
-        visual.Opacity = 1f;
-        visual.StartAnimation("Translation", CreateSpringVector3(c, target, dampingRatio: 0.76f, periodMs: 36));
-
-        var travel = double.IsNaN(prevY) ? 0d : Math.Abs(targetY - prevY);
-        if (travel > 8d)
-        {
-            var stretchY = (float)Math.Clamp(1.0 + travel / 170.0, 1.14, 1.42);
-            var squashX = (float)Math.Clamp(1.0 - (stretchY - 1.0) * 0.25, 0.88, 0.96);
-            visual.StartAnimation(nameof(Visual.Scale),
-                CreateSpringVector3(c, Vector3.One, dampingRatio: 0.74f, periodMs: 34,
-                    initialValue: new Vector3(squashX, stretchY, 1f)));
-        }
-    }
-
-    /// <summary>
-    /// Elastic spring-physics horizontal segmented pill glide (Vod category chips & Library segmented track).
-    /// Smoothly translates X while preserving true rounded geometry and giving subtle kinetic squeeze.
-    /// </summary>
     public static void GlideHorizontalPill(FrameworkElement pill, double targetX, double targetWidth, bool animate)
     {
-        var state = GetState(pill);
-        var visual = PrepareVisual(pill, centerPivot: true);
-        var target = new Vector3((float)targetX, 0f, 0f);
-        var prevX = state.LastIndicatorPos;
-        state.LastIndicatorPos = targetX;
-        pill.Opacity = 1.0;
-
-        if (targetWidth > 0 && Math.Abs(pill.Width - targetWidth) > 0.5)
+        if (targetWidth > 0 && (!double.IsFinite(pill.Width) || Math.Abs(pill.Width - targetWidth) > .5))
             pill.Width = targetWidth;
-
-        if (!animate || !CanAnimate)
-        {
-            visual.StopAnimation("Translation");
-            visual.StopAnimation(nameof(Visual.Scale));
-            visual.StopAnimation(nameof(Visual.Opacity));
-            visual.Properties.InsertVector3("Translation", target);
-            visual.Scale = Vector3.One;
-            visual.Opacity = 1f;
-            return;
-        }
-
-        var c = visual.Compositor;
-        visual.StopAnimation(nameof(Visual.Opacity));
-        visual.Opacity = 1f;
-        visual.StartAnimation("Translation", CreateSpringVector3(c, target, dampingRatio: 0.80f, periodMs: 34));
-
-        var travel = double.IsNaN(prevX) ? 0d : Math.Abs(targetX - prevX);
-        if (travel > 12d)
-        {
-            var stretchX = (float)Math.Clamp(1.0 + travel / 520.0, 1.03, 1.09);
-            visual.StartAnimation(nameof(Visual.Scale),
-                CreateSpringVector3(c, Vector3.One, dampingRatio: 0.78f, periodMs: 32,
-                    initialValue: new Vector3(stretchX, 0.95f, 1f)));
-        }
+        PlaceIndicator(pill, targetX, vertical: false, pill: true, animate);
     }
 
-    /// <summary>
-    /// Elastic spring-physics fixed-width horizontal bar glide (CloudDrive account cards bottom indicator).
-    /// Mirrors GlideVerticalIndicator with travel-proportional horizontal stretch pulse.
-    /// </summary>
-    public static void GlideHorizontalBar(FrameworkElement bar, double targetX, bool animate)
+    public static void GlideHorizontalBar(FrameworkElement bar, double targetX, bool animate) =>
+        PlaceIndicator(bar, targetX, vertical: false, pill: false, animate);
+
+    private static void PlaceIndicator(FrameworkElement indicator, double destination, bool vertical, bool pill, bool animate)
     {
-        var state = GetState(bar);
-        var visual = PrepareVisual(bar, centerPivot: true);
-        var target = new Vector3((float)targetX, 0f, 0f);
-        var prevX = state.LastIndicatorPos;
-        state.LastIndicatorPos = targetX;
-        bar.Opacity = 1.0;
+        if (!double.IsFinite(destination)) return;
+        var state = GetState(indicator);
+        var previous = state.LastIndicatorPos;
+        var distance = Math.Abs(previous - destination);
+        var wasVisible = indicator.Opacity > 0;
+        if (animate && wasVisible && distance < .25 && CanAnimate) return;
+        var visual = PrepareVisual(indicator, centerPivot: true);
+        state.LastIndicatorPos = destination;
+        indicator.Opacity = 1;
+        visual.StopAnimation(nameof(Visual.Opacity));
+        visual.Opacity = 1;
 
-        if (!animate || !CanAnimate)
+        // Commit the correct layout position immediately. Composition animates only a temporary
+        // offset back to zero, so reattachment, reduced motion and stopped rendering can't leave
+        // an old selection on the rail. A rapid second click picks up the in-flight offset.
+        if (indicator.RenderTransform is not Microsoft.UI.Xaml.Media.TranslateTransform position)
+            indicator.RenderTransform = position = new Microsoft.UI.Xaml.Media.TranslateTransform();
+        if (vertical) position.Y = destination;
+        else position.X = destination;
+
+        if (!animate || !wasVisible || !CanAnimate || !double.IsFinite(previous) || distance < 1)
         {
             visual.StopAnimation("Translation");
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
             visual.StopAnimation(nameof(Visual.Scale));
-            visual.StopAnimation(nameof(Visual.Opacity));
-            visual.Properties.InsertVector3("Translation", target);
             visual.Scale = Vector3.One;
-            visual.Opacity = 1f;
             return;
         }
 
         var c = visual.Compositor;
-        visual.StopAnimation(nameof(Visual.Opacity));
-        visual.Opacity = 1f;
-        visual.StartAnimation("Translation", CreateSpringVector3(c, target, dampingRatio: 0.76f, periodMs: 36));
-
-        var travel = double.IsNaN(prevX) ? 0d : Math.Abs(targetX - prevX);
-        if (travel > 8d)
-        {
-            var stretchX = (float)Math.Clamp(1.0 + travel / 190.0, 1.14, 1.44);
-            var squashY = (float)Math.Clamp(1.0 - (stretchX - 1.0) * 0.25, 0.86, 0.96);
-            visual.StartAnimation(nameof(Visual.Scale),
-                CreateSpringVector3(c, Vector3.One, dampingRatio: 0.74f, periodMs: 34,
-                    initialValue: new Vector3(stretchX, squashY, 1f)));
-        }
+        var duration = (int)Math.Clamp(145 + Math.Sqrt(distance) * 3.7, 160, 242);
+        var axis = vertical ? Vector3.UnitY : Vector3.UnitX;
+        using var travel = CreateVector3KeyFrame(c, Vector3.Zero, duration, EaseOutQuint(c));
+        travel.SetVector3Parameter("delta", axis * (float)(previous - destination));
+        travel.InsertExpressionKeyFrame(0, "this.StartingValue + delta");
+        visual.StartAnimation("Translation", travel);
+        using var stretch = CreateVector3KeyFrame(c, Vector3.One, duration, EaseOutQuint(c));
+        var amount = (float)Math.Min(pill ? .045 : .22, distance / (pill ? 2200 : 650));
+        stretch.InsertKeyFrame(.24f, Vector3.One + axis * amount, EaseOutQuint(c));
+        visual.StartAnimation(nameof(Visual.Scale), stretch);
     }
 
-    /// <summary>
-    /// Cleanly hides a gliding navigation indicator when there is no active selection or the active item scrolled out of view.
-    /// </summary>
     public static void HideNavIndicator(FrameworkElement indicator)
     {
+        GetState(indicator).LastIndicatorPos = double.NaN;
+        indicator.Opacity = 0;
         var visual = PrepareVisual(indicator, centerPivot: true);
+        visual.StopAnimation("Translation");
+        visual.StopAnimation(nameof(Visual.Scale));
         visual.StopAnimation(nameof(Visual.Opacity));
-        visual.Opacity = 0f;
+        visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        visual.Scale = Vector3.One;
+        visual.Opacity = 0;
     }
 
     /// <summary>
@@ -470,7 +328,7 @@ public static class MotionService
 
     /// <summary>
     /// Dual-layer depth card hover: card lifts smoothly while the inner clipped artwork performs an
-    /// independent micro-zoom (1.055x) and the frosted play medallion springs into focus.
+    /// independent micro-zoom (1.032x) and the frosted play medallion springs into focus.
     /// </summary>
     public static void SetCardHover(
         FrameworkElement card,
@@ -487,8 +345,8 @@ public static class MotionService
         {
             visual.StopAnimation(nameof(Visual.Scale));
             visual.StopAnimation("Translation");
-            visual.Scale = hovered ? new Vector3(1.02f, 1.02f, 1f) : Vector3.One;
-            visual.Properties.InsertVector3("Translation", hovered ? new Vector3(0f, -3f, 0f) : Vector3.Zero);
+            visual.Scale = Vector3.One;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
             if (artworkZoom is not null)
             {
                 var av = PrepareVisual(artworkZoom, centerPivot: true);
@@ -506,15 +364,15 @@ public static class MotionService
         }
 
         var c = visual.Compositor;
-        var targetScale = hovered ? new Vector3(1.022f, 1.022f, 1f) : Vector3.One;
-        var targetLift = hovered ? new Vector3(0f, -4f, 0f) : Vector3.Zero;
+        var targetScale = state.IsPressed ? new Vector3(0.985f, 0.985f, 1f) : hovered ? new Vector3(1.012f, 1.012f, 1f) : Vector3.One;
+        var targetLift = hovered ? new Vector3(0f, -2.5f, 0f) : Vector3.Zero;
         visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, targetScale, 0.80f, 36));
         visual.StartAnimation("Translation", CreateSpringVector3(c, targetLift, 0.82f, 36));
 
         if (artworkZoom is not null)
         {
             var av = PrepareVisual(artworkZoom, centerPivot: true);
-            var artScale = hovered ? new Vector3(1.055f, 1.055f, 1f) : Vector3.One;
+            var artScale = hovered ? new Vector3(1.032f, 1.032f, 1f) : Vector3.One;
             av.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, artScale, 0.86f, 44));
         }
 
@@ -604,11 +462,11 @@ public static class MotionService
         var visual = PrepareVisual(card, centerPivot: true);
         var c = visual.Compositor;
         var targetScale = pressed
-            ? new Vector3(0.978f, 0.978f, 1f)
-            : state.IsHovered ? new Vector3(1.022f, 1.022f, 1f) : Vector3.One;
+            ? new Vector3(0.985f, 0.985f, 1f)
+            : state.IsHovered ? new Vector3(1.012f, 1.012f, 1f) : Vector3.One;
         var targetLift = pressed
             ? new Vector3(0f, -1f, 0f)
-            : state.IsHovered ? new Vector3(0f, -4f, 0f) : Vector3.Zero;
+            : state.IsHovered ? new Vector3(0f, -2.5f, 0f) : Vector3.Zero;
         visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, targetScale, 0.84f, 28));
         visual.StartAnimation("Translation", CreateSpringVector3(c, targetLift, 0.86f, 28));
     }
@@ -637,13 +495,39 @@ public static class MotionService
                 return;
             }
             var c = visual.Compositor;
-            var s = state.IsPressed ? pressScale : state.IsHovered ? hoverScale : 1f;
-            var y = state.IsPressed ? 0.5f : state.IsHovered ? hoverLiftY : 0f;
-            var period = state.IsPressed ? 26 : 34;
-            visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, new Vector3(s, s, 1f), 0.82f, period));
-            visual.StartAnimation("Translation", CreateSpringVector3(c, new Vector3(0f, y, 0f), 0.84f, period));
+            // Short contact response keeps glyphs legible. The light on the surface already
+            // signals hover, so wide controls should neither lift nor drift across baselines.
+            var glyph = element.ActualWidth <= 84 && element.ActualHeight <= 84 &&
+                element.ActualWidth <= element.ActualHeight * 1.35;
+            var press = Math.Clamp(pressScale, glyph ? .935f : .975f, 1f);
+            var hover = glyph ? Math.Min(hoverScale, 1.025f) : 1f;
+            var s = state.IsPressed ? press : state.IsHovered ? hover : 1f;
+            var y = glyph && !state.IsPressed && state.IsHovered ? Math.Clamp(hoverLiftY, -.5f, 0) : 0f;
+            var duration = state.IsPressed ? 72 : 138;
+            visual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(c, new Vector3(s, s, 1f), duration, EaseOutQuint(c)));
+            if (hoverLiftY != 0)
+                visual.StartAnimation("Translation", CreateVector3KeyFrame(c, new Vector3(0f, y, 0f), duration, EaseOutQuint(c)));
         }
 
+        void ResetPose()
+        {
+            if (!state.IsPressed && !state.IsHovered) return;
+            state.IsPressed = state.IsHovered = false;
+            var visual = PrepareVisual(element, centerPivot: true);
+            visual.StopAnimation(nameof(Visual.Scale));
+            visual.StopAnimation("Translation");
+            visual.Scale = Vector3.One;
+            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        }
+
+        element.Unloaded += (_, _) => ResetPose();
+        if (element is Control button) button.IsEnabledChanged += (_, _) => { if (!button.IsEnabled) ResetPose(); };
+        element.PointerCaptureLost += (_, _) =>
+        {
+            if (!state.IsPressed) return;
+            state.IsPressed = false;
+            UpdatePose();
+        };
         element.PointerEntered += (_, _) => { state.IsHovered = true; UpdatePose(); };
         element.PointerExited += (_, _) => { state.IsHovered = false; state.IsPressed = false; UpdatePose(); };
         element.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => { state.IsPressed = true; UpdatePose(); }), handledEventsToo: true);
@@ -908,46 +792,29 @@ public static class MotionService
         }
 
         var c = layerVisual.Compositor;
+        // The video stays fixed. Bring the controls into focus in place and allow a
+        // reversal from the current composition value, including halfway through a hide.
         if (visible)
         {
-            var fromHidden = wasCollapsed || layerVisual.Opacity <= 0.02f;
             layerVisual.StartAnimation(nameof(Visual.Opacity),
-                CreateScalarKeyFrame(c, 1f, 185, EaseOutQuint(c), fromHidden ? 0f : null));
-
-            if (topVisual is not null)
-                topVisual.StartAnimation("Translation",
-                    CreateSpringVector3(c, Vector3.Zero, 0.88f, 38, fromHidden ? new Vector3(0f, -18f, 0f) : null));
-
+                CreateScalarKeyFrame(c, 1f, 130, EaseOutQuint(c), wasCollapsed ? 0f : null));
             if (bottomVisual is not null)
-            {
-                bottomVisual.StartAnimation("Translation",
-                    CreateSpringVector3(c, Vector3.Zero, 0.86f, 40, fromHidden ? new Vector3(0f, 24f, 0f) : null));
-                bottomVisual.StartAnimation(nameof(Visual.Scale),
-                    CreateSpringVector3(c, Vector3.One, 0.88f, 40, fromHidden ? new Vector3(0.984f, 0.984f, 1f) : null));
-            }
+                bottomVisual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(c, Vector3.One, 165,
+                    EaseOutQuint(c), wasCollapsed ? new Vector3(.996f, .996f, 1f) : null));
+            return;
         }
-        else
+
+        var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) =>
         {
-            var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
-            layerVisual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(c, 0f, 215, EaseInCubic(c)));
-            if (topVisual is not null)
-                topVisual.StartAnimation("Translation",
-                    CreateVector3KeyFrame(c, new Vector3(0f, -20f, 0f), 200, EaseInCubic(c)));
-            if (bottomVisual is not null)
-            {
-                bottomVisual.StartAnimation("Translation",
-                    CreateVector3KeyFrame(c, new Vector3(0f, 26f, 0f), 210, EaseInCubic(c)));
-                bottomVisual.StartAnimation(nameof(Visual.Scale),
-                    CreateVector3KeyFrame(c, new Vector3(0.982f, 0.982f, 1f), 210, EaseInCubic(c)));
-            }
-            batch.End();
-            batch.Completed += (_, _) =>
-            {
-                if (state.Token == token)
-                    controlsLayer.Visibility = Visibility.Collapsed;
-                batch.Dispose();
-            };
-        }
+            if (state.Token == token) controlsLayer.Visibility = Visibility.Collapsed;
+            batch.Dispose();
+        };
+        layerVisual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(c, 0f, 156, EaseInOutSine(c)));
+        if (bottomVisual is not null)
+            bottomVisual.StartAnimation(nameof(Visual.Scale),
+                CreateVector3KeyFrame(c, new Vector3(.996f, .996f, 1f), 154, EaseInOutSine(c)));
+        batch.End();
     }
 
     /// <summary>
@@ -1068,107 +935,5 @@ public static class MotionService
         var visual = PrepareVisual(backdrop);
         visual.StopAnimation("Translation");
         visual.Properties.InsertVector3("Translation", Vector3.Zero);
-    }
-
-    /// <summary>
-    /// GPU-thread, 100% continuously interruptible collapsing top-card + sticky frosted dock choreography.
-    /// Directly driven by ScrollViewerManipulationPropertySet at 120Hz+ with zero per-frame layout thrashing.
-    /// </summary>
-    public static void BindCollapsibleHeader(
-        ScrollViewer scrollViewer,
-        FrameworkElement topBand,
-        FrameworkElement stickyDock,
-        FrameworkElement dockGlass,
-        FrameworkElement dockDivider,
-        float collapseDistance)
-    {
-        var h = Math.Max(1f, collapseDistance);
-        var topVisual = PrepareVisual(topBand, topCenterPivot: true);
-        var dockVisual = PrepareVisual(stickyDock);
-        var glassVisual = PrepareVisual(dockGlass);
-        var dividerVisual = PrepareVisual(dockDivider);
-
-        if (!CanAnimate)
-        {
-            UnbindCollapsibleHeader(topBand, stickyDock, dockGlass, dockDivider);
-            return;
-        }
-
-        // Clip the shared stage host on the GPU so upward-translating header visuals never bleed into the window title bar.
-        if (topBand.Parent is FrameworkElement stageHost)
-        {
-            var hostVisual = ElementCompositionPreview.GetElementVisual(stageHost);
-            hostVisual.Clip ??= hostVisual.Compositor.CreateInsetClip();
-        }
-
-        // XAML Opacity multiplies with Composition Visual Opacity; normalize XAML Opacity to 1 so GPU drives [0..1].
-        topBand.Opacity = 1.0;
-        dockGlass.Opacity = 1.0;
-        dockDivider.Opacity = 1.0;
-
-        var scrollProps = ElementCompositionPreview.GetScrollViewerManipulationPropertySet(scrollViewer);
-        var c = topVisual.Compositor;
-        var hText = h.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
-
-        // Top header + gallery cards: weighted parallax glide up, subtle depth recession (1.0 -> 0.955), and smooth fade out
-        // before the sticky dock arrives at the top edge.
-        var topTranslate = c.CreateExpressionAnimation(
-            $"Vector3(0.0, -Clamp(-Scroll.Translation.Y, 0.0, {hText}) * 0.48, 0.0)");
-        topTranslate.SetReferenceParameter("Scroll", scrollProps);
-        topVisual.StartAnimation("Translation", topTranslate);
-
-        var topScale = c.CreateExpressionAnimation(
-            $"Vector3(Lerp(1.0, 0.955, Clamp(-Scroll.Translation.Y / {hText}, 0.0, 1.0)), Lerp(1.0, 0.955, Clamp(-Scroll.Translation.Y / {hText}, 0.0, 1.0)), 1.0)");
-        topScale.SetReferenceParameter("Scroll", scrollProps);
-        topVisual.StartAnimation(nameof(Visual.Scale), topScale);
-
-        var topOpacity = c.CreateExpressionAnimation(
-            $"Clamp(1.0 - (-Scroll.Translation.Y / ({hText} * 0.72)), 0.0, 1.0)");
-        topOpacity.SetReferenceParameter("Scroll", scrollProps);
-        topVisual.StartAnimation(nameof(Visual.Opacity), topOpacity);
-
-        // Sticky filter dock: tracks scroll 1:1 from Y = H up to Y = 0 and docks cleanly at top.
-        var dockTranslate = c.CreateExpressionAnimation(
-            $"Vector3(0.0, Max(0.0, {hText} + Scroll.Translation.Y), 0.0)");
-        dockTranslate.SetReferenceParameter("Scroll", scrollProps);
-        dockVisual.StartAnimation("Translation", dockTranslate);
-
-        // Frosted glass backdrop materializes smoothly as dock approaches top; hairline divider fades away in tandem.
-        var glassOpacity = c.CreateExpressionAnimation(
-            $"Clamp((-Scroll.Translation.Y - {hText} * 0.45) / ({hText} * 0.48), 0.0, 1.0)");
-        glassOpacity.SetReferenceParameter("Scroll", scrollProps);
-        glassVisual.StartAnimation(nameof(Visual.Opacity), glassOpacity);
-
-        var dividerOpacity = c.CreateExpressionAnimation(
-            $"Clamp(1.0 - ((-Scroll.Translation.Y - {hText} * 0.30) / ({hText} * 0.38)), 0.0, 1.0)");
-        dividerOpacity.SetReferenceParameter("Scroll", scrollProps);
-        dividerVisual.StartAnimation(nameof(Visual.Opacity), dividerOpacity);
-    }
-
-    public static void UnbindCollapsibleHeader(
-        FrameworkElement topBand,
-        FrameworkElement stickyDock,
-        FrameworkElement dockGlass,
-        FrameworkElement dockDivider)
-    {
-        var topVisual = PrepareVisual(topBand, topCenterPivot: true);
-        topVisual.StopAnimation("Translation");
-        topVisual.StopAnimation(nameof(Visual.Scale));
-        topVisual.StopAnimation(nameof(Visual.Opacity));
-        topVisual.Properties.InsertVector3("Translation", Vector3.Zero);
-        topVisual.Scale = Vector3.One;
-        topVisual.Opacity = 1f;
-
-        var dockVisual = PrepareVisual(stickyDock);
-        dockVisual.StopAnimation("Translation");
-        dockVisual.Properties.InsertVector3("Translation", Vector3.Zero);
-
-        var glassVisual = PrepareVisual(dockGlass);
-        glassVisual.StopAnimation(nameof(Visual.Opacity));
-        glassVisual.Opacity = 1f;
-
-        var dividerVisual = PrepareVisual(dockDivider);
-        dividerVisual.StopAnimation(nameof(Visual.Opacity));
-        dividerVisual.Opacity = 1f;
     }
 }

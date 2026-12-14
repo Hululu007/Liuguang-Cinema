@@ -9,16 +9,18 @@ public sealed partial class BilibiliLoginDialog : ContentDialog, IDisposable
 {
     private readonly BilibiliAccountService _account;
     private CancellationTokenSource? _operation;
-    private string? _accountName;
+    private readonly int _initialRevision;
+    private bool _hasStoredSession;
 
     internal BilibiliLoginDialog(BilibiliAccountService account, XamlRoot root)
     {
         InitializeComponent();
         _account = account;
+        _initialRevision = account.AccountRevision;
         XamlRoot = root;
     }
 
-    internal bool AccountChanged { get; private set; }
+    internal bool AccountChanged => _initialRevision != _account.AccountRevision;
 
     private async void OnOpened(ContentDialog sender, ContentDialogOpenedEventArgs args)
     {
@@ -27,6 +29,9 @@ public sealed partial class BilibiliLoginDialog : ContentDialog, IDisposable
         AccountStatus.Text = "正在检查登录状态…";
         try
         {
+            _hasStoredSession = await _account.HasStoredSessionAsync(token);
+            token.ThrowIfCancellationRequested();
+            ShowSignOutAction();
             var name = await _account.GetAccountNameAsync(token);
             if (token.IsCancellationRequested) return;
             SetAccount(name);
@@ -77,7 +82,7 @@ public sealed partial class BilibiliLoginDialog : ContentDialog, IDisposable
                 }
                 if (result.State == BilibiliLoginState.SignedIn)
                 {
-                    AccountChanged = true;
+                    _hasStoredSession = true;
                     SetAccount(result.AccountName);
                     return;
                 }
@@ -111,11 +116,14 @@ public sealed partial class BilibiliLoginDialog : ContentDialog, IDisposable
     {
         var token = BeginOperation();
         ScanButton.IsEnabled = SignOutButton.IsEnabled = false;
+        QrProgress.IsActive = false;
+        QrFrame.Visibility = Visibility.Collapsed;
+        QrImage.Source = null;
         try
         {
             await _account.SignOutAsync(token);
             token.ThrowIfCancellationRequested();
-            AccountChanged = true;
+            _hasStoredSession = false;
             SetAccount(null);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -123,15 +131,16 @@ public sealed partial class BilibiliLoginDialog : ContentDialog, IDisposable
         finally { if (!token.IsCancellationRequested) ScanButton.IsEnabled = SignOutButton.IsEnabled = true; }
     }
 
+    private void ShowSignOutAction() => SignOutButton.Visibility = _hasStoredSession ? Visibility.Visible : Visibility.Collapsed;
+
     private void SetAccount(string? name)
     {
-        _accountName = name;
-        AccountStatus.Text = _accountName is null ? "未登录 B 站" : $"已登录 B 站 · {_accountName}";
-        ScanButton.Content = _accountName is null ? "扫码登录" : "切换账号";
-        SignOutButton.Visibility = _accountName is null ? Visibility.Collapsed : Visibility.Visible;
+        AccountStatus.Text = name is not null ? $"已登录 B 站 · {name}" : _hasStoredSession ? "登录已失效，请重新扫码" : "未登录 B 站";
+        ScanButton.Content = name is null ? "扫码登录" : "切换账号";
+        ShowSignOutAction();
         QrFrame.Visibility = Visibility.Collapsed;
         QrImage.Source = null;
-        ScanStatus.Text = "可用画质由视频和账号权限决定。";
+        ScanStatus.Text = string.Empty;
     }
 
     private CancellationToken BeginOperation()

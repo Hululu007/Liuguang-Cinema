@@ -81,7 +81,11 @@ public sealed class AppServices : IDisposable
         _aggregateDanmaku = new Lazy<AggregateDanmakuService>(() => new AggregateDanmakuService(_http.Value, Database));
         _bailianSubtitle = new Lazy<BailianSubtitleService>(() => new BailianSubtitleService(Database, _dns.Value));
         _realtimeSubtitle = new Lazy<RealtimeSubtitleService>(() => new RealtimeSubtitleService(_bailianSubtitle.Value));
+#if WINUI_PLAYBACK_QA
+        _player = new Lazy<PlayerService>(WindowPlaybackAudio.CreatePlayer);
+#else
         _player = new Lazy<PlayerService>(() => new PlayerService());
+#endif
         _playback = new Lazy<PlaybackResolver>(() => new PlaybackResolver(this));
 
         _repoPacks = new Lazy<RepoPackService>(() => new RepoPackService(_http.Value, _dns.Value, new SourceHttpClient(_dns.Value, null, useSystemDns: true)));
@@ -113,7 +117,7 @@ public sealed class AppServices : IDisposable
         _live = new Lazy<LiveService>(() => new LiveService(_http.Value));
         _epg = new Lazy<EpgService>(() => new EpgService(_http.Value));
         _douban = new Lazy<DoubanService>(() => new DoubanService(_http.Value, Database));
-        _localArtwork = new Lazy<LocalMediaArtwork>(() => new LocalMediaArtwork(_douban.Value));
+        _localArtwork = new Lazy<LocalMediaArtwork>(() => new LocalMediaArtwork(_douban.Value, _thumbnails));
         _images = new Lazy<ImageCacheService>(() => new ImageCacheService(_uiDispatcher, _dns.Value));
         _updates = new Lazy<AppUpdateService>(() => new AppUpdateService(_http.Value, _dns.Value, Database));
         _resolver = new Lazy<PlayUrlResolver>(() => new PlayUrlResolver(_http.Value));

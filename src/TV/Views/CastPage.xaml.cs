@@ -79,7 +79,6 @@ public sealed partial class CastPage : Page, IDisposable
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
-        MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, CastHeader, BodyGrid);
         MotionService.Changed -= OnMotionPreferenceChanged;
         MotionService.Changed += OnMotionPreferenceChanged;
         Player.VideoOutputRequested += OnVideoOutputRequested;
@@ -121,7 +120,8 @@ public sealed partial class CastPage : Page, IDisposable
     {
         var receiving = _receiver is not null;
         var waiting = receiving && _playing is null && _incoming is null;
-        StatusDot.Opacity = receiving ? 1 : 0.35;
+        StatusDot.Fill = ThemeResources.ResolveThemeBrush(StatusDot, receiving ? "PositiveBrush" : "SecondaryTextBrush");
+        StatusDot.Opacity = receiving ? 1 : .55;
         MotionService.SetBeaconPulsing(StatusDot, receiving);
         MotionService.SetRadarRingPulsing(RadarRingOuter, waiting, delayMs: 0);
         MotionService.SetRadarRingPulsing(RadarRingInner, waiting, delayMs: 1100);
@@ -131,16 +131,18 @@ public sealed partial class CastPage : Page, IDisposable
 
     private void UpdateLayoutForSize(double width)
     {
-        var narrow = width < 760 && !_fullScreen;
-        BodyLeftColumn.Width = _fullScreen ? new GridLength(0) : narrow ? new GridLength(1, GridUnitType.Star) : new GridLength(328);
-        BodyStageColumn.Width = narrow ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-        BodyTopRow.Height = narrow ? new GridLength(2, GridUnitType.Star) : new GridLength(1, GridUnitType.Star);
-        BodyBottomRow.Height = narrow ? new GridLength(3, GridUnitType.Star) : new GridLength(0);
-        BodyGrid.ColumnSpacing = narrow || _fullScreen ? 0 : 24;
+        var narrow = width < 860 && !_fullScreen;
+        BodyLeftColumn.Width = new GridLength(1, GridUnitType.Star);
+        BodyStageColumn.Width = narrow || _fullScreen ? new GridLength(0) :
+            new GridLength(Math.Clamp(width * .27, 304, 420));
+        BodyTopRow.Height = new GridLength(1, GridUnitType.Star);
+        BodyBottomRow.Height = narrow ? new GridLength(Math.Clamp(ActualHeight * .37, 130, 264)) : new GridLength(0);
+        BodyGrid.ColumnSpacing = narrow || _fullScreen ? 0 : 20;
         BodyGrid.RowSpacing = narrow ? 12 : 0;
-        Grid.SetRow(StageFrame, narrow ? 1 : 0);
-        Grid.SetColumn(StageFrame, narrow ? 0 : 1);
-        Radar.Visibility = narrow && ActualHeight < 620 ? Visibility.Collapsed : Visibility.Visible;
+        Grid.SetRow(CastScroll, narrow ? 1 : 0);
+        Grid.SetColumn(CastScroll, narrow ? 0 : 1);
+        if (!_fullScreen) PageLayout.Padding = narrow ? new Thickness(16, 8, 16, 12) : _pagePadding;
+        Radar.Visibility = narrow && ActualHeight < 480 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     internal void SetFullScreenLayout(bool enabled)
@@ -247,7 +249,6 @@ public sealed partial class CastPage : Page, IDisposable
         StatusText.Text = "待接收";
         if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
             FrameworkElementAutomationPeer.CreatePeerForElement(IncomingAnnouncement)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-        MotionService.EnterSection(Incoming, offsetY: -6);
         App.Window.NotifyCastOffer();
     }
 
@@ -427,6 +428,7 @@ public sealed partial class CastPage : Page, IDisposable
         var discoveryNote = !hasNetwork ? "等待连接局域网。连接后会自动恢复接收。"
             : discovery.IsDiscoverable ? $"DLNA 正在接收 · 已应答 {searches} 次设备搜索"
             : "DLNA 发现暂不可用，仍可扫码投屏。";
+        DiscoveryText.Visibility = Visibility.Visible;
         if (DiscoveryText.Text != discoveryNote) DiscoveryText.Text = discoveryNote;
         if (_playing is not { } offer)
         {
@@ -623,9 +625,10 @@ public sealed partial class CastPage : Page, IDisposable
         StartButton.Visibility = Visibility.Visible;
         ReceiverActions.Visibility = Visibility.Collapsed;
         StatusText.Text = "未开启";
-        StageTitle.Text = "接收手机媒体";
-        StageHint.Text = "手机和电脑连接同一 Wi-Fi";
-        DiscoveryText.Text = "开启后，从手机视频应用内搜索设备，或扫码发送视频。";
+        StageTitle.Text = "手机投屏";
+        StageHint.Text = "连接同一局域网";
+        DiscoveryText.Visibility = Visibility.Collapsed;
+        DiscoveryText.Text = string.Empty;
         Feedback.IsOpen = false;
         UpdateBeacon();
     }

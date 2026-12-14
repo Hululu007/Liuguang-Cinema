@@ -87,6 +87,9 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private readonly SearchScope _all = new("全部站点");
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
     private bool _configSubscribed;
+    private ConfigDocument? _scopeConfig;
+    private int _scopeRevision;
+    internal event EventHandler? ScopesChanged;
     private int _maximumRequests = 3;
 
     public ObservableCollection<VodCardViewModel> Rows { get; } = [];
@@ -129,9 +132,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     {
         _dispatcher.TryEnqueue(() =>
         {
-            if (services.Config.Current is not { } config) return;
-            CancelPending();
-            SetScopes(config);
+            if (_configSubscribed && services.Config.Current is { } config) SetScopes(config);
         });
     }
 
@@ -143,6 +144,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var keyword = Query.Trim();
         if (keyword.Length == 0) return;
 
+        if (services.Config.Current is { } current) SetScopes(current);
         CancelPending();
         foreach (var choice in Scopes) choice.Group = null;
         var cancellation = new CancellationTokenSource();
@@ -162,10 +164,16 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             var config = services.Config.Current ?? await services.Config.LoadAsync(false, token);
             token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(services.Config.Current, config))
+            {
+                CancelPending();
+                ShowsHistory = true;
+                return;
+            }
             SetScopes(config);
+            token.ThrowIfCancellationRequested();
             var explicitScope = Scope?.Site;
             var candidateChoices = Scopes.Where(choice => choice.Site is not null)
-                .Where(choice => explicitScope is not null || !services.SourceRecovery.IsUnsupportedNativeSite(choice.Site!))
                 .OrderByDescending(choice => explicitScope is not null && choice.Site == explicitScope)
                 .ThenBy(choice => Services.Vod.SourceRecoveryService.ComputeSitePriority(choice.Site!));
             _groups.AddRange(candidateChoices.Select(choice => new SearchGroup(choice.Site!)));
@@ -279,14 +287,24 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 group.Status = ex.Kind == SiteVerificationKind.ImageCaptcha ? "需要验证码" : "需要安全验证";
                 Diagnostics.Log($"站点搜索需要验证 ({group.Site.Key}): {ex.Kind}");
             }
+            catch (Services.Vod.SiteUnavailableException ex)
+            {
+                if (token.IsCancellationRequested) return;
+                if (ex.Reason is "android-native-library" or "arm-so-protected" or "encrypted-native-ext"
+                    or "remote-dex-loader" or "native-crypto-unverified")
+                    services.SourceRecovery.MarkUnsupportedNativeSite(group.Site);
+                group.State = SiteSearchState.Failed;
+                group.Status = ex.Cause;
+                group.CanRetry = !ex.IsPermanent;
+                Diagnostics.Log($"站点搜索尚不可用 ({group.Site.Key}): {ex.Reason}");
+            }
             catch (NotSupportedException ex)
             {
                 if (token.IsCancellationRequested) return;
-                services.SourceRecovery.MarkUnsupportedNativeSite(group.Site);
                 group.State = SiteSearchState.Failed;
-                group.Status = "需 Android 原生库";
-                group.CanRetry = false;
-                Diagnostics.Log($"站点搜索需原生库 ({group.Site.Key} / {group.Site.Api}): {ex.Message}");
+                group.Status = "此站点当前不支持该搜索方式";
+                group.CanRetry = true;
+                Diagnostics.Log($"站点搜索不支持 ({group.Site.Key}): {ex.GetType().Name}");
             }
             catch (Exception ex)
             {
@@ -317,16 +335,35 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     {
         var selectedKey = Scope?.Site?.Key;
         var available = config.Sites
-            .Where(site => site.IsSupported && site.Searchable != 0 &&
-                site.Tool == SourceTool.None &&
-                !Services.Vod.Native.PushVodProvider.Supports(site))
+            .Where(services.Vod.CanSearch)
+            .Where(site => !services.SourceRecovery.IsUnsupportedNativeSite(site))
             .OrderBy(Services.Vod.SourceRecoveryService.ComputeSitePriority)
             .ToArray();
-        if (Scopes.Count == available.Length + 1 && Scopes.Skip(1).Select(entry => entry.Site).SequenceEqual(available)) return;
+        if (ReferenceEquals(config, _scopeConfig) && Scopes.Count == available.Length + 1 &&
+            Scopes.Skip(1).Select(entry => entry.Site).SequenceEqual(available)) return;
+        // A repository can reuse site keys. Neither pending groups nor suggestions belong to its replacement.
+        if (_scopeConfig is not null)
+        {
+            CancelPending();
+            _groups.Clear();
+            _byTitle.Clear();
+            _workKeys.Clear();
+            ClearRows();
+            ShowsHistory = true;
+            SubmittedQuery = Status = string.Empty;
+            _suggestCache.Clear();
+            _slowSuggestSites.Clear();
+            _sessionTitles.Clear();
+            _sessionTitleSet.Clear();
+            if (!ReferenceEquals(config, _scopeConfig)) selectedKey = null;
+        }
+        _scopeRevision++;
+        _scopeConfig = config;
         Scopes.Clear();
         Scopes.Add(_all);
         foreach (var site in available) Scopes.Add(new SearchScope(site.Name, site));
         Scope = Scopes.FirstOrDefault(entry => entry.Site?.Key == selectedKey) ?? _all;
+        ScopesChanged?.Invoke(this, EventArgs.Empty);
     }
 
     [RelayCommand]
@@ -447,7 +484,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         IsSearching = remaining > 0;
         var hits = Rows.Count;
         var completed = _groups.Count - remaining;
-        Status = IsSearching ? $"{completed} / {_groups.Count} 站 · {hits} 条结果" : $"{hits} 条结果 · {_groups.Count} 个站点";
+        Status = Scope?.Site is not null ? $"{Scope.Name} · {Scope.Group?.Status ?? $"{hits} 条结果"}"
+            : IsSearching ? $"{completed} / {_groups.Count} 站 · {hits} 条结果" : $"{hits} 条结果 · {_groups.Count} 个站点";
     }
 
     partial void OnScopeChanged(SearchScope? value) => ApplyFilters();
@@ -462,8 +500,19 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         ShowsHistory = true;
     }
 
+    private bool _deferFilters;
+
+    internal void ResetFilters()
+    {
+        _deferFilters = true;
+        try { SelectedType = "全部"; Year = ""; SortIndex = 0; }
+        finally { _deferFilters = false; }
+        ApplyFilters();
+    }
+
     private void ApplyFilters()
     {
+        if (_deferFilters) return;
         ClearRows();
         foreach (var group in _groups) UpdateGroupRows(group);
         if (_groups.Count > 0) UpdateProgress();
@@ -579,6 +628,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         if (trimmed.Length < 2) return;
 
         var now = DateTimeOffset.UtcNow;
+        var revision = _scopeRevision;
         var cacheKey = SuggestCacheKey(trimmed);
         if (_suggestCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > now)
         {
@@ -594,10 +644,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         // Source B: Up to 2 healthy searchable sites (prioritizing fast native endpoints, skipping recently-timed-out sites)
         if (services.Config.Current is { } config)
         {
-            var candidates = Scope?.Site is { } selected
+            var candidates = Scope?.Site is { } selected && services.Vod.CanSearch(selected) &&
+                !services.SourceRecovery.IsUnsupportedNativeSite(selected)
                 ? [selected]
                 : config.Sites
-                    .Where(site => site.IsSupported && site.Searchable != 0 && !Services.Vod.Native.PushVodProvider.Supports(site))
+                    .Where(services.Vod.CanSearch)
+                    .Where(site => !services.SourceRecovery.IsUnsupportedNativeSite(site))
                     .Where(site => !_slowSuggestSites.TryGetValue(site.Key, out var until) || until <= now)
                     .OrderByDescending(site => site.Type is 1 or 4)
                     .ThenByDescending(site => site.Api.Equals("csp_BttwooGuard", StringComparison.OrdinalIgnoreCase))
@@ -618,7 +670,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             var finished = await Task.WhenAny(remoteTasks);
             remoteTasks.Remove(finished);
-            if (token.IsCancellationRequested) return;
+            if (token.IsCancellationRequested || revision != _scopeRevision) return;
 
             IReadOnlyList<string> batch;
             try { batch = await finished; }
@@ -642,7 +694,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             }
         }
 
-        if (token.IsCancellationRequested || !anyRemoteFinished) return;
+        if (token.IsCancellationRequested || revision != _scopeRevision || !anyRemoteFinished) return;
 
         if (_suggestCache.Count >= 64)
         {

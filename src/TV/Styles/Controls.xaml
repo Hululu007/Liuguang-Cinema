@@ -437,30 +437,76 @@
     <converters:BoolToVisibilityConverter x:Key="PlayerBoolToVisibility" />
     <DataTemplate x:Key="PlayerPlayPauseGlyphTemplate">
         <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-            <controls:LineIcon PathData="{StaticResource IconPauseSolid}" IconSize="19" IsFilled="True" Foreground="#0D0D10"
+            <controls:LineIcon PathData="{StaticResource IconPauseSolid}" IconSize="23" IsFilled="True" Foreground="#0D0D10"
                                Visibility="{Binding Converter={StaticResource PlayerBoolToVisibility}}" />
-            <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="19" IsFilled="True" Foreground="#0D0D10"
+            <controls:LineIcon PathData="{StaticResource IconPlaySolid}" IconSize="23" IsFilled="True" Foreground="#0D0D10"
                                Visibility="{Binding Converter={StaticResource PlayerBoolToVisibility}, ConverterParameter=Inverse}" />
         </Grid>
     </DataTemplate>
 
-    <CornerRadius x:Key="ControlCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="ControlCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="OverlayCornerRadius">12</CornerRadius>
-    <x:Double x:Key="ControlContentThemeFontSize">15</x:Double>
+    <!-- WinUI adds an EntranceThemeTransition to newly realized list rows by default.
+         Navigation and data refresh must not displace the content underneath the pointer. -->
+    <Style TargetType="ListView">
+        <Setter Property="ItemContainerTransitions" Value="{x:Null}" />
+    </Style>
+    <Style TargetType="GridView">
+        <Setter Property="ItemContainerTransitions" Value="{x:Null}" />
+    </Style>
+
+    <x:Double x:Key="ControlContentThemeFontSize">16</x:Double>
 
     <!-- ============================================================
          控件样式：原研哉墨白高反差 + 磨砂玻璃层次
          ============================================================ -->
 
     <!-- 主操作：暗室为宣纸白底+素墨字，素白为松烟墨底+宣纸白字，44 高 -->
+    <Style x:Key="MediaTileStyle" TargetType="Button">
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <ContentPresenter x:Name="Tile"
+                                      HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                      Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"
+                                      Padding="{TemplateBinding Padding}">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver" />
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters><Setter Target="Tile.Opacity" Value="0.86" /></VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters><Setter Target="Tile.Opacity" Value="0.46" /></VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                    </ContentPresenter>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="PrimaryButtonStyle" TargetType="Button">
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="Height" Value="{StaticResource PrimaryButtonHeight}" />
         <Setter Property="MinHeight" Value="{StaticResource PrimaryButtonHeight}" />
         <Setter Property="Padding" Value="{StaticResource ControlPaddingHorizontal}" />
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="Background" Value="{ThemeResource AccentFillBrush}" />
         <Setter Property="Foreground" Value="{ThemeResource AccentInkBrush}" />
@@ -512,22 +558,26 @@
         </Setter>
     </Style>
 
-    <!-- 次操作：轻透表面 + 1px 玻璃高光描边 + 交互光学折射，40 高 -->
+    <!-- 次操作使用实色表面，保证叠在封面上也可辨认 -->
     <Style x:Key="SecondaryButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
+        <Setter Property="Background" Value="{ThemeResource ControlSurfaceBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource GlassEdgeBrush}" />
         <Setter Property="Height" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="MinHeight" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="Padding" Value="16,0" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
 
-    <!-- 纯文字操作（接入轻度玻璃光影，居中对齐） -->
+    <!-- 轻量文字操作 -->
     <Style x:Key="GhostButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="Background" Value="Transparent" />
@@ -535,7 +585,7 @@
         <Setter Property="Height" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="MinHeight" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="Padding" Value="12,0" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -543,6 +593,7 @@
 
     <!-- 图标按钮 40×40（轻透玻璃光学反应 + 严格几何居中模板） -->
     <Style x:Key="IconButtonStyle" TargetType="Button">
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="Width" Value="{StaticResource IconButtonSize}" />
@@ -550,9 +601,9 @@
         <Setter Property="MinWidth" Value="{StaticResource IconButtonSize}" />
         <Setter Property="MinHeight" Value="{StaticResource IconButtonSize}" />
         <Setter Property="Padding" Value="0" />
-        <Setter Property="Background" Value="{ThemeResource ButtonBackground}" />
-        <Setter Property="Foreground" Value="{ThemeResource ButtonForeground}" />
-        <Setter Property="BorderBrush" Value="{ThemeResource ButtonBorderBrush}" />
+        <Setter Property="Background" Value="{ThemeResource ControlSurfaceBrush}" />
+        <Setter Property="Foreground" Value="{ThemeResource PrimaryTextBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource GlassEdgeBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -603,19 +654,20 @@
         </Setter>
     </Style>
 
-    <!-- 全站光学玻璃下拉按钮（统一替代默认 DropDownButton 与 AnchoredChoice，严格居中对齐与清晰箭头） -->
+    <!-- 选择按钮（统一替代默认 DropDownButton 与 AnchoredChoice，严格居中对齐与清晰箭头） -->
     <Style x:Key="GlassDropDownButtonStyle" TargetType="DropDownButton">
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="Height" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="MinHeight" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="Padding" Value="14,0,12,0" />
-        <Setter Property="FontFamily" Value="{StaticResource BodyFontFamily}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeSecondary}" />
+        <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeSecondary}" />
         <Setter Property="FontWeight" Value="Medium" />
-        <Setter Property="Background" Value="{ThemeResource ButtonBackground}" />
+        <Setter Property="Background" Value="{ThemeResource ControlSurfaceBrush}" />
         <Setter Property="Foreground" Value="{ThemeResource ButtonForeground}" />
-        <Setter Property="BorderBrush" Value="{ThemeResource ButtonBorderBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource GlassEdgeBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -688,9 +740,9 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
                     <Border x:Name="ThumbOuter" Width="18" Height="18" CornerRadius="9"
-                            Background="#F6FFFFFF" BorderBrush="#66FFFFFF" BorderThickness="1">
-                        <Ellipse x:Name="ThumbCore" Width="8" Height="8"
-                                 Fill="{ThemeResource VermilionBrush}"
+                            Background="{ThemeResource ControlSurfaceBrush}" BorderBrush="{ThemeResource SubtleBorderBrush}" BorderThickness="1">
+                        <Ellipse x:Name="ThumbCore" Width="10" Height="10"
+                                 Fill="{TemplateBinding Foreground}"
                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
                 </ControlTemplate>
@@ -731,7 +783,7 @@
                                            Fill="{TemplateBinding Foreground}"
                                            VerticalAlignment="Center" />
                                 <Thumb x:Name="HorizontalThumb" Grid.Column="1"
-                                       Style="{StaticResource GlassSliderThumbStyle}"
+                                       Style="{StaticResource GlassSliderThumbStyle}" Foreground="{TemplateBinding Foreground}"
                                        VerticalAlignment="Center" HorizontalAlignment="Center"
                                        AutomationProperties.AccessibilityView="Raw" />
                             </Grid>
@@ -746,7 +798,7 @@
                                 <Rectangle x:Name="VerticalDecreaseRect" Grid.Row="2" Width="4" RadiusX="2" RadiusY="2"
                                            Fill="{TemplateBinding Foreground}" HorizontalAlignment="Center" />
                                 <Thumb x:Name="VerticalThumb" Grid.Row="1"
-                                       Style="{StaticResource GlassSliderThumbStyle}"
+                                       Style="{StaticResource GlassSliderThumbStyle}" Foreground="{TemplateBinding Foreground}"
                                        HorizontalAlignment="Center" VerticalAlignment="Center"
                                        AutomationProperties.AccessibilityView="Raw" />
                             </Grid>
@@ -787,7 +839,7 @@
         <Setter Property="InnerBevelBrush" Value="{ThemeResource GlassInnerBevelBrush}" />
         <Setter Property="CausticBrush" Value="{ThemeResource GlassCausticBrush}" />
         <Setter Property="BottomBevelBrush" Value="{ThemeResource GlassBottomBevelBrush}" />
-        <Setter Property="FrostGrainOpacity" Value="0" />
+        <Setter Property="FrostGrainOpacity" Value="0.025" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
         <Setter Property="VerticalContentAlignment" Value="Stretch" />
         <Setter Property="Template">
@@ -854,8 +906,7 @@
     </Style>
 
     <Style x:Key="GlassOpticalChipBorderStyle" TargetType="Border">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
     </Style>
 
     <Style x:Key="PlayerDockGlassStyle" TargetType="controls:GlassSurface" BasedOn="{StaticResource BaseGlassSurfaceStyle}">
@@ -882,9 +933,7 @@
 
     <!-- 光学磨砂悬浮圆形操作按钮（回到顶部等悬浮圆镜） -->
     <Style x:Key="GlassFabButtonStyle" TargetType="Button">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
-        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="23" />
+        <Setter Property="controls:ControlMotion.Respond" Value="True" />
         <Setter Property="Width" Value="46" />
         <Setter Property="Height" Value="46" />
         <Setter Property="MinWidth" Value="46" />
@@ -950,13 +999,13 @@
     <Style x:Key="PlayerPrimaryTransportStyle" TargetType="Button">
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
-        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="19" />
-        <Setter Property="Width" Value="38" />
-        <Setter Property="Height" Value="38" />
-        <Setter Property="MinWidth" Value="38" />
-        <Setter Property="MinHeight" Value="38" />
+        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="23" />
+        <Setter Property="Width" Value="46" />
+        <Setter Property="Height" Value="46" />
+        <Setter Property="MinWidth" Value="46" />
+        <Setter Property="MinHeight" Value="46" />
         <Setter Property="Padding" Value="0" />
-        <Setter Property="CornerRadius" Value="19" />
+        <Setter Property="CornerRadius" Value="23" />
         <Setter Property="Background" Value="#DDF8F7F2" />
         <Setter Property="BorderBrush" Value="#8AFFFFFF" />
         <Setter Property="BorderThickness" Value="1" />
@@ -1010,13 +1059,13 @@
     <Style x:Key="PlayerIconButtonStyle" TargetType="Button">
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Cinema" />
-        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="19" />
-        <Setter Property="Width" Value="38" />
-        <Setter Property="Height" Value="38" />
-        <Setter Property="MinWidth" Value="38" />
-        <Setter Property="MinHeight" Value="38" />
+        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="21" />
+        <Setter Property="Width" Value="42" />
+        <Setter Property="Height" Value="42" />
+        <Setter Property="MinWidth" Value="42" />
+        <Setter Property="MinHeight" Value="42" />
         <Setter Property="Padding" Value="0" />
-        <Setter Property="CornerRadius" Value="19" />
+        <Setter Property="CornerRadius" Value="21" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderBrush" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
@@ -1073,20 +1122,21 @@
         </Setter>
     </Style>
 
-    <!-- 播放器通透玻璃下拉胶囊按钮（倍速 / 画质 / 跳过 / 封面与歌词，36 高，严格居中对齐） -->
+    <!-- 播放器通透玻璃下拉胶囊按钮（倍速 / 画质 / 跳过 / 封面与歌词，40 高，严格居中对齐） -->
     <Style x:Key="PlayerDropDownButtonStyle" TargetType="DropDownButton">
         <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Cinema" />
         <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="18" />
-        <Setter Property="Height" Value="36" />
-        <Setter Property="MinHeight" Value="36" />
+        <Setter Property="Height" Value="40" />
+        <Setter Property="MinHeight" Value="40" />
         <Setter Property="Padding" Value="12,0,10,0" />
         <Setter Property="CornerRadius" Value="18" />
         <Setter Property="Background" Value="#1EFFFFFF" />
         <Setter Property="BorderBrush" Value="#34FFFFFF" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Foreground" Value="#FFF8F7F2" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeMeta}" />
+        <Setter Property="FontFamily" Value="{ThemeResource PlayerFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource TypeSize15}" />
         <Setter Property="FontWeight" Value="Medium" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -1105,6 +1155,9 @@
                                     VerticalAlignment="{TemplateBinding VerticalContentAlignment}">
                             <ContentPresenter x:Name="ContentPresenter"
                                               Content="{TemplateBinding Content}"
+                                              FontFamily="{TemplateBinding FontFamily}"
+                                              FontSize="{TemplateBinding FontSize}"
+                                              FontWeight="{TemplateBinding FontWeight}"
                                               ContentTemplate="{TemplateBinding ContentTemplate}"
                                               Foreground="{TemplateBinding Foreground}"
                                               VerticalAlignment="Center" />
@@ -1179,9 +1232,6 @@
 
     <!-- 轻透建筑设置分组卡片（无额外重度 Acrylic 模糊层，保证多卡同屏滚动满帧与层级主次分明） -->
     <Style x:Key="SettingsCardStyle" TargetType="Border">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Standard" />
-        <Setter Property="controls:GlassOpticsEngine.RadiusOverride" Value="14" />
         <Setter Property="Background" Value="{ThemeResource SettingsCardBackgroundBrush}" />
         <Setter Property="BorderBrush" Value="{ThemeResource GlassEdgeBrush}" />
         <Setter Property="BorderThickness" Value="1" />
@@ -1191,28 +1241,22 @@
 
     <!-- 输入框与下拉全站光学对齐 -->
     <Style TargetType="TextBox" BasedOn="{StaticResource DefaultTextBoxStyle}">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="MinHeight" Value="{StaticResource InputHeight}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        <Setter Property="Padding" Value="12,10,12,10" />
+        <Setter Property="Padding" Value="14,8,14,8" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
     <Style TargetType="PasswordBox" BasedOn="{StaticResource DefaultPasswordBoxStyle}">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="MinHeight" Value="{StaticResource InputHeight}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        <Setter Property="Padding" Value="12,10,12,10" />
+        <Setter Property="Padding" Value="14,8,14,8" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
     <Style TargetType="ComboBox" BasedOn="{StaticResource DefaultComboBoxStyle}">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="MinHeight" Value="{StaticResource MenuItemHeight}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
@@ -1225,16 +1269,12 @@
         <Setter Property="BorderThickness" Value="{ThemeResource TextControlBorderThemeThickness}" />
         <Setter Property="BorderBrush" Value="{ThemeResource TextControlBorderBrush}" />
         <Setter Property="Foreground" Value="{ThemeResource TextControlForeground}" />
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="FontSize" Value="{ThemeResource FontSizeBody}" />
         <Setter Property="Padding" Value="12,9,12,9" />
         <Setter Property="MinHeight" Value="{StaticResource MenuItemHeight}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
     </Style>
     <Style TargetType="ToggleButton" BasedOn="{StaticResource DefaultToggleButtonStyle}">
-        <Setter Property="controls:GlassOpticsEngine.Mode" Value="Interactive" />
-        <Setter Property="controls:GlassOpticsEngine.Profile" Value="Control" />
         <Setter Property="MinHeight" Value="{StaticResource SecondaryButtonHeight}" />
         <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
         <Setter Property="HorizontalContentAlignment" Value="Center" />

@@ -69,6 +69,13 @@ public sealed class GlassSurface : ContentControl
         VerticalContentAlignment = VerticalAlignment.Stretch;
         RegisterPropertyChangedCallback(CornerRadiusProperty, OnCornerRadiusChanged);
         ActualThemeChanged += (_, _) => UpdateOpticalLayers();
+        Loaded += (_, _) =>
+        {
+            Views.MotionService.Changed -= OnPreferences;
+            Views.MotionService.Changed += OnPreferences;
+            UpdateOpticalLayers();
+        };
+        Unloaded += (_, _) => Views.MotionService.Changed -= OnPreferences;
         UpdateDerivedGeometry();
     }
 
@@ -183,6 +190,8 @@ public sealed class GlassSurface : ContentControl
         GlassOpticsEngine.NotifyGeometryChanged(this);
     }
 
+    private void OnPreferences(object? sender, EventArgs e) => UpdateOpticalLayers();
+
     private void UpdateOpticalLayers()
     {
         var hc = Accessibility.HighContrast;
@@ -194,16 +203,11 @@ public sealed class GlassSurface : ContentControl
 
         if (_frostGrainLayer is not null)
         {
-            // Dark = moonlight + clear transmissive glass (zero frost grain);
+            // Dark = moonlight with reduced grain;
             // Light = sunlight + frosted glass (subtle acid-etched micro-silica frost grain);
             // Cinema / player surfaces never participate in theme switching and stay crystal clear.
-            var effectiveGrain = FrostGrainOpacity;
-            if (effectiveGrain <= 0.001 &&
-                OpticsProfile != GlassOpticsProfile.Cinema &&
-                ActualTheme == ElementTheme.Light)
-            {
-                effectiveGrain = 0.055;
-            }
+            var effectiveGrain = OpticsProfile == GlassOpticsProfile.Cinema ? 0 :
+                ActualTheme == ElementTheme.Light ? Math.Max(0.052, FrostGrainOpacity) : FrostGrainOpacity * 0.65;
             var showGrain = !hc && effectiveGrain > 0.001;
             _frostGrainLayer.Visibility = showGrain ? Visibility.Visible : Visibility.Collapsed;
             if (showGrain)

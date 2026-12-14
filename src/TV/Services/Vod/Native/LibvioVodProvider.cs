@@ -22,7 +22,9 @@ public sealed partial class LibvioVodProvider(SourceHttpClient http) : INativePl
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_LibvioGuard", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_Libvio", StringComparison.OrdinalIgnoreCase));
+         site.Api.Equals("csp_Libvio", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_LibvioAmns", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_AiNewLibvioGuard", StringComparison.OrdinalIgnoreCase));
 
     public bool CanHandle(SourceSite site) => Supports(site);
 

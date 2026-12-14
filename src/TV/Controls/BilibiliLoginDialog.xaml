@@ -4,23 +4,17 @@
     CloseButtonText="关闭" DefaultButton="Close"
     Opened="OnOpened" Closed="OnClosed">
     <ContentDialog.Title>
-        <StackPanel Spacing="3">
-            <StackPanel Orientation="Horizontal" Spacing="7">
-                <Ellipse Width="5" Height="5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
-                <TextBlock Text="ACCOUNT · BILIBILI" Style="{StaticResource EyebrowText}" />
-            </StackPanel>
-            <TextBlock Text="B 站账号" Style="{StaticResource SectionTitleText}" />
-        </StackPanel>
+        <TextBlock Text="B 站账号" Style="{StaticResource SectionTitleText}" />
     </ContentDialog.Title>
     <StackPanel MinWidth="300" MaxWidth="400" Spacing="{StaticResource SpaceSmall}">
         <TextBlock x:Name="AccountStatus" Style="{StaticResource BodyText}" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
         <Border x:Name="QrFrame" Width="224" Height="224" HorizontalAlignment="Center" Visibility="Collapsed" Padding="10"
-                Background="{ThemeResource SurfaceBrush}" BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
+                Background="White" BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
                 CornerRadius="{StaticResource RadiusPanel}">
             <Grid>
                 <Image x:Name="QrImage" Stretch="Uniform" AutomationProperties.Name="B 站登录二维码" />
-                <ProgressRing x:Name="QrProgress" Foreground="{ThemeResource VermilionBrush}"
+                <ProgressRing x:Name="QrProgress" Foreground="{ThemeResource SelectionIndicatorBrush}"
                               HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Grid>
         </Border>

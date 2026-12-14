@@ -15,6 +15,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
     private int _disposed;
+    private int _mediaServerOffset;
     private CancellationTokenSource? _mediaServerCts;
     private CancellationTokenSource? _mediaServerSearchDebounce;
     private bool _suppressMediaServerSelection;
@@ -93,6 +94,19 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _emptyLocal = string.Empty;
     [ObservableProperty] private bool _isLocalBusy;
     /// <summary>分段控件可见性：继续观看 / 收藏 / 下载 / 本地媒体 / 自建影视库。</summary>
+    private string? _serverQuery;
+    public string VisibleCount
+    {
+        get
+        {
+            var count = SelectedTab switch
+            {
+                0 => History.Count, 1 => Favorites.Count, 2 => Downloads.Count, 3 => LocalFiles.Count, _ => 0
+            };
+            return count > 0 ? $"{count} 项" : "";
+        }
+    }
+
     public bool IsHistoryTab => SelectedTab == 0;
     public bool IsFavoritesTab => SelectedTab == 1;
     public bool IsDownloadsTab => SelectedTab == 2;
@@ -105,8 +119,15 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsDownloadsTab));
         OnPropertyChanged(nameof(IsLocalTab));
         OnPropertyChanged(nameof(IsMediaServerTab));
-        if (value == 4 && SelectedMediaServer is not null && MediaServerItems.Count == 0 && !IsMediaServerLoading)
-            _ = OpenServerAsync(SelectedMediaServer);
+        OnPropertyChanged(nameof(VisibleCount));
+        if (value != 4)
+        {
+            _mediaServerSearchDebounce?.Cancel();
+            return;
+        }
+        if (SelectedMediaServer is not { } server || IsMediaServerLoading) return;
+        if (MediaServerItems.Count == 0) _ = OpenServerAsync(server);
+        else if (_serverQuery != SearchQuery) _ = RefreshMediaServerAsync();
     }
 
     partial void OnSelectedMediaServerChanged(MediaServerConfig? value)
@@ -162,7 +183,10 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             var servers = await _services.MediaServers.GetServersAsync();
             LocalFolders.Clear();
             foreach (var folder in folders) LocalFolders.Add(folder);
+            if (Volatile.Read(ref _disposed) != 0) return;
             SyncMediaServersList(servers);
+            if (IsMediaServerTab && SelectedMediaServer is { } server && !IsMediaServerLoading && _serverQuery is null)
+                _ = OpenServerAsync(server);
             _history = history;
             _favorites = favorites;
             _downloads = downloads;
@@ -179,6 +203,9 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         ApplySearch();
         if (IsMediaServerTab && SelectedMediaServer is { } server)
         {
+            // A pending page from the old query cannot append during the debounce interval.
+            HasMoreMediaServerItems = false;
+            _mediaServerCts?.Cancel();
             _mediaServerSearchDebounce?.Cancel();
             _mediaServerSearchDebounce?.Dispose();
             var cts = new CancellationTokenSource();
@@ -206,6 +233,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         EmptyHistory = EmptyLabel(History.Count, terms.Length, "暂无播放记录");
         EmptyFavorites = EmptyLabel(Favorites.Count, terms.Length, "暂无收藏");
         EmptyDownloads = EmptyLabel(Downloads.Count, terms.Length, "暂无下载");
+        OnPropertyChanged(nameof(VisibleCount));
     }
 
     private static bool Matches(string title, string subtitle, string[] terms) =>
@@ -215,11 +243,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private static string EmptyLabel(int count, int terms, string empty) =>
         count > 0 ? string.Empty : terms == 0 ? empty : "没有匹配项";
 
-    private static void ReplaceItems<T>(ObservableCollection<T> target, IEnumerable<T> items)
-    {
-        target.Clear();
-        foreach (var item in items) target.Add(item);
-    }
+    private static void ReplaceItems<T>(ObservableCollection<T> target, IEnumerable<T> items) where T : class =>
+        PageWindow.Reconcile(target, items.ToArray());
 
     [RelayCommand]
     private void OpenHistory(HistoryEntry? entry)
@@ -228,6 +253,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         try
         {
             if (entry.CreateResumeRequest() is { } request) _play(request);
+            else ReportError("播放记录不完整，请从片源重新打开。");
         }
         catch (Exception ex) { _statusIsError = true; StatusMessage = "无法恢复播放记录：" + ex.Message; }
     }
@@ -492,7 +518,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private void SyncMediaServersList(IReadOnlyList<MediaServerConfig> servers, string? preferredId = null)
     {
-        var currentId = preferredId ?? SelectedMediaServer?.Id;
+        var original = SelectedMediaServer;
+        var currentId = preferredId ?? original?.Id;
         _suppressMediaServerSelection = true;
         try
         {
@@ -501,13 +528,19 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HasMediaServers));
             SelectedMediaServer = MediaServers.FirstOrDefault(s => string.Equals(s.Id, currentId, StringComparison.OrdinalIgnoreCase))
                 ?? MediaServers.FirstOrDefault();
-            if (SelectedMediaServer is null) ClearMediaServerBrowseState();
+            if (SelectedMediaServer is null || original is null || !original.SameConnection(SelectedMediaServer))
+                ClearMediaServerBrowseState();
         }
         finally { _suppressMediaServerSelection = false; }
     }
 
     private void ClearMediaServerBrowseState()
     {
+        _mediaServerCts?.Cancel();
+        _mediaServerSearchDebounce?.Cancel();
+        _mediaServerOffset = 0;
+        _serverQuery = null;
+        IsMediaServerLoading = false;
         MediaServerViews.Clear();
         SelectedMediaServerView = null;
         MediaServerItems.Clear();
@@ -527,7 +560,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         try
         {
             await Task.Delay(320, token);
-            if (token.IsCancellationRequested || !ReferenceEquals(SelectedMediaServer, server)) return;
+            if (token.IsCancellationRequested || !IsMediaServerTab || SelectedMediaServer is not { } current ||
+                !current.SameConnection(server)) return;
             var path = IsSelectedServerEmbyFamily ? (SelectedMediaServerView?.Id ?? string.Empty) : MediaServerCurrentPath;
             await BrowseMediaServerAsync(server, path, reset: true);
         }
@@ -574,12 +608,14 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (MediaServerAuthException ex)
         {
+            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             MediaServerNeedsReauth = true;
             EmptyMediaServer = "认证已过期";
             ReportError(ex.Message);
         }
         catch (Exception ex)
         {
+            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             EmptyMediaServer = "连接失败";
             ReportError($"无法读取 {server.DisplayName}：{ex.Message}");
         }
@@ -604,12 +640,14 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (MediaServerAuthException ex)
         {
+            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             MediaServerNeedsReauth = true;
             EmptyMediaServer = "认证已过期";
             ReportError(ex.Message);
         }
         catch (Exception ex)
         {
+            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             if (reset) EmptyMediaServer = "读取失败";
             ReportError($"读取 {server.DisplayName} 失败：{ex.Message}");
         }
@@ -621,15 +659,23 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     private async Task BrowseMediaServerCoreAsync(MediaServerConfig server, string pathOrParentId, bool reset, CancellationToken token)
     {
-        var startIndex = reset ? 0 : MediaServerItems.Count;
-        var page = await _services.MediaServers.BrowseAsync(server, pathOrParentId, SearchQuery, startIndex, 60, token);
+        var startIndex = reset ? 0 : _mediaServerOffset;
+        if (reset) HasMoreMediaServerItems = false;
+        var query = SearchQuery;
+        if (!reset && _serverQuery != query) return;
+        var page = await _services.MediaServers.BrowseAsync(server, pathOrParentId, query, startIndex, 60, token);
         token.ThrowIfCancellationRequested();
+        if (SelectedMediaServer is null || !server.SameConnection(SelectedMediaServer)) return;
+        _serverQuery = query;
         if (reset) MediaServerItems.Clear();
-        foreach (var item in page.Items) MediaServerItems.Add(item);
+        var added = PageWindow.NewRows(MediaServerItems, page.Items, item =>
+            (item.ServerId, string.IsNullOrEmpty(item.Id) ? item.PathOrUrl : item.Id, item.Title));
+        _mediaServerOffset = startIndex + page.Items.Count;
+        foreach (var item in added) MediaServerItems.Add(item);
         MediaServerCurrentPath = page.CurrentPath;
         _mediaServerParentPath = page.ParentPath;
         CanGoUpMediaServer = page.ParentPath is not null;
-        HasMoreMediaServerItems = page.HasMore;
+        HasMoreMediaServerItems = page.HasMore && added.Count > 0;
         MediaServerSummary = page.TotalCount > 0
             ? $"共 {page.TotalCount} 项 · 已加载 {MediaServerItems.Count}"
             : string.Empty;
@@ -645,7 +691,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadMoreMediaServerItemsAsync()
     {
-        if (SelectedMediaServer is not { } server || IsMediaServerLoading || !HasMoreMediaServerItems) return;
+        if (!IsMediaServerTab || SelectedMediaServer is not { } server || IsMediaServerLoading || !HasMoreMediaServerItems) return;
         var path = IsSelectedServerEmbyFamily ? (SelectedMediaServerView?.Id ?? string.Empty) : MediaServerCurrentPath;
         await BrowseMediaServerAsync(server, path, reset: false);
     }
@@ -670,36 +716,45 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     internal async Task OpenMediaServerItemAsync(MediaServerItem? item)
     {
-        if (item is null || SelectedMediaServer is not { } server) return;
+        if (item is null || SelectedMediaServer is not { } server || item.ServerId != server.Id) return;
         if (item.IsFolder)
         {
             await BrowseMediaServerAsync(server, item.PathOrUrl, reset: true);
             return;
         }
+        _mediaServerSearchDebounce?.Cancel();
+        _mediaServerCts?.Cancel();
+        _mediaServerCts?.Dispose();
+        var cts = _mediaServerCts = new CancellationTokenSource();
+        var token = cts.Token;
         try
         {
             IsMediaServerLoading = true;
             if (item.IsSeries && server.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin)
             {
-                var vod = await _services.MediaServers.BuildSeriesVodItemAsync(server, item);
+                var vod = await _services.MediaServers.BuildSeriesVodItemAsync(server, item, token);
+                token.ThrowIfCancellationRequested();
                 _openDetail(vod);
                 return;
             }
-            var request = await _services.MediaServers.CreatePlaybackRequestAsync(server, item);
+            var request = await _services.MediaServers.CreatePlaybackRequestAsync(server, item, token);
+            token.ThrowIfCancellationRequested();
             _play(request);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (MediaServerAuthException ex)
         {
+            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             MediaServerNeedsReauth = true;
             ReportError(ex.Message);
         }
         catch (Exception ex)
         {
-            ReportError($"无法打开「{item.Title}」：{ex.Message}");
+            if (!token.IsCancellationRequested) ReportError($"无法打开「{item.Title}」：{ex.Message}");
         }
         finally
         {
-            IsMediaServerLoading = false;
+            if (ReferenceEquals(cts, _mediaServerCts)) IsMediaServerLoading = false;
         }
     }
 

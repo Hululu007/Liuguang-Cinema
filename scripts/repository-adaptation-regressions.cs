@@ -25,6 +25,7 @@ internal static class RepositoryAdaptationRegressions
     internal static async Task RunAsync(string directory, Action<bool, string> check)
     {
         await AmnsNativeRegressions.RunAsync(check);
+        await CheckCatalogExtensionsAsync(check);
         using (var services = new TV.Services.AppServices())
             check(services.NativeVod is not null && services.Vod is not null && services.Playback is not null,
                 "Actual provider graph initializes without requiring a WinUI dispatcher for HTTP and Java adapters");
@@ -77,11 +78,23 @@ internal static class RepositoryAdaptationRegressions
         using (var jianpianHttp = new SourceHttpClient())
         {
             var jianpianClient = new JianpianVodProvider(jianpianHttp);
+            foreach (var ext in new[] { JsonSerializer.SerializeToElement(jianpianFixture.Url + "modern/"),
+                JsonSerializer.SerializeToElement(new[] { jianpianFixture.Url + "modern/" }) })
+            {
+                var variant = new SourceSite { Key = "jp", Type = 3, Api = "csp_Jianpian", Ext = ext };
+                check(jianpianClient.CanHandle(variant) && (await jianpianClient.GetHomeAsync(variant)).Categories.Count > 0,
+                    "Jianpian accepts a top-level string or list as well as an object profile");
+            }
             var jianpianSite = new SourceSite { Key = "jianpian-modern", Api = "csp_JianPian", Type = 3,
                 Ext = JsonSerializer.SerializeToElement(new { site = new[] { jianpianFixture.Url + "offline/", jianpianFixture.Url + "modern/" } }) };
             var jianpianHome = await jianpianClient.GetHomeAsync(jianpianSite);
             var jianpianPage1 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 1);
             var jianpianPage2 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 2);
+            var jianpianList = await jianpianClient.GetCategoryAsync(jianpianSite, "3", 1);
+            check(jianpianList.List.Count == 15 && jianpianList.PageCount == 2 && jianpianList.Limit == 15 &&
+                  jianpianList.List[0].WidePicture == "https://img.cqkgy.com/wide.jpg" && jianpianList.List[0].SiteRating == "7.9" &&
+                  jianpianList.List[1].SiteRating == "",
+                "Jianpian full 15-card pages keep scrolling and retain landscape artwork without a zero rating");
             var jianpianSearch = await jianpianClient.SearchAsync(jianpianSite, "测试 & ?", 1);
             var jianpianDetail = await jianpianClient.GetDetailAsync(jianpianSite, jianpianSearch.List[0].Id);
             var episode = PlaybackParsing.ParseLines(jianpianDetail).First().Episodes.First().Url;
@@ -243,6 +256,55 @@ internal static class RepositoryAdaptationRegressions
             "Declarative JSON path unwraps nested responses");
         using var dns = new DnsResolverService(database);
         using var cloud = new CloudDriveService(database, dns);
+        using (var directoryFixture = new CloudCatalogFixture())
+        using (var directoryHttp = new SourceHttpClient(directoryFixture))
+        using (var directoryProvider = new WoggNativeProvider(directoryHttp, cloud))
+        {
+            var zh = new ZhinanVodProvider(directoryHttp, cloud);
+            var zhSite = new SourceSite { Type = 3, Name = "原盘|4K", Key = "Zhinan", Api = "csp_ZhinanAmns",
+                Ext = JsonSerializer.SerializeToElement("Zhinan") };
+            check(zh.CanHandle(zhSite) && zh.CanHandle(new SourceSite { Type = 3, Key = "原盘", Name = "原盘 4K",
+                Api = "csp_AiNewZhiNan4KGuard" }) && zh.CanHandle(new SourceSite { Type = 3, Key = "指南", Name = "指南 4K",
+                Api = "csp_4KZhinan", Ext = JsonSerializer.SerializeToElement(new { site = new[] { "https://4kzn.cc" } }) }) &&
+                !zh.CanHandle(new SourceSite { Type = 3, Key = "小丑", Name = "小丑 4K", Api = "csp_4KZhinan",
+                    Ext = JsonSerializer.SerializeToElement(new { site = new[] { "https://4kxc.com" } }) }),
+                "Zhinan identifies the directory by its explicit API, key and endpoint, not an unrelated namesake");
+            var movies = await zh.GetCategoryAsync(zhSite, "dianying", 2);
+            var film = await zh.GetDetailAsync(zhSite, movies.List.Single().Id);
+            check(movies.PageCount == 3 && movies.List[0] is { Picture: "https://img.hddtool.com/a.jpg", Id: "/book/2.html" }
+                && film is { Name: "星夜", Director: "甲", Actor: "乙", Year: "2020", PlayUrl: "" } &&
+                film.Content.Contains("湖边", StringComparison.Ordinal) && film.SourceShares.Count == 0,
+                "WordPress book cards, paging and metadata ignore offsite IDs and shares in comments");
+            var source = new SourceSite { Key = "花卷", Name = "花卷 4K", Api = "csp_AiNewHuaJuanGuard", Type = 3 };
+            var other = new SourceSite { Key = source.Key, Name = "自定义", Api = "csp_PanWebShare", Type = 3,
+                Ext = JsonSerializer.SerializeToElement(new { site = "https://other.example.invalid" }) };
+            var sourceHome = await directoryProvider.GetHomeAsync(source);
+            var otherHome = await directoryProvider.GetHomeAsync(other);
+            var sourcePage = await directoryProvider.GetCategoryAsync(source, "22", 2);
+            var otherPage = await directoryProvider.GetCategoryAsync(other, "1", 1);
+            check(sourceHome.Categories.Single().Id == "22" && sourceHome.List.Single().Name == "横幅片名" &&
+                sourceHome.List[0].Picture == "https://img.example.invalid/poster.jpg" && sourceHome.List[0].Remarks == "完结",
+                "Cloud directory parses anchor cards, navigation and real lazy-load artwork");
+            check(sourcePage.PageCount == 9 && otherHome.List.Count == 1 && otherPage.List.Count == 1 &&
+                directoryFixture.DashCategory && directoryFixture.SlashCategory,
+                "Identical site keys in different repositories never share URI, slash style or page count");
+            source.Ext = other.Ext;
+            await directoryProvider.GetCategoryAsync(source, "1", 1);
+            check(directoryFixture.DashRequests == 2, "Replacing an extension invalidates a learned site style");
+            check(WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_WobgAmns", Key = "ddWobg",
+                      Name = "多多", Ext = JsonSerializer.SerializeToElement("ddWobg") }) &&
+                  !WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_WobgAmns", Key = "ddWobg",
+                      Name = "多多", Ext = JsonSerializer.SerializeToElement("other") }) &&
+                  !WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_AiNewWoggGuard", Key = "自定义", Name = "玩偶" }),
+                "Guarded cloud aliases require the exact public registry identity");
+            check(JianpianVodProvider.Supports(new SourceSite { Type = 3, Key = "JPian", Name = "荐片", Api = "csp_JPianAmns",
+                      Ext = JsonSerializer.SerializeToElement("JPian") }) &&
+                  !JianpianVodProvider.Supports(new SourceSite { Type = 3, Key = "JPian", Name = "荐片", Api = "csp_JPianAmns",
+                      Ext = JsonSerializer.SerializeToElement("JPian"), Header = JsonSerializer.SerializeToElement(new { example = "local" }) }) &&
+                  !JianpianVodProvider.Supports(new SourceSite { Type = 3, Key = "JPian", Name = "荐片", Api = "csp_JPianAmns",
+                      Ext = JsonSerializer.SerializeToElement("custom") }),
+                "The public Jianpian profile never repurposes an unrelated extension or carries custom headers");
+        }
         var bili = new BilibiliVodProvider(http, cloud);
         var js = new JsSpiderClient(http);
         using var packs = new RepoPackService(http, dns, Path.Combine(directory, "extension-packs"));
@@ -343,6 +405,203 @@ internal static class RepositoryAdaptationRegressions
         await config.RemoveImportAsync(localCleanupUrl);
         check(!Directory.Exists(localCleanupDir), "Removing a local imported repository deletes its managed LocalRepositories directory");
 
+        // --- Step 6b targeted coverage: new C# native providers and confirmed-unadaptable routing ---
+        using (var tuXiaoBeiHandler = new TuXiaoBeiFixture())
+        using (var tuXiaoBeiHttp = new SourceHttpClient(tuXiaoBeiHandler))
+        {
+            var tuXiaoBei = new TuXiaoBeiVodProvider(tuXiaoBeiHttp);
+            check(TuXiaoBeiVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_TuXiaoBei" }) &&
+                  TuXiaoBeiVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_TuxiaobeiGuard" }) &&
+                  !TuXiaoBeiVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_Other" }),
+                "TuXiaoBeiVodProvider.Supports recognizes only its verified API names");
+            var tuSite = new SourceSite { Key = "tu-xiaobei", Name = "兔小贝", Type = 3, Api = "csp_TuXiaoBei" };
+            var tuHome = await tuXiaoBei.GetHomeAsync(tuSite);
+            var tuSubject = await tuXiaoBei.GetCategoryAsync(tuSite, "sub_17", 1);
+            var tuSearch = await tuXiaoBei.SearchAsync(tuSite, "儿歌 & ?", 1);
+            var tuDetail = await tuXiaoBei.GetDetailAsync(tuSite, tuSearch.List.Single().Id);
+            var tuPlay = await tuXiaoBei.ResolvePlayAsync(tuSite, tuDetail.PlayFrom, "202", CancellationToken.None);
+            check(tuHome.Categories.Count == 8 && tuHome.List.Single().Id == "101|||api_2" &&
+                  tuSubject.List.Single() is { Id: "201|||sub_17", Name: "主题视频" } &&
+                  tuSearch.List.Single() is { Id: "202|||search", Name: "搜索结果" } &&
+                  tuDetail.Name == "搜索结果" && tuDetail.PlayUrl.Contains("202.mp4", StringComparison.Ordinal) &&
+                  tuPlay is { Parse: 0, Url: "https://resource-cdn.tuxiaobei.com/video/202.mp4" } &&
+                  tuXiaoBeiHandler.SawSubject && tuXiaoBeiHandler.SawSearch && tuXiaoBeiHandler.SawPlayPage,
+                "TuXiaoBei catalog, subject, search, detail and direct MP4 playback run fully in C#");
+        }
+
+        var app99Uuid = Guid.NewGuid().ToString("D");
+        var app99Ext = JsonSerializer.SerializeToElement(new
+        {
+            host = "https://app99.example.invalid", name = "App99测试", buildSignature = "sig-fixture",
+            buildNumber = "100", versionName = "1.0.0", package = "com.app99.fixture", version = "1.0.0", uuid = app99Uuid
+        });
+        var app99Loopback = JsonSerializer.SerializeToElement(new
+            { host = "http://127.0.0.1:8080", name = "x", buildSignature = "x", buildNumber = "1", versionName = "1", package = "x" });
+        var app99Missing = JsonSerializer.SerializeToElement(new { host = "https://app99.example.invalid" });
+        check(App99VodProvider.Supports(new SourceSite { Type = 3, Api = "csp_App99", Ext = app99Ext }) &&
+              App99VodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBApp99CAT", Ext = app99Ext }) &&
+              !App99VodProvider.Supports(new SourceSite { Type = 3, Api = "csp_App99", Ext = app99Loopback }) &&
+              !App99VodProvider.Supports(new SourceSite { Type = 3, Api = "csp_App99", Ext = app99Missing }),
+            "App99VodProvider.Supports requires a complete public HTTPS profile and rejects loopback or incomplete configurations");
+        var app99Plain = """{"ok":true,"name":"测试"}""";
+        var app99RoundTrip = App99VodProvider.DecryptPayload(App99VodProvider.EncryptPayload(app99Plain, app99Uuid), app99Uuid);
+        var app99ZlibPlain = CompressZlib(Encoding.UTF8.GetBytes(app99Plain));
+        byte[] app99ZlibCipher;
+        using (var app99Aes = Aes.Create())
+        {
+            app99Aes.Key = Encoding.UTF8.GetBytes(app99Uuid.Replace("-", string.Empty));
+            app99Aes.IV = RandomNumberGenerator.GetBytes(16);
+            app99ZlibCipher = app99Aes.IV.Concat(app99Aes.EncryptCbc(app99ZlibPlain, app99Aes.IV, PaddingMode.PKCS7)).ToArray();
+        }
+        check(app99RoundTrip == app99Plain &&
+              App99VodProvider.DecryptPayload(Convert.ToBase64String(app99ZlibCipher), app99Uuid) == app99Plain,
+            "App99 AES-256-CBC payloads round-trip and zlib-compressed responses inflate to the original JSON");
+        using (var app99Handler = new App99Fixture())
+        using (var app99Http = new SourceHttpClient(app99Handler))
+        {
+            var app99 = new App99VodProvider(app99Http);
+            var app99Site = new SourceSite { Key = "app99", Name = "App99", Type = 3, Api = "csp_App99", Ext = app99Ext };
+            var app99Home = await app99.GetHomeAsync(app99Site);
+            var app99Category = await app99.GetCategoryAsync(app99Site, "1", 1);
+            var app99Search = await app99.SearchAsync(app99Site, "测试", 1);
+            var app99Detail = await app99.GetDetailAsync(app99Site, "1001");
+            var app99Play = await app99.ResolvePlayAsync(app99Site, app99Detail.PlayFrom, app99Detail.PlayUrl.Split('$')[1], CancellationToken.None);
+            check(app99Home.Categories.Single().Id == "1" && app99Home.List.Single().Id == "1001" &&
+                  app99Category.List.Single().Name == "App99电影" && app99Search.List.Single().Name == "搜索片" &&
+                  app99Detail is { Year: "2024", PlayFrom: "主线" } &&
+                  app99Play is { Parse: 0, Url: "https://media.example.invalid/app99-play.m3u8" } &&
+                  app99Handler.SignatureValid && app99Handler.BodyValid &&
+                  app99Handler is { InitCalls: 1, ParserCalls: 1, SawUserToken: true },
+                "App99 systemInit, catalog, search, detail and parser playback validate AES payloads and SHA-256 signatures in pure C#");
+        }
+
+        var m3uExt = JsonSerializer.SerializeToElement("https://cdn.example.invalid/live/list.m3u");
+        check(UniversalProtocolVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBOttLiveCAT", Ext = m3uExt }) &&
+              !UniversalProtocolVodProvider.Supports(new SourceSite
+                  { Type = 3, Api = "csp_HBOttLiveCAT", Ext = JsonSerializer.SerializeToElement("http://127.0.0.1/list.m3u") }) &&
+              !UniversalProtocolVodProvider.Supports(new SourceSite
+                  { Type = 3, Api = "csp_HBOttLiveCAT", Ext = JsonSerializer.SerializeToElement("https://cdn.example.invalid/list.txt") }),
+            "UniversalProtocolVodProvider M3U mode requires a public HTTPS playlist and rejects loopback or non-M3U addresses");
+        using (var m3uHandler = new M3UPlaylistFixture())
+        using (var m3uHttp = new SourceHttpClient(m3uHandler))
+        {
+            var m3u = new UniversalProtocolVodProvider(m3uHttp);
+            var m3uSite = new SourceSite { Key = "hbo-m3u", Name = "M3U直播", Type = 3, Api = "csp_HBOttLiveCAT", Ext = m3uExt };
+            var m3uHome = await m3u.GetHomeAsync(m3uSite);
+            var m3uCategory = await m3u.GetCategoryAsync(m3uSite, "央视", 1);
+            var m3uSearch = await m3u.SearchAsync(m3uSite, "CCTV", 1);
+            var m3uDetail = await m3u.GetDetailAsync(m3uSite, "https://media.example.invalid/live/cctv1.m3u8");
+            var m3uPlay = await m3u.ResolvePlayAsync(m3uSite, m3uDetail.PlayFrom, "https://media.example.invalid/live/cctv1.m3u8", CancellationToken.None);
+            check(m3uHome.Categories.Select(category => category.Id).SequenceEqual(["央视", "卫视"]) &&
+                  m3uHome.List.Count == 3 && m3uCategory.List.Count == 2 && m3uSearch.List.Count == 2 &&
+                  m3uDetail is { Name: "CCTV-1", PlayFrom: "直播" } &&
+                  m3uPlay is { Parse: 0, Url: "https://media.example.invalid/live/cctv1.m3u8" } &&
+                  m3uHandler.PlaylistReads == 1,
+                "HBOttLiveCAT M3U playlists expose grouped channels, search, detail and direct live playback in C#");
+        }
+
+        var androidPlainProfile = JsonSerializer.SerializeToElement("https://app.example.invalid|0123456789abcdef");
+        var androidOpaqueProfile = JsonSerializer.SerializeToElement("A" + new string('A', 96));
+        check(AndroidAppVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBgetappCAT", Ext = androidPlainProfile }) &&
+              AndroidAppVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBAppQiCAT", Ext = androidPlainProfile }) &&
+              !AndroidAppVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBgetappCAT", Ext = androidOpaqueProfile }),
+            "AndroidAppVodProvider recognizes CAT plaintext profiles and rejects opaque encrypted extension blobs");
+        var jianpianAliasExt = JsonSerializer.SerializeToElement(new { api = "https://jp.example.invalid" });
+        check(new[] { "csp_JianpianCAT", "csp_JPJGuard", "csp_WexAiJianPianGuard", "csp_JPianAmns" }
+                  .All(api => JianpianVodProvider.Supports(new SourceSite { Type = 3, Api = api, Ext = jianpianAliasExt })) &&
+              !JianpianVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_JianpianCAT" }) &&
+              !JianpianVodProvider.Supports(new SourceSite
+                  { Type = 3, Api = "csp_JianpianCAT", Ext = JsonSerializer.SerializeToElement<object?>(null) }),
+            "JianpianVodProvider recognizes every new alias and rejects empty or null extension configurations");
+        check(new[] { "csp_WcaiCAT", "csp_WexAiWenCaiGuard", "csp_JinPaiAmns" }
+                  .All(api => JpysVodProvider.Supports(new SourceSite { Type = 3, Api = api })),
+            "JpysVodProvider recognizes the WenCai/JinPai alias APIs");
+        var woggAliasExt = JsonSerializer.SerializeToElement(new { site_urls = new[] { "https://pan.example.invalid" } });
+        check(new[] { "csp_Duopan", "csp_4KZhinan", "csp_PanWebShareGuangYa" }
+                  .All(api => WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = api, Ext = woggAliasExt })),
+            "WoggNativeProvider recognizes new cloud CMS aliases with site_urls");
+        check(SeedhubVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_SeedHubAmns" }) &&
+              LibvioVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_LibvioAmns" }) &&
+              LibvioVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_AiNewLibvioGuard" }) &&
+              ChangZhangVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_CzzyAmns" }) &&
+              ReboVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_RbysAmns" }) &&
+              ReboVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_WexAiReBoGuard" }),
+            "Seedhub, Libvio, ChangZhang and Rebo native providers recognize their new repository aliases");
+
+        using var unadaptPacks = new RepoPackService(http, dns, Path.Combine(directory, "unadaptable-packs"));
+        var unadaptPackZip = Path.Combine(directory, "unadaptable-pack.zip");
+        using (var archive = ZipFile.Open(unadaptPackZip, ZipArchiveMode.Create))
+            Write(archive, "pack.json", """
+                {"id":"unadaptable-test","name":"不可适配测试","version":"1.0.0","sites":[
+                 {"key":"unadaptable","api":"csp_UnadaptableFixture","kind":"info","unadaptable":true,"reason":"remote-dex-loader","message":"此站点确认不可适配。"},
+                 {"key":"custom-reason","api":"csp_CustomReasonFixture","kind":"info","unadaptable":true,"reason":"custom-so-boundary","message":"自定义原因。"}]}
+                """);
+        await unadaptPacks.ImportPackAsync(unadaptPackZip);
+        using var unadaptRuntime = new SpiderRuntime(database);
+        using var unadaptNative = new NativeVodProviderRouter([new JpysVodProvider(http), new AmnsVodProvider(http)]);
+        var unadaptProvider = new RepoPackVodProvider(unadaptPacks, new NativeVodProviderRouter([]), bili, js, new CmsClient(http));
+        using var unadaptRouter = new VodClientRouter(new CmsClient(http), new SpiderVodClient(unadaptRuntime, http), unadaptNative,
+            repoPack: unadaptProvider);
+
+        var fishGuardSite = new SourceSite
+        {
+            Key = "fishguard", Name = "FishGuard 加密站点", Type = 3, Api = "csp_NiuLai",
+            Ext = JsonSerializer.SerializeToElement(Convert.ToBase64String(new byte[] { 1 }.Concat(new byte[64]).ToArray()))
+        };
+        var fishGuardHome = await SiteUnavailableAsync(() => unadaptRouter.GetHomeAsync(fishGuardSite));
+        var fishGuardSearch = await SiteUnavailableAsync(() => unadaptRouter.SearchAsync(fishGuardSite, "测试"));
+        check(unadaptRouter.DescribeCatalog(fishGuardSite) == "Unadaptable" && !unadaptRouter.CanSearch(fishGuardSite) &&
+              fishGuardHome is { Reason: "encrypted-native-ext", IsPermanent: true } &&
+              fishGuardSearch is { Reason: "encrypted-native-ext", IsPermanent: true },
+            "confirmed FishGuard envelope without an alternate rule is excluded from catalog and search");
+        foreach (var candidate in new[] { "A" + new string('A', 96), new string('A', 108), Convert.ToBase64String(new byte[65]) })
+        {
+            var ambiguous = new SourceSite { Key = "other", Name = "其他", Api = "csp_NiuLai", Type = 3,
+                Ext = JsonSerializer.SerializeToElement(candidate), Jar = "https://example.org/fixture.jar" };
+            check(unadaptRouter.DescribeCatalog(ambiguous) != "Unadaptable", "a Base64-like identifier alone does not prove ARM protection");
+        }
+
+        var armoredArmJar = Path.Combine(directory, "armored-hban.jar");
+        WriteOpaqueZipJar(armoredArmJar, "assets/hban.fuck");
+        var armoredDexJar = Path.Combine(directory, "armored-dex.jar");
+        WriteOpaqueZipJar(armoredDexJar, "assets/woshinidie.bin");
+        var armoredUnknown = new SourceSite
+            { Key = "armored-unknown", Name = "未知加固", Type = 3, Api = "csp_UnknownArmored", Jar = new Uri(armoredArmJar).AbsoluteUri };
+        var armoredHome = await SiteUnavailableAsync(() => unadaptRouter.GetHomeAsync(armoredUnknown));
+        var dexUnknown = new SourceSite
+            { Key = "dex-unknown", Name = "远端加载", Type = 3, Api = "csp_UnknownArmored", Jar = new Uri(armoredDexJar).AbsoluteUri };
+        var dexHome = await SiteUnavailableAsync(() => unadaptRouter.GetHomeAsync(dexUnknown));
+        check(unadaptRouter.DescribeCatalog(armoredUnknown) == "Unadaptable" && !unadaptRouter.CanSearch(armoredUnknown) &&
+              armoredHome is { Reason: "arm-so-protected", IsPermanent: true } &&
+              unadaptRouter.DescribeCatalog(dexUnknown) == "Unadaptable" && !unadaptRouter.CanSearch(dexUnknown) &&
+              dexHome is { Reason: "remote-dex-loader", IsPermanent: true },
+            "PNG-prefixed ARM .so and remote-Dex armored JARs are confirmed unadaptable for unknown APIs");
+
+        var armoredBuiltIn = new SourceSite
+            { Key = "dm84-built-in", Name = "内置加固", Type = 3, Api = "csp_Dm84Guard", Jar = new Uri(armoredArmJar).AbsoluteUri };
+        var armoredNative = new SourceSite
+            { Key = "wcai-native", Name = "文采原生", Type = 3, Api = "csp_WcaiCAT", Jar = new Uri(armoredDexJar).AbsoluteUri };
+        check(SpiderCatalog.IsBuiltIn("csp_Dm84Guard") &&
+              unadaptRouter.DescribeCatalog(armoredBuiltIn) == "Java CatVod" && unadaptRouter.CanSearch(armoredBuiltIn) &&
+              unadaptRouter.DescribeCatalog(armoredNative) == nameof(JpysVodProvider) && unadaptRouter.CanSearch(armoredNative),
+            "Built-in Java spiders and native C# providers still win over armored JAR classification");
+
+        var packUnadaptable = new SourceSite { Key = "unadaptable", Name = "不可适配", Type = 3, Api = "csp_UnadaptableFixture" };
+        var packUnadaptableHome = await SiteUnavailableAsync(() => unadaptRouter.GetHomeAsync(packUnadaptable));
+        var packUnadaptableSearch = await SiteUnavailableAsync(() => unadaptRouter.SearchAsync(packUnadaptable, "测试"));
+        var customReasonSite = new SourceSite { Key = "custom-reason", Name = "自定义原因", Type = 3, Api = "csp_CustomReasonFixture" };
+        var customReasonHome = await SiteUnavailableAsync(() => unadaptRouter.GetHomeAsync(customReasonSite));
+        check(unadaptRouter.DescribeCatalog(packUnadaptable) == "Unadaptable" && !unadaptRouter.CanSearch(packUnadaptable) &&
+              packUnadaptableHome is { Reason: "remote-dex-loader", IsPermanent: true } &&
+              packUnadaptableSearch is { Reason: "remote-dex-loader", IsPermanent: true } &&
+              unadaptRouter.DescribeCatalog(customReasonSite) == "Unadaptable" &&
+              customReasonHome is { Reason: "custom-so-boundary" },
+            "Pack-declared unadaptable rules honor explicit reasons and stay off search and the regular catalog");
+
+        var unfinishedAmns = new SourceSite { Key = "amns-unfinished", Name = "韩剧未完成", Type = 3, Api = "csp_HxqAmns" };
+        check(unadaptRouter.DescribeCatalog(unfinishedAmns) != "Unadaptable" && unadaptRouter.CanSearch(unfinishedAmns),
+            "An unfinished AMNS protocol remains a visible, searchable C# route rather than a permanent unadaptable notice");
+
         var references = Environment.GetEnvironmentVariable("TV_REPO_REFERENCE_ROOT");
         if (!string.IsNullOrEmpty(references))
         {
@@ -379,6 +638,505 @@ internal static class RepositoryAdaptationRegressions
 
     private static void Write(ZipArchive archive, string name, string text) { using var writer = new StreamWriter(archive.CreateEntry(name).Open()); writer.Write(text); }
     private static async Task<bool> ThrowsAsync<T>(Func<Task> action) where T : Exception { try { await action(); return false; } catch (T) { return true; } }
+    private static async Task<SiteUnavailableException?> SiteUnavailableAsync(Func<Task> action)
+    {
+        try { await action(); return null; }
+        catch (SiteUnavailableException ex) { return ex; }
+    }
+    private static byte[] CompressZlib(byte[] plain)
+    {
+        using var output = new MemoryStream();
+        using (var zlib = new ZLibStream(output, CompressionLevel.SmallestSize, leaveOpen: true))
+            zlib.Write(plain);
+        return output.ToArray();
+    }
+    private static void WriteOpaqueZipJar(string path, string entryName)
+    {
+        using var buffer = new MemoryStream();
+        using (var archive = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+        using (var entry = archive.CreateEntry(entryName).Open())
+            entry.Write("armored-fixture"u8);
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        File.WriteAllBytes(path, png.Concat(buffer.ToArray()).ToArray());
+    }
+    private static async Task CheckCatalogExtensionsAsync(Action<bool, string> check)
+    {
+        var site = new SourceSite { Type = 3, Key = "livebili", Name = "直播", Api = "csp_HBLiveAiCAT" };
+        using var http = new SourceHttpClient(new LiveCatalogFixture());
+        var live = new BilibiliLiveVodProvider(http);
+        check(live.CanHandle(site) && live.CanHandle(new SourceSite { Type = 3, Api = "csp_BiliveAmns" }) &&
+            live.CanHandle(new SourceSite { Type = 3, Api = "csp_LiveAiBiLiGuard" }) &&
+            !live.CanHandle(new SourceSite { Type = 3, Api = site.Api, Key = "livehuya" }),
+            "Bilibili live aliases do not claim unrelated HBLiveAiCAT rooms");
+        var home = await live.GetHomeAsync(site);
+        var search = await live.SearchAsync(site, "音乐", 1);
+        var detail = await live.GetDetailAsync(site, home.List.Single().Id);
+        var play = await live.ResolvePlayAsync(site, "", detail.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(search.List.Single().Name == "音乐直播" && detail.PlayUrl == "进入直播间$bili-room:456" &&
+            play.Url == "https://e.bilivideo.com/show.m3u8" && play.ReplaceHeaders,
+            "live detail persists room identity, not transient credentials, selects trusted HLS");
+        var liveOrigin = new Uri("https://live.bilivideo.com/room/index.m3u8");
+        string[] Window(long start) => (new[] { "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-ALLOW-CACHE:NO",
+                "#EXT-X-MEDIA-SEQUENCE:" + start, "#EXT-X-TARGETDURATION:6" })
+            .Concat(Enumerable.Range(0, 3).SelectMany(i => new[] {
+                $"#EXT-X-PROGRAM-DATE-TIME:2026-12-14T00:00:{i * 5:D2}.000Z", "#EXTINF:5,", (start + i) + ".ts" })).ToArray();
+        long opening = -1;
+        var initial = Window(55);
+        CloudMediaProxy.SelectLiveOpeningWindow(initial, liveOrigin, ref opening);
+        var repeat = Window(55);
+        CloudMediaProxy.SelectLiveOpeningWindow(repeat, liveOrigin, ref opening);
+        var rolling = Window(56);
+        CloudMediaProxy.SelectLiveOpeningWindow(rolling, liveOrigin, ref opening);
+        check(initial.SequenceEqual(repeat) && initial.Contains("#EXT-X-MEDIA-SEQUENCE:56") && !initial.Contains("55.ts") &&
+            initial.Contains("56.ts") && initial.Contains("57.ts") && rolling.SequenceEqual(Window(56)),
+            "Bilibili starts inside the live window while repeated reads and future sequences stay stable");
+        var untouched = true;
+        foreach (var extra in new[] { "#EXT-X-ENDLIST", "#EXT-X-DISCONTINUITY", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-BYTERANGE:32",
+                                      "#EXT-X-MAP:URI=init.mp4", "#EXT-X-START:TIME-OFFSET=5" })
+        {
+            var complex = Window(55).Append(extra).ToArray();
+            var original = complex.ToArray();
+            CloudMediaProxy.SelectLiveOpeningWindow(complex, liveOrigin, ref opening);
+            untouched &= complex.SequenceEqual(original);
+        }
+        var foreign = Window(55);
+        CloudMediaProxy.SelectLiveOpeningWindow(foreign, new Uri("https://unrelated.example.com/x.m3u8"), ref opening);
+        check(untouched && foreign.SequenceEqual(Window(55)), "complex playlists, on-demand titles and other networks preserve every segment");
+        var ended = await live.GetDetailAsync(site, "654");
+        check(ended.PlayUrl.Length == 0 && ended.Remarks == "未开播", "an offline room has no invented playable episode");
+        using var directory = new LiveDirectoryVodProvider(http);
+        var huya = new SourceSite { Type = 3, Key = "livehuya", Api = site.Api };
+        var douyu = new SourceSite { Type = 3, Key = "livedouyu", Api = site.Api };
+        check(NativeVodProviderRouter.IsLiveRoom(huya) && NativeVodProviderRouter.IsLiveRoom(site) &&
+            !directory.CanHandle(site) && directory.CanHandle(huya) && directory.CanHandle(douyu) &&
+            directory.CanHandle(new SourceSite { Type = 3, Api = "csp_LiveAiDouYuGuard" }) &&
+            directory.CanHandle(new SourceSite { Type = 3, Api = "csp_HuyaLiveAmns" }),
+            "shared room classes require a specific live platform");
+        var rooms = await directory.GetHomeAsync(huya);
+        check(rooms.PageCount == 3 && rooms.List.Single().Id == "456" &&
+            (await directory.SearchAsync(huya, "测试", 1)).List.Single().Actor == "测试",
+            "Huya exposes public rooms with paging and filters paid entries");
+        var room = await directory.GetDetailAsync(huya, "456");
+        var media = await directory.ResolvePlayAsync(huya, "", room.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(room.PlayUrl == "进入直播间$huya-room:456" && media.Url == "https://ok.hls.huya.com/src/room.m3u8?test=1" &&
+            media.ReplaceHeaders, "Huya ignores foreign hosts and rejected or invalid manifests before returning a verified HLS stream");
+        check(await ThrowsAsync<InvalidDataException>(() => directory.GetDetailAsync(huya, "456/../other")) &&
+            await ThrowsAsync<InvalidDataException>(() => directory.GetDetailAsync(huya, "555")),
+            "Huya room IDs are numeric and private rooms cannot start");
+        var room2 = await directory.GetDetailAsync(douyu, (await directory.GetHomeAsync(douyu)).List.Single().Id);
+        check(room2.Remarks == "仅目录" && room2.PlayUrl.Length == 0 &&
+            await ThrowsAsync<InvalidDataException>(() => directory.ResolvePlayAsync(douyu, "", "huya-room:456", CancellationToken.None)),
+            "Douyu directory does not invent episodes or dispatch another platform");
+        var bus = new SourceSite { Type = 3, Key = "巴士", Api = "csp_Dm84CAT" };
+        var busDetail = SpiderVodClient.PostProcess(bus, new CmsResponse
+        { List = [new VodItem { Id = "1.html", Name = "一", PlayFrom = "站内", PlayUrl = "1$/p/1-1-1.html" }] }, action: "detail");
+        check(SpiderCatalog.IsAvailable(bus.Api) && SpiderCatalog.IsBuiltIn(bus.Api) &&
+            SpiderCatalog.BuiltInAlias(bus.Api, default) == "csp_Dm84" &&
+            SpiderCatalog.BuiltInAlias("csp_OtherCAT", default) == null &&
+            SpiderCatalog.BuiltInAlias(bus.Api, JsonSerializer.SerializeToElement("custom")) == null &&
+            busDetail.List.Single() is { PlayFrom: "", PlayUrl: "", Remarks: "仅目录" },
+            "DM84 uses the bundled catalogue only for the known empty extension and offers no iframe as direct media");
+        var bt = new SourceSite { Type = 3, Key = "鼻涕", Name = "大鼻涕|网站", Api = "csp_WexbttwoCAT" };
+        check(HtmlVodProvider.Supports(bt) && !HtmlVodProvider.Supports(new SourceSite { Type = 3, Key = "other", Api = bt.Api }) &&
+            !HtmlVodProvider.Supports(new SourceSite { Type = 3, Api = bt.Api, Name = bt.Name, Key = bt.Key, Ext = JsonSerializer.SerializeToElement("custom") }),
+            "Bttwo requires the repository identity and will not shadow user endpoints");
+        var aid = new FirstAidVodProvider(http);
+        var guide = new SourceSite { Type = 3, Api = "csp_FirstAidCAT", Key = "firstaid" };
+        var manuals = await aid.GetHomeAsync(guide);
+        check(aid.CanHandle(guide) && aid.CanHandle(new SourceSite { Type = 3, Api = "csp_FirstAidGuard" }) &&
+            !aid.CanHandle(new SourceSite { Type = 3, Api = "csp_FirstAidCAT", Ext = JsonSerializer.SerializeToElement("unknown") }) &&
+            manuals.Categories.Single().Id == "jijiu|1" && manuals.List.Single().Name == "示范" &&
+            (await aid.GetCategoryAsync(guide, "jijiu|1", 2)).List.Count == 0 &&
+            (await aid.SearchAsync(guide, "生活", 1)).List.Count == 1, "FirstAid follows the original public section, rejects offsite links and supports in-index search");
+        var tutorial = await aid.GetDetailAsync(guide, manuals.List.Single().Id);
+        var clip = await aid.ResolvePlayAsync(guide, "", tutorial.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(tutorial.Name == "示范视频" && tutorial.Picture == "https://file.youlai.cn/demo.jpg" &&
+            clip.Url == "https://vod.youlai.cn/demo/video-1.mp4" && clip.ReplaceHeaders && clip.UseHttpProxy &&
+            await ThrowsAsync<InvalidDataException>(() => aid.GetDetailAsync(guide, "https://m.youlai.cn/outside")) &&
+            await ThrowsAsync<InvalidDataException>(() => aid.ResolvePlayAsync(guide, "", "https://vod.youlai.cn.bad.example/demo/x.mp4", CancellationToken.None)),
+            "FirstAid uses fixed article and media hosts and carries no repository headers");
+
+        var xifan = new XifanCatalogProvider(http);
+        var animeSite = new SourceSite { Type = 3, Api = "csp_HBxifanCAT", Key = "xifan", Name = "稀饭|动漫" };
+        check(xifan.CanHandle(animeSite) && xifan.CanHandle(new SourceSite
+            { Type = 3, Api = "csp_AnimeXiFanGuard", Key = "AnimeXiFan", Name = "稀饭┃动漫" }) &&
+            !xifan.CanHandle(new SourceSite { Type = 3, Api = animeSite.Api, Key = animeSite.Key, Name = animeSite.Name,
+                Ext = JsonSerializer.SerializeToElement("custom") }) &&
+            !xifan.CanHandle(new SourceSite { Type = 3, Api = "csp_ManJuAiXiFanGuard", Key = "ManJuAiXiFan", Name = "漫短" }),
+            "Xifan catalog matches only the original empty-extension anime identities");
+        var recent = await xifan.GetHomeAsync(animeSite);
+        var browse = await xifan.GetCategoryAsync(animeSite, "browse", 2);
+        check(recent.Categories.Count == 5 && recent.List.Single() is { Id: "3", Picture: "", Name: "星光" } &&
+            browse.PageCount == 9 && browse.List.Single().Remarks == "仅目录",
+            "Structured catalog skips malformed data, duplicate titles, external IDs and cross-category page links");
+        var show = await xifan.GetDetailAsync(animeSite, "3");
+        check(show is { Id: "3", PlayUrl: "", PlayFrom: "", Year: "2026", Area: "日本", SiteRating: "8.6" } &&
+            show.Picture == "https://img2.moedot.net/test.jpg" && show.Remarks.Contains("12", StringComparison.Ordinal),
+            "Xifan reads verified series metadata without publishing a webpage or placeholder as media");
+        try { await xifan.GetDetailAsync(animeSite, "../profile"); check(false, "invalid Xifan ID rejected"); }
+        catch (InvalidDataException) { check(true, "invalid Xifan ID rejected"); }
+        var aki = new AkiAnimeVodProvider(http);
+        var akiSite = new SourceSite { Key = "aki", Api = "csp_HBAkiAnimeCAT", Type = 3, Name = "Aki动漫|动漫" };
+        check(aki.CanHandle(akiSite) && !aki.CanHandle(new SourceSite { Key = "aki", Api = akiSite.Api,
+            Name = akiSite.Name, Type = 3, Ext = JsonSerializer.SerializeToElement("https://other.invalid/") }) &&
+            !aki.CanHandle(animeSite), "Aki only handles the unmodified repository entry");
+        var akiHome = await aki.GetHomeAsync(akiSite);
+        var akiList = await aki.GetCategoryAsync(akiSite, "20", 2);
+        check(akiHome.List.Single() is { Name: "极夜", Picture: "", Id: "ABc123" } && akiHome.Categories.Count == 2 &&
+            akiList.PageCount == 20 && akiList.List.Single() is { Id: "aBc123", Picture: "https://www.akianime.cc/upload/vod/sample.jpg" },
+            "Aki uses case-sensitive detail paths, ignores off-site cards and collapses duplicates");
+        check((await aki.SearchAsync(akiSite, "winter", 1)).List.Single() is { Name: "极夜", Year: "2026", Id: "ABc123" } &&
+            (await aki.SearchAsync(akiSite, "winter", 2)).List.Count == 0, "Aki search keeps metadata and never repeats page one");
+        check(await ThrowsAsync<InvalidDataException>(() => aki.GetCategoryAsync(akiSite, "20", 21)) &&
+            await ThrowsAsync<InvalidDataException>(() => aki.GetCategoryAsync(akiSite, "../", 2)),
+            "Aki stops at the public form limit without issuing invalid requests");
+        var akiItem = await aki.GetDetailAsync(akiSite, "ABc123");
+        var akiPlay = await aki.ResolvePlayAsync(akiSite, "", "aki:ABc123-1-2", CancellationToken.None);
+        check(akiItem.PlayFrom == "原版$$$备用" && akiItem.PlayUrl == "第2集$aki:ABc123-1-2$$$01$aki:ABc123-3-1" &&
+            akiPlay is { Url: "https://v.fengbao14.com/play/a.m3u8", UseHttpProxy: true, ReplaceHeaders: true },
+            "Aki retains line labels without count badges and never mixes episodes across titles");
+        check(await ThrowsAsync<InvalidDataException>(() => aki.GetDetailAsync(akiSite, "../bad")) &&
+            await ThrowsAsync<InvalidDataException>(() => aki.ResolvePlayAsync(akiSite, "", "aki:ABc123-1-3", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => aki.ResolvePlayAsync(akiSite, "", "aki:ABc123-1-4", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => aki.ResolvePlayAsync(akiSite, "", "aki:ABc123-1-5", CancellationToken.None)),
+            "Aki rejects path substitution, preview limits, off-site playlists and mismatched IDs");
+        var acfun = new AcFunVodProvider(http);
+        var ac = new SourceSite { Type = 3, Key = "acfun", Api = "csp_HBACFunCAT" };
+        var rec = await acfun.GetHomeAsync(ac);
+        check(acfun.CanHandle(ac) && !acfun.CanHandle(site) && rec.List.Single().Name == "影评" &&
+            (await acfun.SearchAsync(ac, "影评", 2)).List.Single().Id == "888", "A station recommendations and paged searches use public content IDs");
+        var video = await acfun.GetDetailAsync(ac, rec.List.Single().Id);
+        var selected = await acfun.ResolvePlayAsync(ac, "", video.PlayUrl.Split('$').Last(), new QualityOption("720P", 720), false, CancellationToken.None);
+        check(video.PlayUrl == "正片$acfun:888:1:7" && selected.ProviderQualities?.Count == 2 &&
+            selected.ResolvedQuality?.Height == 720 && selected.Url == "https://cdn.acfun.cn/video.m3u8" && selected.ReplaceHeaders,
+            "AcFun maps quality requests to trusted rendition URLs and refreshes ephemeral playlists at play time");
+        check(await ThrowsAsync<InvalidDataException>(() => acfun.ResolvePlayAsync(ac, "", "acfun:888:1:6", CancellationToken.None)),
+            "changing an AcFun part ID never plays a different episode");
+        var duboku = new DubokuVodProvider(http);
+        var dbkuSite = new SourceSite { Type = 3, Api = "csp_DubokuCAT", Key = "独播", Name = "独播" };
+        var dbHome = await duboku.GetHomeAsync(dbkuSite);
+        check(duboku.CanHandle(dbkuSite) && duboku.CanHandle(new SourceSite { Type = 3, Api = "csp_WexAiDuBoKuGuard" }) &&
+            !duboku.CanHandle(new SourceSite { Type = 3, Api = "csp_HBDubkCAT" }) &&
+            dbHome.List.Single().Id == "23" && dbHome.Categories.Count == 4, "Duboku uses explicit classes and deduplicates known title links");
+        var dbCategory = await duboku.GetCategoryAsync(dbkuSite, "2", 2);
+        var dbSearch = await duboku.SearchAsync(dbkuSite, "剧 & 集", 1);
+        check(dbCategory.PageCount == 7 && dbSearch.List.Single().Picture == "https://image.tmdb.org/t/p/w300/x.jpg",
+            "Duboku native category pages and searches keep the original catalogue and poster");
+        var dbDetail = await duboku.GetDetailAsync(dbkuSite, "23");
+        var dbMedia = await duboku.ResolvePlayAsync(dbkuSite, "", "dbku:23-1-2", CancellationToken.None);
+        check(dbDetail.Name == "剧集" && dbDetail.Year == "2026" && dbDetail.Actor == "甲、乙" &&
+            dbDetail.PlayUrl == "第2集$dbku:23-1-2" && dbMedia.Url == "https://vid.dbokutv.com/x.m3u8" &&
+            dbMedia.UseHttpProxy && dbMedia.ReplaceHeaders, "Duboku parses exact episode IDs and public player data, ignoring unrelated links");
+        check(await ThrowsAsync<InvalidDataException>(() => duboku.ResolvePlayAsync(dbkuSite, "", "dbku:23-1-3", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => duboku.ResolvePlayAsync(dbkuSite, "", "dbku:23-1-4", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => duboku.ResolvePlayAsync(dbkuSite, "", "dbku:23-1-5", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => duboku.ResolvePlayAsync(dbkuSite, "", "dbku:../1", CancellationToken.None)),
+            "Duboku rejects points, unrelated play requests, hostile redirects and paths");
+
+        var musicCharts = new MusicChartCatalogProvider(http);
+        var kugouSite = new SourceSite { Type = 3, Api = "csp_KuGouAmns", Key = "KuGou" };
+        var kuwoSite = new SourceSite { Type = 3, Api = "csp_MusicAiKuWoGuard", Key = "MusicAiKuWo" };
+        check(musicCharts.CanHandle(kugouSite) && musicCharts.CanHandle(kuwoSite) &&
+            musicCharts.CanHandle(new SourceSite { Type = 3, Api = "csp_KuwoAmns" }) &&
+            !musicCharts.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiKuWoaGuard" }) &&
+            !musicCharts.CanHandle(new SourceSite { Type = 3, Api = "csp_KuwoAmns", Ext = JsonSerializer.SerializeToElement("other") }) &&
+            !NativeVodProviderRouter.AllowsAutomaticTitleSearch(kuwoSite.Key, kuwoSite),
+            "Music charts retain known source identities and stay out of automatic title search");
+        var kgHits = await musicCharts.GetHomeAsync(kugouSite);
+        var kwHits = await musicCharts.GetHomeAsync(kuwoSite);
+        check(kgHits.List.Single() is { Id: "mix123", Name: "歌曲", Director: "歌手" } &&
+            kwHits.List.Single() is { Id: "1234", Name: "曲目", Director: "A-B 乐队", Picture: "https://img2.kuwo.cn/art.jpg" },
+            "Match public chart IDs to titles without evaluating scripts or accepting offsite links");
+        var kgDetail = await musicCharts.GetDetailAsync(kugouSite, "mix123");
+        var kwDetail = await musicCharts.GetDetailAsync(kuwoSite, "1234");
+        check(kgDetail.PlayUrl.Length == 0 && kwDetail.PlayUrl.Length == 0 &&
+            NativeVodProviderRouter.CatalogPage(kugouSite, kgDetail)?.AbsoluteUri == "https://www.kugou.com/mixsong/mix123.html" &&
+            NativeVodProviderRouter.CatalogPage(kuwoSite, kwDetail)?.AbsoluteUri == "https://www.kuwo.cn/play_detail/1234" &&
+            NativeVodProviderRouter.CatalogPage(kuwoSite, kgDetail) == null &&
+            NativeVodProviderRouter.CatalogPage(animeSite, recent.List.Single())?.AbsoluteUri == "https://next.xifanacg.com/anime/3",
+            "Read-only chart and anime detail actions explicitly point to the original website, never a playback session");
+        check(MusicChartCatalogProvider.SongPage(kugouSite, "../../other") == null &&
+            MusicChartCatalogProvider.SongPage(kuwoSite, "12?other") == null &&
+            await ThrowsAsync<InvalidDataException>(() => musicCharts.GetDetailAsync(kuwoSite, "1235")) &&
+            await ThrowsAsync<InvalidDataException>(() => musicCharts.GetDetailAsync(kugouSite, "mix456")) &&
+            await ThrowsAsync<InvalidDataException>(() => musicCharts.GetCategoryAsync(kuwoSite, "https://outside.invalid", 1)),
+            "Reject unrelated details, malformed chart categories and arbitrary website IDs");
+
+        var highlights = new WweHighlightsProvider(http);
+        var sportsSite = new SourceSite { Type = 3, Key = "SportAiWwe", Api = "csp_SportAiWweGuard" };
+        var latestHighlights = await highlights.GetHomeAsync(sportsSite);
+        check(highlights.CanHandle(sportsSite) && !NativeVodProviderRouter.IsLiveRoom(sportsSite) &&
+            !NativeVodProviderRouter.AllowsAutomaticTitleSearch(sportsSite.Key, sportsSite) &&
+            latestHighlights.List.Single() is { Name: "Match", Remarks: "04:13" } && latestHighlights.Categories.Single().Name == "Raw" &&
+            (await highlights.GetCategoryAsync(sportsSite, "Raw", 1)).List.Count == 1 &&
+            (await highlights.SearchAsync(sportsSite, "match", 1)).List.Count == 1,
+            "Official WWE highlights only show public clips, with show groups and local text matching");
+        var wrestling = await highlights.GetDetailAsync(sportsSite, latestHighlights.List[0].Id);
+        var highlight = await highlights.ResolvePlayAsync(sportsSite, "", wrestling.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(highlight is { Url: "https://vod.wwe.com/vod/2026/highlight.m3u8", ReplaceHeaders: true, UseHttpProxy: true } &&
+            await ThrowsAsync<InvalidDataException>(() => highlights.GetDetailAsync(sportsSite, "/videos/other")) &&
+            await ThrowsAsync<InvalidDataException>(() => highlights.GetDetailAsync(sportsSite, "/videos/../other")) &&
+            await ThrowsAsync<InvalidDataException>(() => highlights.ResolvePlayAsync(sportsSite, "", "wwe:/videos/blocked", CancellationToken.None)),
+            "WWE validates the initial clip ID and path and does not fall back to autoplay items");
+
+        var dance = new TangDouVodProvider(http);
+        var lessonSite = new SourceSite { Type = 3, Key = "MusicAiTangDou", Api = "csp_MusicAiTangDouGuard",
+            Header = JsonSerializer.SerializeToElement(new { Cookie = "fixture" }) };
+        check(dance.CanHandle(lessonSite) && !NativeVodProviderRouter.AllowsAutomaticTitleSearch(lessonSite.Key, lessonSite) &&
+            !dance.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiTangDouGuard", Ext = JsonSerializer.SerializeToElement("other") }) &&
+            !dance.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiKuWoGuard" }),
+            "Tangdou lessons have a dedicated video route and no movie metadata query");
+        var lessons = await dance.GetHomeAsync(lessonSite);
+        var practice = await dance.SearchAsync(lessonSite, "基础", 1);
+        check(lessons.List.Single() is { Id: "20000014511453", Remarks: "4:38" } && lessons.PageCount == 2 &&
+            practice.List.Count == 2 && practice.List[1].Picture == "",
+            "Tangdou short first page still leads to page two, local tag match ignores foreign artwork");
+        var lesson = await dance.GetDetailAsync(lessonSite, lessons.List[0].Id);
+        var lessonVideo = await dance.ResolvePlayAsync(lessonSite, "", lesson.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(lessonVideo is { ReplaceHeaders: true, UseHttpProxy: true, ContentType: "video/mp4" } &&
+            lessonVideo.Url == "https://aqiniuwx4.tangdou.com/202611/20000014511453_H720P.mp4" &&
+            !lessonVideo.Headers.ContainsKey("Cookie"), "Tangdou resolves the original video without repository credentials");
+        check(await ThrowsAsync<InvalidDataException>(() => dance.GetDetailAsync(lessonSite, "1&vid=2")) &&
+            await ThrowsAsync<InvalidDataException>(() => dance.GetDetailAsync(lessonSite, "123")) &&
+            await ThrowsAsync<InvalidDataException>(() => dance.ResolvePlayAsync(lessonSite, "", "tangdou:456", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => dance.ResolvePlayAsync(lessonSite, "", "tangdou:789", CancellationToken.None)),
+            "Mismatched ID, invalid identifier, foreign media host and unrelated lesson are rejected");
+
+        var netease = new NetEaseMusicProvider(http);
+        var musicSite = new SourceSite { Type = 3, Api = "csp_MusicAi163Guard", Key = "MusicAi163", Name = "音乐" };
+        check(netease.CanHandle(musicSite) && !netease.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiIKtvGuard" }),
+            "NetEase public embeds only claim their own music site");
+        var chart = await netease.GetHomeAsync(musicSite);
+        var songs = await netease.SearchAsync(musicSite, "歌曲 & demo", 2);
+        check(chart.List.Single().Id == "123" && songs.PageCount == 3 &&
+            songs.List.Select(s => s.Id).SequenceEqual(["123", "456"]) && songs.List[0].Picture == "https://p2.music.126.net/p.jpg",
+            "music charts and a batch cover lookup filter restricted songs, preserve rank and encode keywords");
+        var track = await netease.GetDetailAsync(musicSite, "123");
+        var embed = await netease.ResolvePlayAsync(musicSite, "", track.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(embed.MusicArtist == "歌手" && embed.MusicAlbum == "专辑" && embed.Url == "https://m801.music.126.net/song.mp3" &&
+            embed.ContentType == "audio/mpeg" && embed.ReplaceHeaders && embed.UseHttpProxy, "an official music redirect is upgraded on the same host with no user headers");
+        check(await ThrowsAsync<InvalidDataException>(() => netease.ResolvePlayAsync(musicSite, "", "netease:456", CancellationToken.None)) &&
+            await ThrowsAsync<InvalidDataException>(() => netease.GetDetailAsync(musicSite, "111")) &&
+            await ThrowsAsync<InvalidDataException>(() => netease.GetDetailAsync(musicSite, "1&key")) &&
+            await ThrowsAsync<InvalidDataException>(() => netease.GetCategoryAsync(musicSite, "101", 1)),
+            "music playback refuses foreign redirects, paid or missing IDs and arbitrary playlists");
+
+        var radio = new QingtingRadioProvider(http);
+        var station = new SourceSite { Type = 3, Api = "csp_QTfmAmns", Key = "QTfm", Name = "电台" };
+        check(NativeVodProviderRouter.IsLiveRoom(station) &&
+            radio.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiQingTingGuard" }) &&
+            !radio.CanHandle(new SourceSite { Type = 3, Api = "csp_MusicAiKuWoGuard" }), "radio adapters keep station identities separate");
+        var index = await radio.GetHomeAsync(station);
+        check(index.Categories.Count == 2 && index.List.Single().Id == "339" &&
+            index.List.Single().Picture == "https://pic.qtfm.cn/1.jpg" && index.List.Single().Remarks == "夜话",
+            "Qingting reads only distinct radio stations and the live programme from page state");
+        var regional = await radio.GetCategoryAsync(station, "3", 1);
+        check(regional.PageCount == 3 && regional.List.Single().Picture == "" &&
+            (await radio.SearchAsync(station, "北京音乐", 1)).List.Single().Id == "340", "regional radio filters albums and off-site artwork");
+        var channel = await radio.GetDetailAsync(station, "339");
+        var streaming = await radio.ResolvePlayAsync(station, "", channel.PlayUrl.Split('$').Last(), CancellationToken.None);
+        check(channel.Name == "北京新闻" && streaming.Url == "https://lhttp.qingting.fm/live/339/64k.mp3" &&
+            streaming.ReplaceHeaders && streaming.ContentType == "audio/mpeg", "radio station detail binds an audio stream with site-owned headers");
+        check(await ThrowsAsync<InvalidDataException>(() => radio.GetDetailAsync(station, "999")) &&
+            await ThrowsAsync<InvalidDataException>(() => radio.GetCategoryAsync(station, "../3", 1)) &&
+            await ThrowsAsync<InvalidDataException>(() => radio.ResolvePlayAsync(station, "", "qt-radio:9/..", CancellationToken.None)) &&
+            (await radio.GetDetailAsync(station, "341")).PlayUrl == "", "radio rejects mismatched channels, nonnumeric input and paid entries");
+
+        using var amns = new AmnsVodProvider(http);
+        var sport = new SourceSite { Type = 3, Api = "csp_HBSportAiCAT", Key = "feiqiu", Name = "飞球|体育",
+            Ext = JsonSerializer.SerializeToElement(new string('A', 32)) };
+        check(amns.CanHandle(sport) && NativeVodProviderRouter.IsLiveRoom(sport) &&
+            amns.CanHandle(new SourceSite { Type = 3, Api = "csp_SportAiFeiQiuGuard" }) &&
+            !amns.CanHandle(new SourceSite { Type = 3, Api = sport.Api, Key = "kqt", Name = "看球通|体育", Ext = sport.Ext }) &&
+            !amns.CanHandle(new SourceSite { Type = 3, Api = sport.Api, Key = sport.Key, Name = sport.Name }),
+            "Feiq requires a dedicated class or the matching sports hub identity and selector");
+        check(amns.CanHandle(new SourceSite { Type = 3, Api = "csp_HBQimaoCAT", Key = "qimao", Name = "七猫|短剧" }) &&
+            !amns.CanHandle(new SourceSite { Type = 3, Api = "csp_HBQimaoCAT", Key = "qimao", Name = "七猫漫|短剧" }),
+            "short drama does not take over the animated Qimao catalogue");
+
+        var local = new LocalCmsCatalogProvider();
+        string root = Path.Combine(AppPaths.LocalRepositories, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var path = Path.Combine(root, "sample.json");
+        await File.WriteAllTextAsync(path, """
+            {"pagecount":717,"list":[
+                {"vod_id":1,"vod_name":"片单","type_id":2,"type_name":"电影","vod_play_from":"原始","vod_play_url":"坏$file:///example.mp4#坏$http://127.0.0.1/a.mp4"},
+                {"vod_id":2,"vod_name":"纪录","type_id":3,"type_name":"自然","vod_play_from":"直连","vod_play_url":"第一集$https://example.org/a.mp4"}]}
+            """);
+        var catalog = new SourceSite { Key = "cms", Type = 3, Api = "csp_HBcms10CAT",
+            Ext = JsonSerializer.SerializeToElement(new Uri(path).AbsoluteUri) };
+        var records = await local.GetHomeAsync(catalog);
+        check(local.CanHandle(catalog) && records.Categories.Count == 2 && records.PageCount == 1 &&
+            (await local.GetCategoryAsync(catalog,"3",1)).List.Single().Name == "纪录" &&
+            (await local.SearchAsync(catalog,"片单",1)).List.Single().Remarks == "仅目录" &&
+            (await local.GetCategoryAsync(catalog,"3",2)).List.Count == 0,
+            "local CMS snapshot exposes real finite categories and search only");
+        check((await local.GetDetailAsync(catalog, "1")).PlayUrl.Length == 0 &&
+            (await local.GetDetailAsync(catalog,"2")).PlayUrl == "第一集$https://example.org/a.mp4",
+            "snapshot does not invent a stream or accept a file or loopback media target");
+        catalog.Ext = JsonSerializer.SerializeToElement(new Uri(Path.Combine(AppPaths.Root, "other.json")).AbsoluteUri);
+        check(!local.CanHandle(catalog), "local CMS snapshot is restricted to managed repository directories");
+    }
+
+    private sealed class LiveCatalogFixture : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var url = request.RequestUri!;
+            if (request.Headers.Contains("Cookie") || request.Headers.Contains("Authorization"))
+                throw new InvalidOperationException("unexpected live request");
+            if (url.Host == "music.163.com" && url.AbsolutePath == "/song/media/outer/url")
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri(url.Query == "?id=123.mp3" ?
+                    "http://m801.music.126.net/song.mp3" : "https://badmusic.126.net/song.mp3");
+                return Task.FromResult(redirect);
+            }
+            if (url.Host != "api.live.bilibili.com")
+            {
+                var body = (url.Host, url.AbsolutePath) switch
+                {
+                    ("www.kugou.com", "/yy/rank/home/1-6666.html") => """
+                        <a class="pc_temp_songname" href="https://www.kugou.com/mixsong/mix123.html" title="歌手 - 歌曲"></a>
+                        <a class="pc_temp_songname" href="https://other.invalid/mixsong/mix456.html" title="错误"></a>
+                        """,
+                    ("www.kugou.com", "/mixsong/mix123.html" or "/mixsong/mix456.html") =>
+                        """<script>var dataFromSmarty = [{"encode_album_audio_id":"mix123","author_name":"歌手","song_name":"歌曲"}];</script>""",
+                    ("m.kuwo.cn", "/newh5app/ranklist_detail/16") => """
+                        <div class="singersMusicList"><div class="wordBody_title">曲目</div><div class="wordBody_body"><span class="small">A-B 乐队-专辑</span></div></div>
+                        <script>window.__NUXT__=(function(){a[2]={id:3,name:t};a[0]={id:1234,name:t,pic:"https://img2.kuwo.cn/art.jpg",artist_name:"A-B 乐队"};})();</script>
+                        """,
+                    ("www.kuwo.cn", "/play_detail/1234" or "/play_detail/1235") =>
+                        """<input id="songinfo-name" value="曲目"><script>var song={musicrid:"MUSIC_1234"};</script>""",
+                    ("www.wwe.com", "/videos") => """
+                        <a data-nid="12" data-duration="04:13" data-video='{"playlist":[{"nid":12,"title":"Match","show_name":"Raw","file":"//vod.wwe.com/vod/2026/highlight.m3u8","path":"/videos/match","wwe_network":false,"countries":[]}]}'></a>
+                        <a data-nid="13" data-video='{"playlist":[{"nid":13,"title":"Else","file":"//vod.wwe.com/vod/2026/other.m3u8","path":"/videos/other","wwe_network":true,"countries":[]}]}'></a>
+                        <a data-nid="14" data-video='{"playlist":[{"nid":14,"title":"Restricted","file":"//vod.wwe.com/vod/2026/other.m3u8","path":"/videos/restricted","wwe_network":false,"countries":["X"]}]}'></a>
+                        <a data-nid="15" data-video='{"playlist":[{"nid":15,"title":"Offsite","file":"//foreign.invalid/vod/2026/m.m3u8","path":"/videos/offsite","wwe_network":false,"countries":[]}]}'></a>
+                        """,
+                    ("www.wwe.com", "/videos/blocked") =>
+                        """{"WWEVideoLanding":{"initialVideoId":"17","initialVideo":{"playlist":[{"nid":18,"title":"Match","file":"//vod.wwe.com/vod/test.m3u8","path":"/videos/blocked","wwe_network":false,"countries":[]}]}}}""",
+                    ("www.wwe.com", "/videos/match" or "/videos/other") =>
+                        """{"WWEVideoLanding":{"initialVideoId":"12","initialVideo":{"playlist":[{"nid":12,"title":"Match","file":"//vod.wwe.com/vod/2026/highlight.m3u8","path":"/videos/match","wwe_network":false,"countries":[]}]}}}""",
+                    ("api-h5.tangdou.com", "/mtangdou/home/feed") when url.Query == "?page=1&num=32" =>
+                        """{"code":0,"data":[{"vid":20000014511453,"title":"广场舞","duration":"278","tags":[{"text":"零基础"}]},{"vid":20000014511453,"title":"重复"}]}""",
+                    ("api-h5.tangdou.com", "/mtangdou/home/feed") when url.Query == "?page=2&num=32" =>
+                        """{"code":0,"data":[{"vid":"2","title":"基础舞步","cover":"https://outside.invalid/photo.png"}]}""",
+                    ("api-h5.tangdou.com", "/mtangdou/video/play") when url.Query == "?vid=456" =>
+                        """{"code":0,"data":{"vid":456,"title":"教学","play_url":"https://outside.invalid/456_H720P.mp4"}}""",
+                    ("api-h5.tangdou.com", "/mtangdou/video/play") when url.Query == "?vid=789" =>
+                        """{"code":0,"data":{"vid":789,"title":"教学","play_url":"https://aqiniuwx4.tangdou.com/790_H720P.mp4"}}""",
+                    ("api-h5.tangdou.com", "/mtangdou/video/play") =>
+                        """{"code":0,"data":{"vid":20000014511453,"title":"教学","play_url":"https://aqiniuwx4.tangdou.com/202611/20000014511453_H720P.mp4"}}""",
+                    ("m.youlai.cn", "/jijiu") =>
+                        """<div class="jj-list-wrap"><img class="block100" src="https://static.cnkang.com/title_jtsh.png"><div class="list-br3"><a href="/jijiu/article/23a.html">示范</a><a href="//not-allowed.invalid/jijiu/article/23a.html">其他</a></div></div>""",
+                    ("m.youlai.cn", "/jijiu/article/23a.html") =>
+                        """<h2 class="video-title h1-title">示范视频</h2><video id="video" poster="https://file.youlai.cn/demo.jpg"><source src="https://vod.youlai.cn/demo/video-1.mp4"></video>""",
+                    ("next.xifanacg.com", "/recent" or "/browse") =>
+                        """
+                        <script type="application/ld+json">{not-json}</script>
+                        <script type="application/ld+json">{"@type":"ItemList","itemListElement":[
+                        {"item":{"@type":"TVSeries","name":"星光","url":"https://next.xifanacg.com/anime/3","image":"https://img2.moedot.net.example.com/img.png"}},
+                        {"item":{"@type":"Movie","name":"重复","url":"https://next.xifanacg.com/anime/3"}},
+                        {"item":{"@type":"Movie","name":"外部","url":"https://other.invalid/anime/9"}}]}</script>
+                        <a href="/browse?page=9">9</a><a href="/recent?page=10">10</a>
+                        """,
+                    ("next.xifanacg.com", "/anime/3") =>
+                        """
+                        <script type="application/ld+json">{"@type":"TVSeries","name":"星光","url":"https://next.xifanacg.com/anime/3",
+                        "image":"https://img2.moedot.net/test.jpg","countryOfOrigin":"日本","datePublished":"2026-01-01",
+                        "numberOfEpisodes":12,"aggregateRating":{"ratingValue":8.6}}</script><a href="/anime/3/play/1">播放</a>
+                        """,
+                    ("www.akianime.cc", "/") =>
+                        """
+                        <a class="public-list-exp" href="/bgmdetail/ABc123.html" title="极夜"><img data-src="//evil.invalid/upload/vod/test.png"></a>
+                        <a class="public-list-exp" href="https://other.invalid/bgmdetail/ABc123.html" title="外部"></a>
+                        """,
+                    ("www.akianime.cc", "/index.php/ds_api/vod") =>
+                        """
+                        {"code":1,"pagecount":115,"list":[{"vod_id":3,"vod_name":"冬季","url":"/bgmdetail/aBc123.html","vod_pic":"/upload/vod/sample.jpg"},
+                        {"vod_name":"重复","url":"/bgmdetail/aBc123.html"},{"vod_name":"外部","url":"//other.invalid/bgmdetail/Q123.html"}]}
+                        """,
+                    ("www.akianime.cc", "/bgmsearch/winter-------------.html") =>
+                        """
+                        <div class="search-list"><div class="detail-info"><a href="/bgmdetail/ABc123.html"><h3 class="slide-info-title">极夜</h3></a>
+                        <span class="slide-info-remarks">02</span><span class="slide-info-remarks">2026</span></div></div>
+                        """,
+                    ("www.akianime.cc", "/bgmdetail/ABc123.html") =>
+                        """
+                        <div class="detail-info"><h3 class="slide-info-title">极夜</h3></div>
+                        <div class="anthology-tab"><a class="swiper-slide">备用<span>7</span></a><a class="swiper-slide">原版<span>10</span></a></div>
+                        <div class="anthology-list-box"><a href="/bgmplay/ABc123-3-1.html">01</a></div>
+                        <div class="anthology-list-box"><a href="/bgmplay/ABc123-1-2.html">第2集</a><a href="/bgmplay/abc123-1-1.html">第1集</a></div>
+                        """,
+                    ("www.akianime.cc", "/bgmplay/ABc123-1-2.html") =>
+                        """var player_aaaa={"id":"ABc123","sid":1,"nid":2,"flag":"play","points":0,"trysee":0,"encrypt":0,"link":"/bgmplay/ABc123-1-1.html","from":"bfzym3u8","url":"https://v.fengbao14.com/play/a.m3u8"}""",
+                    ("www.akianime.cc", "/bgmplay/ABc123-1-3.html") =>
+                        """var player_aaaa={"id":"ABc123","sid":1,"nid":3,"flag":"play","points":0,"trysee":1,"encrypt":0,"link":"/bgmplay/ABc123-1-3.html","from":"bfzym3u8","url":"https://v.fengbao14.com/play/a.m3u8"}""",
+                    ("www.akianime.cc", "/bgmplay/ABc123-1-4.html") =>
+                        """var player_aaaa={"id":"ABc123","sid":1,"nid":4,"flag":"play","points":0,"trysee":0,"encrypt":0,"link":"/bgmplay/ABc123-1-4.html","from":"bfzym3u8","url":"https://evilv.fengbao14.com/play/a.m3u8"}""",
+                    ("www.akianime.cc", "/bgmplay/ABc123-1-5.html") =>
+                        """var player_aaaa={"id":"ABc123","sid":1,"nid":4,"flag":"play","points":0,"trysee":0,"encrypt":0,"link":"/bgmplay/ABc123-1-5.html","from":"bfzym3u8","url":"https://v.fengbao14.com/play/a.m3u8"}""",
+                    ("www.dbku.tv", "/" or "/vodshow/2--------2---.html" or "/vodsearch/-------------.html") =>
+                        """<a data-original="//image.tmdb.org/t/p/w300/x.jpg" href="/voddetail/23.html" title="剧集"></a><a data-original="/test.jpg" href="/voddetail/23.html" title="重复"></a><div class="myui-page"><a href="/vodshow/2--------7---.html">尾页</a></div>""",
+                    ("www.dbku.tv", "/voddetail/23.html") =>
+                        """<div class="myui-content__detail"><h1>剧集</h1><p class="data"><span class="text-muted">年份：</span><a>2026</a></p><p class="data"><span class="text-muted">主演：</span><a>甲</a> <a>乙</a></p></div><div class="myui-content__list"><a href="/vodplay/23-1-2.html">第2集</a><a href="/vodplay/99-9-9.html">另一部</a></div>""",
+                    ("www.dbku.tv", "/vodplay/23-1-2.html" or "/vodplay/23-1-3.html" or "/vodplay/23-1-4.html" or "/vodplay/23-1-5.html") =>
+                        "var player_data = " + JsonSerializer.Serialize(new
+                        {
+                            flag = "play", id = 23, sid = 1, nid = url.AbsolutePath[^6] == '4' ? 2 : url.AbsolutePath[^6] - '0',
+                            points = url.AbsolutePath[^6] == '3' ? 8 : 0, from = "vidjs25", encrypt = 2,
+                            url = Convert.ToBase64String(Encoding.UTF8.GetBytes(Uri.EscapeDataString(
+                                url.AbsolutePath[^6] == '5' ? "https://other.invalid/stream.m3u8" : "https://vid.dbokutv.com/x.m3u8")))
+                        }) + ";",
+                    ("music.163.com", "/api/playlist/detail") => """{"code":200,"result":{"id":19723756,"tracks":[{"id":123,"name":"歌","fee":8,"status":0},{"id":111,"name":"VIP","fee":1,"status":0}]}}""",
+                    ("music.163.com", "/api/search/get/web") when url.Query.Contains("offset=24") && url.Query.Contains("%26") =>
+                        """{"code":200,"result":{"songCount":51,"songs":[{"id":123,"name":"歌曲","fee":8,"status":0},{"id":456,"name":"乐","fee":0,"status":0}]}}""",
+                    ("music.163.com", "/api/song/detail/") => """{"code":200,"songs":[{"id":456,"name":"乐","fee":0,"status":0},{"id":123,"name":"歌曲","fee":8,"status":0,"album":{"name":"专辑","picUrl":"http://p2.music.126.net/p.jpg"},"artists":[{"name":"歌手"}]},{"id":111,"name":"VIP","fee":1,"status":0}]}""",
+                    ("www.qtfm.cn", "/radiopage") => """window.__initStores={"RadioPageStore":{"classes":[{"id":433,"title":"资讯台"}],"regions":[{"id":3,"title":"北京"}],"radioPlaying":[{"to":"/radios/339","channelTitle":"北京新闻","imgUrl":"//pic.qtfm.cn/1.jpg","nowplaying":{"name":"夜话"}},{"to":"/radios/339","name":"重复"},{"to":"/radio/1","name":"其他"}]}};""",
+                    ("www.qtfm.cn", "/radiopage/3/1") => """window.__initStores={"RadioPageStore":{"cid":3,"page":1,"count":26,"contents":[{"type":"channel_live","id":340,"title":"北京音乐","imgUrl":"https://example.invalid/a.jpg"},{"type":"channel_ondemand","id":123,"title":"专辑"}]}};""",
+                    ("rapi.qingting.fm", "/channels/339" or "/channels/999") => """{"Success":"ok","Data":{"id":339,"content_type":"channel","channel_type":1,"title":"北京新闻","status":99}}""",
+                    ("rapi.qingting.fm", "/channels/341") => """{"Success":"ok","Data":{"id":341,"content_type":"channel","channel_type":1,"title":"节目","status":99,"sale_type":1}}""",
+                    ("www.huya.com", "/cache.php") => """{"data":{"totalPage":3,"datas":[{"profileRoom":456,"nick":"测试","introduction":"直播"},{"profileRoom":12,"introduction":"付费","isRoomPay":1}]}}""",
+                    ("www.huya.com", "/555") => """stream: {"data":[{"gameLiveInfo":{"profileRoom":555,"isSecret":1}}]}""",
+                    ("www.huya.com", "/456") => "stream: " + JsonSerializer.Serialize(new
+                    {
+                        data = new[] { new { gameLiveInfo = new { profileRoom = 456, isSecret = 0 },
+                            gameStreamInfoList = new[] { "bad.example.org", "bad.hls.huya.com", "ok.hls.huya.com" }.Select(host =>
+                                new { sHlsUrl = "http://" + host + "/src", sStreamName = "room", sHlsUrlSuffix = "m3u8", sHlsAntiCode = "test=1" }) } }
+                    }) + ",",
+                    ("bad.hls.huya.com", _) => "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nother.m3u8",
+                    ("ok.hls.huya.com", _) => "#EXTM3U\n#EXTINF:3,\nseg.ts",
+                    ("www.douyu.com", "/gapi/rkc/directory/mixList/0_0/1") => """{"data":{"pgcnt":3,"rl":[{"rid":123,"rn":"游戏"}]}}""",
+                    ("www.douyu.com", "/betard/123") => """{"room":{"room_id":123,"room_name":"游戏","show_status":1}}""",
+                    ("www.acfun.cn", "/") => """bigPipe.onPageletArrive({"html":"<a href='/v/ac888'><img alt='影评'></a>"});""",
+                    ("www.acfun.cn", "/rest/pc-direct/search/video") when url.Query.Contains("pCursor=2") =>
+                        """{"result":0,"pageNum":3,"videoList":[{"contentId":888,"videoId":7,"title":"影评"}]}""",
+                    ("www.acfun.cn", "/v/ac888") => "window.videoInfo = " + JsonSerializer.Serialize(new
+                    {
+                        dougaId = 888, title = "影评", videoList = new[] { new { id = 7 } },
+                        currentVideoInfo = new { id = 7, ksPlayJson = """
+                            {"adaptationSet":[{"representation":[{"qualityLabel":"2160P","url":"https://fakeacfun.cn/bad.m3u8"},
+                            {"qualityLabel":"1080P","url":"https://cdn.acfun.cn/hd.m3u8"},{"qualityLabel":"720P","url":"https://cdn.acfun.cn/video.m3u8"}]}]}
+                            """ }
+                    }) + ";",
+                    _ => throw new InvalidOperationException("unexpected catalog destination " + url.Host)
+                };
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8) });
+            }
+            var data = url.AbsolutePath switch
+            {
+                "/room/v1/room/get_user_recommend" => """[{"roomid":123,"title":"音乐直播","uname":"音乐"},{"roomid":123,"title":"重复"}]""",
+                "/room/v1/Room/get_info" when url.Query.Contains("654") => """{"room_id":654,"live_status":0}""",
+                "/room/v1/Room/get_info" => """{"room_id":456,"title":"音乐直播","live_status":1}""",
+                "/room/v1/Room/playUrl" => """{"durl":[{"url":"https://notbilivideo.com/fake.m3u8"},{"url":"https://e.bilivideo.com/show.m3u8"}]}""",
+                _ => throw new InvalidOperationException(url.AbsolutePath)
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("{\"code\":0,\"data\":" + data + "}", Encoding.UTF8, "application/json") });
+        }
+    }
+
     private sealed class CmsFallbackFixture : HttpMessageHandler
     {
         internal bool TimeoutFirst, AlwaysError, LeakedHeaders, SawSiteHeaders, SawHomeQuery, SawSearchQuery;
@@ -449,6 +1207,55 @@ internal static class RepositoryAdaptationRegressions
         }
     }
 
+    private sealed class CloudCatalogFixture : HttpMessageHandler
+    {
+        internal bool SlashCategory, DashCategory;
+        internal int DashRequests;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var url = request.RequestUri!;
+            if (url.Host == "4kzn.com")
+            {
+                var markup = url.AbsolutePath switch
+                {
+                    "/books/dianying/page/2" => """
+                        <article class="book-item"><h3 class="item-title"><a href="/book/2.html">星夜</a></h3>
+                        <a class="item-image"><img data-src="https://img.hddtool.com/a.jpg"></a></article>
+                        <article class="book-item"><h3 class="item-title"><a href="https://external.invalid/book/3.html">外链</a></h3></article>
+                        <a href="/books/dianying/page/3">3</a><a href="/books/manwei/page/5">5</a>
+                        """,
+                    "/book/2.html" => """
+                        <h1 class="site-name">星夜</h1><div class="site-content"><div class="panel-body single"><p>导演: 甲<br>
+                        主演：乙<br>首播: 2020年<br>这是一个发生在湖边的故事。</p></div></div>
+                        <div class="comments"><a href="https://pan.quark.cn/s/test123">评论</a></div>
+                        """,
+                    _ => throw new InvalidOperationException(url.AbsolutePath)
+                };
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(markup) });
+            }
+            var slash = url.Host == "www.huanjuanwp.shop";
+            if (slash && url.AbsolutePath == "/index.php/vod/show/id/22/page/2.html") SlashCategory = true;
+            if (url.Host == "other.example.invalid" && url.AbsolutePath.StartsWith("/index.php/vodshow/1-"))
+            {
+                DashCategory = true;
+                DashRequests++;
+            }
+            var html = slash ? """
+                <li class="navbar-item"><a href="/index.php/vod/type/id/22.html">电影</a></li>
+                <a class="module-item module-poster-item" href="/index.php/vod/detail/id/5.html">
+                    <div class="module-item-pic"><img src="/lazy.svg" data-original="https://img.example.invalid/poster.jpg"></div>
+                    <div class="module-poster-item-title">横幅片名</div><div class="module-item-note">完结</div>
+                </a>
+                <div class="page"><a href="/index.php/vod/show/id/22/page/9.html">末页</a></div>
+                """ : """
+                <a class="nav-link" href="/vodtype/1.html">分类</a>
+                <div class="module-item"><div class="video-name"><a href="/voddetail/5.html">备用片名</a></div></div>
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request,
+                Content = new StringContent(html, Encoding.UTF8, "text/html") });
+        }
+    }
+
     private sealed class ModernJianpianFixture : IDisposable
     {
         private readonly System.Net.Sockets.TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -494,6 +1301,8 @@ internal static class RepositoryAdaptationRegressions
                         path.Contains("/api/v2/search/") ? """{"data":{"list":[{"id":556545,"title":"测试影片","thumbnail":"/poster/556545.jpg","mask":"全40集","top_category":{"id":2}}]}}""" :
                         path.Contains("/api/crumb/shortList") ? """{"data":[{"id":67,"title":"短剧","cover_image":"/poster/67.jpg"}]}""" :
                         path.Contains("/api/detail?") ? """{"data":{"playlist":[{"title":"短剧01","url":"https://media.example.invalid/short.mp4"}]}}""" :
+                        path.Contains("/api/crumb/list?fcate_pid=3") ? JsonSerializer.Serialize(new { data = Enumerable.Range(0, 15)
+                            .Select(i => new { id = 120 + i, title = "第三类" + i, path = "/cover.jpg", tvimg = "/wide.jpg", score = i == 0 ? "7.9" : "0.0" }) }) :
                         path.Contains("/api/crumb/list") ? JsonSerializer.Serialize(new { data = new[] { new { id = 100 + page, title = "第" + page + "页", path = "/poster/" + page + ".jpg", mask = "更新" } } }) :
                         path.Contains("/api/video/detailv2") ? """{"data":{"description":"详情","year":2023,"area":"中国大陆","actors":[{"name":"演员甲"},{"name":"演员乙"}],"source_list_source":[{"name":"主线","source_list":[{"source_name":"第01集","url":"https://media.example.invalid/video.m3u8"}]},{"name":"备用线","source_list":"备用01$https://media.example.invalid/backup.mp4"}]}}""" : null;
                     var bytes = body is null ? [] : Encoding.UTF8.GetBytes(body);
@@ -548,6 +1357,139 @@ internal static class RepositoryAdaptationRegressions
             using var aes = Aes.Create(); aes.Key = Encoding.UTF8.GetBytes(Key); aes.IV = aes.Key;
             var cipher = Convert.ToBase64String(aes.EncryptCbc(Encoding.UTF8.GetBytes(plain), aes.IV));
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new { data = cipher }), Encoding.UTF8, "application/json") };
+        }
+    }
+
+    private sealed class TuXiaoBeiFixture : HttpMessageHandler
+    {
+        internal bool SawSubject { get; private set; }
+        internal bool SawSearch { get; private set; }
+        internal bool SawPlayPage { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host != "bd.tuxiaobei.com") throw new InvalidOperationException("Unexpected TuXiaoBei host " + uri.Host);
+            if (uri.AbsolutePath == "/list/mip-data")
+                return Html("""jsonp({"data":{"items":[{"video_id":"101","name":"儿歌视频","image":"//resource-cdn.tuxiaobei.com/cover/101.jpg","duration_string":"02:03","category_name":"儿歌"}]}});""");
+            if (uri.AbsolutePath == "/subject/17")
+            {
+                SawSubject = true;
+                return Html("""<html><body><a href="/play/201"><img data-src="//resource-cdn.tuxiaobei.com/cover/201.jpg" alt="主题视频"></a></body></html>""");
+            }
+            if (uri.AbsolutePath == "/search/index")
+            {
+                SawSearch = true;
+                return Html("""<html><body><a href="/play/202"><img src="/cover/202.jpg" title="搜索结果"></a></body></html>""");
+            }
+            if (uri.AbsolutePath == "/play/202")
+            {
+                SawPlayPage = true;
+                return Html("""<html><head><title>兔小贝 - 儿歌</title></head><body><h1>搜索结果</h1><video poster="https://resource-cdn.tuxiaobei.com/video/202.jpg" video-src="https://resource-cdn.tuxiaobei.com/video/202.mp4"></video></body></html>""");
+            }
+            throw new InvalidOperationException("Unexpected TuXiaoBei path " + uri.AbsolutePath);
+        }
+
+        private static Task<HttpResponseMessage> Html(string body) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "text/html")
+            });
+    }
+
+    private sealed class App99Fixture : HttpMessageHandler
+    {
+        internal int InitCalls { get; private set; }
+        internal int ParserCalls { get; private set; }
+        internal bool SignatureValid { get; private set; } = true;
+        internal bool BodyValid { get; private set; } = true;
+        internal bool SawUserToken { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host != "app99.example.invalid") throw new InvalidOperationException("Unexpected App99 host " + uri.Host);
+            var uuid = request.Headers.TryGetValues("uuid", out var uuids) ? uuids.Single() : string.Empty;
+            var timestamp = request.Headers.TryGetValues("timestamp", out var stamps) ? stamps.Single() : string.Empty;
+            var nonce = request.Headers.TryGetValues("nonce", out var nonces) ? nonces.Single() : string.Empty;
+            var sign = request.Headers.TryGetValues("sign", out var signs) ? signs.Single() : string.Empty;
+            var cipher = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(token);
+            var plain = App99VodProvider.DecryptPayload(cipher, uuid);
+            using var document = JsonDocument.Parse(plain);
+            var body = document.RootElement;
+            var requestToken = body.TryGetProperty("token", out var tokenElement) && tokenElement.ValueKind == JsonValueKind.String
+                ? tokenElement.GetString() ?? string.Empty : string.Empty;
+            var expectedSign = Convert.ToHexString(SHA256.HashData(
+                Encoding.UTF8.GetBytes($"{cipher}:{timestamp}:{nonce}:{requestToken}"))).ToLowerInvariant();
+            SignatureValid &= expectedSign == sign;
+            SawUserToken |= requestToken.Length > 0;
+            string json;
+            switch (uri.AbsolutePath)
+            {
+                case "/app/systemInit":
+                    InitCalls++;
+                    BodyValid &= body.TryGetProperty("s", out var signature) && signature.GetString() == "sig-fixture" &&
+                        body.TryGetProperty("n", out var appName) && appName.GetString() == "App99测试";
+                    json = """{"categorys":{"data":[{"type_id":"1","type_name":"电影"}]},"player":{"line1":{"show":"主线","type":1,"parseUrl":"p1"}},"parser_api":[{"id":"p1","name":"解析1"}]}""";
+                    break;
+                case "/app/userInfo":
+                    json = """{"userInfo":{"user_token":"app99-token"}}""";
+                    break;
+                case "/vod/search":
+                    var keyword = body.TryGetProperty("kw", out var kw) && kw.ValueKind == JsonValueKind.String ? kw.GetString() ?? string.Empty : string.Empty;
+                    if (keyword.Length == 0)
+                    {
+                        BodyValid &= body.TryGetProperty("isCategory", out var category) &&
+                            category.ValueKind == JsonValueKind.Number && category.GetInt32() == 1;
+                        json = """{"page_count":1,"data":[{"id":"1001","name":"App99电影","pic":"https://img.example.invalid/1001.jpg","remarks":"HD","class":"电影"}]}""";
+                    }
+                    else
+                    {
+                        json = """{"page_count":1,"data":[{"id":"1001","name":"搜索片","pic":"https://img.example.invalid/1001.jpg","remarks":"HD","class":"电影"}]}""";
+                    }
+                    break;
+                case "/vod/detail":
+                    BodyValid &= body.TryGetProperty("id", out var id) && id.GetString() == "1001";
+                    json = """{"data":{"id":"1001","name":"App99电影","pic":"https://img.example.invalid/1001.jpg","year":"2024","area":"大陆","actor":"演员","director":"导演","content":"简介","remarks":"HD","class":"电影","play_from":"line1","play_url":"第01集$https://media.example.invalid/episode.m3u8@line1"}}""";
+                    break;
+                case "/app/vodParser":
+                    ParserCalls++;
+                    BodyValid &= body.TryGetProperty("id", out var parserId) && parserId.GetString() == "p1";
+                    json = """{"data":"https://media.example.invalid/app99-play.m3u8"}""";
+                    break;
+                default:
+                    throw new InvalidOperationException("Unexpected App99 path " + uri.AbsolutePath);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(App99VodProvider.EncryptPayload(json, uuid), Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    private sealed class M3UPlaylistFixture : HttpMessageHandler
+    {
+        internal int PlaylistReads { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host != "cdn.example.invalid" || uri.AbsolutePath != "/live/list.m3u")
+                throw new InvalidOperationException("Unexpected M3U request " + uri);
+            PlaylistReads++;
+            const string playlist = """
+                #EXTM3U
+                #EXTINF:-1 tvg-logo="https://img.example.invalid/cctv1.png" group-title="央视",CCTV-1
+                https://media.example.invalid/live/cctv1.m3u8
+                #EXTINF:-1 tvg-logo="https://img.example.invalid/cctv2.png" group-title="央视",CCTV-2
+                https://media.example.invalid/live/cctv2.m3u8
+                #EXTINF:-1 group-title="卫视",湖南卫视
+                https://media.example.invalid/live/hunan.m3u8
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(playlist, Encoding.UTF8, "application/vnd.apple.mpegurl")
+            });
         }
     }
 }

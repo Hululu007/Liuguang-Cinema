@@ -57,6 +57,7 @@ public sealed class AggregateDanmakuService : IDisposable
     private readonly IAggregateDanmakuSource[] _sources;
     private readonly DatabaseService? _database;
     private readonly ConcurrentDictionary<string, HealthState> _health = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _sourceToggleGate = new(1, 1);
     private volatile HashSet<string> _disabledIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _disabledLoaded;
 
@@ -84,6 +85,7 @@ public sealed class AggregateDanmakuService : IDisposable
     {
         foreach (var source in _sources)
             (source as IDisposable)?.Dispose();
+        _sourceToggleGate.Dispose();
     }
 
     public IReadOnlyList<string> SourceNames => _sources.Select(source => source.DisplayName).ToArray();
@@ -101,14 +103,24 @@ public sealed class AggregateDanmakuService : IDisposable
 
     public async Task SetSourceEnabledAsync(string sourceId, bool enabled, CancellationToken token = default)
     {
-        var current = new HashSet<string>(await GetDisabledSourcesAsync(token).ConfigureAwait(false), StringComparer.OrdinalIgnoreCase);
-        if (enabled) current.Remove(sourceId);
-        else current.Add(sourceId);
-        _disabledIds = current;
-        _disabledLoaded = true;
-        if (_database is not null)
-            await _database.SetSettingAsync(DisabledSourcesSettingKey, string.Join(',', current.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase)), token)
-                .ConfigureAwait(false);
+        // The read-modify-write is not atomic on its own: concurrent rapid toggles of
+        // different sources can each read the same old set and overwrite the other.
+        await _sourceToggleGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var current = new HashSet<string>(await GetDisabledSourcesAsync(token).ConfigureAwait(false), StringComparer.OrdinalIgnoreCase);
+            if (enabled) current.Remove(sourceId);
+            else current.Add(sourceId);
+            _disabledIds = current;
+            _disabledLoaded = true;
+            if (_database is not null)
+                await _database.SetSettingAsync(DisabledSourcesSettingKey, string.Join(',', current.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase)), token)
+                    .ConfigureAwait(false);
+        }
+        finally
+        {
+            _sourceToggleGate.Release();
+        }
     }
 
     public IReadOnlyList<AggregateSourceHealth> GetHealthSnapshot()

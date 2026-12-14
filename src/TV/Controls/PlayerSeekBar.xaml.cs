@@ -30,6 +30,25 @@ public sealed partial class PlayerSeekBar : UserControl
     private WriteableBitmap? _reusableBitmap;
     private bool _hasPreviewImage;
     private double _previewX;
+    private bool IsPreviewOpen => PreviewShell.Visibility == Visibility.Visible;
+
+    // Keep the scrubber in the player's visual tree, above the clipped glass dock.
+    // Opening a separate popup during playback may stall DXGI presentation.
+    internal void AttachPreviewLayer(Canvas layer)
+    {
+        if (ReferenceEquals(PreviewShell.Parent, layer)) return;
+        PreviewSlot.Children.Remove(PreviewShell);
+        layer.Children.Add(PreviewShell);
+        layer.SizeChanged += (_, _) => RefreshPreviewPosition();
+        Track.SizeChanged += (_, _) => RefreshPreviewPosition();
+    }
+
+    private void RefreshPreviewPosition()
+    {
+        if (!IsLoaded || !IsPreviewOpen) return;
+        if (!IsScrubbing) HidePreview();
+        else ShowPreview(Math.Clamp(_previewX, 0, Track.ActualWidth), Track.Value);
+    }
 
     internal Func<long, long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { set => _thumbnails.Provider = value; }
     internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { set => _thumbnails.CachePeek = value; }
@@ -155,12 +174,12 @@ public sealed partial class PlayerSeekBar : UserControl
             if (rect.Contains(pointer))
             {
                 var x = pointer.X - rect.X;
-                if (!PreviewPopup.IsOpen || Math.Abs(x - _previewX) >= 1) ShowPreview(x, explicitTimeMs: null);
+                if (!IsPreviewOpen || Math.Abs(x - _previewX) >= 1) ShowPreview(x, explicitTimeMs: null);
                 else _thumbnails.Request((long)SeekPreviewPlacement.PositionFromPointer(x, Track.ActualWidth, Duration), (long)Duration);
                 return;
             }
         }
-        if (PreviewPopup.IsOpen) HidePreview();
+        if (IsPreviewOpen) HidePreview();
     }
 
     private void OnValueChanged(object sender, RangeBaseValueChangedEventArgs args)
@@ -185,18 +204,14 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void ShowPreview(double x, double? explicitTimeMs)
     {
-        if (XamlRoot is not { } root || Track.ActualWidth < 1 || Duration <= 0) return;
+        if (XamlRoot is null || Track.ActualWidth < 1 || Duration <= 0) return;
         _previewX = x;
         var rawMs = explicitTimeMs ?? SeekPreviewPlacement.PositionFromPointer(x, Track.ActualWidth, Duration);
         var timeText = FormatTime(TimeSpan.FromMilliseconds(Math.Max(0, rawMs)));
         if (PreviewTime.Text != timeText) PreviewTime.Text = timeText;
 
         ApplyPreviewLayout(x, rawMs, timeText);
-        if (!PreviewPopup.IsOpen)
-        {
-            PreviewPopup.XamlRoot = root;
-            PreviewPopup.IsOpen = true;
-        }
+        if (!IsPreviewOpen) PreviewShell.Visibility = Visibility.Visible;
 
         _thumbnails.Request((long)Math.Max(0, rawMs), (long)Duration);
     }
@@ -214,8 +229,13 @@ public sealed partial class PlayerSeekBar : UserControl
 
         if (Math.Abs(Preview.Width - layout.PreviewWidth) > 0.5) Preview.Width = layout.PreviewWidth;
         if (Math.Abs(Preview.Height - layout.PreviewHeight) > 0.5) Preview.Height = layout.PreviewHeight;
-        PreviewPopup.HorizontalOffset = layout.HorizontalOffset;
-        PreviewPopup.VerticalOffset = layout.VerticalOffset;
+        if (Track.IsLoaded && PreviewShell.Parent is Canvas { IsLoaded: true } layer &&
+            ReferenceEquals(Track.XamlRoot, layer.XamlRoot))
+        {
+            var origin = Track.TransformToVisual(layer).TransformPoint(default);
+            PreviewPosition.X = Math.Clamp(origin.X + layout.HorizontalOffset, 0, Math.Max(0, layer.ActualWidth - layout.PreviewWidth));
+            PreviewPosition.Y = Math.Max(0, origin.Y + layout.VerticalOffset);
+        }
         PreviewCaret.Margin = new Thickness(layout.CaretOffsetX, 0, 0, 0);
     }
 
@@ -272,7 +292,7 @@ public sealed partial class PlayerSeekBar : UserControl
 
     internal void HidePreview()
     {
-        PreviewPopup.IsOpen = false;
+        PreviewShell.Visibility = Visibility.Collapsed;
         CancelThumbnail(releaseBitmap: false, invalidateMedia: false);
     }
 
@@ -293,7 +313,7 @@ public sealed partial class PlayerSeekBar : UserControl
     /// <summary>Called on episode/media/quality change or page unload to drop stale thumbnails immediately.</summary>
     internal void ResetPreview()
     {
-        PreviewPopup.IsOpen = false;
+        PreviewShell.Visibility = Visibility.Collapsed;
         CancelThumbnail(releaseBitmap: true, invalidateMedia: true);
     }
 

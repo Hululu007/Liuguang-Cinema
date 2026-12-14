@@ -15,21 +15,21 @@
 
             <!-- 播放器清透玻璃由有色基底、内倒角和焦散边光构成。 -->
             <LinearGradientBrush x:Key="PlayerGlassBrush" StartPoint="0.1,0" EndPoint="0.9,1">
-                <GradientStop Color="#30202937" Offset="0" />
-                <GradientStop Color="#40151A25" Offset="0.48" />
-                <GradientStop Color="#620B0E16" Offset="1" />
+                <GradientStop Color="#B41C2637" Offset="0" />
+                <GradientStop Color="#BB101822" Offset="0.48" />
+                <GradientStop Color="#CB090D18" Offset="1" />
             </LinearGradientBrush>
             <LinearGradientBrush x:Key="PlayerGlassPillBrush" StartPoint="0.1,0" EndPoint="0.9,1">
-                <GradientStop Color="#40272F3C" Offset="0" />
-                <GradientStop Color="#48131722" Offset="0.48" />
-                <GradientStop Color="#6D0B0E16" Offset="1" />
+                <GradientStop Color="#B61D2638" Offset="0" />
+                <GradientStop Color="#C1171D2B" Offset="0.48" />
+                <GradientStop Color="#CD0B0F17" Offset="1" />
             </LinearGradientBrush>
             <LinearGradientBrush x:Key="PlayerGlassFlyoutBrush" StartPoint="0.1,0" EndPoint="0.9,1">
                 <GradientStop Color="#D6161B28" Offset="0" />
                 <GradientStop Color="#E40E111A" Offset="1" />
             </LinearGradientBrush>
             <LinearGradientBrush x:Key="PlayerGlassVolumeBrush" StartPoint="0.12,0" EndPoint="0.88,1">
-                <GradientStop Color="#34F4F8FF" Offset="0" />
+                <GradientStop Color="#1DF4F8FF" Offset="0" />
                 <GradientStop Color="#12E4ECFF" Offset="0.19" />
                 <GradientStop Color="#04E0E8FF" Offset="0.50" />
                 <GradientStop Color="#2C04060D" Offset="1" />

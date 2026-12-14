@@ -28,6 +28,7 @@ public sealed class ChangZhangVodProvider(SourceHttpClient http,
         api.Equals("csp_CZGuard", StringComparison.OrdinalIgnoreCase) ||
         api.Equals("csp_Czzy", StringComparison.OrdinalIgnoreCase) ||
         api.Equals("csp_CzzyGuard", StringComparison.OrdinalIgnoreCase) ||
+        api.Equals("csp_CzzyAmns", StringComparison.OrdinalIgnoreCase) ||
         api.Equals("csp_Czsapp", StringComparison.OrdinalIgnoreCase);
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&

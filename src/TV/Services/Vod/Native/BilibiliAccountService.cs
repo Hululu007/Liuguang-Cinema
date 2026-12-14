@@ -11,14 +11,20 @@ internal sealed record BilibiliLoginCode(string Key, byte[] Image);
 internal enum BilibiliLoginState { WaitingForScan, WaitingForConfirmation, Expired, SignedIn }
 internal sealed record BilibiliLoginResult(BilibiliLoginState State, string? AccountName = null);
 
-public sealed class BilibiliAccountService(DatabaseService database, DnsResolverService? dns = null) : IDisposable
+public sealed partial class BilibiliAccountService(DatabaseService database, DnsResolverService? dns = null) : IDisposable
 {
     internal const string Api = "https://api.bilibili.com";
     internal const string Site = "https://www.bilibili.com/";
     private const string CredentialKey = "vod.bilibili.session";
     private const string Passport = "https://passport.bilibili.com";
     private const string LoginPath = Passport + "/x/passport-login/web/qrcode/";
+#if WINUI_PLAYBACK_QA
+    private readonly CloudHttpClient _http = WindowBilibiliFixture.IsEnabled
+        ? new CloudHttpClient(new WindowBilibiliFixture(), allowAutoRedirect: false)
+        : new CloudHttpClient(dns, allowAutoRedirect: false);
+#else
     private readonly CloudHttpClient _http = new(dns, allowAutoRedirect: false);
+#endif
 
     internal async Task<BilibiliLoginCode> CreateQrAsync(CancellationToken token)
     {
@@ -56,15 +62,36 @@ public sealed class BilibiliAccountService(DatabaseService database, DnsResolver
         var name = await VerifyAsync("SESSDATA=" + session, token).ConfigureAwait(false);
         if (name is null) throw new InvalidDataException("B 站未确认登录会话，请重新扫码。");
         token.ThrowIfCancellationRequested();
-        await database.SetSettingAsync(CredentialKey, SecretStore.Protect(session), token).ConfigureAwait(false);
+        await UpdateSessionAsync(SecretStore.Protect(session), token).ConfigureAwait(false);
         return new BilibiliLoginResult(BilibiliLoginState.SignedIn, name);
     }
+
+    // A session that expired or can no longer be decrypted still needs a local removal action.
+    internal async Task<bool> HasStoredSessionAsync(CancellationToken token) =>
+        !string.IsNullOrWhiteSpace(await database.GetSettingAsync(CredentialKey, token).ConfigureAwait(false));
 
     internal async Task<string?> GetAccountNameAsync(CancellationToken token) =>
         await GetPlaybackCookieAsync(token).ConfigureAwait(false) is { } cookie
             ? await VerifyAsync(cookie, token).ConfigureAwait(false) : null;
 
-    internal Task SignOutAsync(CancellationToken token) => database.SetSettingAsync(CredentialKey, string.Empty, token);
+    internal Task SignOutAsync(CancellationToken token) => UpdateSessionAsync(string.Empty, token);
+
+    private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private int _accountRevision;
+    internal int AccountRevision => Volatile.Read(ref _accountRevision);
+    internal event EventHandler? SessionChanged;
+
+    private async Task UpdateSessionAsync(string protectedSession, CancellationToken token)
+    {
+        await _sessionGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await database.SetSettingAsync(CredentialKey, protectedSession, token).ConfigureAwait(false);
+            Interlocked.Increment(ref _accountRevision);
+        }
+        finally { _sessionGate.Release(); }
+        SessionChanged?.Invoke(this, EventArgs.Empty);
+    }
 
     internal async Task<string?> GetPlaybackCookieAsync(CancellationToken token)
     {

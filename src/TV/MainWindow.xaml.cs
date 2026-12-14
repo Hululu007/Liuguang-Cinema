@@ -25,6 +25,9 @@ public sealed partial class MainWindow : Window, IDisposable
 {
     private string _currentTag = string.Empty;
     private PageTransitionKind _pendingTransition = PageTransitionKind.TopLevel;
+    private readonly record struct PageAppearance(ElementTheme Theme, bool Summer, bool HighContrast, TypePreferences Typography);
+    private readonly Dictionary<Type, PageAppearance> _detachedPages = [];
+    private PageAppearance Appearance => new(ShellRoot.ActualTheme, ThemeResources.IsSummer, ThemeResources.IsHighContrast, AppTypography.Current);
     private readonly NavigationRailController? _navRail;
     private bool _fullScreen;
     private bool _compact;
@@ -75,8 +78,7 @@ public sealed partial class MainWindow : Window, IDisposable
         InitializeComponent();
         if (App.PlayerOnly)
         {
-            ShellRoot.Children.Remove(NavPane);
-            PaneColumn.Width = new GridLength(0);
+            AppTitleBar.Children.Remove(NavPane);
             AppBackdrop.Visibility = Visibility.Collapsed;
         }
         else
@@ -122,7 +124,10 @@ public sealed partial class MainWindow : Window, IDisposable
         MotionService.AttachTactile(BackButton, 1.04f, 0.94f, 0f);
         if (!App.PlayerOnly)
         {
-            _navRail = NavigationMotion.AttachVerticalCustom(NavPaneContent, FloatingNavIndicator, ResolveActiveNavTarget);
+            _navRail = NavigationMotion.AttachHorizontalList(NavList, NavPaneContent, FloatingNavIndicator,
+                HorizontalIndicatorMode.BottomAccentBar, TopNavigation);
+            TopNavigation.SizeChanged += OnTitleBarSizeChanged;
+            NavSearchButton.SizeChanged += OnTitleBarSizeChanged;
             MotionService.AttachTactile(NavSearchButton, 1.015f, 0.975f, 0f);
             App.Services.AttachSnifferHost(BackgroundBrowserHost);
         }
@@ -149,8 +154,14 @@ public sealed partial class MainWindow : Window, IDisposable
                 page.DataContext = _currentTag switch
                 {
                     "live" => ViewModel.Live, "library" => ViewModel.Library, "settings" => ViewModel.Settings,
-                    "player" => ViewModel.Player, "search" => ViewModel.Search, "cloud" => ViewModel.CloudDrive, _ => ViewModel.Vod
+                    "widgets" => null, "player" => ViewModel.Player, "search" => ViewModel.Search, "cloud" => ViewModel.CloudDrive, _ => ViewModel.Vod
                 };
+                if (page is Page { NavigationCacheMode: not Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled } cached &&
+                    _detachedPages.Remove(page.GetType(), out var previousAppearance) && previousAppearance != Appearance)
+                {
+                    if (cached.IsLoaded) RefreshPageResources(cached);
+                    else cached.Loaded += OnCachedPageAttached;
+                }
                 MotionService.EnterPage(page, _pendingTransition);
             }
         };
@@ -167,6 +178,7 @@ public sealed partial class MainWindow : Window, IDisposable
             });
         };
         ShellRoot.SizeChanged += (_, _) => UpdatePaneLayout();
+        AppTypography.Changed += OnTypographyChanged;
         var backShortcut = new KeyboardAccelerator
         {
             Key = Windows.System.VirtualKey.Left,
@@ -182,8 +194,11 @@ public sealed partial class MainWindow : Window, IDisposable
                 Key = Windows.System.VirtualKey.F,
                 Modifiers = Windows.System.VirtualKeyModifiers.Control
             };
-            searchShortcut.Invoked += (_, args) => { OpenSearch(); args.Handled = true; };
+            searchShortcut.Invoked += (_, args) => { if (!DialogKit.HasActiveDialog) OpenSearch(); args.Handled = true; };
             ShellRoot.KeyboardAccelerators.Add(searchShortcut);
+            var quickSearch = new KeyboardAccelerator { Key = Windows.System.VirtualKey.K, Modifiers = Windows.System.VirtualKeyModifiers.Control };
+            quickSearch.Invoked += (_, args) => { if (!DialogKit.HasActiveDialog) OpenSearch(); args.Handled = true; };
+            ShellRoot.KeyboardAccelerators.Add(quickSearch);
 
             var refreshShortcut = new KeyboardAccelerator { Key = Windows.System.VirtualKey.F5 };
             refreshShortcut.Invoked += (_, args) => { RefreshCurrentPage(); args.Handled = true; };
@@ -191,6 +206,21 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,
             () => _ = ShutdownAsync(), allowTrayIcon: !App.PlayerOnly);
+        _tray.PreferencesChanged += () =>
+        {
+            if (_closing) return;
+            MotionService.RefreshSystemPreferences();
+            UpdateWindowChrome();
+        };
+        Activated += (_, args) =>
+        {
+            if (!_closing && args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                AppBackdrop.SuspendPointer();
+                GlassOpticsEngine.ReleasePointer(ShellRoot.XamlRoot);
+                MotionService.ReleasePointer(ShellRoot.XamlRoot);
+            }
+        };
         _tray.VisibilityChanged += (_, _) =>
         {
             var hidden = _tray.IsHidden;
@@ -236,9 +266,10 @@ public sealed partial class MainWindow : Window, IDisposable
         switch (_currentTag)
         {
             case "vod": ViewModel.Vod.ReloadCommand.Execute(null); break;
-            case "library": ViewModel.Library.LoadCommand.Execute(null); break;
+            case "widgets" when ContentFrame.Content is WidgetsPage widgets: widgets.Refresh(); break;
+            case "library" when ContentFrame.Content is LibraryPage library: library.Refresh(); break;
             case "live": ViewModel.Live.ReloadCommand.Execute(null); break;
-            case "cloud": ViewModel.CloudDrive.LoadFolderCommand.Execute(null); break;
+            case "cloud": _ = ViewModel.CloudDrive.RefreshCurrentAsync(); break;
         }
     }
 
@@ -246,7 +277,7 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         try
         {
-            // Automatically upgrade legacy/outdated adapter packs after an app upgrade (e.g., to 2.2.2) without blocking first frame.
+            // Automatically upgrade legacy/outdated adapter packs after an app upgrade without blocking first frame.
             await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             if (_closing) return;
             try
@@ -293,9 +324,9 @@ public sealed partial class MainWindow : Window, IDisposable
         catch (Exception) { }
     }
 
-    public void SetTheme(ElementTheme theme)
+    public void SetTheme(int theme)
     {
-        if (Content is FrameworkElement root) root.RequestedTheme = theme;
+        if (Content is FrameworkElement root) ThemeResources.Apply(root, theme);
     }
 
     private void TryApplyWindowIcon()
@@ -316,7 +347,9 @@ public sealed partial class MainWindow : Window, IDisposable
             var settings = App.Services.Database;
             var theme = await settings.GetSettingAsync("ui.theme");
             if (_closing) return;
-            SetTheme(theme switch { "1" => ElementTheme.Light, "2" => ElementTheme.Default, _ => ElementTheme.Dark });
+            SetTheme(int.TryParse(theme, out var style) ? style : 4);
+            await AppTypography.RestoreAsync(ShellRoot);
+            if (_closing) return;
             MotionService.Enabled = await settings.GetSettingAsync("ui.animations") != "false";
             App.Services.KeepAwake.Enabled = await settings.GetSettingAsync(TV.Services.Playback.PlaybackKeepAwakeService.SettingKey) != "false";
             if (_tray is not null) _tray.Enabled = await settings.GetSettingAsync("ui.minimizeToTray") != "false";
@@ -363,6 +396,7 @@ public sealed partial class MainWindow : Window, IDisposable
             SetPlayerPresenter(AppWindowPresenterKind.Overlapped);
             return;
         }
+        if (ContentFrame.Content is WidgetsPage widgets && widgets.ReturnToCategories()) return;
         if (_back.TryPop(out var previous)) _ = NavigateAsync(previous.Tag, true, previous);
     }
 
@@ -412,6 +446,22 @@ public sealed partial class MainWindow : Window, IDisposable
         }
     }
 
+    private void OnCachedPageAttached(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Page cached) return;
+        cached.Loaded -= OnCachedPageAttached;
+        if (ReferenceEquals(ContentFrame.Content, cached)) RefreshPageResources(cached);
+    }
+
+    private void RefreshPageResources(Page page)
+    {
+        // Detached pages miss theme-resource invalidation, including changes that keep the
+        // same light/dark mode. Refresh only the returning page and restore inheritance.
+        if (page.RequestedTheme != ElementTheme.Default) return;
+        page.RequestedTheme = ShellRoot.ActualTheme == ElementTheme.Light ? ElementTheme.Dark : ElementTheme.Light;
+        page.ClearValue(FrameworkElement.RequestedThemeProperty);
+    }
+
     private void NavigateCore(string tag, bool goingBack)
     {
         Diagnostics.Log($"NavigateCore tag={tag} prev={_currentTag}");
@@ -429,6 +479,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             "live" => typeof(LivePage),
             "cast" => typeof(CastPage),
+            "widgets" => typeof(WidgetsPage),
             "library" => typeof(LibraryPage),
             "settings" => typeof(SettingsPage),
             "cloud" => typeof(CloudDrivePage),
@@ -442,7 +493,9 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             // 进入全画面沉浸播放时隐藏底层环境底纹，把全部合成帧预算留给视频解码与磨砂玻璃控件
             AppBackdrop.Visibility = tag == "player" ? Visibility.Collapsed : Visibility.Visible;
-            // 使用 SuppressNavigationTransitionInfo 将页面转场完全交给 MotionService 物理引擎，支持随时零卡顿打断。
+            // Suppress WinUI’s default vertical entrance. Hierarchy changes only move horizontally.
+            if (ContentFrame.Content is Page { NavigationCacheMode: not Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled } leaving)
+                _detachedPages[leaving.GetType()] = Appearance;
             navigated = ContentFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
             UpdatePaneLayout();
             if (ContentFrame.BackStack.Count > 0) ContentFrame.BackStack.Clear();
@@ -467,8 +520,8 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     private bool _syncingNav;
-    private static readonly string[] PrimaryTags = { "vod", "live", "library", "cloud", "cast" };
-    private double _cachedWidePaneWidth;
+    private static readonly string[] PrimaryTags = { "vod", "live", "library", "cloud", "cast", "widgets" };
+    private int _railLayout = -1;
 
     private void SyncNavSelection(string tag)
     {
@@ -476,22 +529,41 @@ public sealed partial class MainWindow : Window, IDisposable
         var isSettings = tag == "settings";
         MotionService.FadeOpacity(SettingsSelectionPlate, isSettings ? 1f : 0f, 160);
         UpdateSettingsButtonForeground(isSettings);
-        if (isSettings)
-        {
-            _syncingNav = true;
-            try { NavList.SelectedItem = null; }
-            finally { _syncingNav = false; }
-            _navRail?.Sync(animate: true);
-            return;
-        }
-        if (!PrimaryTags.Contains(tag)) return;
+        if (tag == "detail") return;
+        if (!isSettings && tag != "search" && !PrimaryTags.Contains(tag)) return;
         _syncingNav = true;
         try
         {
-            NavList.SelectedItem = NavList.Items.OfType<ListViewItem>().FirstOrDefault(item => item.Tag as string == tag);
+            var tabs = NavList.Items.OfType<ListViewItem>();
+            var focusInTabs = SettingsButton.FocusState == FocusState.Keyboard ||
+                NavSearchButton.FocusState == FocusState.Keyboard || tabs.Any(item => item.FocusState == FocusState.Keyboard);
+            var current = tabs.FirstOrDefault(item => item.Tag as string == tag);
+            NavList.SelectedItem = current;
+            // Programmatic navigation can leave keyboard focus on the previous tab.
+            // Follow only an existing keyboard focus so text input keeps its caret.
+            if (focusInTabs)
+            {
+                Control target = current is not null ? current : isSettings ? SettingsButton : NavSearchButton;
+                if (target.FocusState != FocusState.Keyboard) target.Focus(FocusState.Keyboard);
+            }
         }
         finally { _syncingNav = false; }
+        UpdateSearchButton(tag);
         _navRail?.Sync(animate: true);
+    }
+
+    private void UpdateSearchButton(string tag)
+    {
+        if (tag == "search")
+        {
+            NavSearchButton.Background = ThemeResources.ResolveThemeBrush(ShellRoot, "NavActivePlateBrush");
+            NavSearchButton.BorderBrush = ThemeResources.ResolveThemeBrush(ShellRoot, "NavActiveBorderBrush");
+        }
+        else
+        {
+            NavSearchButton.ClearValue(Control.BackgroundProperty);
+            NavSearchButton.ClearValue(Control.BorderBrushProperty);
+        }
     }
 
     private void UpdateSettingsButtonForeground(bool active)
@@ -503,20 +575,17 @@ public sealed partial class MainWindow : Window, IDisposable
             SettingsButton.ClearValue(Control.ForegroundProperty);
     }
 
-    private FrameworkElement? ResolveActiveNavTarget()
-    {
-        if (_closing || App.PlayerOnly) return null;
-        return _currentTag == "settings"
-            ? SettingsButton
-            : NavList.Items.OfType<ListViewItem>().FirstOrDefault(item => item.Tag as string == _currentTag)
-                ?? NavList.SelectedItem as FrameworkElement;
-    }
-
-    // 供主题切换与窗口布局变化重锚定主侧栏指示条。
     private void UpdateNavVisuals(string tag)
     {
         UpdateSettingsButtonForeground(tag == "settings");
+        UpdateSearchButton(tag);
         _navRail?.Sync(animate: false);
+    }
+
+    private void OnMainTabClick(object sender, ItemClickEventArgs e)
+    {
+        if (_currentTag == "detail" && e.ClickedItem is ListViewItem { Tag: string tag } item && item.IsSelected)
+            Navigate(tag);
     }
 
     private void OnNavSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -529,58 +598,60 @@ public sealed partial class MainWindow : Window, IDisposable
     private void OnSettingsClick(object sender, RoutedEventArgs e) => ViewModel.NavigateCommand.Execute("settings");
     private void OnSearchNavClick(object sender, RoutedEventArgs e) => OpenSearch();
 
+    private void OnTypographyChanged(object? sender, EventArgs args)
+    {
+        _railLayout = -1;
+        UpdatePaneLayout();
+    }
+
     private void UpdatePaneLayout()
     {
-        if (ShellRoot.XamlRoot is null) return;
-        if (App.PlayerOnly)
+        if (App.PlayerOnly || _currentTag == "player" || _fullScreen || _compact) return;
+        var width = ShellRoot.ActualWidth;
+        if (width <= 0) return;
+        var inset = AppWindow.TitleBar.RightInset / (ShellRoot.XamlRoot?.RasterizationScale ?? 1);
+        var gutter = Math.Max(152, inset + 24);
+        CaptionGutter.Width = new GridLength(gutter);
+        var available = (width - gutter) / Math.Max(1d, AppTypography.Scale);
+        var wrap = available < 588;
+        TitleBarRow.Height = new GridLength(wrap ? 110 : 66);
+        var mode = available switch
         {
-            PaneColumn.Width = new GridLength(0);
-            return;
-        }
-        var hidePane = _currentTag == "player" || _fullScreen || _compact;
-        NavPane.Visibility = hidePane ? Visibility.Collapsed : Visibility.Visible;
-        if (hidePane)
+            >= 1270 => 0, >= 1050 => 1, >= 810 => 2, >= 690 => 3, >= 588 => 4,
+            >= 430 => 5, >= 344 => 6, >= 285 => 7, _ => 8
+        };
+        ScheduleTitleBarInput();
+        if (mode == _railLayout) return;
+        _railLayout = mode;
+        var tabIcons = mode <= 1 || mode == 2 && available >= 884 || mode == 8;
+        var tabText = mode != 8;
+        var label = mode <= 2 || mode == 5;
+        var keys = mode <= 1;
+        var edge = mode is 4 or >= 6 ? 12 : 28;
+        NavPane.Margin = new Thickness(edge, 0, 0, 0);
+        Grid.SetRow(TopNavigation, wrap ? 1 : 0);
+        Grid.SetColumn(TopNavigation, wrap ? 0 : 1);
+        Grid.SetColumnSpan(TopNavigation, wrap ? 5 : 1);
+        TopNavigation.HorizontalAlignment = wrap ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        TopNavigation.Margin = new Thickness(0, 0, wrap ? edge : 0, 0);
+        var pad = mode switch { 0 => 17, 1 => 12, 2 => 13, 3 => 10, 4 => 10, 5 => 16, 6 => 12, 7 => 10, _ => 12 };
+        foreach (var item in NavList.Items.OfType<ListViewItem>())
         {
-            PaneColumn.Width = new GridLength(0);
-            return;
-        }
-        var narrow = ShellRoot.ActualWidth < 920;
-        if (narrow)
-        {
-            PaneColumn.Width = new GridLength(76);
-        }
-        else
-        {
-            if (_cachedWidePaneWidth <= 0)
+            item.Padding = new Thickness(pad, 0, pad, 0);
+            if (item.Content is StackPanel panel)
             {
-                var labels = new FrameworkElement[] { BrandText, NavLabelVod, NavLabelLive, NavLabelLibrary, NavLabelCloud, NavLabelCast, NavLabelSettings };
-                var available = new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity);
-                var maxText = 0d;
-                foreach (var label in labels)
-                {
-                    label.Visibility = Visibility.Visible;
-                    label.Measure(available);
-                    if (label.DesiredSize.Width > maxText) maxText = label.DesiredSize.Width;
-                }
-                var brandWidth = BrandText.DesiredSize.Width + 68;
-                var navigationWidth = maxText + 112;
-                _cachedWidePaneWidth = Math.Clamp(Math.Max(brandWidth, navigationWidth), 208, 320);
+                panel.Children[0].Visibility = tabIcons ? Visibility.Visible : Visibility.Collapsed;
+                panel.Children[1].Visibility = tabText ? Visibility.Visible : Visibility.Collapsed;
             }
-            PaneColumn.Width = new GridLength(_cachedWidePaneWidth);
         }
-        var labelVisibility = narrow ? Visibility.Collapsed : Visibility.Visible;
-        BrandTextGroup.Visibility = NavLabelVod.Visibility = NavLabelLive.Visibility = NavLabelLibrary.Visibility = NavLabelCloud.Visibility = NavLabelCast.Visibility = NavLabelSettings.Visibility = labelVisibility;
-        NavIdxVod.Visibility = NavIdxLive.Visibility = NavIdxLibrary.Visibility = NavIdxCloud.Visibility = NavIdxCast.Visibility = NavIdxSettings.Visibility = labelVisibility;
-        NavSearchLabel.Visibility = NavSearchHint.Visibility = labelVisibility;
-        NavSearchButton.Margin = narrow ? new Thickness(16, 4, 16, 10) : new Thickness(12, 4, 12, 10);
-        NavSearchButton.Padding = narrow ? new Thickness(0) : new Thickness(12, 0, 10, 0);
-        NavSearchButton.HorizontalContentAlignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-        var alignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-        NavContentVod.HorizontalAlignment = NavContentLive.HorizontalAlignment = NavContentLibrary.HorizontalAlignment = NavContentCloud.HorizontalAlignment = NavContentCast.HorizontalAlignment = NavContentSettings.HorizontalAlignment = alignment;
-        SettingsButton.HorizontalContentAlignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-        SettingsButton.Padding = narrow ? new Thickness(0) : new Thickness(17, 0, 14, 0);
-        BrandBlock.Margin = narrow ? new Thickness(0, 4, 0, 0) : new Thickness(20, 4, 12, 0);
-        BrandBlock.HorizontalAlignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        BrandText.Visibility = mode is 4 or 8 ? Visibility.Collapsed : Visibility.Visible;
+        BrandBlock.Margin = new Thickness(0, 0, mode is 4 or 8 ? 9 : 22, 0);
+        NavSearchLabel.Visibility = label ? Visibility.Visible : Visibility.Collapsed;
+        SearchKeys.Visibility = keys ? Visibility.Visible : Visibility.Collapsed;
+        NavSearchButton.Width = mode switch { 0 => 264, 1 => 184, 2 => 138, 5 => 108, _ => 40 };
+        NavSearchButton.Padding = label ? new Thickness(14, 0, 14, 0) : new Thickness(0);
+        NavSearchContent.ColumnSpacing = label ? 9 : 0;
+        NavSearchButton.HorizontalContentAlignment = label ? HorizontalAlignment.Stretch : HorizontalAlignment.Center;
         _navRail?.Sync(animate: false);
     }
 
@@ -678,6 +749,17 @@ public sealed partial class MainWindow : Window, IDisposable
         return await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && !token.IsCancellationRequested;
     }
 
+    internal void SearchTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title) || App.PlayerOnly || _closing) return;
+        OpenSearch();
+        if (_currentTag != "search") return;
+        var vm = ViewModel.Search;
+        vm.Scope = vm.Scopes.FirstOrDefault();
+        vm.Query = title.Trim();
+        vm.SubmitCommand.Execute(null);
+    }
+
     internal void OpenSearch()
     {
         if (App.PlayerOnly) return;
@@ -687,6 +769,19 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         else if (_back.TryPeek(out var previous) && previous.Tag == "search") GoBack();
         else Navigate("search");
+    }
+
+    internal void OpenBilibiliLibrary(int section = 0)
+    {
+        ViewModel.CloudDrive.SelectBilibili(section);
+        Navigate("cloud");
+    }
+
+    internal void OpenSourceSettings()
+    {
+        if (App.PlayerOnly) return;
+        Navigate("settings");
+        if (ContentFrame.Content is SettingsPage settings) settings.SelectSourceSection();
     }
 
     internal void OpenAiSettings()
@@ -738,9 +833,9 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void UpdateBackButton()
     {
-        // 主导航页（点播/直播/媒体库/云盘/投屏）与自带返回键的播放器页不显示标题栏返回键。
-        var canGoBack = _currentTag is not ("vod" or "live" or "library" or "cloud" or "cast" or "player") && _back.Count > 0;
-        MotionService.SetFloatingVisible(BackButton, canGoBack, offsetY: 0, offsetX: -8, hiddenScale: 0.90f);
+        var canGoBack = _currentTag != "player" && !PrimaryTags.Contains(_currentTag) && _back.Count > 0;
+        BrandLogo.Visibility = canGoBack ? Visibility.Collapsed : Visibility.Visible;
+        BackButton.Visibility = canGoBack ? Visibility.Visible : Visibility.Collapsed;
         ScheduleTitleBarInput();
     }
 
@@ -766,7 +861,8 @@ public sealed partial class MainWindow : Window, IDisposable
         if (!ReferenceEquals(SystemBackdrop, systemBackdrop)) SystemBackdrop = systemBackdrop;
 
         AppTitleBar.Visibility = showExtendedTitleBar ? Visibility.Visible : Visibility.Collapsed;
-        TitleBarRow.Height = new GridLength(showExtendedTitleBar ? 48 : 0);
+        if (showExtendedTitleBar && !App.PlayerOnly) UpdatePaneLayout();
+        else TitleBarRow.Height = new GridLength(0);
 
         ContentFrame.Background = isPlayer ? PlayerBlackBrush : null;
         if (isPlayer)
@@ -869,13 +965,21 @@ public sealed partial class MainWindow : Window, IDisposable
             _titleInputQueued = false;
             if (_closing || AppTitleBar.XamlRoot is not { } root) return;
             var rects = new List<RectInt32>();
-            if (AppTitleBar.Visibility == Visibility.Visible && BackButton.Visibility == Visibility.Visible && BackButton.IsHitTestVisible)
+            if (!App.PlayerOnly && AppTitleBar.Visibility == Visibility.Visible)
             {
                 var scale = root.RasterizationScale;
-                var bounds = BackButton.TransformToVisual(null).TransformBounds(
-                    new Windows.Foundation.Rect(0, 0, BackButton.ActualWidth, BackButton.ActualHeight));
-                rects.Add(new RectInt32((int)Math.Round(bounds.X * scale), (int)Math.Round(bounds.Y * scale),
-                    (int)Math.Round(bounds.Width * scale), (int)Math.Round(bounds.Height * scale)));
+                // Leave the wordmark and all inter-group gutters to DWM for drag, snap and double-click.
+                foreach (FrameworkElement control in new FrameworkElement[] { BackButton, TopNavigation, NavSearchButton, SettingsButton })
+                {
+                    if (control.Visibility != Visibility.Visible || !control.IsHitTestVisible ||
+                        control.ActualWidth <= 0 || control.ActualHeight <= 0 || control.XamlRoot != root) continue;
+                    var bounds = control.TransformToVisual(null).TransformBounds(
+                        new Windows.Foundation.Rect(0, 0, control.ActualWidth, control.ActualHeight));
+                    var x = (int)Math.Floor(bounds.X * scale);
+                    var y = (int)Math.Floor(bounds.Y * scale);
+                    rects.Add(new RectInt32(x, y, (int)Math.Ceiling(bounds.Right * scale) - x,
+                        (int)Math.Ceiling(bounds.Bottom * scale) - y));
+                }
             }
             var regions = rects.ToArray();
             if (_titleInputRegions is not null && _titleInputRegions.SequenceEqual(regions)) return;
@@ -1070,6 +1174,7 @@ public sealed partial class MainWindow : Window, IDisposable
         CapturePlacement();
         SavePlacement();
         _closing = true;
+        AppTypography.Changed -= OnTypographyChanged;
         _closeFlyout?.Hide();
         _updateDialog?.Hide();
         Diagnostics.Log("Shutdown requested");
@@ -1163,6 +1268,14 @@ public sealed partial class MainWindow : Window, IDisposable
                 .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
         }
         catch (TimeoutException) { ForceExit(_shutdownStep, StopPlaybackSeconds); }
+        if (App.Services.HasPlayer && App.Services.Player.HasActiveInput)
+        {
+            // A failed native Stop is unsafe to follow with a second Stop or
+            // destruction of the frame callback host. The database is still open.
+            ViewModel.Player.FlushHistoryOnExit();
+            App.Services.Database.CheckpointWalSynchronously();
+            ForceExit("解码线程未确认停止", 0);
+        }
     }
 
     // Runs on a timer thread: the UI thread itself may be the one that is stuck.
@@ -1171,12 +1284,14 @@ public sealed partial class MainWindow : Window, IDisposable
         try
         {
             var stalled = AppServices.DisposalStep is { } service ? $"{step ?? "未知阶段"} / {service}" : step ?? "未知阶段";
-            Diagnostics.Log($"Shutdown watchdog: “{stalled}”超过 {timeoutSeconds} 秒未完成，强制结束进程");
+            Diagnostics.Log(timeoutSeconds > 0
+                ? $"Shutdown watchdog: “{stalled}”超过 {timeoutSeconds} 秒未完成，强制结束进程"
+                : $"Shutdown watchdog: {stalled}，停止拆卸本机资源");
             Program.ReleaseActivationKey();
             Diagnostics.Shutdown();
         }
         catch { }
-        Environment.Exit(0);
+        Environment.Exit(1);
     }
 
     public void Dispose()

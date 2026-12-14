@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AngleSharp.Dom;
@@ -33,8 +34,21 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     private static readonly HtmlParser SharedHtmlParser = new();
     private readonly SourceHttpClient _http;
     private readonly CloudDriveService _cloud;
-    private readonly ConcurrentDictionary<string, Uri> _workingOrigins = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, bool> _slashMacCmsStyle = new(StringComparer.OrdinalIgnoreCase);
+    // Two repositories may use the same key with different roots and path styles.
+    // A late response must only update the state it started with.
+    private sealed class SiteState(SourceSite site, Uri[] origins)
+    {
+        public readonly JsonElement Ext = site.Ext;
+        public readonly string Api = site.Api;
+        public readonly string Key = site.Key;
+        public readonly string Name = site.Name;
+        public readonly JsonElement Header = site.Header;
+        public readonly Uri[] Origins = origins;
+        public volatile Uri? Working;
+        public volatile bool Slash = origins.FirstOrDefault()?.IdnHost is
+            "tv.yydsys.top" or "tv.yydsys.cc" or "www.huanjuanwp.shop" or "xhban.xyz";
+    }
+    private readonly ConditionalWeakTable<SourceSite, SiteState> _states = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _forbiddenUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _requestGate = new(3, 3);
     private readonly ConcurrentDictionary<string, HostThrottle> _searchGates = new(StringComparer.OrdinalIgnoreCase);
@@ -66,6 +80,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         "csp_ErXiao", "csp_ErXiaoGuard",
         "csp_XiaoMi", "csp_XiaoMiGuard",
         "csp_LabiCAT",
+        "csp_Duopan", "csp_4KZhinan", "csp_PanWebShareGuangYa",
         "csp_PanWebShare", "csp_PanWebShareHJ",
         "csp_AiNewWoggGuard", "csp_AiNewDuoDuoGuard", "csp_AiNewHuBanGuard",
         "csp_AiNewKuaiYingGuard", "csp_AiNewMuOuGuard", "csp_AiNewLaBiGuard", "csp_AiNewHuaJuanGuard"
@@ -81,19 +96,55 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         api.Equals("csp_WoGGGuard", StringComparison.OrdinalIgnoreCase) ||
         api.Equals("csp_Wogg", StringComparison.OrdinalIgnoreCase);
 
-    public static bool Supports(SourceSite site) =>
-        site.Type == 3 && (IsWoggApi(site.Api) || (CloudCmsApis.Contains(site.Api) && ConfiguredOrigins(site.Ext).Any()));
+    private static readonly Uri[] DuoDuo = [new("https://tv.yydsys.top/"), new("https://tv.yydsys.cc/")];
+    private static readonly Uri[] HuaJuan = [new("https://www.huanjuanwp.shop/")];
+
+    // Some guarded directories supply just a registry key. Do not reinterpret
+    // custom extensions, unrecognized keys or a card with a similar title.
+    private static Uri[] Origins(SourceSite site)
+    {
+        if (IsWoggApi(site.Api))
+            return [.. ConfiguredOrigins(site.Ext).Where(u => !MediaRequestHeaders.SameOrigin(u, LegacyOrigin))
+                .Concat(PublicOrigins).Distinct().Take(6)];
+        var configured = ConfiguredOrigins(site.Ext).Distinct().Take(6).ToArray();
+        if (configured.Length > 0) return configured;
+        if (site.Header.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null)) return [];
+        if (site.Ext.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return (site.Api, site.Key) switch
+            {
+                ("csp_AiNewWoggGuard", "玩偶") when site.Name.Contains("玩偶") => PublicOrigins,
+                ("csp_AiNewDuoDuoGuard", "AiNewDuoDuo") when site.Name.Contains("多多") => DuoDuo,
+                ("csp_AiNewHuaJuanGuard", "花卷") when site.Name.Contains("花卷") => HuaJuan,
+                _ => []
+            };
+        return site.Api == "csp_WobgAmns" && site.Key == "ddWobg" && site.Name.Contains("多多") &&
+            site.Ext.ValueKind == JsonValueKind.String && site.Ext.GetString() == site.Key ? DuoDuo : [];
+    }
+
+    public static bool Supports(SourceSite site) => site.Type == 3 &&
+        (IsWoggApi(site.Api) || CloudCmsApis.Contains(site.Api) && Origins(site).Length > 0);
+
+    private SiteState State(SourceSite site)
+    {
+        var state = _states.GetValue(site, static s => new SiteState(s, Origins(s)));
+        if (state.Ext.Equals(site.Ext) && state.Api == site.Api && state.Key == site.Key &&
+            state.Header.Equals(site.Header) && state.Name == site.Name) return state;
+        state = new SiteState(site, Origins(site));
+        _states.AddOrUpdate(site, state);
+        return state;
+    }
 
     public bool CanHandle(SourceSite site) => Supports(site);
 
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
     {
+        var state = State(site);
         var page = await OpenAsync(site, "/", cancellationToken).ConfigureAwait(false);
         using var document = page.Document;
         var categories = new List<VodCategory>();
         var seenCat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usesSlashStyle = false;
-        foreach (var link in document.QuerySelectorAll(".nav-link, .nav-menu-item a[href], header a[href*='/vod']"))
+        foreach (var link in document.QuerySelectorAll(".nav-link, .nav-menu-item a[href], .navbar-item a[href], header a[href*='/vod']"))
         {
             var href = link.GetAttribute("href") ?? string.Empty;
             var match = CategoryRegex().Match(href);
@@ -110,7 +161,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         var items = ParseCards(visible);
         if (items.Any(it => it.Id.Contains("/vod/detail/", StringComparison.OrdinalIgnoreCase)))
             usesSlashStyle = true;
-        _slashMacCmsStyle[site.Key] = usesSlashStyle;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (items.Count > 0 || categories.Count > 0) state.Slash = usesSlashStyle;
         return Prepare(new CmsResponse
         {
             Categories = categories, List = items,
@@ -125,7 +177,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
         string path;
-        if (_slashMacCmsStyle.TryGetValue(site.Key, out var slash) && slash)
+        if (State(site).Slash)
         {
             var segs = new List<string> { "id", Uri.EscapeDataString(categoryId) };
             if (filters is not null)
@@ -147,7 +199,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         else
         {
             var parts = new string[12];
-            parts[0] = categoryId;
+            parts[0] = Uri.EscapeDataString(categoryId);
             parts[8] = page.ToString(CultureInfo.InvariantCulture);
             if (filters is not null)
                 foreach (var field in FilterFields)
@@ -163,14 +215,13 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
 
     private string GetSearchThrottleKey(SourceSite site)
     {
-        if (_workingOrigins.TryGetValue(site.Key, out var working)) return working.IdnHost;
-        var configured = ConfiguredOrigins(site.Ext).FirstOrDefault();
-        return configured is not null ? configured.IdnHost : site.Key;
+        var state = State(site);
+        return state.Working?.IdnHost ?? state.Origins.FirstOrDefault()?.IdnHost ?? site.Key;
     }
 
     public async Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default)
     {
-        var slash = _slashMacCmsStyle.TryGetValue(site.Key, out var isSlash) && isSlash;
+        var slash = State(site).Slash;
         var path = slash
             ? FormattableString.Invariant($"/index.php/vod/search/page/{page}/wd/{Uri.EscapeDataString(keyword)}.html")
             : FormattableString.Invariant($"/index.php/vodsearch/----------{page}---.html?wd={Uri.EscapeDataString(keyword)}");
@@ -231,11 +282,20 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         var rows = document.QuerySelectorAll("[data-clipboard-text]").Select(node => node.GetAttribute("data-clipboard-text"))
             .Concat(document.QuerySelectorAll("a[href]").Select(node => node.GetAttribute("href"))
                 .Where(href => href is not null && CloudShareLink.TryParse(href, out _)));
+        return await AttachSharesAsync(site, item, rows, _cloud, cancellationToken).ConfigureAwait(false);
+    }
+
+    // A site parser selects share rows. Keep their order and reuse a single cloud
+    // access path for account checks, directory errors, original and preview lines.
+    internal static async Task<VodItem> AttachSharesAsync(SourceSite site, VodItem item, IEnumerable<string?> rows,
+        CloudDriveService cloud, CancellationToken cancellationToken)
+    {
         var seen = new HashSet<Uri>();
         var counts = new Dictionary<string, int>();
         var shares = new List<(Uri Address, string Label, int Index, bool Supported)>();
         foreach (var row in rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!Uri.TryCreate(row?.Trim(), UriKind.Absolute, out var address) ||
                 address.Scheme is not ("https" or "http") || address.UserInfo.Length != 0 || !seen.Add(address)) continue;
             var supported = CloudShareLink.TryParse(address.AbsoluteUri, out var parsed);
@@ -256,12 +316,12 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             await limiter.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var share = await _cloud.GetShareAsync(source.Address.AbsoluteUri, cancellationToken).ConfigureAwait(false);
+                var share = await cloud.GetShareAsync(source.Address.AbsoluteUri, cancellationToken).ConfigureAwait(false);
                 return (Share: (CloudShare?)share, Status: $"{share.Files.Count} 个文件");
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                Diagnostics.Log($"玩偶{source.Label}{source.Index}读取失败: {ex.GetType().Name} - {ex.Message}");
+                Diagnostics.Log($"目录分享 {source.Label}{source.Index} 读取失败: {ex.GetType().Name}");
                 var status = ex is CloudAuthenticationException ? "登录后读取" :
                     ex.Message.Contains("已失效", StringComparison.Ordinal) ? "分享已失效" :
                     ex.Message.Contains("提取码", StringComparison.Ordinal) ? "需要提取码" :
@@ -270,6 +330,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             }
             finally { limiter.Release(); }
         })).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         for (var i = 0; i < shares.Count; i++)
         {
             var source = shares[i];
@@ -305,25 +366,16 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     {
         HttpRequestException? accessError = null;
         Uri? challengeTarget = null;
-        var isWogg = IsWoggApi(site.Api);
-        var configured = ConfiguredOrigins(site.Ext).ToArray();
-        var customConfigured = configured.Where(origin => !MediaRequestHeaders.SameOrigin(origin, LegacyOrigin)).ToArray();
-        var ordered = new List<Uri>();
-        if (_workingOrigins.TryGetValue(site.Key, out var working) &&
-            (configured.Contains(working) || (isWogg && PublicOrigins.Contains(working))))
-            ordered.Add(working);
-        ordered.AddRange(customConfigured);
-        if (isWogg) ordered.AddRange(PublicOrigins);
-        ordered.AddRange(configured);
-
-        var candidates = ordered.Distinct().Take(6).ToArray();
+        var state = State(site);
+        var candidates = state.Working is { } working
+            ? state.Origins.Prepend(working).Distinct().ToArray() : state.Origins;
         var now = DateTimeOffset.UtcNow;
         var preferred = candidates.Where(origin => !IsInCooldown(origin, now)).ToArray();
         var roots = preferred.Length > 0 ? preferred : candidates;
 
         var detail = path.Contains("/voddetail/", StringComparison.OrdinalIgnoreCase) || path.Contains("/vod/detail/", StringComparison.OrdinalIgnoreCase);
         var search = path.Contains("/vodsearch/", StringComparison.OrdinalIgnoreCase) || path.Contains("/vod/search/", StringComparison.OrdinalIgnoreCase);
-        var selector = detail ? ".video-info-header h1, .module-row-text, [data-clipboard-text]" : search ? ".search-stat, .module-search-item, .module-item" : ".module-item, .library-stat, .nav-link";
+        var selector = detail ? ".video-info-header h1, .module-info-heading h1, .module-row-text, [data-clipboard-text]" : search ? ".search-stat, .module-search-item, .module-item" : ".module-item, .library-stat, .nav-link";
 
         foreach (var root in roots)
         {
@@ -342,8 +394,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                             await _http.Sessions.ClearAsync(root, cancellationToken).ConfigureAwait(false);
                         if (isChallenge)
                             challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
-                        accessError = new HttpRequestException($"玩偶入口 {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
-                        Diagnostics.Log($"玩偶入口 {root.IdnHost}：{(int)statusCode} (challenge={isChallenge})");
+                        accessError = new HttpRequestException($"{site.Name} {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
+                        Diagnostics.Log($"{site.Name} {root.IdnHost}：{(int)statusCode} (challenge={isChallenge})");
                         break;
                     }
                     if ((int)statusCode >= 500 && attempt + 1 < maxAttempts)
@@ -355,8 +407,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                     if ((int)statusCode >= 400)
                     {
                         document.Dispose();
-                        accessError ??= new HttpRequestException($"玩偶入口 {root.IdnHost} 返回 HTTP {(int)statusCode}。", null, statusCode);
-                        Diagnostics.Log($"玩偶入口 {root.IdnHost}：{(int)statusCode}");
+                        accessError ??= new HttpRequestException($"{site.Name} {root.IdnHost} 返回 HTTP {(int)statusCode}。", null, statusCode);
+                        Diagnostics.Log($"{site.Name} {root.IdnHost}：{(int)statusCode}");
                         break;
                     }
                     if (search && ReadSearchDelay(document) is { } delay)
@@ -369,13 +421,13 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                             document.Dispose();
                             if (isChallenge)
                                 challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
-                            accessError = new HttpRequestException($"玩偶入口 {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
+                            accessError = new HttpRequestException($"{site.Name} {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
                             break;
                         }
                         if (ReadSearchDelay(document) is not null)
                         {
                             document.Dispose();
-                            throw new HttpRequestException("玩偶哥哥搜索间隔未结束，请稍后重试。", null, HttpStatusCode.TooManyRequests);
+                            throw new HttpRequestException($"“{site.Name}”搜索间隔未结束，请稍后重试。", null, HttpStatusCode.TooManyRequests);
                         }
                     }
                     if (document.QuerySelector(selector) is null)
@@ -384,19 +436,24 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                         break;
                     }
                     _forbiddenUntil.TryRemove(SiteSessionStore.NormalizeOrigin(root), out _);
-                    _workingOrigins[site.Key] = root;
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        document.Dispose();
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    state.Working = root;
                     return new FetchedPage(document, finalUrl);
                 }
                 catch (HttpRequestException ex) when (ex.StatusCode != HttpStatusCode.TooManyRequests)
                 {
                     if (accessError is null || ex.StatusCode == HttpStatusCode.Forbidden) accessError = ex;
-                    Diagnostics.Log($"玩偶入口 {root.IdnHost}：{(int?)ex.StatusCode ?? 0}");
+                    Diagnostics.Log($"{site.Name} {root.IdnHost}：{(int?)ex.StatusCode ?? 0}");
                     if (ex.StatusCode == HttpStatusCode.Forbidden) break;
                     if (attempt + 1 < maxAttempts) await Task.Delay(400, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    Diagnostics.Log($"玩偶入口 {root.IdnHost}：超时 (attempt {attempt + 1})");
+                    Diagnostics.Log($"{site.Name} {root.IdnHost}：超时 (attempt {attempt + 1})");
                     if (attempt + 1 < maxAttempts) await Task.Delay(350, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -404,8 +461,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         cancellationToken.ThrowIfCancellationRequested();
         if (challengeTarget is not null)
             throw new SiteVerificationRequiredException(site.Key, site.Name, challengeTarget,
-                SiteVerificationKind.BrowserChallenge, "玩偶哥哥站点需要完成浏览器安全验证后访问。");
-        throw accessError ?? new HttpRequestException("玩偶入口未返回片库页面。");
+                SiteVerificationKind.BrowserChallenge, $"“{site.Name}”需要完成浏览器验证后访问。");
+        throw accessError ?? new HttpRequestException($"“{site.Name}”未返回片库页面。");
     }
 
     private bool IsInCooldown(Uri root, DateTimeOffset now)
@@ -466,7 +523,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     {
         if (TryOrigin(extension) is { } direct) yield return direct;
         if (extension.ValueKind != JsonValueKind.Object) yield break;
-        foreach (var key in new[] { "siteUrl", "site" })
+        foreach (var key in new[] { "siteUrl", "site", "site_urls" })
         {
             if (!extension.TryGetProperty(key, out var value)) continue;
             if (TryOrigin(value) is { } uri) yield return uri;
@@ -489,10 +546,11 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var card in cards)
         {
-            var link = card.QuerySelector(".video-name a") ?? card.QuerySelector(".module-item-pic a[href]") ?? card.QuerySelector("a[href*='/vod']");
+            var link = card.Matches("a[href]") ? card :
+                card.QuerySelector(".video-name a") ?? card.QuerySelector(".module-item-pic a[href]") ?? card.QuerySelector("a[href*='/vod']");
             var href = link?.GetAttribute("href")?.Trim() ?? string.Empty;
             var name = NativeSiteToolkit.FirstNonEmpty(
-                card.QuerySelector(".video-name")?.TextContent,
+                card.QuerySelector(".video-name, .module-poster-item-title, .module-card-item-title")?.TextContent,
                 link?.GetAttribute("title"),
                 card.QuerySelector(".module-item-pic img")?.GetAttribute("alt"));
             if (link is null || href.Length == 0 || name.Length == 0 || !seen.Add(href)) continue;
@@ -501,8 +559,9 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             {
                 Id = href, Name = name,
                 Picture = ImageSource(card.QuerySelector(".module-item-pic img")),
-                Remarks = Text(card.QuerySelector(".module-item-text")),
-                Year = Text(caption?.PreviousElementSibling), TypeName = Text(caption), Area = Text(caption?.NextElementSibling),
+                Remarks = Text(card.QuerySelector(".module-item-text, .module-item-note")),
+                Year = Text(caption?.PreviousElementSibling),
+                TypeName = Text(caption ?? card.QuerySelector(".module-card-item-class")), Area = Text(caption?.NextElementSibling),
                 Actor = Links(card.QuerySelector(".module-item-content .video-tag")),
                 Blurb = Text(card.QuerySelector(".module-item-content .video-text"))
             });
@@ -523,7 +582,17 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             item.Year = tags.FirstOrDefault(IsYear) ?? string.Empty;
             item.Area = tags.LastOrDefault(value => !IsYear(value)) ?? string.Empty;
         }
-        foreach (var row in view.QuerySelectorAll(".video-info-main .video-info-item"))
+        else if (view.QuerySelector(".module-info-tag") is { } tags)
+        {
+            var links = tags.QuerySelectorAll(".module-info-tag-link a[href]");
+            item.Year = links.Select(Text).FirstOrDefault(IsYear) ?? "";
+            item.Area = Text(links.FirstOrDefault(a => a.GetAttribute("href")?.Contains("/area/") == true));
+            item.TypeName = string.Join(" / ", links.Where(a => a.GetAttribute("href")?.Contains("/class/") == true)
+                .Select(Text).Where(s => s.Length > 0).Distinct());
+        }
+        if (fullPlot && view.QuerySelector(".module-info-introduction-content") is { } introduction)
+            item.Content = Text(introduction);
+        foreach (var row in view.QuerySelectorAll(".video-info-main .video-info-item, .module-info-item-content"))
         {
             var label = Text(row.PreviousElementSibling).TrimEnd('：', ':');
             switch (label)
@@ -552,9 +621,12 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             break;
         }
         var last = page;
-        foreach (var link in document.QuerySelectorAll("a.page-number[href]"))
+        foreach (var link in document.QuerySelectorAll("a.page-number[href], .pagination a[href], .page a[href]"))
         {
-            if (PageLinkRegex().Match(link.GetAttribute("href")!) is { Success: true } match &&
+            var href = link.GetAttribute("href")!;
+            var match = PageLinkRegex().Match(href);
+            if (!match.Success) match = SlashPageLinkRegex().Match(href);
+            if (match.Success &&
                 int.TryParse(match.Groups[1].Value, out var value)) last = Math.Max(last, value);
         }
         return new CmsResponse { List = items, Page = page, Limit = items.Count, Total = total, PageCount = last };
@@ -596,7 +668,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     private static string Text(IElement? element) => element?.TextContent.Trim() ?? string.Empty;
     private static string Links(IElement? row) => row is null ? string.Empty : row.QuerySelectorAll("a") is { Length: > 0 } links
         ? string.Join(" / ", links.Select(Text).Where(text => text.Length > 0)) : Text(row);
-    private static string ImageSource(IElement? image) => image?.GetAttribute("data-src") ?? image?.GetAttribute("src") ?? string.Empty;
+    private static string ImageSource(IElement? image) => NativeSiteToolkit.FirstNonEmpty(image?.GetAttribute("data-src"),
+        image?.GetAttribute("data-original"), image?.GetAttribute("data-lazy-src"), image?.GetAttribute("src"));
     private static string Image(IElement? image, string baseUrl) => Absolute(ImageSource(image), baseUrl);
     private static string Absolute(string value, string baseUrl) => string.IsNullOrWhiteSpace(value) ? string.Empty : Uri.TryCreate(value, UriKind.Absolute, out _) ? value : new Uri(new Uri(baseUrl), value).ToString();
     private static string CloudId(CloudFile file) => CloudDriveService.GetPlaybackId(file);
@@ -609,6 +682,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     private static partial Regex PageTotalRegex();
     [GeneratedRegex(@"-(\d+)-(?:[^-/]*-){2}[^-/]*\.html(?:[?#].*)?$", RegexOptions.IgnoreCase)]
     private static partial Regex PageLinkRegex();
+    [GeneratedRegex(@"/page/(\d+)(?:/|\.html(?:[?#]|$))", RegexOptions.IgnoreCase)]
+    private static partial Regex SlashPageLinkRegex();
     [GeneratedRegex(@"/vodshow/(?<category>\d+)-(?<area>[^/-]*)-(?<by>[^/-]*)-(?<class>[^/-]*)-[^/-]*-(?<letter>0-9|[^/-]*)-(?:[^/-]*-){5}(?<year>[^/-]*)\.html(?:[?#].*)?$", RegexOptions.IgnoreCase)]
     private static partial Regex FilterLinkRegex();
 }

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using static TV.Services.Playback.AudioEndpoint;
 
 namespace TV.Services.AI;
 
@@ -60,7 +61,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             }
 
             if (_processOnly && client is null) return;
-            client ??= ActivateDefaultRenderLoopback();
+            client ??= OpenDefaultRenderClient();
             if (client is null)
                 throw new InvalidOperationException("无法初始化音频捕获设备。");
 
@@ -110,7 +111,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                         Diagnostics.Log($"Process loopback Initialize failed (0x{hr:X8}), falling back to default render loopback");
                         Marshal.ReleaseComObject(client);
                         client = null!;
-                        client = ActivateDefaultRenderLoopback() ?? throw new InvalidOperationException("无法初始化默认音频捕获设备。");
+                        client = OpenDefaultRenderClient() ?? throw new InvalidOperationException("无法初始化默认音频捕获设备。");
                         if (ownFormatPtr && formatPtr != 0) { Marshal.FreeCoTaskMem(formatPtr); formatPtr = 0; }
                         Marshal.ThrowExceptionForHR(client.GetMixFormat(out formatPtr));
                         ownFormatPtr = true;
@@ -234,25 +235,6 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                 if (operation is not null && Marshal.IsComObject(operation))
                     Marshal.ReleaseComObject(operation);
             }
-    }
-
-    private static IAudioClient? ActivateDefaultRenderLoopback()
-    {
-        var enumeratorType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-        if (enumeratorType is null) return null;
-        var enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumeratorType)!;
-        try
-        {
-            Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out var device));
-            try
-            {
-                var iid = typeof(IAudioClient).GUID;
-                Marshal.ThrowExceptionForHR(device.Activate(ref iid, 23 /* CLSCTX_ALL */, 0, out var obj));
-                return (IAudioClient)obj;
-            }
-            finally { Marshal.ReleaseComObject(device); }
-        }
-        finally { Marshal.ReleaseComObject(enumerator); }
     }
 
     private static bool DetectFloatFormat(nint formatPtr, WaveFormatEx fmt)
@@ -460,38 +442,6 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             if (pv != 0) Marshal.FreeCoTaskMem(pv);
             if (param != 0) Marshal.FreeCoTaskMem(param);
         }
-    }
-
-    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
-    {
-        int EnumAudioEndpoints(int dataFlow, uint dwStateMask, out nint ppDevices);
-        [PreserveSig]
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
-    }
-
-    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
-    {
-        [PreserveSig]
-        int Activate(ref Guid iid, uint dwClsCtx, nint pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-    }
-
-    [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioClient
-    {
-        [PreserveSig] int Initialize(int shareMode, uint streamFlags, long hnsBufferDuration, long hnsPeriodicity, nint pFormat, nint audioSessionGuid);
-        [PreserveSig] int GetBufferSize(out uint numBufferFrames);
-        [PreserveSig] int GetStreamLatency(out long latency);
-        [PreserveSig] int GetCurrentPadding(out uint numPaddingFrames);
-        [PreserveSig] int IsFormatSupported(int shareMode, nint pFormat, out nint closestMatch);
-        [PreserveSig] int GetMixFormat(out nint ppDeviceFormat);
-        [PreserveSig] int GetDevicePeriod(out long defaultPeriod, out long minimumPeriod);
-        [PreserveSig] int Start();
-        [PreserveSig] int Stop();
-        [PreserveSig] int Reset();
-        [PreserveSig] int SetEventHandle(nint eventHandle);
-        [PreserveSig] int GetService(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
     }
 
     [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

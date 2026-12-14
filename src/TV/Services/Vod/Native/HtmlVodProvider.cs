@@ -29,13 +29,16 @@ public sealed class HtmlVodProvider(SourceHttpClient http) : INativePlaybackProv
         "a[href^='/play/']:not(.episode-link)", "/search?q=",
         "h1", "", "", "", "a.episode-link[href]", ReadDanmaku: HtmlPageMedia.ReadEpisodeDanmaku);
 
-    public static bool Supports(SourceSite site) => site.Type == 3 && FindLayout(site.Api) is not null;
+    public static bool Supports(SourceSite site) => site.Type == 3 && FindLayout(site.Api) is not null &&
+        (!site.Api.Equals("csp_WexbttwoCAT", StringComparison.OrdinalIgnoreCase) ||
+            site.Key == "鼻涕" && site.Name.Contains("大鼻涕", StringComparison.Ordinal) &&
+            site.Ext.ValueKind is System.Text.Json.JsonValueKind.Null or System.Text.Json.JsonValueKind.Undefined);
     public bool CanHandle(SourceSite site) => Supports(site);
 
     private static Layout? FindLayout(string api) => api.ToLowerInvariant() switch
     {
         "csp_auete" or "csp_aueteguard" => Auete,
-        "csp_bttwoo" or "csp_bttwooguard" => Bttwoo,
+        "csp_bttwoo" or "csp_bttwooguard" or "csp_wexbttwocat" => Bttwoo,
         _ => null
     };
 

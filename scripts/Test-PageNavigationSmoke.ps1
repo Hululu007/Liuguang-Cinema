@@ -119,6 +119,7 @@ try {
         @{ Name = '媒体库'; Tag = 'library' },
         @{ Name = '云盘'; Tag = 'cloud' },
         @{ Name = '投屏'; Tag = 'cast' },
+        @{ Name = '组件'; Tag = 'widgets' },
         @{ Name = '设置'; Tag = 'settings' }
     )) {
         $el = Find-UiaByName $root $nav.Name
@@ -130,6 +131,11 @@ try {
 
     # Verify SettingsPage actually rendered in UIA and exercise key sections including Storage & Cleanup
     $null = Find-UiaByName $root '设置分区'
+    $sourceSec = Find-UiaByName $root '片源'
+    Activate-UiaElement $sourceSec '设置-片源'
+    $null = Find-UiaByName $root '导入本地资源包'
+    $null = Find-UiaByName $root '检查适配包更新'
+    Write-Output 'PASS Settings section 片源 exposes pack import and independent update checks'
     $playbackSec = Find-UiaByName $root '播放'
     $storageSec = Find-UiaByName $root '存储'
     $aboutSec = Find-UiaByName $root '关于'

@@ -5,11 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-    <Version>2.2.2</Version>
-    <VersionSuffix>beta.6.3</VersionSuffix>
-    <InformationalVersion>2.2.2-beta.6.3</InformationalVersion>
-    <AssemblyVersion>2.2.2.0</AssemblyVersion>
-    <FileVersion>2.2.2.0</FileVersion>
+    <Version>3.0.0</Version>
+    <InformationalVersion>3.0.0</InformationalVersion>
+    <AssemblyVersion>3.0.0.0</AssemblyVersion>
+    <FileVersion>3.0.0.0</FileVersion>
     <Product>流光影院 (Liuguang Cinema)</Product>
     <Company>Liuguang Cinema Contributors</Company>
     <Authors>Liuguang Cinema Contributors</Authors>

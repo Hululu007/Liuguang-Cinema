@@ -224,8 +224,11 @@ jobs:
             $installedVersion = (Get-Item -LiteralPath (Join-Path $destination 'TV.dll')).VersionInfo.FileVersion
             if ($installedVersion -ne "$version.0") { throw "Unexpected installed version $installedVersion" }
           }
+          if (Test-Path -LiteralPath $installed) { throw 'Clean-install destination already exists' }
           Test-InstallPackage $setup $installed
-          pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory $installed -VerifyBundledRuntimes
+          # Hosted Windows runners have no guaranteed audio endpoint. Inspect real decoded
+          # samples in memory. Speaker and loopback tests run separately on the desktop.
+          pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory $installed -VerifyBundledRuntimes -DecodeToMemory
           if ($LASTEXITCODE -ne 0) { throw 'Installed application regression checks failed' }
           pwsh -NoProfile -File ./scripts/Test-LocalFileRelaunch.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang relaunch tests')
           if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
@@ -245,6 +248,23 @@ jobs:
               throw "The installer and portable upgrade installed different copies of $file"
             }
           }
+          # Exercise the registered install on the disposable Windows runner only. Use a
+          # newly created app-marked profile and keep-data mode, never the runner's own profile.
+          $env:TV_DATA_ROOT = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('卸载保留-' + [guid]::NewGuid().ToString('N')))).FullName
+          $sample = Join-Path $env:TV_DATA_ROOT 'tv.db'
+          Set-Content -LiteralPath $sample -Value 'keep this profile' -NoNewline
+          $uninstaller = Get-Item -LiteralPath (Join-Path $installed 'unins000.exe') -ErrorAction Stop
+          $uninstall = Start-Process -FilePath $uninstaller.FullName -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/KEEPDATA'
+          )
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)" }
+          foreach ($name in 'TV.exe', 'TV.dll', 'runtime/catvod-engine.jar', 'Assets/Fonts/MiSansVF.ttf') {
+            if (Test-Path -LiteralPath (Join-Path $installed $name)) { throw "Uninstall left $name behind" }
+          }
+          if ((Get-Content -LiteralPath $sample -Raw -ErrorAction Stop) -cne 'keep this profile') {
+            throw 'Uninstall did not preserve the isolated test profile'
+          }
+          Write-Output 'PASS Registered uninstall removed program files and retained the isolated profile.'
 
       - name: Clean temporary signing certificate
         if: always() && steps.cert.outputs.has_cert == 'true'

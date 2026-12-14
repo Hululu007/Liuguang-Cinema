@@ -337,8 +337,22 @@ public sealed partial class VideoDownloadService : IDisposable
 
     private static async Task<string[]> ReadPlaylistAsync(HttpResponseMessage response, CancellationToken token)
     {
-        await response.Content.LoadIntoBufferAsync(2 * 1024 * 1024, token).ConfigureAwait(false);
-        var text = (await response.Content.ReadAsStringAsync(token).ConfigureAwait(false)).TrimStart('\uFEFF');
+        await using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[16 * 1024];
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        while (true)
+        {
+            // A CDN can accept the request and send headers, then stall mid-body.
+            // Reset a 30s idle timeout before every read, matching media downloads.
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var read = await source.ReadAsync(chunk, timeout.Token).ConfigureAwait(false);
+            timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (read == 0) break;
+            if (buffer.Length + read > 2 * 1024 * 1024) throw new InvalidDataException("HLS 播放列表超出大小限制。");
+            buffer.Write(chunk, 0, read);
+        }
+        var text = Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length).TrimStart('\uFEFF');
         if (!text.StartsWith("#EXTM3U", StringComparison.Ordinal)) throw new InvalidDataException("无效的 HLS 播放列表。");
         return text.Split('\n', StringSplitOptions.TrimEntries);
     }

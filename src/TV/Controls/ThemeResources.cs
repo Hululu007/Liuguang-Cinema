@@ -13,12 +13,32 @@ public static class ThemeResources
 
     public static bool IsHighContrast => Accessibility.HighContrast;
 
+    private static ResourceDictionary? _summer;
+    internal static bool IsSummer => _summer is not null;
+    internal static void Apply(FrameworkElement root, int choice)
+    {
+        var next = choice switch { 1 or 3 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark };
+        var paired = choice is 3 or 4;
+        if ((_summer is not null) != paired)
+        {
+            var merged = Application.Current.Resources.MergedDictionaries;
+            var palette = paired ? new ResourceDictionary { Source = new Uri("ms-appx:///Styles/Summer.xaml") } : null;
+            // A palette can change without changing ActualTheme. Invalidate cached ThemeResources in that case.
+            if (next == root.ActualTheme || next == ElementTheme.Default)
+                root.RequestedTheme = root.ActualTheme == ElementTheme.Light ? ElementTheme.Dark : ElementTheme.Light;
+            if (_summer is not null) merged.Remove(_summer);
+            if (palette is not null) merged.Add(palette);
+            _summer = palette;
+        }
+        root.RequestedTheme = next;
+    }
+
     public static Brush? ResolveThemeBrush(FrameworkElement scope, string key)
     {
         var themeKey = Accessibility.HighContrast
             ? "HighContrast"
             : scope.ActualTheme == ElementTheme.Light ? "Light" : "Default";
-        foreach (var dict in Application.Current.Resources.MergedDictionaries)
+        foreach (var dict in Application.Current.Resources.MergedDictionaries.Reverse())
         {
             if (dict.ThemeDictionaries.TryGetValue(themeKey, out var themed) &&
                 themed is ResourceDictionary rd &&

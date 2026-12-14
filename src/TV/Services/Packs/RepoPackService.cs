@@ -157,15 +157,19 @@ public sealed class RepoPackService : IDisposable
         return newest ?? exact;
     }
 
-    public IReadOnlyList<RepoPackManifestEntry> GetAvailableOnlineUpdates(RepoPackManifest manifest) => manifest.Packs.Where(entry =>
+    private bool IsEligibleUpdate(RepoPackManifestEntry entry, RepoPackManifest manifest) =>
         FindInstalledForCatalog(entry, manifest) is { Origin: RepoPackInstallOrigin.Online } installed &&
         installed.ManifestUrl == _manifestUrl &&
         (IsNewerVersion(entry.Version, installed.Definition.Version) ||
-         !installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+         (!installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
+          !IsNewerVersion(installed.Definition.Version, entry.Version)));
+
+    public IReadOnlyList<RepoPackManifestEntry> GetAvailableOnlineUpdates(RepoPackManifest manifest) =>
+        manifest.Packs.Where(entry => IsEligibleUpdate(entry, manifest)).ToArray();
 
     /// <summary>
     /// Merges an online/cached manifest with newer bundled entries (only for the default official catalog)
-    /// so upgrading the app to 2.2.2 immediately surfaces newer bundled packs alongside any newer online releases.
+    /// so upgrading the app immediately surfaces newer bundled packs alongside any newer online releases.
     /// </summary>
     internal RepoPackManifest MergeWithBundledNewer(RepoPackManifest manifest)
     {
@@ -218,10 +222,13 @@ public sealed class RepoPackService : IDisposable
             catalog = BundledCatalog()!;
         }
 
-        var updates = GetAvailableOnlineUpdates(catalog.Manifest);
-        if (updates.Count == 0)
-            return new RepoPackUpgradeSummary(0, 0, 0, [], []);
+        return await UpgradeFromCatalogAsync(catalog, progress, token).ConfigureAwait(false);
+    }
 
+    private async Task<RepoPackUpgradeSummary> UpgradeFromCatalogAsync(RepoPackCatalog catalog,
+        IProgress<(int Current, int Total, string PackName, GitHubDownloadProgress? Download)>? progress, CancellationToken token)
+    {
+        var updates = GetAvailableOnlineUpdates(catalog.Manifest);
         var upgraded = new List<string>(updates.Count);
         var failed = new List<string>();
         for (var i = 0; i < updates.Count; i++)
@@ -236,7 +243,8 @@ public sealed class RepoPackService : IDisposable
                 : new Progress<GitHubDownloadProgress>(p => progress.Report((index, total, entry.Name, p)));
             try
             {
-                var route = await InstallPackAsync(entry, dlProgress, token).ConfigureAwait(false);
+                var route = await InstallOnlineAsync(entry, catalog.Manifest, dlProgress, token).ConfigureAwait(false);
+                if (route is null) continue;
                 upgraded.Add($"{entry.Name} v{entry.Version}");
                 Diagnostics.Log($"[RepoPack] Upgraded '{entry.Id}' to v{entry.Version} via {route}");
             }
@@ -246,7 +254,8 @@ public sealed class RepoPackService : IDisposable
                 Diagnostics.Log($"[RepoPack] Upgrade failed for '{entry.Id}': {ex.Message}");
             }
         }
-        return new RepoPackUpgradeSummary(updates.Count, upgraded.Count, failed.Count, upgraded, failed);
+        return new RepoPackUpgradeSummary(updates.Count, upgraded.Count, failed.Count, upgraded, failed)
+            { VerifiedOnline = catalog.Source == RepoPackCatalogSource.Online };
     }
 
     public async Task<RepoPackUpgradeSummary> AutoUpgradeOnAppUpdateAsync(
@@ -254,21 +263,33 @@ public sealed class RepoPackService : IDisposable
         string currentAppVersion,
         CancellationToken token = default)
     {
-        const string settingKey = "packs.lastAutoUpgradeVersion";
+        if (!_installed.Values.Any(p => p.Origin == RepoPackInstallOrigin.Online && p.ManifestUrl == _manifestUrl))
+            return new RepoPackUpgradeSummary(0, 0, 0, [], []);
+        const string settingKey = "packs.lastVerifiedUpgradeVersion";
         var previousVersion = await database.GetSettingAsync(settingKey, token).ConfigureAwait(false);
         var appUpgraded = !string.Equals(previousVersion, currentAppVersion, StringComparison.OrdinalIgnoreCase);
         var hasLegacyPacks = _installed.Values.Any(p =>
             p.Origin == RepoPackInstallOrigin.Online &&
             (p.IsLegacyUnstamped || (_useBundledCatalog && DefaultCatalog.Value.Aliases.ContainsKey(p.Definition.Id))));
 
-        if (!appUpgraded && !hasLegacyPacks)
+        var bundled = BundledCatalog();
+        var pendingBundled = bundled is not null && GetAvailableOnlineUpdates(bundled.Manifest).Count > 0;
+        if (!appUpgraded && !hasLegacyPacks && !pendingBundled)
             return new RepoPackUpgradeSummary(0, 0, 0, [], []);
 
-        var summary = await UpgradeInstalledPacksAsync(forceRefresh: appUpgraded, includeBundledNewer: true, progress: null, token: token).ConfigureAwait(false);
-        if (summary.FailedCount == 0 && !string.IsNullOrWhiteSpace(currentAppVersion))
+        // Install the verified local baseline even when the remote catalog is slow.
+        var local = pendingBundled ? await UpgradeFromCatalogAsync(bundled!, null, token).ConfigureAwait(false) : null;
+        var catalog = await GetCatalogForUpdatesAsync(forceRefresh: true, token: token).ConfigureAwait(false);
+        var summary = await UpgradeFromCatalogAsync(catalog, null, token).ConfigureAwait(false);
+        if (summary.FailedCount == 0 && summary.VerifiedOnline &&
+            !string.IsNullOrWhiteSpace(currentAppVersion))
         {
             await database.SetSettingAsync(settingKey, currentAppVersion, token).ConfigureAwait(false);
         }
+        if (local is { UpgradedCount: > 0 })
+            summary = summary with { CheckedCount = summary.CheckedCount + local.UpgradedCount,
+                UpgradedCount = summary.UpgradedCount + local.UpgradedCount,
+                UpgradedNames = [.. local.UpgradedNames, .. summary.UpgradedNames] };
         return summary;
     }
 
@@ -606,7 +627,12 @@ public sealed class RepoPackService : IDisposable
     public async Task<string> InstallPackAsync(
         RepoPackManifestEntry entry,
         IProgress<GitHubDownloadProgress>? progress = null,
-        CancellationToken token = default)
+        CancellationToken token = default) =>
+        await InstallOnlineAsync(entry, null, progress, token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("该适配包已变更，请重新检查更新。");
+
+    private async Task<string?> InstallOnlineAsync(RepoPackManifestEntry entry, RepoPackManifest? upgradeManifest,
+        IProgress<GitHubDownloadProgress>? progress, CancellationToken token)
     {
         ValidatePackId(entry.Id);
         if (!Uri.TryCreate(entry.DownloadUrl, UriKind.Absolute, out var dlUri) || dlUri.UserInfo.Length != 0 ||
@@ -619,6 +645,14 @@ public sealed class RepoPackService : IDisposable
         await _ioGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
+            // A local import, uninstall or newer install can win the queue while the catalog downloads.
+            if (upgradeManifest is not null && !IsEligibleUpdate(entry, upgradeManifest)) return null;
+            var manifest = upgradeManifest ?? _catalog?.Manifest ?? BundledCatalog()?.Manifest;
+            if (IsLocalImport(entry, manifest) || (_useBundledCatalog && IsLocalImport(entry, DefaultCatalog.Value)))
+                throw new InvalidOperationException("本地导入的适配包不会被在线版本覆盖。");
+            if (_installed.TryGetValue(entry.Id, out var current) &&
+                (current.ManifestUrl != _manifestUrl || IsNewerVersion(current.Definition.Version, entry.Version)))
+                throw new InvalidOperationException("适配包来源不同或本机版本更高，已保留当前版本。");
             Directory.CreateDirectory(_packsRoot);
             var tempZip = Path.Combine(_packsRoot, $"{entry.Id}-{Guid.NewGuid():N}.zip");
             try

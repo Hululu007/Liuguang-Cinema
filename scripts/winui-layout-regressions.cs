@@ -1,0 +1,399 @@
+// Test build only. Renders the application's own XAML tree (no desktop capture).
+// Only run on a signed-out disposable fixture. Optical state is checked separately from XAML pixels.
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using TV.Controls;
+using TV.Models;
+using TV.Views;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+
+namespace TV;
+
+public sealed partial class MainWindow
+{
+    private async Task CaptureRootAsync(string root, string name, int delay, Action<object> Write)
+    {
+        await Task.Delay(delay);
+        if (_closing || ContentFrame.Content is not FrameworkElement { IsLoaded: true } view ||
+            view.ActualWidth < 160 || view.ActualHeight < 90)
+            throw new InvalidOperationException("page unavailable " + name);
+        ShellRoot.UpdateLayout();
+        var width = (int)Math.Round(ShellRoot.ActualWidth);
+        var height = (int)Math.Round(ShellRoot.ActualHeight);
+        var bitmap = new RenderTargetBitmap();
+        var renderWidth = Math.Min(width, 1240);
+        var factor = renderWidth / ShellRoot.XamlRoot.RasterizationScale / width;
+        await bitmap.RenderAsync(ShellRoot, (int)Math.Round(width * factor), (int)Math.Round(height * factor)).AsTask().WaitAsync(TimeSpan.FromSeconds(6));
+        var pixels = await bitmap.GetPixelsAsync();
+        using var reader = DataReader.FromBuffer(pixels);
+        var bgra = new byte[pixels.Length];
+        reader.ReadBytes(bgra);
+        if (bgra.Length < 4096 || bgra.Skip(4).Where((v, i) => v != bgra[i % 4]).Take(1000).Count() < 1000)
+            throw new InvalidOperationException("empty XAML render " + name);
+        await using var file = new FileStream(Path.Combine(root, name + ".png"), FileMode.CreateNew, FileAccess.ReadWrite);
+        using var stream = file.AsRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth,
+            (uint)bitmap.PixelHeight, 96, 96, bgra);
+        await encoder.FlushAsync();
+        Write(new { name, page = view.GetType().Name, width, height, bitmap.PixelWidth, bitmap.PixelHeight,
+            scale = AppTypography.Scale, theme = ShellRoot.ActualTheme.ToString() });
+    }
+
+    private async Task CheckDesktopLayoutAsync(string root)
+    {
+        var output = Path.Combine(root, "window.jsonl");
+        void Write(object row) => File.AppendAllText(output, JsonSerializer.Serialize(row) + Environment.NewLine);
+        Task Capture(string name, int delay = 390) => CaptureRootAsync(root, name, delay, Write);
+
+        static void Activate(Button button)
+        {
+            if (!button.IsEnabled) throw new InvalidOperationException("disabled " + button.Name);
+            var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button);
+            var invoke = (Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke);
+            invoke.Invoke();
+        }
+
+        async Task WaitUntil(Func<bool> ready, string operation)
+        {
+            for (var tick = 0; !ready(); tick++)
+            {
+                if (_closing || tick > 140) throw new InvalidOperationException(operation);
+                await Task.Delay(70);
+            }
+        }
+
+        IEnumerable<DependencyObject> PopupTree() => VisualTreeHelper.GetOpenPopupsForXamlRoot(ShellRoot.XamlRoot)
+            .Where(p => p.IsOpen && p.Child != null)
+            .SelectMany(p => LayoutElements(p.Child).Prepend(p.Child));
+
+        async Task Confirm(string label)
+        {
+            Button? action = null;
+            await WaitUntil(() => (action = PopupTree().OfType<Button>().FirstOrDefault(b =>
+                b.Content as string == label && b.IsEnabled && b.ActualHeight >= 24)) != null, "dialog " + label);
+            await Task.Delay(260);
+            Activate(action!);
+            // The Popup disappears before ShowAsync completes. Return control to the
+            // original command before dispatching another click on the underlying page.
+            await WaitUntil(() => !DialogKit.HasActiveDialog && !PopupTree().Contains(action), "dismiss " + label);
+            await Task.Yield();
+        }
+
+        async Task CheckNotices(SettingsPage page)
+        {
+            foreach (var tag in new[] { "Agreement", "Disclaimer", "License" })
+            {
+                var button = LayoutElements(page).OfType<Button>().Single(x => x.Tag as string == tag);
+                Activate(button);
+                await WaitUntil(() => PopupTree().OfType<TextBlock>().Where(t => t.IsTextSelectionEnabled)
+                    .Sum(t => t.Text?.Length ?? 0) > 220, "notice body " + tag);
+                await Confirm("关闭");
+                Write(new { notice = tag });
+            }
+        }
+
+        async Task CheckStore()
+        {
+            if (ContentFrame.Content is not WidgetsPage store) throw new InvalidOperationException("store page");
+            T Find<T>(string name) where T : FrameworkElement => (T)store.FindName(name);
+            var cards = LayoutElements(store).OfType<Button>().Where(b => b.Tag is WidgetsPage.Offer && b.ActualWidth > 0).ToArray();
+            var top = cards.Min(c => c.TransformToVisual(store).TransformPoint(default).Y);
+            var first = cards.Count(c => Math.Abs(c.TransformToVisual(store).TransformPoint(default).Y - top) <= 1);
+            if (SettingsButton.FocusState == FocusState.Keyboard || NavSearchButton.FocusState == FocusState.Keyboard)
+                throw new InvalidOperationException("stale settings or search focus");
+            Write(new { offers = cards.Length, first, store.ActualWidth });
+            if (cards.Length != 6 || first != 3) throw new InvalidOperationException("featured store layout");
+            var tile = cards.Single(c => c.Tag is WidgetsPage.Offer { Title: "双片联映", Action: "预览" });
+            Activate(tile);
+            await Confirm("安装");
+            var desk = Find<Grid>("Desk");
+            var results = Find<GridView>("Results");
+            var run = Find<Button>("Run");
+            await WaitUntil(() => desk.Visibility == Visibility.Visible && run.IsEnabled, "installed widget");
+            Activate(run);
+            await WaitUntil(() => results.Items.Count == 2 && run.IsEnabled, "double feature items");
+            await Capture("fixture-widget-results");
+            var theme = Find<StackPanel>("Fields").Children.OfType<AnchoredChoice>().Single();
+            theme.SelectedIndex = 1;
+            await WaitUntil(() => results.Items.Count == 0, "reset widget selection");
+            Activate(run);
+            await WaitUntil(() => results.Items.Count == 2 && run.IsEnabled &&
+                results.Items[0] is Services.Widgets.WidgetMedia { Title: "大鱼" }, "widget enum");
+            var modules = Find<AnchoredChoice>("Modules");
+            modules.SelectedIndex = 1;
+            await WaitUntil(() => run.Content as string == "加载分类" && results.Items.Count == 0, "category module");
+            Activate(run);
+            await WaitUntil(() => results.Items.Count == 8 && run.IsEnabled, "category count");
+            await Capture("fixture-widget-categories");
+            if (results.ItemsPanelRoot is not ItemsWrapGrid categoryGrid ||
+                results.ContainerFromIndex(7) is not GridViewItem end) throw new InvalidOperationException("category panel");
+            var bottom = end.TransformToVisual(results).TransformPoint(default).Y + end.ActualHeight;
+            Write(new { category = true, categoryGrid.ItemWidth, categoryGrid.ItemHeight, bottom, viewport = results.ActualHeight });
+            if (end.ActualHeight is < 48 or > 92 || bottom > results.ActualHeight)
+                throw new InvalidOperationException("category rows retained poster dimensions");
+            var music = LayoutElements(results).OfType<Button>().First(b =>
+                b.DataContext is Services.Widgets.WidgetMedia { Title: "音乐", Category: not null });
+            Activate(music);
+            var back = Find<Button>("CategoryBack");
+            await WaitUntil(() => results.Items.Count == 2 && run.IsEnabled && back.Visibility == Visibility.Visible &&
+                results.Items[0] is Services.Widgets.WidgetMedia { Title: "曾经" }, "category dispatch");
+            await Capture("fixture-widget-branch");
+            if (results.ContainerFromIndex(1) is not GridViewItem { ActualHeight: >= 140 })
+                throw new InvalidOperationException("media rows retained category dimensions");
+            GoBack();
+            await WaitUntil(() => modules.SelectedIndex == 1 && results.Items.Count == 8 &&
+                back.Visibility == Visibility.Collapsed && _currentTag == "widgets", "category back");
+            Write(new { widgetCategory = true });
+            var pin = Find<Button>("Pin");
+            Activate(pin);
+            await WaitUntil(() => pin.Content as string == "取消固定", "pin widget");
+            Activate(Find<Button>("RemoveButton"));
+            await Confirm("移除");
+            await WaitUntil(() => desk.Visibility == Visibility.Collapsed && run.IsEnabled, "remove widget");
+            if ((await Services.Widgets.WidgetStore.ReadAsync(default)).Length != 0 ||
+                !string.IsNullOrEmpty(await App.Services.Database.GetSettingAsync("widgets.pinned-module")))
+                throw new InvalidOperationException("widget uninstall retained state");
+            Write(new { widgetUi = true });
+        }
+
+        async Task CheckMusicCatalog()
+        {
+            // A card retains its originating site even if the repository has since been removed.
+            // No network access or browser launch is required for this check.
+            var site = new SourceSite { Key = "chart-qa", Name = "酷我", Type = 3, Api = "csp_KuwoAmns" };
+            var item = new VodItem { Id = "1234", Name = "穿过南方的雨", TypeName = "音乐", SiteKey = site.Key,
+                SiteName = site.Name, Remarks = "仅目录", Director = "A-B 乐队", Content = "雨季", Year = "2026" };
+            var vod = ViewModel.Vod;
+            var sites = (App.Services.Config.Current ?? await App.Services.Config.LoadAsync()).Sites;
+            ViewModels.VodCardViewModel card;
+            sites.Add(site);
+            try { card = new(item, App.Services); }
+            finally { sites.Remove(site); }
+            vod.SelectedCard = card;
+            await WaitUntil(() => _currentTag == "detail" && !vod.IsDetailLoading &&
+                ContentFrame.Content is DetailPage { IsLoaded: true }, "catalog detail");
+            var page = (DetailPage)ContentFrame.Content;
+            await Capture("summer-chart");
+            var play = (Button)page.FindName("PlayAction");
+            if (!play.IsEnabled || (string?)ToolTipService.GetToolTip(play) != "www.kuwo.cn" ||
+                ((TextBlock)page.FindName("PlayText")).Text != "打开原站" ||
+                ((TextBlock)page.FindName("OverviewText")).Text != "歌曲信息" ||
+                !((TextBlock)page.FindName("Byline")).Text.Contains(item.Director) ||
+                ((FrameworkElement)page.FindName("ContentColumns")).Visibility != Visibility.Collapsed ||
+                ((Button)page.FindName("DownloadAction")).Visibility != Visibility.Collapsed ||
+                vod.IsFindingSources || vod.Episodes.Count != 0 || vod.Lines.Count != 0)
+                throw new InvalidOperationException("misleading chart controls");
+            Activate((Button)page.FindName("OverviewAction"));
+            await WaitUntil(() => PopupTree().OfType<TextBlock>().Any(t => t.Text == "歌手"), "song credits");
+            await Confirm("关闭");
+            GoBack();
+            await WaitUntil(() => _currentTag == "vod", "chart origin");
+            Write(new { catalogDetail = true });
+        }
+
+        async Task DetailCheck(string name)
+        {
+            var vod = ViewModel.Vod;
+            var episodes = string.Join('#', Enumerable.Range(1, 122)
+                .Select(i => $"第{i:D3}集$https://example.invalid/{i}.mp4"));
+            vod.SelectedCard = new ViewModels.VodCardViewModel(new VodItem
+            {
+                Id = "ss39110", SiteKey = Services.Vod.Native.BilibiliVodProvider.LibraryKey, SiteName = "哔哩哔哩",
+                Name = "追逐极光的人们：穿越北极圈的漫长冬夜", Year = "2026", TypeName = "纪录片",
+                Remarks = "全 122 集", Actor = "海岸观测队,罗南,安琪,江河,何明远,艾莉森,苏菲,沈舟",
+                Director = "周海,张白", Area = "中国大陆", SiteRating = "9.2",
+                Content = string.Concat(Enumerable.Repeat("一支小队沿着海岸向北，在冬日记录每一场极光。", 12)),
+                PlayFrom = "高清$$$备用", PlayUrl = episodes + "$$$片花$https://example.invalid/teaser.mp4"
+            }, App.Services) { HasPreloadedDetail = true };
+            for (var i = 0; i < 60 && (_currentTag != "detail" || vod.Episodes.Count != 122); i++)
+                await Task.Delay(90);
+            if (ContentFrame.Content is not DetailPage page || vod.Lines.Count != 2 || vod.Episodes.Count != 122)
+                throw new InvalidOperationException($"detail {_currentTag} {vod.Lines.Count}/{vod.Episodes.Count}");
+            await Capture(name + "-detail", 650);
+            var search = (TextBox)page.FindName("EpisodeQuery");
+            var reverse = (Microsoft.UI.Xaml.Controls.Primitives.ToggleButton)page.FindName("Reverse");
+            var section = (DropDownButton)page.FindName("SectionPicker");
+            var picker = (AnchoredChoice)page.FindName("LinePicker");
+            var download = (Button)page.FindName("DownloadAction");
+            if (search.ActualWidth < 80 || reverse.ActualWidth < 50 || section.ActualWidth < 45 ||
+                picker.ActualHeight < 20 || download.ActualHeight < 20)
+                throw new InvalidOperationException($"episode tools {search.ActualWidth}/{reverse.ActualWidth}/{section.ActualWidth}/{picker.ActualHeight}/{download.ActualHeight}");
+            var grid = (GridView)page.FindName("EpisodeGrid");
+            var firstRow = grid.TransformToVisual(ShellRoot).TransformPoint(default).Y + 52;
+            Write(new { name, firstRow, grid.ActualHeight, grid.ActualWidth, view = ShellRoot.ActualHeight });
+            if (firstRow > ShellRoot.ActualHeight || grid.ActualHeight < 200)
+                throw new InvalidOperationException("first episode not in viewport");
+            reverse.IsChecked = true;
+            await Task.Delay(120);
+            if (!vod.ReverseEpisodes || vod.Episodes[0].Name != "第122集" || vod.Episodes[^1].Name != "第001集")
+                throw new InvalidOperationException("reverse order");
+            var menu = (MenuFlyout)section.Flyout;
+            menu.ShowAt(section);
+            await Task.Delay(220);
+            var groups = menu.Items.OfType<MenuFlyoutItem>().Select(x => x.Text).ToArray();
+            menu.Hide();
+            if (!groups.SequenceEqual(new[] { "122 – 73", "72 – 23", "22 – 1" }))
+                throw new InvalidOperationException("reverse jump groups: " + string.Join("/", groups));
+            search.Text = "119";
+            await Task.Delay(160);
+            if (vod.Episodes.Count != 1 || vod.Episodes[0].Name != "第119集" || section.Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("episode filter");
+            picker.SelectedItem = vod.Lines[1];
+            await Task.Delay(200);
+            if (vod.Episodes.Count != 1 || vod.Episodes[0].Name != "片花" || search.Text.Length != 0 ||
+                vod.CurrentEpisode != vod.Episodes[0])
+                throw new InvalidOperationException("line change should drop stale filter and selection");
+            Write(new { detail = name, groups, current = vod.CurrentEpisode.Name });
+            GoBack();
+            await Task.Delay(350);
+            if (_currentTag != "vod") throw new InvalidOperationException("lost detail origin");
+        }
+
+        async Task SettingsCheck(string name, bool full)
+        {
+            await NavigateAsync("settings", false);
+            if (ContentFrame.Content is not SettingsPage settings) throw new InvalidOperationException("settings");
+            settings.SelectSourceSection();
+            await Capture(name + "-sources");
+            var title = (TextBlock)settings.FindName("SettingsTitle");
+            var ink = (title.Foreground as SolidColorBrush)?.Color;
+            var expectedInk = (ThemeResources.ResolveThemeBrush(ShellRoot, "PrimaryTextBrush") as SolidColorBrush)?.Color;
+            Write(new { actual = settings.ActualTheme.ToString(), page = title.ActualTheme.ToString(),
+                host = ShellRoot.ActualTheme.ToString(), ink = ink?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                expectedInk = expectedInk?.ToString(System.Globalization.CultureInfo.InvariantCulture) });
+            if (ink is null || !ink.Equals(expectedInk) || settings.ActualTheme != ShellRoot.ActualTheme)
+                throw new InvalidOperationException("cached settings palette");
+            var actions = LayoutElements(settings).OfType<Button>()
+                .Where(c => c.Content is "导入链接" or "本地导入" or "刷新" && c.ActualWidth > 0 && c.ActualHeight > 0)
+                .Select(c => new { label = c.Content as string, c.ActualWidth, c.ActualHeight,
+                    top = c.TransformToVisual(settings).TransformPoint(default).Y }).ToArray();
+            var sourceButtons = LayoutElements(settings).OfType<Button>()
+                .Where(c => c.Content is "导入链接" or "本地导入" or "刷新" && c.ActualWidth > 0 && c.ActualHeight > 0).ToArray();
+            var activeRows = LayoutElements(settings).OfType<TextBlock>().Count(t => t.Text == "使用中" && t.ActualHeight > 0);
+            var lights = sourceButtons.Select(button => new { button.Content, ambient = AppBackdrop.TestTracking(button),
+                local = GlassOpticsEngine.CheckControlLight(button) }).ToArray();
+            Write(new { actions, lights, activeRows, primary = (NavList.SelectedItem as ListViewItem)?.Tag,
+                focus = NavList.Items.OfType<ListViewItem>().Select(item => item.FocusState.ToString()).ToArray() });
+            if (activeRows != 1 || NavList.SelectedIndex != -1 ||
+                NavList.Items.OfType<ListViewItem>().Any(item => item.FocusState == FocusState.Keyboard))
+                throw new InvalidOperationException("active repository / navigation");
+            if (MotionService.CanAnimate && !ThemeResources.IsHighContrast && lights.Any(p => p.ambient != 4 || p.local != 5))
+                throw new InvalidOperationException("incomplete optical tracking");
+            if (actions.Length != 3 || actions.Max(x => x.top) - actions.Min(x => x.top) > 1 ||
+                actions.Max(x => x.ActualHeight) - actions.Min(x => x.ActualHeight) > 1)
+                throw new InvalidOperationException("source action alignment");
+            var sections = (ListView)settings.FindName("SettingsSections");
+            sections.SelectedIndex = 3;
+            await Capture(name + "-accounts");
+            var preferences = (Grid)settings.FindName("BiliPreferences");
+            var choices = preferences.Children.OfType<AnchoredChoice>().ToArray();
+            var library = ViewModel.CloudDrive.Bilibili;
+            var target = full ? 2 : 1;
+            if (choices.Length != 2 || !ReferenceEquals(preferences.DataContext, library))
+                throw new InvalidOperationException("Bilibili preference ownership");
+            choices[0].SelectedIndex = target;
+            choices[1].SelectedIndex = 3;
+            await Task.Delay(210);
+            if (library.FavoriteOrder != target || library.FollowStatus != 3)
+                throw new InvalidOperationException("Bilibili preference propagation");
+            sections.SelectedIndex = 5;
+            await Capture(name + "-appearance");
+            var active = (ListViewItem)sections.SelectedItem;
+            var selectedIcon = LayoutElements(active).OfType<Microsoft.UI.Xaml.Shapes.Path>().FirstOrDefault(p => p.Stroke != null);
+            var label = LayoutElements(active).OfType<TextBlock>().FirstOrDefault(t => t.Text == "外观与内容");
+            if (selectedIcon?.Stroke is not SolidColorBrush glyph || label?.Foreground is not SolidColorBrush type ||
+                !type.Color.Equals(glyph.Color))
+                throw new InvalidOperationException("selected navigation color");
+            var marker = (Border)settings.FindName("SettingsNavIndicator");
+            var line = active.TransformToVisual(settings).TransformPoint(new(0, active.ActualHeight / 2)).Y;
+            var markerY = marker.TransformToVisual(settings).TransformPoint(new(0, marker.ActualHeight / 2)).Y;
+            if (Math.Abs(line - markerY) > 1.5) throw new InvalidOperationException("selected navigation center");
+            if (full)
+            {
+                sections.SelectedIndex = 7;
+                await Capture(name + "-about");
+                await CheckNotices(settings);
+            }
+        }
+
+        try
+        {
+            await Task.Delay(1600);
+            var dpi = ShellRoot.XamlRoot.RasterizationScale;
+            async Task Frame(int width, int height, int theme, double scale)
+            {
+                AppWindow.Resize(new Windows.Graphics.SizeInt32((int)Math.Round(width * dpi), (int)Math.Round(height * dpi)));
+                ViewModel.Settings.ThemeIndex = theme;
+                SetTheme(theme);
+                await AppTypography.SaveAsync(ShellRoot, new TypePreferences { Scale = scale });
+                await Task.Delay(350);
+            }
+            await Frame(1268, 758, 3, 100);
+            await NavigateAsync("vod", false);
+            await Capture("summer-vod", 1500);
+            await DetailCheck("summer");
+            await CheckMusicCatalog();
+            await SettingsCheck("summer", true);
+            await NavigateAsync("cloud", false);
+            ViewModel.CloudDrive.SelectBilibili(0);
+            await Capture("summer-favorites");
+            var account = ViewModel.CloudDrive.Bilibili;
+            if (!account.NeedsLogin || account.SignedIn || account.Videos.Count != 0)
+                throw new InvalidOperationException("expected signed-out fixture");
+            var cloudFilters = LayoutElements((FrameworkElement)ContentFrame.Content)
+                .OfType<AnchoredChoice>().Where(c => c.Header is "收藏排序" or "观看状态").ToArray();
+            if (cloudFilters.Length != 2 || cloudFilters[0].SelectedIndex != 2 || cloudFilters[1].SelectedIndex != 3)
+                throw new InvalidOperationException("Bilibili shared filters");
+            cloudFilters[0].SelectedIndex = 1;
+            await Task.Delay(260);
+            var prefs = await App.Services.Database.GetSettingPairAsync("ui.bilibili.favoriteOrder", "ui.bilibili.followStatus", default);
+            if (prefs != ("1", "3")) throw new InvalidOperationException("Bilibili stored filters");
+            await CheckBilibiliLibraryAsync(Capture);
+            foreach (var tag in new[] { "live", "library", "cast", "widgets", "search" })
+            {
+                await NavigateAsync(tag, false);
+                await Capture("summer-" + tag, tag == "library" ? 1200 : 390);
+                if (tag == "widgets") await CheckStore();
+            }
+            await Frame(970, 680, 4, 125);
+            await NavigateAsync("vod", false);
+            await Capture("night-vod", 800);
+            await DetailCheck("night");
+            await SettingsCheck("night", false);
+            foreach (var tag in new[] { "cloud", "widgets", "live", "cast", "library", "search" })
+            {
+                await NavigateAsync(tag, false);
+                await Capture("night-" + tag);
+            }
+            await Frame(1540, 900, 0, 106.75);
+            await NavigateAsync("vod", false);
+            await Capture("classic-vod", 900);
+            SetTheme(1);
+            await Capture("light-vod", 600);
+            Write(new { completed = true });
+        }
+        catch (Exception ex)
+        {
+            Write(new { error = ex.GetType().Name, stage = ex is InvalidOperationException ? ex.Message : null,
+                location = new StackTrace(ex).GetFrame(0)?.GetMethod()?.Name, _currentTag });
+        }
+        finally { if (!_closing) await ShutdownAsync(); }
+    }
+
+    private static IEnumerable<DependencyObject> LayoutElements(DependencyObject element)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(element);
+        for (var index = 0; index < count; index++)
+        {
+            var child = VisualTreeHelper.GetChild(element, index);
+            yield return child;
+            foreach (var descendant in LayoutElements(child)) yield return descendant;
+        }
+    }
+}

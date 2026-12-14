@@ -404,6 +404,13 @@ public sealed class SpiderVodClient
         {
             item.SiteKey = site.Key;
             item.SiteName = site.Name;
+            if (action == "detail" && SpiderCatalog.BuiltInAlias(site.Api, site.Ext) == "csp_Dm84")
+            {
+                // DM84 lists /p/... iframe pages. Those are not playable media.
+                // Let the detail page offer an explicit cross-site title search.
+                item.PlayFrom = item.PlayUrl = "";
+                item.Remarks = "仅目录";
+            }
             item.Content = PlaybackParsing.StripHtml(item.Content);
             item.Blurb = PlaybackParsing.StripHtml(item.Blurb);
         }

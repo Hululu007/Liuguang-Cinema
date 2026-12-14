@@ -38,6 +38,8 @@ public sealed partial class SettingsPage : Page
         AddHandler(PointerPressedEvent, new PointerEventHandler(OnSettingsPointerPressed), true);
         Unloaded += (_, _) =>
         {
+            FlushTypeScale();
+            StopBiliWatch();
             _loginFlyout?.Hide();
             if (_storageSegmentsWired && DataContext is SettingsViewModel vm)
             {
@@ -49,26 +51,43 @@ public sealed partial class SettingsPage : Page
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var width = e.NewSize.Width;
-        var compact = width > 0 && width < 660;
-        var veryNarrow = width > 0 && width < 520;
-        SettingsRootGrid.Padding = veryNarrow
-            ? new Thickness(16, 12, 16, 18)
-            : compact
-                ? new Thickness(22, 16, 20, 22)
-                : (Thickness)Application.Current.Resources["PagePaddingWide"];
+        ArrangeSettings(e.NewSize.Width, e.NewSize.Height);
+    }
+
+    private void ArrangeSettings(double width, double height)
+    {
+        if (width <= 0 || height <= 0 || _sections is null) return;
+        // Keep the title, search box and first row on shared guides. Distribute spare height
+        // across the rail instead of leaving a large blank block underneath the last section.
+        var scale = Math.Max(1, AppTypography.Scale);
+        var compact = width < 720 * scale;
+        var edge = width < 520 ? 16 : compact ? 22 : 30;
+        var top = Math.Round(Math.Clamp((height - 475) * .14, 8, 46));
+        var gap = height < 525 ? 12 : 22;
+        var header = Math.Max(44, Math.Ceiling(40 * scale));
+        var end = compact ? 10 : 16;
+        SettingsRootGrid.Padding = new Thickness(edge, top, edge, 12);
+        SettingsRootGrid.RowSpacing = gap;
+        SettingsHeader.MinHeight = header;
+        SettingFinder.Width = Math.Clamp(width * .32, 150, 312);
         SettingsBody.ColumnSpacing = compact ? 12 : 24;
-        SettingsSubtitle.Visibility = veryNarrow ? Visibility.Collapsed : Visibility.Visible;
-        SettingsScroller.Padding = compact ? new Thickness(2, 0, 10, 20) : new Thickness(4, 0, 20, 24);
+        SettingFinder.Margin = new Thickness(0, 0, end, 0);
+        SettingsScroller.Padding = new Thickness(0, 0, end, 0);
+        SettingsNavRail.Width = compact ? 64 : Math.Round(188 + 108 * (scale - 1));
+        var itemHeight = Math.Floor(Math.Clamp((height - top - gap - header - 46) / _sections.Length - 4, 42, 58));
         if (_compactNav != compact)
         {
             _compactNav = compact;
-            SettingsNavRail.Width = compact ? 60 : 188;
             SettingsNavRail.Padding = compact ? new Thickness(5, 8, 5, 8) : new Thickness(8, 10, 8, 10);
-            var labelVis = compact ? Visibility.Collapsed : Visibility.Visible;
-            foreach (var (_, _, label) in _sections) label.Visibility = labelVis;
-            DispatcherQueue.TryEnqueue(() => _navRail.Sync(animate: false));
         }
+        foreach (var (section, _, label) in _sections)
+        {
+            section.MinHeight = itemHeight;
+            section.Padding = new Thickness(compact ? 0 : 14, 0, compact ? 0 : 14, 0);
+            section.HorizontalContentAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+            label.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        }
+        DispatcherQueue.TryEnqueue(() => _navRail.Sync(animate: false));
     }
 
     private SettingsViewModel ViewModel => (SettingsViewModel)DataContext;
@@ -88,24 +107,128 @@ public sealed partial class SettingsPage : Page
 
     private async void OnLoaded(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
     {
-        MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, SettingsHeader, SettingsBody);
         try
         {
+            ArrangeSettings(ActualWidth, ActualHeight);
             var version = typeof(SettingsPage).Assembly.GetName().Version;
             var displayVersion = System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(SettingsPage).Assembly)?.InformationalVersion?.Split('+')[0];
             AppVersionText.Text = !string.IsNullOrWhiteSpace(displayVersion) ? "版本 " + displayVersion : version is null ? "版本未知" : $"版本 {version.Major}.{version.Minor}.{version.Build}";
             SettingsSections.SelectedItem ??= SourceSection;
+            if (ReferenceEquals(SettingsSections.SelectedItem, CloudSection)) StartBiliWatch();
             if (!_storageSegmentsWired)
             {
                 _storageSegmentsWired = true;
                 ViewModel.StorageSegments.CollectionChanged += OnStorageSegmentsChanged;
             }
             await ViewModel.LoadAsync();
+            if (!IsLoaded) return;
+            PrepareAppearance();
             RenderStorageDistributionBar();
         }
         catch (Exception ex) { ViewModel.StatusMessage = "设置读取失败：" + ex.Message; }
     }
 
+    private (int Index, TextBlock Label, string Terms)[]? _settingIndex;
+    private int _seekRevision;
+
+    private (int Index, TextBlock Label, string Terms)[] Matches(string query)
+    {
+        _settingIndex ??=
+        [
+            (0, FindSources, "仓库 站点 导入"),
+            (0, FindPacks, "七仓 适配 下载"),
+            (0, FindReload, "订阅 刷新"),
+            (0, FindRuntime, "脚本"),
+            (1, FindDecode, "硬解 软解 GPU"),
+            (1, FindAudio, "声音 耳机"),
+            (1, FindSleep, "电源 防休眠"),
+            (1, FindAdaptive, "清晰度 码率"),
+            (1, FindClean, "HLS 过滤"),
+            (1, FindAutoPlay, "下一集"),
+            (1, FindResume, "记录 进度"),
+            (1, FindLine, "换源 线路"),
+            (1, FindColour, "杜比 HDR"),
+            (1, FindSharp, "画质 细节"),
+            (1, FindCache, "预加载 加速"),
+            (1, FindVodCache, "播放"),
+            (1, FindLiveCache, "直播"),
+            (1, FindVolume, "音频"),
+            (1, FindQuality, "分辨率"),
+            (2, FindBailian, "阿里"),
+            (2, FindSubtitle, "模型"),
+            (2, FindLanguage, "双语"),
+            (2, FindTranslation, "自动"),
+            (2, FindDanmaku, "弹幕"),
+            (2, FindAggregate, "来源"),
+            (2, FindDandan, "弹幕"),
+            (3, FindAccount, "云盘 网盘 登录"),
+            (3, FindBilibili, "B站 B 站 bilibili 哔哩哔哩 登录 收藏 排序 追番 追剧 想看 在看 看过"),
+            (3, FindDrive, "网盘 预读"),
+            (4, FindDns, "网络"),
+            (4, FindConcurrent, "并发"),
+            (5, FindTheme, "深色 浅色 跟随系统 晴夏 夏夜"),
+            (5, FindFonts, "字体 字号 字体大小 比例 缩放 弹幕 标题 封面 正文 播放器 实时字幕 MiSans 系统默认"),
+            (5, FindMotion, "动画 动效"),
+            (5, FindTray, "托盘"),
+            (5, FindExit, "退出"),
+            (5, FindDouban, "评分"),
+            (5, FindRecommend, "推荐"),
+            (6, FindSpace, "磁盘 占用"),
+            (6, FindDownload, "文件夹"),
+            (6, FindErase, "清理"),
+            (6, FindHistory, "历史"),
+            (6, FindFavorites, "收藏夹"),
+            (6, FindSearch, "搜索"),
+            (6, FindSkip, "片头 片尾"),
+            (6, FindServers, "Emby Jellyfin NAS"),
+            (6, FindBackups, "备份 恢复 导出 导入"),
+            (7, FindVersion, "版本号"),
+            (7, FindLegal, "用户协议 免责声明 许可 开源 字体授权 MiSans 隐私 数据"),
+            (7, FindUpdate, "在线 升级"),
+            (7, FindDiagnostic, "日志"),
+        ];
+        var key = query.Trim();
+        if (key.Length == 0) return [];
+        return _settingIndex.Where(x => string.Concat(x.Label.Text, " ", x.Terms, " ", _sections[x.Index].Label.Text)
+            .Contains(key, StringComparison.OrdinalIgnoreCase)).Take(12).ToArray();
+    }
+
+    private string SuggestionName(int index, TextBlock label) => _sections[index].Label.Text + "  ·  " + label.Text;
+
+    private void OnFindSetting(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+        SettingsSubtitle.Visibility = Visibility.Collapsed;
+        sender.ItemsSource = Matches(sender.Text).Select(x => SuggestionName(x.Index, x.Label)).ToArray();
+    }
+
+    private void OnGoSetting(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        var match = args.ChosenSuggestion is string picked && _settingIndex != null
+            ? _settingIndex.FirstOrDefault(x => SuggestionName(x.Index, x.Label) == picked)
+            : Matches(args.QueryText).FirstOrDefault();
+        if (match.Label == null)
+        {
+            SettingsSubtitle.Text = "未找到设置";
+            SettingsSubtitle.Visibility = Visibility.Visible;
+            return;
+        }
+        SettingsSections.SelectedItem = _sections[match.Index].Section;
+        var revision = ++_seekRevision;
+        SettingsSubtitle.Visibility = Visibility.Collapsed;
+        sender.Text = "";
+        sender.ItemsSource = null;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (!IsLoaded || revision != _seekRevision || match.Index != _activeSectionIndex) return;
+            SettingsScroller.UpdateLayout();
+            var offset = match.Label.TransformToVisual((UIElement)SettingsScroller.Content).TransformPoint(default).Y;
+            SettingsScroller.ChangeView(null, Math.Max(0, offset - 34), null, true);
+            MotionService.PulseElement(match.Label, 0.97f);
+        });
+    }
+
+    public void SelectSourceSection() => SettingsSections.SelectedItem = SourceSection;
     public void SelectAiSection() => SettingsSections.SelectedItem = AiSection;
 
     private void OnSectionSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -125,21 +248,136 @@ public sealed partial class SettingsPage : Page
             }
         }
         if (activePane is null) return;
-        var direction = nextIndex >= _activeSectionIndex ? 1 : -1;
+        if (ReferenceEquals(activePane, AppearancePane)) PrepareAppearance();
+        else FlushTypeScale();
+        StopBiliWatch();
+        if (IsLoaded && ReferenceEquals(activePane, CloudPane)) StartBiliWatch();
+        _seekRevision++;
+        SettingsSubtitle.Visibility = Visibility.Collapsed;
         _activeSectionIndex = nextIndex;
         SettingsScroller.ChangeView(null, 0, null, true);
-        MotionService.EnterSection(activePane, offsetY: direction * 14);
+    }
+
+    private CancellationTokenSource? _biliState;
+    private Services.Vod.Native.BilibiliAccountService? _watchedAccount;
+
+    private void StartBiliWatch()
+    {
+        if (_watchedAccount is not null) return;
+        _watchedAccount = App.Services.BilibiliAccount;
+        _watchedAccount.SessionChanged += OnBiliSessionChanged;
+        _ = UpdateBiliStateAsync();
+    }
+
+    private void StopBiliWatch()
+    {
+        if (_watchedAccount is null) return;
+        _watchedAccount.SessionChanged -= OnBiliSessionChanged;
+        _watchedAccount = null;
+        var pending = _biliState;
+        _biliState = null;
+        pending?.Cancel();
+        BiliStatus.Text = "";
+        BiliAccountButton.Content = "管理账号";
+    }
+
+    private void OnBiliSessionChanged(object? sender, EventArgs args) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!IsLoaded || !ReferenceEquals(sender, _watchedAccount)) return;
+        BiliStatus.Text = "";
+        _ = UpdateBiliStateAsync();
+    });
+
+    private async Task UpdateBiliStateAsync()
+    {
+        if (_watchedAccount is not { } account || !IsLoaded) return;
+        var revision = account.AccountRevision;
+        _biliState?.Cancel();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        _biliState = cts;
+        try
+        {
+            var library = App.Window.ViewModel.CloudDrive.Bilibili;
+            await library.EnsureOptionsAsync();
+            if (cts.IsCancellationRequested || !IsLoaded) return;
+            BiliPreferences.DataContext = library;
+            var name = await account.GetAccountNameAsync(cts.Token);
+            var expired = name == null && await account.HasStoredSessionAsync(cts.Token);
+            if (cts.IsCancellationRequested || !IsLoaded || !ReferenceEquals(_biliState, cts) ||
+                revision != account.AccountRevision) return;
+            BiliStatus.Text = name ?? (expired ? "登录已过期" : "未登录");
+            BiliAccountButton.Content = name is null && !expired ? "扫码登录" : "管理账号";
+        }
+        catch (Exception)
+        {
+            if (!IsLoaded || !ReferenceEquals(cts, _biliState)) return;
+            BiliStatus.Text = "状态待确认";
+            BiliAccountButton.Content = "管理账号";
+        }
+        finally { if (ReferenceEquals(cts, _biliState)) _biliState = null; }
+    }
+
+    private async void OnBiliAccountClick(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is null || !IsLoaded) return;
+        BiliAccountButton.IsEnabled = false;
+        try
+        {
+            var account = App.Services.BilibiliAccount;
+            var revision = account.AccountRevision;
+            using var dialog = new BilibiliLoginDialog(account, XamlRoot);
+            await DialogKit.ShowAsync(dialog);
+            if (revision == account.AccountRevision && IsLoaded && CloudPane.Visibility == Visibility.Visible)
+                await UpdateBiliStateAsync();
+        }
+        catch (Exception) { BiliStatus.Text = "暂时无法打开 B 站登录"; }
+        finally { BiliAccountButton.IsEnabled = true; }
+    }
+
+    private void OnBiliLibraryClick(object sender, RoutedEventArgs e) => App.Window.OpenBilibiliLibrary();
+    private void OnManageSourceClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: Models.ImportedRepository repository } anchor) return;
+        var menu = new MenuFlyout();
+        void Add(string label, RoutedEventHandler handler)
+        {
+            var item = new MenuFlyoutItem { Text = label, Tag = repository };
+            item.Click += handler;
+            menu.Items.Add(item);
+        }
+        Add("重命名", OnRenameSourceClick);
+        Add("备用地址", OnBackupSourceClick);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        Add("删除仓库", OnRemoveSourceClick);
+        menu.ShowAt(anchor);
+    }
+
+    private void OnActionRowSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (sender is not Grid row || row.Children.Count != 2) return;
+        var stacked = e.NewSize.Width < 614 * AppTypography.Scale;
+        if (row.RowDefinitions.Count == 0)
+        {
+            row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        }
+        row.RowSpacing = stacked ? 12 : 0;
+        Grid.SetColumnSpan((FrameworkElement)row.Children[0], stacked ? 2 : 1);
+        var actions = (FrameworkElement)row.Children[1];
+        Grid.SetRow(actions, stacked ? 1 : 0);
+        Grid.SetColumn(actions, stacked ? 0 : 1);
+        Grid.SetColumnSpan(actions, stacked ? 2 : 1);
     }
 
     private async void OnSelectImportedRepoClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: Models.ImportedRepository repository }) return;
+        if (sender is not FrameworkElement { Tag: Models.ImportedRepository repository }) return;
         await ViewModel.SelectImportedRepositoryCommand.ExecuteAsync(repository);
     }
 
     private async void OnBackupSourceClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: Models.ImportedRepository repository } || XamlRoot is null) return;
+        if (sender is not FrameworkElement { Tag: Models.ImportedRepository repository } || XamlRoot is null) return;
         var input = new TextBox
         {
             Header = "备用地址",
@@ -165,7 +403,7 @@ public sealed partial class SettingsPage : Page
 
     private async void OnRenameSourceClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: Models.ImportedRepository repository } || XamlRoot is null) return;
+        if (sender is not FrameworkElement { Tag: Models.ImportedRepository repository } || XamlRoot is null) return;
         var input = new TextBox
         {
             Header = "仓库名称",
@@ -184,6 +422,12 @@ public sealed partial class SettingsPage : Page
             theme: ActualTheme);
         if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
             await ViewModel.RenameSourceAsync(repository, input.Text);
+    }
+
+    private async void OnCheckRepoPackClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: RepoPackItemViewModel item })
+            await ViewModel.CheckRepoPackAsync(item);
     }
 
     private async void OnDownloadRepoPackClick(object sender, RoutedEventArgs e)
@@ -225,7 +469,7 @@ public sealed partial class SettingsPage : Page
 
     private async void OnRemoveSourceClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: Models.ImportedRepository repository }) return;
+        if (sender is not FrameworkElement { Tag: Models.ImportedRepository repository }) return;
         if (await ConfirmAsync("删除仓库", "只会删除这个导入入口，不影响内置站点和播放记录。", "删除"))
             await ViewModel.RemoveSourceCommand.ExecuteAsync(repository);
     }
