@@ -46,11 +46,17 @@ internal sealed class PlaybackPositionSync
     private long _startedAtMs;
     private long _settleTimeoutMs = DefaultSettleTimeoutMs;
     private bool _waiting;
+    private Task? _destination;
 
-    internal void Reset() => _waiting = false;
-
-    internal void Begin(long targetMs, long beforeMs, long nowMs, long settleTimeoutMs = DefaultSettleTimeoutMs)
+    internal void Reset()
     {
+        _waiting = false;
+        _destination = null;
+    }
+
+    internal void Begin(long targetMs, long beforeMs, long nowMs, long settleTimeoutMs = DefaultSettleTimeoutMs, Task? destination = null)
+    {
+        _destination = destination;
         _targetMs = targetMs;
         _beforeMs = beforeMs;
         _startedAtMs = nowMs;
@@ -64,10 +70,15 @@ internal sealed class PlaybackPositionSync
         var elapsed = Math.Max(0, nowMs - _startedAtMs);
         if (elapsed >= _settleTimeoutMs)
         {
-            _waiting = false;
+            Reset();
             return false;
         }
 
+        // Native time may already equal the destination while the old
+        // playlist is still being read. Don't advance history on that clock.
+        // A fully resident native seek needs no GET, so cap the extra wait.
+        if (elapsed < 2600 && _destination is { IsCompleted: false }) return true;
+        _destination = null;
         if (!ready || reportedMs < 0) return true;
         // Leave room for keyframe landing before target and native reporting granularity, while rejecting the old clock.
         var backTolerance = Math.Min(2500L, Math.Max(500L, Math.Abs(_beforeMs - _targetMs) / 2));

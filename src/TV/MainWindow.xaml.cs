@@ -23,7 +23,9 @@ namespace TV;
 
 public sealed partial class MainWindow : Window, IDisposable
 {
+    internal PointerFeedback PointerFeedback { get; }
     private string _currentTag = string.Empty;
+    private int _pageDirection;
     private PageTransitionKind _pendingTransition = PageTransitionKind.TopLevel;
     private readonly record struct PageAppearance(ElementTheme Theme, bool Summer, bool HighContrast, TypePreferences Typography);
     private readonly Dictionary<Type, PageAppearance> _detachedPages = [];
@@ -76,6 +78,7 @@ public sealed partial class MainWindow : Window, IDisposable
     public MainWindow()
     {
         InitializeComponent();
+        PointerFeedback = new(ShellRoot);
         if (App.PlayerOnly)
         {
             AppTitleBar.Children.Remove(NavPane);
@@ -149,11 +152,12 @@ public sealed partial class MainWindow : Window, IDisposable
         ShellRoot.DataContext = ViewModel;
         ContentFrame.Navigated += (_, args) =>
         {
+            PointerFeedback.Clear();
             if (args.Content is FrameworkElement page)
             {
                 page.DataContext = _currentTag switch
                 {
-                    "live" => ViewModel.Live, "library" => ViewModel.Library, "settings" => ViewModel.Settings,
+                    "live" => ViewModel.Live, "library" => ViewModel.Library, "bilibili" => ViewModel.Bilibili, "settings" => ViewModel.Settings,
                     "widgets" => null, "player" => ViewModel.Player, "search" => ViewModel.Search, "cloud" => ViewModel.CloudDrive, _ => ViewModel.Vod
                 };
                 if (page is Page { NavigationCacheMode: not Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled } cached &&
@@ -162,7 +166,7 @@ public sealed partial class MainWindow : Window, IDisposable
                     if (cached.IsLoaded) RefreshPageResources(cached);
                     else cached.Loaded += OnCachedPageAttached;
                 }
-                MotionService.EnterPage(page, _pendingTransition);
+                MotionService.EnterPage(page, _pendingTransition, _pageDirection);
             }
         };
         ViewModel.NavigationRequested += OnNavigationRequested;
@@ -216,6 +220,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             if (!_closing && args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                PointerFeedback.Clear();
                 AppBackdrop.SuspendPointer();
                 GlassOpticsEngine.ReleasePointer(ShellRoot.XamlRoot);
                 MotionService.ReleasePointer(ShellRoot.XamlRoot);
@@ -270,6 +275,7 @@ public sealed partial class MainWindow : Window, IDisposable
             case "library" when ContentFrame.Content is LibraryPage library: library.Refresh(); break;
             case "live": ViewModel.Live.ReloadCommand.Execute(null); break;
             case "cloud": _ = ViewModel.CloudDrive.RefreshCurrentAsync(); break;
+            case "bilibili" when ContentFrame.Content is BilibiliLibraryPage bili: bili.Refresh(); break;
         }
     }
 
@@ -422,16 +428,16 @@ public sealed partial class MainWindow : Window, IDisposable
         if (previous == "search" && tag != "detail") ViewModel.Search.CancelPending();
         if (!goingBack && previous.Length > 0)
         {
-            if (tag is "player" or "detail" or "search")
+            if (tag is "player" or "detail" or "search" or "bilibili")
                 _back.Push(new NavigationEntry(previous, previous == "detail" ? ViewModel.Vod.SelectedCard : null, resume));
             else
             {
-                while (previous is "player" or "detail" or "search" && _back.TryPop(out var parent))
+                while (previous is "player" or "detail" or "search" or "bilibili" && _back.TryPop(out var parent))
                 {
                     if (previous == "search") ViewModel.Search.CancelPending();
                     previous = parent.Tag;
                 }
-                if (previous != tag && previous is not ("player" or "detail" or "search")) _back.Push(new NavigationEntry(previous));
+                if (previous != tag && previous is not ("player" or "detail" or "search" or "bilibili")) _back.Push(new NavigationEntry(previous));
                 ViewModel.Vod.SelectedCard = null;
             }
         }
@@ -468,11 +474,14 @@ public sealed partial class MainWindow : Window, IDisposable
         var previous = _currentTag;
         _currentTag = tag;
         if (tag == "player") App.Services.TrimIdleMemory(24);
-        _pendingTransition = tag == "player"
+        var oldTab = Array.IndexOf(PrimaryTags, previous);
+        var newTab = Array.IndexOf(PrimaryTags, tag);
+        _pageDirection = oldTab >= 0 && newTab >= 0 ? Math.Sign(newTab - oldTab) : 0;
+        _pendingTransition = tag == "player" || tag == previous || string.IsNullOrEmpty(previous)
             ? PageTransitionKind.Immersive
             : goingBack
                 ? PageTransitionKind.DrillOut
-                : tag is "detail" or "search"
+                : tag is "detail" or "search" or "bilibili"
                     ? PageTransitionKind.DrillIn
                     : PageTransitionKind.TopLevel;
         Type? pageType = tag switch
@@ -481,6 +490,7 @@ public sealed partial class MainWindow : Window, IDisposable
             "cast" => typeof(CastPage),
             "widgets" => typeof(WidgetsPage),
             "library" => typeof(LibraryPage),
+            "bilibili" => typeof(BilibiliLibraryPage),
             "settings" => typeof(SettingsPage),
             "cloud" => typeof(CloudDrivePage),
             "player" => typeof(PlayerPage),
@@ -493,7 +503,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             // 进入全画面沉浸播放时隐藏底层环境底纹，把全部合成帧预算留给视频解码与磨砂玻璃控件
             AppBackdrop.Visibility = tag == "player" ? Visibility.Collapsed : Visibility.Visible;
-            // Suppress WinUI’s default vertical entrance. Hierarchy changes only move horizontally.
+            // Keep the native player and the outgoing page lifecycle independent of motion.
             if (ContentFrame.Content is Page { NavigationCacheMode: not Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled } leaving)
                 _detachedPages[leaving.GetType()] = Appearance;
             navigated = ContentFrame.Navigate(pageType, null, new SuppressNavigationTransitionInfo());
@@ -526,6 +536,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private void SyncNavSelection(string tag)
     {
         if (App.PlayerOnly) return;
+        if (tag == "bilibili") tag = "library";
         var isSettings = tag == "settings";
         MotionService.FadeOpacity(SettingsSelectionPlate, isSettings ? 1f : 0f, 160);
         UpdateSettingsButtonForeground(isSettings);
@@ -584,7 +595,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void OnMainTabClick(object sender, ItemClickEventArgs e)
     {
-        if (_currentTag == "detail" && e.ClickedItem is ListViewItem { Tag: string tag } item && item.IsSelected)
+        if (_currentTag is "detail" or "bilibili" && e.ClickedItem is ListViewItem { Tag: string tag } item && item.IsSelected)
             Navigate(tag);
     }
 
@@ -771,10 +782,17 @@ public sealed partial class MainWindow : Window, IDisposable
         else Navigate("search");
     }
 
-    internal void OpenBilibiliLibrary(int section = 0)
+    internal void OpenBilibiliLibrary(int? section = null)
     {
-        ViewModel.CloudDrive.SelectBilibili(section);
-        Navigate("cloud");
+        if (App.PlayerOnly) return;
+        var target = section is >= 0 and <= 2 ? section.Value : ViewModel.Bilibili.RequestedSection;
+        if (ContentFrame.Content is BilibiliLibraryPage page)
+        {
+            page.SelectSection(target);
+            return;
+        }
+        ViewModel.Bilibili.RequestedSection = target;
+        Navigate("bilibili");
     }
 
     internal void OpenSourceSettings()

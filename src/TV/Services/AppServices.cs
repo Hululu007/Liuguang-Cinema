@@ -63,6 +63,22 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<MediaServerService> _mediaServers;
     private readonly Lazy<CleanupService> _cleanup;
 
+    private PlayerService CreatePlayer()
+    {
+#if WINUI_PLAYBACK_QA
+        var player = WindowPlaybackAudio.CreatePlayer();
+#else
+        var player = new PlayerService();
+#endif
+        player.OnStoppingVod = address =>
+        {
+            if (_cloud.IsValueCreated) _cloud.Value.CancelVodReads(address);
+        };
+        player.OnVodSeek = (address, before, target, phase) => _cloud.IsValueCreated
+            ? _cloud.Value.NotifyVodSeek(address, before, target, phase) : null;
+        return player;
+    }
+
     public AppServices(bool playerOnly = false)
     {
         PlayerOnly = playerOnly;
@@ -81,11 +97,7 @@ public sealed class AppServices : IDisposable
         _aggregateDanmaku = new Lazy<AggregateDanmakuService>(() => new AggregateDanmakuService(_http.Value, Database));
         _bailianSubtitle = new Lazy<BailianSubtitleService>(() => new BailianSubtitleService(Database, _dns.Value));
         _realtimeSubtitle = new Lazy<RealtimeSubtitleService>(() => new RealtimeSubtitleService(_bailianSubtitle.Value));
-#if WINUI_PLAYBACK_QA
-        _player = new Lazy<PlayerService>(WindowPlaybackAudio.CreatePlayer);
-#else
-        _player = new Lazy<PlayerService>(() => new PlayerService());
-#endif
+        _player = new Lazy<PlayerService>(CreatePlayer);
         _playback = new Lazy<PlaybackResolver>(() => new PlaybackResolver(this));
 
         _repoPacks = new Lazy<RepoPackService>(() => new RepoPackService(_http.Value, _dns.Value, new SourceHttpClient(_dns.Value, null, useSystemDns: true)));
@@ -105,14 +117,18 @@ public sealed class AppServices : IDisposable
             ? new Lazy<BilibiliVodProvider>(() => new BilibiliVodProvider(_http.Value, null, _bilibiliAccount.Value))
             : new Lazy<BilibiliVodProvider>(() => new BilibiliVodProvider(_http.Value, _cloud.Value, _bilibiliAccount.Value));
 
-        _nativeVod = new Lazy<NativeVodProviderRouter>(() => NativeVodProviderRouter.CreateDefault(_http.Value, _cloud.Value, _bilibili.Value, _sniffer.Value));
+        _nativeVod = new Lazy<NativeVodProviderRouter>(() => NativeVodProviderRouter.CreateDefault(_http.Value, _cloud.Value, _bilibili.Value, _sniffer.Value, Database));
         _vod = new Lazy<VodClientRouter>(() =>
         {
             var jsSpider = new JsSpiderClient(_http.Value);
             var pySpider = new PySpiderClient(_http.Value, Database);
             var autoHtml = new UniversalAutoHtmlVodProvider(_http.Value, _cloud.Value);
             var repoPackVod = new RepoPackVodProvider(_repoPacks.Value, _nativeVod.Value, _bilibili.Value, jsSpider, _cms.Value, Http);
-            return new VodClientRouter(_cms.Value, new SpiderVodClient(_spiderRuntime.Value, _http.Value), _nativeVod.Value, jsSpider, pySpider, autoHtml, repoPackVod);
+            return new VodClientRouter(_cms.Value, new SpiderVodClient(_spiderRuntime.Value, _http.Value), _nativeVod.Value, jsSpider, pySpider, autoHtml, repoPackVod)
+            {
+                ExternalCatalogsEnabled = () => string.Equals(Database.TryGetCachedSetting(ExternalSpiderPolicy.SettingKey),
+                    "true", StringComparison.OrdinalIgnoreCase)
+            };
         });
         _live = new Lazy<LiveService>(() => new LiveService(_http.Value));
         _epg = new Lazy<EpgService>(() => new EpgService(_http.Value));

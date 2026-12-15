@@ -52,7 +52,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     ];
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&
-        (site.Api.Equals("csp_BiliGuard", StringComparison.OrdinalIgnoreCase) ||
+        (IsBevaShelf(site) || site.Api.Equals("csp_BiliGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Bili", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliAmns", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliYS", StringComparison.OrdinalIgnoreCase) ||
@@ -67,6 +67,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
     {
+        if (IsBevaShelf(site)) return await BevaAsync(site, "", 1, cancellationToken).ConfigureAwait(false);
         var address = ChannelConfig(site);
         CmsResponse response;
         if (address is not null)
@@ -134,8 +135,10 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page,
         IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
+        if (IsBevaShelf(site)) return categoryId.Length == 0 ? BevaAsync(site, "", page, cancellationToken) :
+            Task.FromResult(new CmsResponse { Page = page, PageCount = 1 });
         if (categoryId.Length == 0) return GetHomeAsync(site, cancellationToken);
-        if (IsLoginCategory(categoryId)) throw new InvalidOperationException("请在云盘或设置的网盘页管理 B 站账号。");
+        if (IsLoginCategory(categoryId)) throw new InvalidOperationException("请在「媒体库 → 哔哩哔哩」或「设置 → 网盘」管理账号。");
         if (categoryId.EndsWith("/{pg}", StringComparison.Ordinal) && NumericId(categoryId[..^5]))
             return ReadUploaderAsync(site, categoryId[..^5], page, cancellationToken);
         var topic = filters?.GetValueOrDefault("tid");
@@ -145,7 +148,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     }
 
     public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default) =>
-        ReadSearchAsync(site, keyword, page, "totalrank", "0", cancellationToken);
+        IsBevaShelf(site) ? BevaAsync(site, keyword, page, cancellationToken) :
+            ReadSearchAsync(site, keyword, page, "totalrank", "0", cancellationToken);
 
     private async Task<CmsResponse> ReadSearchAsync(SourceSite site, string keyword, int page, string order, string duration, CancellationToken token)
     {
@@ -175,14 +179,17 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var useBvid = IsBvid(keys[0]);
         var submittedId = useBvid ? keys[0] : keys[^1];
         if (!useBvid && !NumericId(submittedId)) throw new InvalidDataException("哔哩视频编号无效。");
-        var data = await ReadWbiApiAsync(site, "/x/web-interface/view", cancellationToken,
-            (useBvid ? "bvid" : "aid", submittedId)).ConfigureAwait(false);
+        var beva = IsBevaShelf(site);
+        var data = beva ? await BevaViewAsync(site, id, cancellationToken).ConfigureAwait(false) :
+            await ReadWbiApiAsync(site, "/x/web-interface/view", cancellationToken,
+                (useBvid ? "bvid" : "aid", submittedId)).ConfigureAwait(false);
         var item = Item(site, data) ?? throw new InvalidDataException("哔哩哔哩没有返回视频详情。");
         var personal = site.Key == LibraryKey;
         var aid = Text(data, "aid");
         if (personal && submittedId != (useBvid ? Text(data, "bvid") : aid))
             throw new InvalidDataException("B 站未返回收藏的视频。");
         item.Id = id;
+        if (beva) LabelBeva(item);
         var episodes = Array(data, "pages").Select(part => EpisodeEntry(aid, Text(part, "cid"), Text(part, "part")))
             .Where(entry => entry is not null).ToList();
         if (episodes.Count == 0 && EpisodeEntry(aid, Text(data, "cid"), "正片") is { } episode) episodes.Add(episode);
@@ -191,7 +198,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         item.PlayUrl = string.Join('#', episodes);
         // Related uploads are independent works. They must never be counted as
         // parts of a favorite or used as failover sources for it.
-        if (personal) return item;
+        if (personal || beva) return item;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromMilliseconds(1400));
         try
@@ -231,12 +238,18 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (cloud is null) throw new NotSupportedException("直达播放模式不支持在线媒体代理，请在完整应用中打开此内容。");
         var ids = id.Split('+', 3);
         if (ids.Length < 2 || !NumericId(ids[0]) || !NumericId(ids[1])) throw new InvalidDataException("哔哩分集编号无效。");
+        var beva = IsBevaShelf(site);
+        if (beva)
+        {
+            await CheckBevaPartAsync(site, ids, token).ConfigureAwait(false);
+            site = new SourceSite { Type = 3, Api = "csp_Bili", Key = site.Key, Name = site.Name };
+        }
         var ep = site.Key == LibraryKey && ids.Length == 3 && ids[2].StartsWith("ep", StringComparison.Ordinal)
             ? ids[2][2..] : null;
         if (ep is not null && !NumericId(ep)) throw new InvalidDataException("番剧分集编号无效。");
         var requested = quality.ProviderId ?? (quality.Height > 0 ? DefaultQualityIds.GetValueOrDefault(quality.Height) : HighestQuality);
         if (requested <= 0) throw new NotSupportedException($"该线路未提供 {quality.Name}。");
-        var cookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        var cookie = beva || account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
         var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
         var effectiveCookie = string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie;
         if (CookieValue(effectiveCookie, "buvid3") is null)

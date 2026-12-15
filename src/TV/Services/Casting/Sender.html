@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>流光影院 · 投到电脑</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{font:16px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color-scheme:light dark;
+--base:#f4f8ff;--ink:#122744;--hint:#4a607c;--glass:#ffffffdb;--edge:#1324551a;--tint:#e9f1ff;--blue:#2059c5;--red:#ba243f;--mint:#0a8065}
+@media(prefers-color-scheme:dark){:root{--base:#091223;--ink:#ecf2ff;--hint:#becde3;--glass:#121f37e6;--edge:#ecf4ff28;--tint:#20344e;--blue:#9bc2ff;--red:#ff8799;--mint:#5ae2ba}}
+body{margin:0;padding:max(23px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) max(23px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left));min-height:100vh;min-height:100dvh;color:var(--ink);
+background:radial-gradient(ellipse at 8% -5%,#4080ff22,transparent 52%),radial-gradient(ellipse at 95% 16%,#0be0ba1c,transparent 52%),var(--base)}
+main{max-width:540px;margin:0 auto}
+header,.brand,.row,button,.file{display:flex;align-items:center}
+.brand{gap:11px;font-size:18px;font-weight:650}
+header,.row{justify-content:space-between;gap:12px}
+h1{font-size:clamp(28px,7vw,38px);line-height:1.24;letter-spacing:.02em;margin:clamp(28px,8vh,78px) 0 23px}
+h2{font-size:19px;margin:0 0 17px;overflow-wrap:anywhere}
+section,form{border:1px solid var(--edge);background:var(--glass);border-radius:23px;padding:21px;margin:16px 0;box-shadow:0 12px 40px #162d5908}
+button,input,.file{font:inherit;font-size:16px;min-height:50px;color:inherit;border-radius:14px;border:1px solid var(--edge);width:100%}
+button,.file{padding:12px 15px;font-weight:600;background:var(--tint);justify-content:center;gap:10px;cursor:pointer;touch-action:manipulation}
+button:focus-visible,.file:focus-within,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button:active,.file:active{transform:scale(.986)}
+button:disabled{opacity:.54;cursor:default}
+.primary{color:#fff;background:#2157c9;border-color:transparent}
+.file{min-height:100px;flex-direction:column;position:relative;color:var(--blue)}
+.file input{position:absolute;inset:0;opacity:0;height:100%;cursor:pointer}
+#filename{overflow-wrap:anywhere;margin:0}
+#link{margin:0 0 14px;padding:12px 14px;background:transparent;color:var(--ink)}
+#cancel,#stop{color:var(--red);background:transparent}
+#progress,#time{width:100%;accent-color:var(--blue);margin:14px 0}
+#time{margin:0;cursor:pointer;touch-action:pan-y}
+#status{color:var(--hint);overflow-wrap:anywhere;font-weight:500;min-height:26px}
+#status[data-ok=true]{color:var(--mint)}
+#clock{font-variant-numeric:tabular-nums;color:var(--hint);margin-bottom:15px}
+#percent{font-variant-numeric:tabular-nums}
+#pick{margin-bottom:0;min-height:114px}
+#input>*{min-width:0}
+@media(min-width:820px){
+main{max-width:896px}
+#input{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+#input>*{padding:26px;margin:0}
+#transfer,#remote{max-width:620px;margin:0}
+#status{margin-top:16px}
+#pick{min-height:114px}
+}
+@media(max-height:540px){
+body{padding-top:max(12px,env(safe-area-inset-top))}
+h1{margin:15px 0;font-size:25px}
+header svg{width:28px;height:28px}
+}
+@media(prefers-reduced-motion:reduce){button:active,.file:active{transform:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand">
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+<rect x="2" y="4" width="22" height="22" rx="7" stroke="#8dbbff" stroke-width="3"/>
+<path d="M12 10L22 16L12 22Z" fill="var(--blue)"/>
+<circle cx="25" cy="24" r="5" fill="#5ae2ba"/><circle cx="27" cy="7" r="4" fill="#ff607b"/>
+</svg>流光影院</div>
+</header>
+<h1>投到电脑</h1>
+<div id="input">
+<section>
+<h2>视频或音乐</h2>
+<label class="file" id="pick">
+<svg aria-hidden="true" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+<rect x="2" y="3.5" width="20" height="17" rx="4"/><path d="M10 8.5l5.5 3.5-5.5 3.5z"/></svg>
+<span id="filename">从相册或文件选择</span><input id="file" type="file" accept="audio/*,video/*,.mkv,.m4v,.mov,.avi,.flac,.wav,.mp3,.m4a,.aac">
+</label>
+<button id="send" class="primary" type="button" hidden>发送文件</button>
+</section>
+<form id="linkForm"><h2><label for="link">媒体链接</label></h2>
+<input id="link" type="text" inputmode="url" placeholder="https://… 或 magnet:…" required autocapitalize="off" spellcheck="false" autocomplete="off">
+<button type="submit">发送链接</button></form>
+</div>
+<section id="transfer" hidden>
+<div class="row"><strong>正在发送</strong><span id="percent"></span></div>
+<progress id="progress" max="100" value="0"></progress>
+<button id="cancel">取消发送</button>
+</section>
+<section id="remote" hidden>
+<h2 id="name"></h2>
+<div id="timeline" hidden><input aria-label="播放进度" type="range" id="time" step="100" min="0" max="1000">
+<div class="row" id="clock"><span id="now"></span><span id="duration"></span></div></div>
+<div class="row">
+<button id="toggle" class="primary" hidden>播放</button>
+<button id="stop">撤回请求</button>
+</div>
+</section>
+<div id="status" role="status" aria-live="polite"></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const input=$("input"), remote=$("remote"), transfer=$("transfer"), file=$("file"), send=$("send"), slider=$("time");
+let sending=null, current=null, timer, dragging=false, requestId=0, paused=false, pending=false;
+const target = route => location.pathname.replace("/sender/","/"+route+"/");
+const say = (message,ok=false) => {
+    const status=$("status");
+    if(status.textContent!==message) status.textContent=message;
+    status.dataset.ok=String(ok);
+};
+const duration = ms => {
+    const seconds=Math.floor(ms/1000), mm=Math.floor(seconds/60);
+    return (mm>=60 ? Math.floor(mm/60)+":" : "")+String(mm%60).padStart(2,"0")+":"+String(seconds%60).padStart(2,"0");
+};
+let frame=0, cue=null;
+const motion=matchMedia("(prefers-reduced-motion: reduce)");
+function showPosition(ms) {
+    const shown=duration(ms);
+    if($("now").textContent!==shown) {
+        $("now").textContent=shown;
+        slider.setAttribute("aria-valuetext",shown);
+    }
+}
+function syncPosition(data) {
+    cancelAnimationFrame(frame);
+    const stamp=performance.now();
+    if(dragging || $("timeline").hidden) return;
+    slider.max=data.duration;
+    $("duration").textContent=duration(data.duration);
+    // Keep the thumb at the chosen position while the computer flushes old frames.
+    if(cue && stamp-cue.at<2200 && Math.abs(cue.atMs-data.position)>1500) return;
+    cue=null;
+    let last=0;
+    const update=now=>{
+        if(dragging || !current || document.hidden) return;
+        const elapsed=now-stamp;
+        if(!last || now-last>=90) {
+            slider.value=Math.min(data.duration, data.position+elapsed);
+            showPosition(slider.valueAsNumber);
+            last=now;
+        }
+        if(!paused && elapsed<1200 && !motion.matches) frame=requestAnimationFrame(update);
+    };
+    update(stamp);
+}
+function reset(text) {
+    current=null;
+    cue=null;
+    stopping=false;
+    $("stop").disabled=false;
+    cancelAnimationFrame(frame);
+    $("toggle").disabled=false;
+    clearTimeout(timer);
+    input.hidden=false;
+    remote.hidden=transfer.hidden=true;
+    $("timeline").hidden=$("toggle").hidden=true;
+    $("stop").textContent="撤回请求";
+    dragging=false;
+    say(text);
+}
+function choose(){
+    const selected=file.files[0];
+    $("filename").textContent=selected?selected.name:"从相册或文件选择";
+    send.hidden=!selected;
+    send.style.marginTop=selected?"14px":"0";
+    say("");
+}
+file.onchange=choose;
+const partSize=4*1024*1024;
+function beginTransfer(){
+    failures=0;
+    input.hidden=true;
+    transfer.hidden=false;
+    $("percent").textContent="0%";
+    $("progress").value=0;
+    say("");
+}
+function progress(percent) {
+    const shown=Math.min(99,Math.floor(percent));
+    if ($("progress").value!==shown) {
+        $("progress").value=shown;
+        $("percent").textContent=shown+"%";
+    }
+}
+function complete(req,title){
+    const id=req.getResponseHeader("X-Cast-Offer");
+    if(req.status!==204 || !id || !/^[a-f0-9]{32}$/i.test(id)) return false;
+    current=id;
+    pending=true;
+    sending=null;
+    transfer.hidden=true;
+    remote.hidden=false;
+    $("name").textContent=title;
+    say("请在电脑上确认接收");
+    control("status");
+    return true;
+}
+function failed(status){
+    sending=null;
+    const errors={400:"请检查文件或链接",403:"请连接同一局域网",408:"发送超时，请重试",409:"电脑正在处理另一条请求",410:"传输已过期，请重新发送",413:"文件不能超过 2 GB",415:"暂不支持这种文件格式",507:"电脑存储空间不足"};
+    reset(errors[status]||"连接中断，请重新发送");
+}
+function post(route,header,value,body,title){
+    if(sending || current) return;
+    beginTransfer();
+    const req=sending=new XMLHttpRequest();
+    req.open("POST",target(route));
+    req.timeout=route==="file"?1800000:15000;
+    req.setRequestHeader(header,value);
+    req.upload.onprogress=e=>{
+        if(sending===req && e.lengthComputable) progress(e.loaded/e.total*100);
+    };
+    req.onloadend=()=>{
+        if(sending===req && !complete(req,title)) failed(req.status);
+    };
+    req.send(body);
+}
+function sendParts(media){
+    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+    beginTransfer();
+    let offset=0, retry=0, next=0, request;
+    const release=()=>fetch(target("file"),{method:"POST",cache:"no-store",keepalive:true,
+        headers:{"X-Cast-Transfer":id,"X-Cast-Cancel":"1"}}).catch(()=>{});
+    const transferJob=sending={abort(){
+        clearTimeout(next);
+        if(request) request.abort();
+        release();
+    }};
+    async function part(){
+        if(sending!==transferJob) return;
+        const end=Math.min(media.size, offset+partSize);
+        // In WebKit, sending a sliced disk File as the XHR body can resend
+        // offset zero. Materialize just this slice, even on the retry path.
+        let bytes;
+        try {
+            const slice=media.slice(offset,end);
+            bytes=await (slice.arrayBuffer ? slice.arrayBuffer() : new Response(slice).arrayBuffer());
+            if(bytes.byteLength!==end-offset) throw Error();
+        } catch(_) {
+            if(sending===transferJob) {
+                release();
+                sending=null;
+                reset("无法读取文件，请重新选择");
+            }
+            return;
+        }
+        if(sending!==transferJob) return;
+        const req=request=new XMLHttpRequest();
+        req.open("POST",target("file"));
+        req.timeout=90000;
+        req.setRequestHeader("X-Video-Name",encodeURIComponent(media.name));
+        req.setRequestHeader("X-Cast-Transfer",id);
+        req.setRequestHeader("X-Cast-Offset",String(offset));
+        req.setRequestHeader("X-Cast-Size",String(media.size));
+        req.upload.onprogress=e=>{
+            if(sending===transferJob && request===req)
+                progress((offset+e.loaded)/media.size*100);
+        };
+        req.onloadend=()=>{
+            if(sending!==transferJob || request!==req) return;
+            if(complete(req,media.name)) return;
+            const confirmed=Number(req.getResponseHeader("X-Cast-Received"));
+            if(req.status===204 && confirmed===end && end<media.size){
+                offset=end;
+                retry=0;
+                say("");
+                progress(offset/media.size*100);
+                part();
+                return;
+            }
+            if([0,408,429,500,502,503,504].includes(req.status) && retry<6){
+                say("连接中断，正在续传…");
+                progress(offset/media.size*100);
+                next=setTimeout(part,[450,1000,2000,3500,5000,8000][retry++]);
+                return;
+            }
+            release();
+            failed(req.status);
+        };
+        req.send(new Uint8Array(bytes));
+    }
+    part();
+}
+$("cancel").onclick=()=>{
+    if(!sending) return;
+    const req=sending;
+    sending=null;
+    req.abort();
+    reset("已取消");
+};
+send.onclick=()=>{
+    const selected=file.files[0];
+    if(!selected || sending || current) return;
+    if(!selected.size || selected.size>2147483648){say("请选择不超过 2 GB 的非空文件");return;}
+    if(selected.size>partSize && window.crypto?.getRandomValues) sendParts(selected);
+    else post("file","X-Video-Name",encodeURIComponent(selected.name),selected,selected.name);
+};
+$("linkForm").onsubmit=e=>{
+    e.preventDefault();
+    const value=$("link").value.trim();
+    if(!/^(https?:\/\/|magnet:\?)/i.test(value)){ say("请输入音视频、直播或磁力直链"); return; }
+    post("link","X-Cast-Link","1",value,"媒体链接");
+};
+let failures=0, stopping=false;
+async function control(action,position){
+    if(!current || stopping) return;
+    if(action==="stop"){
+        stopping=true;
+        $("stop").disabled=$("toggle").disabled=true;
+    }
+    const id=current, rev=++requestId;
+    if(action!=="status") cancelAnimationFrame(frame);
+    if(action==="seek") cue={at:performance.now(),atMs:position};
+    if(action==="pause" || action==="play") {
+        $("toggle").disabled=true;
+        say(action==="pause"?"正在暂停…":"正在继续…");
+    }
+    clearTimeout(timer);
+    const headers={"X-Cast-Offer":id,"X-Cast-Control":action};
+    if(action==="seek") {
+        headers["X-Cast-Position"]=String(Math.round(position));
+        headers["X-Cast-Sequence"]=String(rev);
+    }
+    const cancellation = new AbortController();
+    const timeout = setTimeout(()=>cancellation.abort(),6000);
+    try {
+        const response=await fetch(target("control"),{method:"POST",headers,signal:cancellation.signal,cache:"no-store"});
+        if(id!==current || rev!==requestId) return;
+        if(response.status===410 || response.status===404) {
+            reset(pending?"接收请求已结束":"投屏已结束");
+            return;
+        }
+        if(!response.ok) throw Error();
+        failures=0;
+        if(action==="stop"){reset(pending?"已撤回请求":"已结束投屏");return;}
+        const data=await response.json();
+        if(id!==current || rev!==requestId) return;
+        if(action!=="status"){
+            clearTimeout(timer);
+            timer=setTimeout(()=>control("status"),240);
+            return;
+        }
+        $("toggle").disabled=false;
+        pending=data.state==="PENDING";
+        const ready=["PLAYING","PAUSED_PLAYBACK","STOPPED"].includes(data.state);
+        paused=data.state!=="PLAYING";
+        $("toggle").hidden=!ready;
+        const ended=data.state==="STOPPED";
+        $("toggle").textContent=ended?"重播":paused?"播放":"暂停";
+        $("stop").textContent=pending?"撤回请求":"结束投屏";
+        $("timeline").hidden=!(ready && data.seekable && data.duration>0);
+        syncPosition(data);
+        say(pending?"请在电脑上确认接收":ended?"播放结束":ready?(paused?"电脑已暂停":"正在电脑上播放"):"正在打开媒体…",ready);
+    } catch (_) {
+        if(id!==current || rev!==requestId) return;
+        if(action==="stop"){
+            stopping=false;
+            $("stop").disabled=false;
+        }
+        if(++failures>5){reset("未能连接电脑，请重新扫码");return;}
+        say("正在重新连接…");
+    } finally {
+        clearTimeout(timeout);
+        if(id===current && rev===requestId && (action==="status" || failures>0)) timer=setTimeout(()=>control("status"),action==="status"?1000:220);
+    }
+}
+slider.oninput=()=>{dragging=true;showPosition(slider.valueAsNumber);};
+slider.onchange=()=>{dragging=false;control("seek",slider.valueAsNumber);};
+slider.onpointercancel=slider.onpointerup=slider.onblur=()=>{dragging=false;};
+slider.onkeydown=event=>{
+    if(!["ArrowLeft","ArrowRight","ArrowDown","ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    const forward=event.key==="ArrowRight" || event.key==="ArrowUp";
+    slider.value=slider.valueAsNumber+(forward?5000:-5000);
+    showPosition(slider.valueAsNumber);
+    control("seek",slider.valueAsNumber);
+};
+document.addEventListener("visibilitychange",()=>{
+    if(document.hidden) {dragging=false;cancelAnimationFrame(frame);}
+    else if(current) control("status");
+});
+$("toggle").onclick=()=>control(paused?"play":"pause");
+$("stop").onclick=()=>control("stop");
+</script>
+</body>
+</html>

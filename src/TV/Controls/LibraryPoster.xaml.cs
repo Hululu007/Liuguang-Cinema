@@ -52,8 +52,10 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
     private void OnPointerEntered(object sender, PointerRoutedEventArgs e) =>
         MotionService.SetCardHover(CardRoot, null, null, Artwork, hovered: true);
 
-    private void OnPointerExited(object sender, PointerRoutedEventArgs e) =>
-        MotionService.SetCardHover(CardRoot, null, null, Artwork, hovered: false);
+    private void OnPointerExited(object sender, PointerRoutedEventArgs e) => ClearHover();
+
+    internal void ClearHover() =>
+        MotionService.ReleaseCardHover(CardRoot, null, null, Artwork);
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs e)
     {

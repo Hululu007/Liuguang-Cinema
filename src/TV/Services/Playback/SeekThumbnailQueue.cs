@@ -11,6 +11,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
     internal Func<int>? DwellDelayMs { get; set; }
     internal Action? PrefetchCancel { get; set; }
     private long _target = -1;
+    private long _lastChangeMs;
     private long _duration;
     private long _displayed = -1;
     private long _displayedDuration;
@@ -35,6 +36,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
             previous.CancelAfter(120);
         }
         PrefetchCancel?.Invoke();
+        _lastChangeMs = Environment.TickCount64;
         _target = bucket;
         _duration = duration;
         if (sameDisplayed && !_visualCleared) return;
@@ -75,14 +77,14 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                     lastSucceeded = false;
                     var bucket = _target;
                     var duration = _duration;
-                    var dwellMs = DwellDelayMs?.Invoke() ?? 0;
-                    if (dwellMs > 0)
+                    // Time already spent retiring a previous request counts toward
+                    // the dwell. Recheck after movement, including A -> B -> A.
+                    var remaining = (DwellDelayMs?.Invoke() ?? 0) - (Environment.TickCount64 - _lastChangeMs);
+                    if (remaining > 0)
                     {
-                        await Task.Delay(dwellMs, request.Token);
-                        if (request.IsCancellationRequested || mediaGeneration != _mediaGeneration) return;
-                        if (!_visualCleared && _target == _displayed && _duration == _displayedDuration &&
-                            _displayedGeneration == mediaGeneration) return;
-                        if (_target != bucket || _duration != duration) continue;
+                        await Task.Delay((int)remaining, request.Token);
+                        if (request.IsCancellationRequested) return;
+                        continue;
                     }
                     if (IsDecodeDeferred?.Invoke() == true)
                     {

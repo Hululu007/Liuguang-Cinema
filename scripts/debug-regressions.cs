@@ -65,6 +65,7 @@ internal static class DebugRegressions
             SiteSessionStore.MergeCookies("session=old", ["session=new; Max-Age = -1"]) == string.Empty &&
             SiteSessionStore.MergeCookies("session=old", ["session=new; x-max-age=0"]) == "session=new",
             "Cookie expiry parses the exact Max-Age attribute and keeps positive ages with leading zeroes");
+        await CheckProxyRouteAsync(check);
         var fake = IPAddress.Parse("198.18.0.24");
         check(SourceHttpClient.NeedsPublicDnsFallback("example.invalid", [fake]) &&
             !SourceHttpClient.NeedsPublicDnsFallback("198.18.0.24", [fake]) &&
@@ -152,6 +153,70 @@ internal static class DebugRegressions
                 "A self-referencing HLS download fails explicitly before acquiring a recursive resource lock");
             check(!File.Exists(Path.Combine(directory, "cyclic-download.m3u8")), "A rejected HLS cycle leaves no committed download");
         }
+    }
+
+    private static async Task CheckProxyRouteAsync(Action<bool, string> check)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = stop.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxy = new WebProxy($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/");
+        var origin = new Uri("https://video.invalid/sample.ts?signature=private");
+        var validated = IPAddress.Parse("8.8.8.8"); // only a header value, never contacted
+        Task<Stream> Open(params IPAddress[] addresses) =>
+            PublicHttpRoute.OpenAsync(origin, addresses, proxy, token).AsTask();
+
+        check(await ThrowsAsync<HttpRequestException>(() => Open(IPAddress.Loopback)) &&
+            await ThrowsAsync<HttpRequestException>(() => Open(validated, IPAddress.IPv6Loopback)) &&
+            await ThrowsAsync<HttpRequestException>(() => Open(IPAddress.Parse("198.18.1.1"))) &&
+            await ThrowsAsync<OperationCanceledException>(() =>
+                PublicHttpRoute.OpenAsync(origin, [validated], proxy, new CancellationToken(true)).AsTask()) &&
+            !listener.Pending(), "Public route rejects local, mixed, synthetic and cancelled requests before contacting a proxy");
+
+        async Task<string> ServeAsync(string status)
+        {
+            using var peer = await listener.AcceptTcpClientAsync(token);
+            var stream = peer.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
+            var text = new StringBuilder();
+            while (await reader.ReadLineAsync(token) is { Length: > 0 } line) text.AppendLine(line);
+            var headers = $"HTTP/1.1 {status}\r\n\r\n";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), token);
+            if (status.StartsWith("200", StringComparison.Ordinal))
+            {
+                var data = new byte[4];
+                await stream.ReadExactlyAsync(data, token);
+                await stream.WriteAsync(data, token);
+            }
+            return text.ToString();
+        }
+
+        var echo = ServeAsync("200 Connection established");
+        await using (var socket = await Open(validated))
+        {
+            await socket.WriteAsync("ping"u8.ToArray(), token);
+            var data = new byte[4];
+            await socket.ReadExactlyAsync(data, token);
+            var headers = await echo;
+            check(headers.StartsWith("CONNECT 8.8.8.8:443 HTTP/1.1", StringComparison.Ordinal) &&
+                !headers.Contains("video.invalid") && !headers.Contains("private") &&
+                !headers.Contains("Authorization", StringComparison.OrdinalIgnoreCase) && data.AsSpan().SequenceEqual("ping"u8),
+                "The local proxy receives only a validated IP and port, then returns a working duplex stream");
+        }
+        var refused = ServeAsync("407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close");
+        try
+        {
+            using var unused = await Open(validated, IPAddress.Parse("8.8.4.4"));
+            check(false, "Rejected proxy authentication must not fall back to direct access");
+        }
+        catch (HttpRequestException ex)
+        {
+            check(ex.HttpRequestError == HttpRequestError.ProxyTunnelError &&
+                ex.StatusCode == HttpStatusCode.ProxyAuthenticationRequired && !listener.Pending(),
+                "Explicit proxy refusal ends the attempt without direct fallback or authentication replay");
+        }
+        await refused;
     }
 
     private static CmsResponse Response(string name) => new() { List = [new VodItem { Id = "one", Name = name }] };

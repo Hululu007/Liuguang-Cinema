@@ -13,6 +13,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly Lazy<LiveViewModel>? _live;
     private readonly Lazy<LibraryViewModel>? _library;
     private readonly Lazy<CloudDriveViewModel>? _cloudDrive;
+    private readonly Lazy<BilibiliLibraryViewModel>? _bilibili;
     private readonly Lazy<SettingsViewModel>? _settings;
 
     public MainViewModel(AppServices services, DispatcherQueue dispatcher)
@@ -33,7 +34,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             SuggestionCatalog = CollectSuggestionCatalog
         });
-        _cloudDrive = new Lazy<CloudDriveViewModel>(() => new CloudDriveViewModel(services, Play, card => Vod.SelectedCard = card));
+        _cloudDrive = new Lazy<CloudDriveViewModel>(() => new CloudDriveViewModel(services, Play));
+        _bilibili = new Lazy<BilibiliLibraryViewModel>(() => new BilibiliLibraryViewModel(services, card => Vod.SelectedCard = card));
         _settings = new Lazy<SettingsViewModel>(() => new SettingsViewModel(services));
     }
 
@@ -62,6 +64,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public PlayerViewModel Player { get; }
     public LibraryViewModel Library => _library!.Value;
     public CloudDriveViewModel CloudDrive => _cloudDrive!.Value;
+    public BilibiliLibraryViewModel Bilibili => _bilibili!.Value;
     public SettingsViewModel Settings => _settings!.Value;
     public SettingsViewModel? TryGetSettings() => _settings?.IsValueCreated == true ? _settings.Value : null;
 
@@ -94,6 +97,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (_search is { IsValueCreated: true }) (_search.Value as IDisposable)?.Dispose();
         if (_live is { IsValueCreated: true }) (_live.Value as IDisposable)?.Dispose();
         if (_library is { IsValueCreated: true }) (_library.Value as IDisposable)?.Dispose();
+        if (_bilibili is { IsValueCreated: true }) _bilibili.Value.Dispose();
         if (_cloudDrive is { IsValueCreated: true }) (_cloudDrive.Value as IDisposable)?.Dispose();
         if (_settings is { IsValueCreated: true }) (_settings.Value as IDisposable)?.Dispose();
     }

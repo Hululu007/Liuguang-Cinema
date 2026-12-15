@@ -25,6 +25,16 @@ public sealed class StringToVisibilityConverter : IValueConverter
     public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
 }
 
+public sealed class VolumePercentConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, string language) =>
+        value is double level && double.IsFinite(level)
+            ? $"{Math.Clamp(Math.Round(level), 0, 100):0}%" : string.Empty;
+
+    public object ConvertBack(object value, Type targetType, object parameter, string language) =>
+        DependencyProperty.UnsetValue;
+}
+
 public sealed class BoolToFavoriteConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, string language) => value is true ? "已收藏" : "收藏";

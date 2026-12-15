@@ -44,7 +44,7 @@ public sealed partial class CastPage : Page, IDisposable
     private Task? _startTask;
     private Task? _stopTask;
     private long _lastMove;
-    private int _lastVolume = 85;
+    private long _browserSeekSequence;
     private bool _videoAttached;
     private bool _fullScreen;
     private bool _dockShown = true;
@@ -69,6 +69,11 @@ public sealed partial class CastPage : Page, IDisposable
         _hideClock.Interval = TimeSpan.FromSeconds(3);
         _hideClock.IsRepeating = false;
         _hideClock.Tick += (_, _) => HideDock();
+        PointerFeedback.OnLeave(PreviewDock, ReleaseDock);
+        PreviewDock.LostFocus += (_, _) =>
+        {
+            if (IsLoaded && _dockShown && _fullScreen && CanHideDock()) _hideClock.Start();
+        };
         PreviewFrame.AddHandler(PointerMovedEvent, new PointerEventHandler(OnStageMoved), true);
 
         MotionService.AttachTactile(StartButton, 1.03f, 0.96f, -1.5f);
@@ -82,6 +87,7 @@ public sealed partial class CastPage : Page, IDisposable
         MotionService.Changed -= OnMotionPreferenceChanged;
         MotionService.Changed += OnMotionPreferenceChanged;
         Player.VideoOutputRequested += OnVideoOutputRequested;
+        Player.NotifyOutputHostReady();
         Player.SnapshotUpdated += OnSnapshotUpdated;
         Player.MusicPresentationRequested += OnMusicRequested;
         UpdateLayoutForSize(ActualWidth);
@@ -101,6 +107,7 @@ public sealed partial class CastPage : Page, IDisposable
             if (_video is { } video)
             {
                 video.Initialized -= OnVideoInitialized;
+                if (Player.Service.IsCurrentVideoOutput(video.MediaPlayer)) Player.Service.MarkVideoOutputDetached();
                 video.MediaPlayer = null;
                 VideoStage.Children.Clear();
                 _video = null;
@@ -181,6 +188,18 @@ public sealed partial class CastPage : Page, IDisposable
         if (_playing is not null) App.Window.SetCastFullScreen(!_fullScreen);
     }
 
+    private async void OnRefreshDiscovery(object sender, RoutedEventArgs args)
+    {
+        if (_receiver is not { } receiver) return;
+        receiver.RefreshDiscovery();
+        RefreshDiscovery.Content = "正在刷新…";
+        RefreshDiscovery.IsEnabled = false;
+        await Task.Delay(900);
+        RefreshDiscovery.Content = "刷新设备发现";
+        RefreshDiscovery.IsEnabled = true;
+        if (receiver == _receiver && IsLoaded) Refresh();
+    }
+
     private void OnStartClick(object sender, RoutedEventArgs args)
     {
         if (_receiver is null && _startTask is not { IsCompleted: false } && _stopTask is not { IsCompleted: false })
@@ -197,7 +216,11 @@ public sealed partial class CastPage : Page, IDisposable
         CastNetwork? receiver = null;
         try
         {
+#if WINUI_PLAYBACK_QA
+            receiver = await Task.Run(() => new CastNetwork(loopbackOnly: WindowPlaybackAudio.ToMemory), cancellation.Token);
+#else
             receiver = await Task.Run(() => new CastNetwork(), cancellation.Token);
+#endif
             receiver.Offered += OnOffered;
             receiver.Controlled += OnControlled;
             await receiver.StartAsync(cancellation.Token);
@@ -247,6 +270,9 @@ public sealed partial class CastPage : Page, IDisposable
         IncomingTitle.Text = offer.Title;
         IncomingAnnouncement.Text = offer.LocalMedia is null ? "收到投屏请求" : offer.IsMusic ? "收到手机音乐" : "收到手机视频";
         StatusText.Text = "待接收";
+#if WINUI_PLAYBACK_QA
+        if (WindowPlaybackAudio.ToMemory) return; // Never beep or speak during a silent window test.
+#endif
         if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
             FrameworkElementAutomationPeer.CreatePeerForElement(IncomingAnnouncement)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         App.Window.NotifyCastOffer();
@@ -278,8 +304,12 @@ public sealed partial class CastPage : Page, IDisposable
         CancelSave();
         PreviewPosition.CancelScrub();
         var approved = launch.Offer;
+#if WINUI_PLAYBACK_QA
+        Diagnostics.Log($"QA receive accepted music={approved.IsMusic}");
+#endif
         _snapshot = null;
         _launch = launch;
+        if (previous?.Id != approved.Id) _browserSeekSequence = 0;
         _playing = approved;
         VideoNoticeText.Text = "正在打开";
         Feedback.IsOpen = false;
@@ -292,13 +322,17 @@ public sealed partial class CastPage : Page, IDisposable
         UpdateBeacon();
         try
         {
+#if WINUI_PLAYBACK_QA
+            Diagnostics.Log("QA receive begin media");
+#endif
             var address = approved.InternetMedia ?? new Uri(approved.LocalMedia!, UriKind.Absolute);
-            await Player.LoadAsync(new PlaybackRequest
+            var applied = launch;
+            await Player.LoadReceivedAsync(new PlaybackRequest
             {
                 Kind = PlaybackKind.Vod, Url = address.AbsoluteUri, SiteKey = address.IsFile ? "local" : "cast",
                 Title = approved.Title, IsMusic = approved.IsMusic, IsIncomingCast = true, Subtitle = "投屏接收",
                 StartPositionMs = (long)(launch.Position?.TotalMilliseconds ?? 0)
-            });
+            }, () => _launch is { } latest && latest.Offer.Id == approved.Id ? applied = latest : null);
             if (_playing?.Id != approved.Id || _launch is not { } requested) return;
             _launch = null;
             if (Player.ResolvedMedia is null)
@@ -307,10 +341,11 @@ public sealed partial class CastPage : Page, IDisposable
                 ShowPlaybackError();
                 return;
             }
-            if (requested.Volume is { } volume) SetReceiverVolume(volume);
-            if (requested.Muted is { } muted) SetMute(muted);
-            if (requested.Position is { } position && position != launch.Position) Player.EndSeek(position.TotalMilliseconds);
-            if (requested.Paused) Player.SetReceivedCastPause(true);
+            if (requested.Volume is { } volume && volume != applied.Volume) SetReceiverVolume(volume);
+            if (requested.Muted is { } muted && (muted != applied.Muted || requested.Volume != applied.Volume))
+                SetMute(muted);
+            if (requested.Position is { } position && position != applied.Position) Player.EndSeek(position.TotalMilliseconds);
+            if (requested.Paused != applied.Paused) Player.SetReceivedCastPause(requested.Paused);
             Refresh();
         }
         catch (Exception ex)
@@ -326,8 +361,20 @@ public sealed partial class CastPage : Page, IDisposable
 
     private void OnVideoOutputRequested(object? sender, EventArgs args)
     {
-        if (_videoAttached) { Player.NotifyVideoReady(); return; }
-        if (_video is not null) return;
+        if (_video is { } current)
+        {
+            if (!_videoAttached || Player.Service.BindingVideoOutput) return;
+            if (Player.Service.IsCurrentVideoOutput(current.MediaPlayer))
+            {
+                Player.NotifyVideoReady();
+                return;
+            }
+            current.Initialized -= OnVideoInitialized;
+            current.MediaPlayer = null;
+            VideoStage.Children.Remove(current);
+            _video = null;
+            _videoAttached = false;
+        }
         var view = new VideoView();
         _video = view;
         view.Initialized += OnVideoInitialized;
@@ -336,9 +383,11 @@ public sealed partial class CastPage : Page, IDisposable
 
     private async void OnVideoInitialized(object? sender, InitializedEventArgs args)
     {
-        if (sender is not VideoView view) return;
+        if (sender is not VideoView view || view != _video) return;
         try
         {
+            _videoAttached = false;
+            view.MediaPlayer = null;
             await Player.Service.EnsureInitializedAsync(args.SwapChainOptions);
             if (view != _video || !IsLoaded) return;
             view.MediaPlayer = Player.Service.MediaPlayer;
@@ -384,6 +433,13 @@ public sealed partial class CastPage : Page, IDisposable
     private void OnControlled(CastControl command) => DispatcherQueue.TryEnqueue(() =>
     {
         if (_playing?.Id != command.Id) return;
+        // Two requests can reach the dispatcher in the opposite order to the
+        // sender's gestures. The sequence belongs to this accepted item only.
+        if (command is { Operation: CastOperation.Seek, Sequence: > 0 })
+        {
+            if (command.Sequence <= _browserSeekSequence) return;
+            _browserSeekSequence = command.Sequence;
+        }
         if (_launch is { } launch && command.Operation != CastOperation.Stop)
         {
             _launch = command.Operation switch
@@ -459,7 +515,7 @@ public sealed partial class CastPage : Page, IDisposable
         {
             PreviewToggle.Content = isPlaying;
             ShowDock();
-            if (isPlaying) Diagnostics.Log("Cast video playing");
+            if (isPlaying) Diagnostics.Log(Player.IsMusicMode ? "Cast music playing" : "Cast video playing");
         }
         PreviewToggle.IsEnabled = Player.ResolvedMedia is not null;
         PreviewPosition.CanSeek = canSeek;
@@ -469,6 +525,8 @@ public sealed partial class CastPage : Page, IDisposable
         VolumeSlider.Value = volume;
         _showingVolume = false;
         VolumeIcon.PathData = Player.IsMuted ? _muteGlyph : _volumeGlyph;
+        if (CastMute.DataContext != Player) CastMute.DataContext = Player;
+        CastMuteIcon.PathData = Player.IsMuted ? _volumeGlyph : _muteGlyph;
         StatusText.Text = _incoming is not null ? "待接收" : state switch
         {
             "PLAYING" => "正在播放",
@@ -511,22 +569,21 @@ public sealed partial class CastPage : Page, IDisposable
         Refresh();
     }
 
-    private void SetReceiverVolume(int volume)
-    {
-        if (volume > 0) _lastVolume = volume;
-        Player.Volume = volume;
-    }
+    private static void SetReceiverVolume(int volume) => Player.Volume = Math.Clamp(volume, 0, 100);
 
-    private void SetMute(bool muted)
-    {
-        if (muted && Player.Volume > 0) { _lastVolume = Player.Volume; Player.Volume = 0; }
-        else if (!muted && Player.IsMuted) Player.Volume = _lastVolume;
-    }
+    private static void SetMute(bool muted) => Player.SetMuted(muted);
 
     private void OnVolumeOpening(object? sender, object args) { _volumeOpen = true; ShowDock(); }
     private void OnVolumeClosed(object? sender, object args) { _volumeOpen = false; ShowDock(); }
     private void OnDockEntered(object sender, PointerRoutedEventArgs args) { _overDock = true; _hideClock.Stop(); }
-    private void OnDockExited(object sender, PointerRoutedEventArgs args) { _overDock = false; ShowDock(); }
+    private void OnDockExited(object sender, PointerRoutedEventArgs args) => ReleaseDock();
+
+    private void ReleaseDock()
+    {
+        if (!_overDock) return;
+        _overDock = false;
+        if (IsLoaded && _dockShown && _playing != null) ShowDock();
+    }
 
     private void OnStageMoved(object sender, PointerRoutedEventArgs args)
     {

@@ -376,7 +376,7 @@
                                         <Grid>
                                             <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
                                                     Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
-                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" Stretch="UniformToFill" />
+                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True" Stretch="UniformToFill" />
                                             <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
                                                     Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#2EFFFFFF" BorderThickness="1"
                                                     CornerRadius="5" Padding="7,3"

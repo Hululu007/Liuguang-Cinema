@@ -374,6 +374,7 @@ using (var realtime = new RealtimeSubtitleService(bailian))
         "A late cloud URL refresh exits safely when its playback cache has already been disposed");
     Check(!callback, "A disposed cloud playback session cannot be revived by a late credential refresh");
 }
+await CastingRegressions.RunAsync(args[0], Check);
 var castPeer = IPAddress.Parse("192.168.50.20");
 var castNetwork = new CastInterface(IPAddress.Parse("192.168.50.10"), 2, 24, "fixture");
 Check(castNetwork.Contains(castPeer) && !castNetwork.Contains(IPAddress.Parse("192.168.51.20")) &&
@@ -415,7 +416,10 @@ await using (var casting = new CastNetwork())
     casting.Release(offer);
     Check(casting.ReadStatus(castPeer).Status.State == "NO_MEDIA_PRESENT", "Closing the active cast resets transport state");
 
-    if (CastInterface.ReadAvailable().FirstOrDefault() is { } network)
+    var verifyDiscovery = args.Contains("--verify-cast-discovery", StringComparer.Ordinal);
+    var available = CastInterface.ReadAvailable().FirstOrDefault();
+    if (verifyDiscovery && available == null) throw new InvalidOperationException("A private LAN adapter is required for the SSDP reachability check.");
+    if (available is { } network)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         var token = deadline.Token;
@@ -426,6 +430,11 @@ await using (var casting = new CastNetwork())
         Check(root.Descendants().Any(node => node.Name.LocalName == "X_DLNADOC" && node.Value == "DMR-1.50") &&
               root.Descendants().Count(node => node.Name.LocalName == "eventSubURL") == 3,
             "LAN device description exposes the three UPnP AV services");
+        if (verifyDiscovery)
+        {
+            var identity = root.Descendants().First(node => node.Name.LocalName == "UDN").Value;
+            await CastingRegressions.CheckDiscoveryAsync(casting, network, identity, Check, token);
+        }
         var serviceUrl = new Uri(description, "/upnp/AVTransport/control");
         using var message = new HttpRequestMessage(HttpMethod.Post, serviceUrl);
         message.Headers.TryAddWithoutValidation("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo\"");
@@ -438,6 +447,8 @@ await using (var casting = new CastNetwork())
         using var response = await http.SendAsync(message, token);
         Check(response.IsSuccessStatusCode && (await response.Content.ReadAsStringAsync(token)).Contains("NO_MEDIA_PRESENT", StringComparison.Ordinal),
             "DLNA control returns a valid SOAP transport status over HTTP");
+
+        await CastingRegressions.CheckSenderAsync(casting, network, http, Check, token);
 
         using var callback = new TcpListener(network.Address, 0);
         callback.Start();
@@ -1022,6 +1033,21 @@ Check(positionSync.AwaitingPosition(28_120, true, 2, 1_200) &&
 positionSync.Begin(31_000, 8_300, 1400);
 Check(positionSync.AwaitingPosition(8_500, true, 1, 1800) &&
     !positionSync.AwaitingPosition(8_900, false, 1, 4000), "A failed native seek eventually releases the waiting state");
+var jumpAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+positionSync.Begin(12_000, 98_000, 2_000, 7_500, jumpAdmission.Task);
+Check(positionSync.AwaitingPosition(12_050, true, 1, 2250),
+    "An optimistic native time cannot advance history while the old HLS packets are still being read");
+jumpAdmission.SetResult();
+Check(!positionSync.AwaitingPosition(12_080, true, 1, 2350),
+    "A fresh clock and the matching HTTP destination settle a remote seek without extra polling");
+var neverFetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+positionSync.Begin(52_000, 12_000, 3_000, 7_500, neverFetched.Task);
+Check(positionSync.AwaitingPosition(52_050, true, 1, 3200) && !positionSync.AwaitingPosition(52_080, true, 1, 5600),
+    "A native cache hit without HTTP cannot leave the slider waiting indefinitely");
+positionSync.Begin(52_000, 12_000, 3_000, 7_500, neverFetched.Task);
+positionSync.Begin(36_000, 12_000, 3_100, 7_500);
+Check(!positionSync.AwaitingPosition(36_020, true, 1, 3200),
+    "A second seek does not inherit an outstanding network receipt");
 var reopenPolicy = new PlaybackRecoveryPolicy();
 var networkClock = Snap(VLCState.Playing, true, 12_000, 120_000, 0) with { MediaGeneration = 1 };
 reopenPolicy.Reset(1000);
@@ -2348,7 +2374,20 @@ var routed = new VodClientRouter(new CmsClient(discoveryHttp), new SpiderVodClie
 var infoOnlySite = new SourceSite { Key = "d1", Name = "演示", Type = 3, Api = "csp_DemoInfo" };
 Check(!routed.CanSearch(infoOnlySite) && routed.DescribeCatalog(infoOnlySite) == "InfoOnly",
     "A pure info rule has no search endpoint, while remaining visible in the repository");
+Check(routed.CatalogNotice(infoOnlySite) is { Reason: "pack-info-only", Cause.Length: > 0 } &&
+      routed.CatalogNotice(new SourceSite { Type = 1, Api = "file:///private" })?.Reason == "invalid-cms-api" &&
+      !routed.CanSearch(new SourceSite { Type = 4, Api = "https://name:pass@example.invalid" }),
+    "Missing and malformed catalog routes have a non-network reason before probing");
 infoOnlySite.Jar = "https://example.invalid/reference.jar";
+var adapterSetting = false;
+using var settingsRouter = new VodClientRouter(new CmsClient(discoveryHttp), new SpiderVodClient(fallbackRuntime), packNative,
+    autoHtml: autodetect, repoPack: packVod) { ExternalCatalogsEnabled = () => adapterSetting };
+Check(!settingsRouter.CanSearch(infoOnlySite) && settingsRouter.CatalogNotice(infoOnlySite)?.Reason == "external-code-disabled" &&
+      !settingsRouter.CanBrowse(infoOnlySite), "A disabled external-only directory has a notice before consulting caches");
+adapterSetting = true;
+Check(settingsRouter.CanSearch(infoOnlySite) && settingsRouter.CatalogNotice(infoOnlySite) == null,
+    "Explicitly enabled directory rules become eligible without replacing the repository");
+adapterSetting = false;
 Check(routed.CanSearch(infoOnlySite) && routed.DescribeCatalog(infoOnlySite) == "Java CatVod",
     "A real directory declared alongside an info rule remains searchable without executing its JAR");
 infoOnlySite.Jar = "";
@@ -2563,6 +2602,36 @@ Check(MagnetPlayback.TryParse(sampleMagnet, out var parsedMagnet) && parsedMagne
     "Magnet validation bounds input, drops untrusted web seeds and excludes private peer addresses");
 
 var lyricsService = new MusicMetadataService(new SourceHttpClient(new OnlineMusicFixture()));
+var inlineSong = new PlaybackRequest
+{
+    SiteKey = "local", Url = new Uri(Path.Combine(AppPaths.Root, "unavailable-fixture.music")).AbsoluteUri,
+    Title = "夏夜", MusicArtist = "歌手", MusicAlbum = "海", MusicLyrics = "[00:01.40]潮汐"
+};
+var localSong = await lyricsService.LoadAsync(inlineSong, CancellationToken.None);
+Check(localSong is { Title: "夏夜", Album: "海", Lyrics: "[00:01.40]潮汐" },
+    "Local playback accepts raw timed lyrics as well as sidecars");
+inlineSong.MusicLyrics = Path.Combine(AppPaths.Root, "unavailable-fixture.lrc");
+Check((await lyricsService.LoadAsync(inlineSong, CancellationToken.None)).Lyrics is null,
+    "A missing sidecar never appears as a lyric or a local path");
+var albumFolder = Directory.CreateDirectory(Path.Combine(AppPaths.Root, "隔壁唱片行")).FullName;
+var localPhoto = Path.Combine(AppPaths.Root, "封面 #1.png");
+var localLyric = Path.Combine(AppPaths.Root, "歌词 1.lrc");
+var otherPhoto = Path.Combine(albumFolder, "other.jpg");
+await File.WriteAllBytesAsync(localPhoto, [137, 80, 78, 71, 13, 10, 26, 10]);
+await File.WriteAllTextAsync(localLyric, "[00:09.45]海上来信");
+await File.WriteAllBytesAsync(otherPhoto, [255, 216, 255]);
+inlineSong.MusicCover = new Uri(localPhoto).AbsoluteUri;
+inlineSong.MusicLyrics = new Uri(localLyric).AbsoluteUri;
+var sidecars = await lyricsService.LoadAsync(inlineSong, CancellationToken.None);
+Check(sidecars is { Cover.Length: 8, Lyrics: "[00:09.45]海上来信" },
+    "The local player decodes percent escapes in sibling artwork and lyric file URIs");
+inlineSong.MusicCover = new Uri(otherPhoto).AbsoluteUri;
+Check((await lyricsService.LoadAsync(inlineSong, CancellationToken.None)).Cover is null,
+    "A sidecar URI cannot choose a different local directory");
+inlineSong.MusicCover = new Uri(localPhoto).AbsoluteUri;
+inlineSong.IsIncomingCast = true;
+Check((await lyricsService.LoadAsync(inlineSong, CancellationToken.None)) is { Cover: null, Lyrics: null },
+    "Incoming casts cannot fetch desktop files by file URI");
 var track = new MusicPresentation("星。海", "测试歌手", "样本专辑", null, null);
 var matched = await lyricsService.MatchAsync(track, track.Artist, 184000, CancellationToken.None);
 Check(matched.Cover is { Length: 8 } && matched.Lyrics == "[00:01.00]星光",
@@ -2634,6 +2703,7 @@ using (var typeProbe = new SourceHttpClient(new AudioTypeProbeFixture()))
         new Dictionary<string, string> { ["Cookie"] = "fixture=1" }, default);
     Check(type == "audio/flac", "Extensionless FLAC uses a bounded GET after a rejected HEAD, including across a CDN redirect");
 }
+if (decodeToMemory) await PlaybackStabilityRegressions.CheckResamplingAsync(args[0], Check);
 var syncWave = Path.Combine(args[0], "seek-clock-24bit.wav");
 using (var wave = new BinaryWriter(File.Create(syncWave)))
 {
@@ -2979,6 +3049,11 @@ using (var coalescingRuntime = new SpiderRuntime(database))
     Check(shared.List.Single().Name == "合并结果" && !ReferenceEquals(shared, cached) &&
           coalescingFixture.Reads == 1 && !coalescingFixture.Cancelled,
         "Concurrent searches share one bounded read and return isolated fresh results");
+    coalescingSite.Searchable = 0;
+    Check((await coalescingRouter.SearchAsync(coalescingSite, "同一片名")).List.Count == 0 &&
+        (await coalescingRouter.SearchAsync(coalescingSite, "新片名")).List.Count == 0 && coalescingFixture.Reads == 1,
+        "A newly disabled search cannot read a cached match or dispatch another request");
+    coalescingSite.Searchable = 1;
     cached.List[0].Name = "调用方修改";
     Check(shared.List[0].Name == "合并结果", "Cached search results cannot be mutated by downstream callers");
 }
@@ -3019,6 +3094,43 @@ using (var baiduShares = new BaiduCloudProvider(baiduShareHttp, _ => Task.FromRe
         "Older Baidu share pages without a dedicated owner field still use their sole uk");
 }
 
+using (var variations = new CmsVariationsFixture())
+using (var cmsHttp = new SourceHttpClient(variations))
+{
+    var feedClient = new CmsClient(cmsHttp);
+    var feed = new SourceSite { Key = "variant", Name = "测试", Type = 1, Api = "https://catalog.example.invalid/feed?keep=original%26next&a%63=old&PG=0&wd=first#section" };
+    var page = await feedClient.SearchAsync(feed, "A & B", 2);
+    Check(page.Page == 2 && page.PageCount == 3 && page.Categories.Single().Id == "6" && page.List.Single() is
+            { Id: "41", Name: "示例", Year: "2026", Remarks: "8", Actor: "", Picture: "https://catalog.example.invalid/41.jpg" } &&
+          page.Filters.GetProperty("6").GetArrayLength() == 0,
+        "Wrapped CMS lists retain outer class, filters and page data, numeric metadata and null credits");
+    Check(variations.Query == "?keep=original%26next&ac=videolist&wd=A%20%26%20B&pg=2",
+        "CMS query parameters replace differently cased or escaped duplicates while preserving unrelated fields");
+    var selected = await feedClient.GetDetailAsync(feed, "41");
+    Check(selected.Id == "41" && selected.Name == "匹配" && variations.Detail == 1, "CMS matches the requested ID in multi-item detail lists");
+    var alternate = await feedClient.GetDetailAsync(feed, "42");
+    Check(alternate.Id == "42" && alternate.Name == "新版" && variations.Detail == 3,
+        "CMS retries a mismatched list exactly once using the detail verb");
+    await CheckThrows<InvalidDataException>(() => feedClient.GetDetailAsync(feed, "43"),
+        "CMS does not open the first unrelated result when both detail verbs disagree");
+    Check(CmsPayload.ReadJson("""{"code":500,"data":{"list":[{"vod_id":77}]}}""") == null &&
+        CmsPayload.ReadJson("""{"success":false,"list":[]}""") == null && CmsPayload.ReadJson("""[{"id":12}]""") == null &&
+        CmsPayload.ReadJson("""{"data":[{"vod_id":9,"vod_name":"样本"}]}""")?.List.Single().Id == "9",
+        "Public and local CMS ingestion rejects error envelopes and unrelated arrays");
+    var rss = CmsClient.ParseXml("""
+        <rss xmlns="urn:fixture"><class><ty id="9">旅行</ty></class>
+        <list page="3" pagesize="10" total="44">
+        <video><id>24</id><name>海岛</name><tid>9</tid><type>旅行</type><dl>
+        <dd flag="一">一集$one</dd><dd flag="失效"></dd><dd flag="二"><![CDATA[二集$two]]></dd></dl></video>
+        </list></rss>
+        """);
+    Check(rss.Page == 3 && rss.PageCount == 5 && rss.Categories.Single().Name == "旅行" &&
+          rss.List.Single() is { Id: "24", TypeId: "9", TypeName: "旅行", PlayFrom: "一$$$二", PlayUrl: "一集$one$$$二集$two" },
+        "RSS feeds with namespaces, list attributes and empty lines preserve paging and named streams");
+    var classic = CmsClient.ParseXml("<rss><page>2</page><list pagecount='7'><video><id>8</id><type name='旧分类'>3</type></video></list></rss>");
+    Check(classic.Page == 2 && classic.PageCount == 7 && classic.List.Single() is { TypeId: "3", TypeName: "旧分类" },
+        "Original XML pagination and type attributes remain supported");
+}
 var partialDetailFixture = new PartialDetailCmsFixture();
 using (var detailHttp = new SourceHttpClient(partialDetailFixture))
 using (var detailRuntime = new SpiderRuntime(database))
@@ -3524,6 +3636,52 @@ using (var weakHttp = new HttpClient())
     Check(blockTelemetry.BufferedSeconds >= 0.5 && blockTelemetry.BytesPerSecond > 0,
         "CloudMediaProxy exposes real CloudBlockCache forward buffer telemetry for DASH and cloud streams");
     weakProxy.ReleaseAddress(rangeAddr);
+
+    // A preview GET reads the manifest without starting a cold lookahead. Each probe then
+    // consumes its final segment directly, so no subsequent request can mask a lost GET.
+    async Task<(string Parent, string Last)> InterruptedPlaylist(int final)
+    {
+        var manifest = $"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n{weakServer.BaseUrl}segment/70.ts\n" +
+            $"#EXTINF:2,\n{weakServer.BaseUrl}segment/{final}.ts\n#EXT-X-ENDLIST\n";
+        var parent = weakProxy.Register(new CloudPlayResult(weakServer.BaseUrl + $"test{final}.m3u8",
+            new Dictionary<string, string>()), null, 1, 1, manifest);
+        using var request = new HttpRequestMessage(HttpMethod.Get, parent);
+        request.Headers.TryAddWithoutValidation("User-Agent", SeekThumbnailService.PreviewUserAgent);
+        using var response = await weakHttp.SendAsync(request);
+        var last = (await response.Content.ReadAsStringAsync()).Split('\n')
+            .Last(line => line.StartsWith("http", StringComparison.Ordinal));
+        return (parent, last);
+    }
+
+    var transient = await InterruptedPlaylist(71);
+    using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+    {
+        var actual = await weakHttp.GetByteArrayAsync(transient.Last, deadline.Token);
+        Check(actual.SequenceEqual(WeakNetworkFixture.BuildSegmentBytes(71)) && weakServer.SegmentRequests(71) > 2,
+            "Cold VOD demand survives a three-second connection outage before headers with byte-exact output");
+    }
+    weakProxy.ReleaseAddress(transient.Parent);
+
+    var denied = await InterruptedPlaylist(72);
+    using (var response = await weakHttp.GetAsync(denied.Last))
+        Check(response.StatusCode == HttpStatusCode.Forbidden && weakServer.SegmentRequests(72) == 1,
+            "An explicit HTTP 403 is forwarded immediately, without repeated segment requests");
+    weakProxy.ReleaseAddress(denied.Parent);
+
+    var abandoned = await InterruptedPlaylist(73);
+    using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
+    {
+        var reading = weakHttp.GetAsync(abandoned.Last, deadline.Token);
+        while (weakServer.SegmentRequests(73) == 0) await Task.Delay(20, deadline.Token);
+        await Task.Delay(2200, deadline.Token);
+        weakProxy.ReleaseAddress(abandoned.Parent);
+        try { using var response = await reading.WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (HttpRequestException) { }
+        var settled = weakServer.SegmentRequests(73);
+        await Task.Delay(1350, deadline.Token);
+        Check(settled > 1 && weakServer.SegmentRequests(73) == settled,
+            "Releasing a VOD session cancels an outstanding recovery without fetching the old segment again");
+    }
 }
 
 if (verifyBundled)
@@ -3908,6 +4066,17 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     Check(maxPqErr < 1e-9 && maxHlgErr < 1e-9,
         "VideoColorRestorer PQ/HLG 10-bit LUT matches exact analytical curve with zero drift");
 
+    var queuedSdr = new SmartPlaybackContext(default, true, VideoColorKind.Sdr, false, 0, false, 0, 0, true, PreferFrameQueue: true);
+    var plainVideo = SmartPlaybackOrchestrator.Evaluate(queuedSdr);
+    Check(SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_208c) &&
+          !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_208d) &&
+          !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d68, 0x0020_0000_0065_208c) &&
+          plainVideo is { UseCustomRenderer: true, UseFrameQueue: true, SkipNativeVideoViewPreInit: true, ClarityBoost: 1 } &&
+          !SmartPlaybackOrchestrator.Evaluate(queuedSdr with { PreferFrameQueue = false }).UseCustomRenderer &&
+          !SmartPlaybackOrchestrator.Evaluate(queuedSdr with { SourceColorKind = VideoColorKind.Hdr10 }).UseFrameQueue &&
+          !SmartPlaybackOrchestrator.Evaluate(queuedSdr with { IsHighResolution = true }).UseCustomRenderer,
+        "D3D11 fence compatibility is scoped to a tested adapter, driver and SDR without changing clarity or HDR");
+
     var clarityDowngradePlan = SmartPlaybackOrchestrator.Evaluate(new(
         new PlaybackFeatureFlags(true, true, true, true, true),
         DisplayIsHdr: true, VideoColorKind.Hdr10, IsHighResolution: true,
@@ -4141,6 +4310,35 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     var mkvDimensions = MediaColorProbe.ProbeBytes([0x1A, 0x45, 0xDF, 0xA3, 0xE1, 0x8A, 0xB0, 0x82, 0x0F, 0x00, 0xBA, 0x82, 0x06, 0x48]);
     Check(mkvDimensions.Width == 3840 && mkvDimensions.Height == 1608,
         "MediaColorProbe reads bounded EBML video dimensions for native 4K MKV renderer selection");
+    {
+        var unsupported = new byte[2 * 188];
+        unsupported[0] = unsupported[188] = 0x47;
+        unsupported[1] = 0x80; // TEI
+        using var segment = new MemoryStream(unsupported);
+        using var preview = new HlsAvcPreview(6_000, 850, 1);
+        var rejected = await preview.ReadAsync(segment, CancellationToken.None);
+        Check(rejected.Frame == null && rejected.Data != null && rejected.Data.SequenceEqual(unsupported),
+            "An invalid TS returns unmodified bytes to the fallback without guessing a frame time");
+        segment.Position = 0;
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        var stopped = false;
+        try { await preview.ReadAsync(segment, cancelled.Token); }
+        catch (OperationCanceledException) { stopped = true; }
+        Check(stopped && segment.Position == 0, "An abandoned hover never consumes another segment");
+
+        using var localProbe = new LocalPreviewFixture();
+        using var localHttp = new SourceHttpClient(localProbe);
+        var agent = SeekThumbnailService.SegmentPreviewUserAgent;
+        var local = new Uri("http://127.0.0.1:29455/test");
+        static Task<int> ReadMarker(Stream stream, CancellationToken token) => Task.FromResult(stream.ReadByte());
+        var marker = await localHttp.ReadLocalMediaAsync(local, agent, ReadMarker, CancellationToken.None);
+        var denied = false;
+        try { await localHttp.ReadLocalMediaAsync(new Uri(local, "redirect"), agent, ReadMarker, CancellationToken.None); }
+        catch (HttpRequestException) { denied = true; }
+        Check(marker == 0x47 && denied && localProbe.Calls == 2 && localProbe.AllPreview,
+            "Incremental preview reads use the segment user agent and cannot follow a redirect to another port");
+    }
     var previewPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n" +
         string.Concat(Enumerable.Range(0, 12).Select(i => $"#EXTINF:10,\nsegment{i}.ts\n")) + "#EXT-X-ENDLIST\n";
     var preview95 = HlsManifest.FindPreviewSegment(previewPlaylist, new Uri("https://media.example.invalid/low.m3u8"), 95_000);
@@ -5375,6 +5573,49 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
 }
 
 {
+    using var origin = new SegmentFixture();
+    using var proxy = new CloudMediaProxy(cleanHls: () => false);
+    using var local = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" +
+        string.Concat(Enumerable.Range(0, 100).Select(i => $"#EXTINF:4,\n{i}.ts\n")) + "#EXT-X-ENDLIST\n";
+    string Playlist(string name) => proxy.Register(
+        new CloudPlayResult(origin.BaseUrl + name + ".m3u8", new Dictionary<string, string>(), "application/vnd.apple.mpegurl"),
+        null, 1, 1, manifest);
+    var address = Playlist("main");
+    var other = Playlist("other");
+    var urls = (await local.GetStringAsync(address, deadline.Token)).Split('\n')
+        .Where(line => line.StartsWith("http", StringComparison.Ordinal)).Select(line => line.Trim()).ToArray();
+    _ = await local.GetByteArrayAsync(urls[65], deadline.Token);
+    Check(proxy.NotifyVodSeek(other, 261000, 42000, VodSeekPhase.Commit) == null &&
+          proxy.NotifyVodSeek(address, 261000, 42000, VodSeekPhase.Draining) == null,
+        "Neither an unrelated session nor a provisional thumb movement starts a speculative download");
+    var paused = proxy.NotifyVodSeek(address, 261000, 42000, VodSeekPhase.PausedTarget);
+    while (origin.Count(10) == 0) await Task.Delay(10, deadline.Token);
+    var adopted = proxy.NotifyVodSeek(address, 261000, 42000, VodSeekPhase.Commit);
+    Check(paused != null && ReferenceEquals(adopted, paused) && !paused.IsCompleted,
+        "Paused seek warms the chosen segment once and resumes against that same download");
+    await Task.Delay(90, deadline.Token);
+    proxy.ApplyMemoryBudget(64L << 20, 32L << 20);
+    _ = await local.GetByteArrayAsync(urls[66], deadline.Token);
+    proxy.ApplyMemoryBudget(64L << 20, 32L << 20);
+    Check(adopted is { IsCompleted: false }, "A late packet on the previous timeline cannot acknowledge a new seek");
+    var target = await local.GetByteArrayAsync(urls[10], deadline.Token);
+    Check(adopted is { IsCompletedSuccessfully: true } && target.Length == 32768 && target.All(b => b == 10) && origin.Count(10) == 1,
+        "A completed distant target survives cache trimming while the player finishes its old read");
+    var abandoned = proxy.NotifyVodSeek(address, 42000, 300000, VodSeekPhase.Commit);
+    var latest = proxy.NotifyVodSeek(address, 42000, 160000, VodSeekPhase.Commit);
+    if (abandoned != null) await abandoned.WaitAsync(deadline.Token);
+    Check(abandoned is { IsCompleted: true } && latest is { IsCompleted: false },
+        "Replacing a pending seek retires only the previous target");
+    proxy.CancelVodReads(address);
+    if (latest != null) await latest.WaitAsync(deadline.Token);
+    Check(latest is { IsCompleted: true }, "Stop wakes a pending HLS destination without waiting for the network");
+    proxy.ReleaseAddress(address);
+    proxy.ReleaseAddress(other);
+}
+
+{
     using var refreshOrigin = new WeakNetworkFixture();
     using var refreshProxy = new CloudMediaProxy();
     using var refreshClient = new HttpClient();
@@ -5643,6 +5884,23 @@ sealed class StaticTextFixture(string body) : HttpMessageHandler
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         });
+}
+
+sealed class LocalPreviewFixture : HttpMessageHandler
+{
+    internal int Calls { get; private set; }
+    internal bool AllPreview { get; private set; } = true;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        Calls++;
+        AllPreview &= request.Headers.UserAgent.ToString() == SeekThumbnailService.SegmentPreviewUserAgent &&
+                      request.Headers.Range == null && !request.Headers.Contains("Cookie");
+        if (request.RequestUri!.AbsolutePath != "/redirect")
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([0x47]) });
+        var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+        redirect.Headers.Location = new Uri("http://127.0.0.1:29456/test");
+        return Task.FromResult(redirect);
+    }
 }
 
 sealed class SiteSessionCaptureFixture : HttpMessageHandler
@@ -6357,6 +6615,25 @@ sealed class BaiduDriveApiFixture : HttpMessageHandler
     }
 }
 
+sealed class CmsVariationsFixture : HttpMessageHandler
+{
+    internal string Query = "";
+    internal int Detail;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Query = request.RequestUri!.Query;
+        string json = """{"page":"2","total":41,"per_page":"20","filters":{"6":[]},"class":[{"type_id":6,"type_name":"剧集"}],"data":{"list":[{"vod_id":41,"vod_name":"示例","vod_year":2026,"vod_remarks":8,"vod_actor":null,"vod_pic":"/41.jpg"}]}}""";
+        if (Query.Contains("ids=", StringComparison.Ordinal))
+        {
+            Detail++;
+            json = Query.Contains("ac=detail", StringComparison.Ordinal)
+                ? """{"result":{"list":[{"vod_id":42,"vod_name":"新版"}]}}"""
+                : """{"list":[{"vod_id":9,"vod_name":"不相关"},{"vod_id":41,"vod_name":"匹配"}]}""";
+        }
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+    }
+}
+
 sealed class PartialDetailCmsFixture : HttpMessageHandler
 {
     internal int SearchReads;
@@ -6500,6 +6777,7 @@ sealed class WeakNetworkFixture : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly Dictionary<int, int> _segmentRequests = [];
     private readonly Task _acceptLoop;
+    private long _firstInterrupted;
     private int _droppedSegment1Once;
     private int _rangeResumeCount;
 
@@ -6588,6 +6866,18 @@ sealed class WeakNetworkFixture : IDisposable
                     int.TryParse(path.Split('/').Last().Split('.')[0], out var index))
                 {
                     lock (_segmentRequests) _segmentRequests[index] = _segmentRequests.GetValueOrDefault(index) + 1;
+                    if (index == 72)
+                    {
+                        await stream.WriteAsync("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), _cts.Token);
+                        return;
+                    }
+                    if (index == 71) Interlocked.CompareExchange(ref _firstInterrupted, Environment.TickCount64, 0);
+                    if (index == 73 || index == 71 && Environment.TickCount64 - Volatile.Read(ref _firstInterrupted) < 3000)
+                    {
+                        // Abort mid-header so SendAsync cannot return a usable response.
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: "u8.ToArray(), _cts.Token);
+                        return;
+                    }
                     var payload = BuildSegmentBytes(index);
                     if (TryParseRange(rangeHeader, payload.Length, out var from, out var to))
                     {

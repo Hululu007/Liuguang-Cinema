@@ -10,6 +10,7 @@ $files = @($actual) + @(Get-ChildItem -LiteralPath "$docs/项目经验" -File -R
     @(Get-Item -LiteralPath "$root/AGENTS.md","$root/README.md","$docs/项目经验/README.md") +
     @(Get-ChildItem -LiteralPath "$docs/legal" -File -Filter '*.md') +
     @(Get-ChildItem -LiteralPath "$docs/releases" -Filter '*.md' -File)
+& (Join-Path $PSScriptRoot 'sync-design-tokens.ps1')
 $errors = @()
 $count = 0
 foreach ($file in ($files | Sort-Object FullName -Unique)) {

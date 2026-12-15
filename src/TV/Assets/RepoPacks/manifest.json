@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T12:40:06Z",
+  "updatedAt": "2026-12-15T11:55:00Z",
   "packs": [
     {
       "id": "feimao-desktop",
       "name": "肥猫仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "肥猫.net"
       ],
@@ -59,16 +59,16 @@
       "matchRepositoryUrls": [
         "http://肥猫.net/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/feimao-desktop-v1.0.3.zip",
-      "sha256": "ad31024cabfe9602da39b77390e8cf12f520a2145e8bfb4c206e2acc01ab2f63",
-      "sizeBytes": 2861,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/feimao-desktop-v1.0.4.zip",
+      "sha256": "03422f8200320c955376983f299f91616f2b3488473bf6feeaee90428f4881e1",
+      "sizeBytes": 2724,
       "siteCount": 41
     },
     {
       "id": "moyu-desktop",
       "name": "摸鱼仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "www.y456y.com"
       ],
@@ -184,16 +184,16 @@
       "matchRepositoryUrls": [
         "http://www.y456y.com/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/moyu-desktop-v1.0.3.zip",
-      "sha256": "f6ee895041340b1661d44325ddabf98b04eaeecf9e8a561388c1def479a003fb",
-      "sizeBytes": 9859,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/moyu-desktop-v1.0.4.zip",
+      "sha256": "0889b86e8cb151c2761a851b27e36e8128c30166b597a7ff1a6d3c3dd4f21228",
+      "sizeBytes": 9696,
       "siteCount": 104
     },
     {
       "id": "xiaosa-desktop",
       "name": "潇洒仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [],
       "repositoryFingerprints": [
         "d3313fcd361c4f7a38bcadcdc23690dff369792303ecca202a07a59b80b1570d"
@@ -319,16 +319,16 @@
       "matchRepositoryUrls": [
         "https://9877.kstore.space/sun.json"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/xiaosa-desktop-v1.0.3.zip",
-      "sha256": "923a2045fe7e0e1ff23ce4d2d911b3ddb9ba11171b5a67992d8866dfca960977",
-      "sizeBytes": 4942,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/xiaosa-desktop-v1.0.4.zip",
+      "sha256": "6b7412d1f374dbd13e4a05cb7bd7e512f5e18ca5a599f7980485ecf8ff8c9f4f",
+      "sizeBytes": 4773,
       "siteCount": 116
     },
     {
       "id": "xiaohuban-desktop",
       "name": "小虎斑仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "hb.小虎斑.site"
       ],
@@ -486,16 +486,16 @@
       "matchRepositoryUrls": [
         "http://hb.小虎斑.site:25252/仅供测试/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/xiaohuban-desktop-v1.0.3.zip",
-      "sha256": "aca62dc1627a36743929c3a1d17c324ca77be6390bb2003e9acfd900d4a11884",
-      "sizeBytes": 6602,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/xiaohuban-desktop-v1.0.4.zip",
+      "sha256": "78fd03b8b20dd11b467e1417dc1bdb85f0620edb171eb446d6aa636a7af11272",
+      "sizeBytes": 6372,
       "siteCount": 146
     },
     {
       "id": "fantaitang",
       "name": "饭太硬桌面适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "饭太硬.cc",
         "饭太硬.net",
@@ -562,16 +562,16 @@
         "http://www.饭太硬.cc/tv",
         "http://www.饭太硬.net/tv"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/fantaitang-v1.0.3.zip",
-      "sha256": "72edd1b4b5ccd15fa4aabd246e62ee3270bae59b615f4451e37ab82a18317655",
-      "sizeBytes": 3314,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/fantaitang-v1.0.4.zip",
+      "sha256": "ac7ceb62863167361f3472a9d2ceba1d66687b4c2aad8329ca6d035d710dc8a8",
+      "sizeBytes": 3185,
       "siteCount": 50
     },
     {
       "id": "aowu-desktop",
       "name": "嗷呜仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "itv666.cc"
       ],
@@ -668,16 +668,16 @@
       "matchRepositoryUrls": [
         "http://itv666.cc/aowu/config.webp"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/aowu-desktop-v1.0.3.zip",
-      "sha256": "25a15a957f6d985943f6b9a7e537ef7bd915655b2ef903de39a2ae696e583d59",
-      "sizeBytes": 3972,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/aowu-desktop-v1.0.4.zip",
+      "sha256": "077f1dc9fcb1f0cd42f98551bb3533a1323031d10c45575ac0b0cd0fc07264ee",
+      "sizeBytes": 4014,
       "siteCount": 85
     },
     {
       "id": "wangerxiao-desktop",
       "name": "王二小仓库适配包",
-      "version": "1.0.3",
-      "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
+      "version": "1.0.4",
+      "description": "按仓库身份匹配规则，优先使用客户端可用接口。受限条目保留原因，不参与检索。",
       "matchHosts": [
         "new.王二小放牛娃.top"
       ],
@@ -787,9 +787,9 @@
       "matchRepositoryUrls": [
         "http://new.王二小放牛娃.top"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/wangerxiao-desktop-v1.0.3.zip",
-      "sha256": "29db3f5773384b1d5b9b5455d9c76bbf2844bacaff72a1dabdb199555f6070a7",
-      "sizeBytes": 4486,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.4/wangerxiao-desktop-v1.0.4.zip",
+      "sha256": "2a29d274a8aecd09b545ca11e32d4586f2af8f3dcff611d59988b95b7a2561bc",
+      "sizeBytes": 4443,
       "siteCount": 98
     }
   ],

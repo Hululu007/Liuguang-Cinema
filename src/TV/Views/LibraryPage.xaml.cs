@@ -28,6 +28,7 @@ public sealed partial class LibraryPage : Page
             SegmentGlidePill,
             HorizontalIndicatorMode.PillMatchWidth,
             SegmentScroller);
+        MotionService.AttachTactile(BiliLibraryEntry, 1.02f, 0.96f, -1f);
         MotionService.AttachTactile(LocalMediaButton, 1.02f, 0.96f, -1f);
         MotionService.AttachTactile(LibraryRefreshButton, 1.04f, 0.94f, -1f);
     }
@@ -319,7 +320,8 @@ public sealed partial class LibraryPage : Page
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         var width = e.NewSize.Width;
-        var narrow = width < 740 * AppTypography.Scale;
+        var narrow = width < 910 * AppTypography.Scale;
+        BiliEntryLabel.Visibility = width < 560 * AppTypography.Scale ? Visibility.Collapsed : Visibility.Visible;
         var mediaToolbarNarrow = width < 1100 * AppTypography.Scale;
         var veryNarrow = width < 540;
         RootLayout.Padding = veryNarrow ? new Thickness(16, 8, 16, 20) : new Thickness(30, 12, 30, 22);
@@ -335,7 +337,7 @@ public sealed partial class LibraryPage : Page
         SearchBox.HorizontalAlignment = narrow ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
         Grid.SetRow(SearchBox, narrow ? 1 : 0);
         Grid.SetColumn(SearchBox, narrow ? 0 : 1);
-        Grid.SetColumnSpan(SearchBox, narrow ? 4 : 1);
+        Grid.SetColumnSpan(SearchBox, narrow ? 5 : 1);
 
         // Multi-DPI / narrow-window stacking for Self-Hosted Media Server header & toolbar
         Grid.SetRow(AddMediaServerButton, veryNarrow ? 1 : 0);
@@ -349,6 +351,8 @@ public sealed partial class LibraryPage : Page
 
         DispatcherQueue.TryEnqueue(() => UpdateVisibleCoverLayout());
     }
+
+    private void OnBiliLibraryClick(object sender, RoutedEventArgs e) => App.Window.OpenBilibiliLibrary();
 
     private void OnRefreshClick(object sender, RoutedEventArgs e) => Refresh();
 

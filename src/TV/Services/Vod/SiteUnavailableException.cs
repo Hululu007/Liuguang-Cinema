@@ -6,9 +6,10 @@ public sealed class SiteUnavailableException(string message, string reason = "de
     public string Reason { get; } = reason;
     public string Cause => Reason switch
     {
+        "invalid-cms-api" => "当前地址不是可用的 HTTP 或 HTTPS 目录接口。",
         "missing-site-api" => "站点的 api 为空，也没有匹配的目录规则，无法发起查询。",
         "pack-info-only" => "适配包只提供说明，当前配置没有可执行的查询规则或可用的目录接口。",
-        "pack-unadaptable" => "适配包已确认该站点在当前 Windows 桌面端无法适配，未提供可执行的查询规则或可用的目录接口。",
+        "pack-unadaptable" => "当前适配包未提供可用的目录接口或查询规则，可在仓库更新后重试。",
         "arm-so-protected" => "检测到了当前 Windows x64 无法直接加载的 Android ARM 组件。",
         "encrypted-native-ext" => "站点配置与已知 FishGuard 二进制格式相符，尚无可用的明文目录规则。",
         "remote-dex-loader" => "站点在运行时从远端下载并加载 DEX/原生代码，当前 Windows 桌面安全策略与运行时无法执行。",
@@ -30,7 +31,7 @@ public sealed class SiteUnavailableException(string message, string reason = "de
         "amns-tsty-signature" => "富强使用 awSign 和 AES-GCM，还动态加载 XChaCha20-Poly1305 解密组件。当前未验证完整签名和密钥流程。",
         _ => "仓库与适配包未提供可用的桌面适配规则，通用适配也未能处理该站点。"
     };
-    public bool IsPermanent => Reason is "missing-site-api" or "android-native-library" or "arm-so-protected" or "encrypted-native-ext" or "remote-dex-loader" or "pack-unadaptable" or "pack-info-only" or "native-crypto-unverified";
+    public bool IsPermanent => Reason is "invalid-cms-api" or "missing-site-api" or "android-native-library" or "arm-so-protected" or "encrypted-native-ext" or "remote-dex-loader" or "pack-unadaptable" or "pack-info-only" or "native-crypto-unverified";
     private string? NativeOperation
     {
         get

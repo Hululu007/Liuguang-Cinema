@@ -304,7 +304,7 @@
                                             <Grid>
                                                 <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
                                                         Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
-                                                <Image x:Name="ResultArt" Source="{Binding Poster}" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
+                                                <Image x:Name="ResultArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
                                                 <Rectangle VerticalAlignment="Bottom" Height="52" IsHitTestVisible="False">
                                                     <Rectangle.Fill>
                                                         <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">

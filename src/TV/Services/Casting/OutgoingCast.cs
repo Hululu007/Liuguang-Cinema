@@ -3,19 +3,17 @@ using Microsoft.UI.Dispatching;
 using TV.Models;
 using TV.Services.Persistence;
 using TV.Services.Playback;
-using Windows.Foundation;
+using TV.Services.Http;
 using Windows.Media.Casting;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 using Windows.Storage;
-using Windows.UI.Popups;
 
 namespace TV.Services.Casting;
 
 internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequest, PlaybackRequest>? prepareMedia = null,
-    Action<string?>? releaseMedia = null) : IAsyncDisposable
+    Action<string?>? releaseMedia = null) : IPlaybackCast
 {
-    private CastingDevicePicker? _picker;
     private CastingConnection? _connection;
     private MediaPlayer? _player;
     private MediaSource? _source;
@@ -23,70 +21,32 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
     private string? _ownedProxyAddress;
     private long _pendingPosition;
     private long _seekGeneration;
-    private bool _ended;
+    private bool _ended, _disconnecting, _disposed, _openingFailed;
+    private CancellationTokenSource? _opening;
+    private PlayerSnapshot? _lastSnapshot;
     private bool _started;
+    private string _deviceName = "";
 
     public bool Connected => _started && _connection is not null;
-    public string DeviceName => _connection?.Device.FriendlyName ?? "";
-    public event Action<CastingDevice>? Selected;
-    public event Action? Dismissed;
+    public string DeviceName => _deviceName;
     public event Action? Disconnected;
-
-    public void ShowPicker(nint window, Rect anchor, bool music)
-    {
-        HidePicker();
-        var picker = new CastingDevicePicker();
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, window);
-        picker.Filter.SupportsAudio = music;
-        picker.Filter.SupportsVideo = !music;
-        picker.CastingDeviceSelected += OnSelected;
-        picker.CastingDevicePickerDismissed += OnDismissed;
-        _picker = picker;
-        picker.Show(anchor, Placement.Above);
-    }
-
-    public void HidePicker()
-    {
-        if (_picker is not { } picker) return;
-        _picker = null;
-        picker.CastingDeviceSelected -= OnSelected;
-        picker.CastingDevicePickerDismissed -= OnDismissed;
-        picker.Hide();
-    }
-
-    private void OnSelected(CastingDevicePicker sender, CastingDeviceSelectedEventArgs args) => dispatcher.TryEnqueue(() =>
-    {
-        if (_picker == sender) Selected?.Invoke(args.SelectedCastingDevice);
-    });
-
-    private void OnDismissed(CastingDevicePicker sender, object args) => dispatcher.TryEnqueue(() =>
-    {
-        if (_picker == sender) Dismissed?.Invoke();
-    });
 
     public async Task StartAsync(CastingDevice device, PlaybackRequest media, long position, int volume, bool paused,
         IProgress<double> progress, CancellationToken token)
     {
-        HidePicker();
         try
         {
-            var player = new MediaPlayer { AutoPlay = false, Volume = Math.Clamp(volume, 0, 100) / 100d };
+            token.ThrowIfCancellationRequested();
+            var player = _player = new MediaPlayer { AutoPlay = false };
             player.CommandManager.IsEnabled = false;
             player.MediaOpened += OnOpened;
             player.MediaEnded += OnEnded;
             player.MediaFailed += OnMediaFailed;
-            _player = player;
-            await ReplaceMediaAsync(media, position, progress, token);
-            token.ThrowIfCancellationRequested();
-            var connection = device.CreateCastingConnection();
-            _connection = connection;
+            _deviceName = device.FriendlyName;
+            var connection = _connection = device.CreateCastingConnection();
             connection.StateChanged += OnStateChanged;
             connection.ErrorOccurred += OnError;
-            var result = await connection.RequestStartCastingAsync(player.GetAsCastingSource()).AsTask(token);
-            if (result != CastingConnectionErrorStatus.Succeeded)
-                throw new InvalidOperationException("设备未接受投送，请检查网络或媒体格式。");
-            _started = true;
-            if (!paused) player.Play();
+            await SendAsync(media, position, volume, paused, progress, token);
         }
         catch
         {
@@ -95,19 +55,47 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         }
     }
 
-    public async Task FollowAsync(PlaybackRequest media, long position, int volume, IProgress<double> progress, CancellationToken token)
+    public Task FollowAsync(PlaybackRequest media, long position, int volume, IProgress<double> progress, CancellationToken token) =>
+        SendAsync(media, position, volume, false, progress, token);
+
+    private async Task SendAsync(PlaybackRequest media, long position, int volume, bool paused,
+        IProgress<double> progress, CancellationToken token)
     {
-        if (!Connected || _player is not { } player || _connection is not { } connection)
+        if (_disconnecting || _player is not { } player || _connection is not { } connection)
             throw new InvalidOperationException("投送设备已断开。");
-        player.Pause();
-        player.Volume = Math.Clamp(volume, 0, 100) / 100d;
-        await ReplaceMediaAsync(media, position, progress, token);
-        token.ThrowIfCancellationRequested();
-        if (connection != _connection) throw new InvalidOperationException("投送设备已断开。");
-        var result = await connection.RequestStartCastingAsync(player.GetAsCastingSource()).AsTask(token);
-        if (result != CastingConnectionErrorStatus.Succeeded)
-            throw new InvalidOperationException("设备未接受新视频。");
-        player.Play();
+        if (_opening != null) throw new InvalidOperationException("正在投送其他内容。");
+        using var opening = CancellationTokenSource.CreateLinkedTokenSource(token);
+        _opening = opening;
+        try
+        {
+            opening.Token.ThrowIfCancellationRequested();
+            if (_started) player.Pause();
+            player.Volume = Math.Clamp(volume, 0, 100) / 100d;
+            await ReplaceMediaAsync(media, position, progress, opening.Token);
+            opening.Token.ThrowIfCancellationRequested();
+            // Cancel the underlying WinRT operation too. A timeout must not let a
+            // previous receiver start playing after a different device is selected.
+            opening.CancelAfter(TimeSpan.FromSeconds(18));
+            var result = await connection.RequestStartCastingAsync(player.GetAsCastingSource())
+                .AsTask(opening.Token).WaitAsync(opening.Token);
+            opening.Token.ThrowIfCancellationRequested();
+            if (player != _player || connection != _connection) throw new OperationCanceledException(token);
+            if (result != CastingConnectionErrorStatus.Succeeded ||
+                connection.State is CastingConnectionState.Disconnected or CastingConnectionState.Disconnecting)
+                throw new InvalidOperationException("设备未接受投送，请检查网络或媒体格式。");
+            _started = true;
+            if (!paused) player.Play();
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && _opening == opening)
+        {
+            if (_openingFailed) throw new NotSupportedException("设备无法播放此媒体，请切换线路或格式。");
+            throw new TimeoutException();
+        }
+        finally
+        {
+            if (_opening == opening) _opening = null;
+            _openingFailed = false;
+        }
     }
 
     private async Task ReplaceMediaAsync(PlaybackRequest media, long position, IProgress<double> progress, CancellationToken token)
@@ -118,12 +106,13 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         MediaSource? source = null;
         try
         {
-            if (media.Headers.Keys.Any(key => key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+            if (media.IsIncomingCast) throw new NotSupportedException("接收中的媒体不能再次投送。");
+            if (MediaRequestHeaders.MayContainCredentials(media.Headers))
                 throw new NotSupportedException("当前媒体需要登录凭据，无法分享给其他设备。");
             var prepared = prepareMedia?.Invoke(media) ?? media;
             if (prepared.Url != media.Url) ownedProxy = prepared.Url;
             var address = new Uri(prepared.Url);
-            if (prepared.Headers.Keys.Any(key => key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+            if (MediaRequestHeaders.MayContainCredentials(prepared.Headers))
                 throw new NotSupportedException("当前媒体需要登录凭据，无法分享给其他设备。");
             if (prepared.Magnet is { } magnet)
             {
@@ -146,6 +135,7 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
             var previousFile = _stagedFile;
             var previousProxy = _ownedProxyAddress;
             _pendingPosition = position;
+            _lastSnapshot = null;
             _ended = false;
             player.Source = source;
             _source = source;
@@ -173,7 +163,7 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
 
     public void SetPaused(bool paused)
     {
-        if (_player is not { } player) return;
+        if (_disconnecting || _player is not { } player) return;
         if (paused) player.Pause();
         else player.Play();
     }
@@ -186,12 +176,29 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
             var targetMs = maxMs > 0 ? Math.Clamp(milliseconds, 0, maxMs) : Math.Max(0, milliseconds);
             session.Position = TimeSpan.FromMilliseconds(targetMs);
             _ended = false;
+            _pendingPosition = 0;
         }
         else _pendingPosition = milliseconds;
         return ++_seekGeneration;
     }
 
     public PlayerSnapshot Snapshot()
+    {
+        if (!_disconnecting)
+        {
+            try { return _lastSnapshot = ReadSnapshot(); }
+            catch (Exception ex)
+            {
+                Diagnostics.Log($"读取 Windows 投送状态失败 (0x{ex.HResult:X8})");
+                FailOrDisconnect();
+            }
+        }
+        return _lastSnapshot is { } last
+            ? last with { State = VLCState.Paused, IsPlaying = false }
+            : new(VLCState.Paused, false, _pendingPosition, 0, false, 0, [], [], -1, -1, null, 1);
+    }
+
+    private PlayerSnapshot ReadSnapshot()
     {
         var session = _player!.PlaybackSession;
         var state = _ended ? VLCState.Ended : session.PlaybackState switch
@@ -222,47 +229,81 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
 
     private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args) => dispatcher.TryEnqueue(() =>
     {
-        if (sender == _player && Connected) Disconnected?.Invoke();
+        if (sender == _player) FailOrDisconnect();
     });
 
     private void OnStateChanged(CastingConnection sender, object args) => dispatcher.TryEnqueue(() =>
     {
-        if (sender == _connection && Connected && sender.State == CastingConnectionState.Disconnected) Disconnected?.Invoke();
+        if (sender == _connection && _started && sender.State == CastingConnectionState.Disconnected) FailOrDisconnect();
     });
 
     private void OnError(CastingConnection sender, CastingConnectionErrorOccurredEventArgs args) => dispatcher.TryEnqueue(() =>
     {
-        if (sender == _connection && Connected) Disconnected?.Invoke();
+        if (sender == _connection) FailOrDisconnect();
     });
+
+    private void FailOrDisconnect()
+    {
+        if (_opening is { } pending)
+        {
+            _openingFailed = true;
+            pending.Cancel();
+            return;
+        }
+        if (!Connected || _disconnecting) return;
+        _disconnecting = true;
+        PauseBeforeDisconnect();
+        Disconnected?.Invoke();
+    }
+
+    private void PauseBeforeDisconnect()
+    {
+        // Releasing the remote endpoint can reroute the Windows player to the PC.
+        try { _player?.Pause(); }
+        catch (Exception ex) { Diagnostics.Log($"暂停 Windows 投送失败 (0x{ex.HResult:X8})"); }
+    }
 
     public async ValueTask DisposeAsync()
     {
-        HidePicker();
+        if (_disposed) return;
+        _disposed = true;
         _started = false;
+        var pending = _opening;
+        _opening = null;
+        pending?.Cancel();
         var connection = _connection;
         _connection = null;
-        if (connection is not null)
+        PauseBeforeDisconnect();
+        var player = _player;
+        _player = null;
+        try
         {
-            connection.StateChanged -= OnStateChanged;
-            connection.ErrorOccurred -= OnError;
-            try { await connection.DisconnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)); }
-            catch (Exception ex) { Diagnostics.Log($"结束 Windows 投送失败 ({ex.GetType().Name})"); }
-            finally { connection.Dispose(); }
+            if (connection is not null)
+            {
+                connection.StateChanged -= OnStateChanged;
+                connection.ErrorOccurred -= OnError;
+                using var end = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await connection.DisconnectAsync().AsTask(end.Token).WaitAsync(end.Token);
+            }
         }
-        if (_player is { } player)
+        catch (Exception ex) { Diagnostics.Log($"结束 Windows 投送失败 ({ex.GetType().Name})"); }
+        finally
         {
-            _player = null;
-            player.MediaOpened -= OnOpened;
-            player.MediaEnded -= OnEnded;
-            player.MediaFailed -= OnMediaFailed;
-            player.Dispose();
+            if (player != null)
+            {
+                player.MediaOpened -= OnOpened;
+                player.MediaEnded -= OnEnded;
+                player.MediaFailed -= OnMediaFailed;
+                player.Dispose();
+            }
+            connection?.Dispose();
+            _source?.Dispose();
+            _source = null;
+            releaseMedia?.Invoke(_ownedProxyAddress);
+            _ownedProxyAddress = null;
+            DeleteStage(_stagedFile);
+            _stagedFile = null;
         }
-        _source?.Dispose();
-        _source = null;
-        releaseMedia?.Invoke(_ownedProxyAddress);
-        _ownedProxyAddress = null;
-        DeleteStage(_stagedFile);
-        _stagedFile = null;
     }
 
     private static void DeleteStage(string? path)

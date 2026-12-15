@@ -9,6 +9,9 @@ internal sealed record CastInterface(IPAddress Address, int Index, int PrefixLen
 {
     public bool Contains(IPAddress? remote)
     {
+        // Loopback can only be selected by an isolated test listener. Production
+        // enumeration only returns physical LAN addresses, never loopback.
+        if (Address.Equals(IPAddress.Loopback)) return Address.Equals(remote);
         if (remote is null || !IsPrivateAddress(remote)) return false;
         var local = BinaryPrimitives.ReadUInt32BigEndian(Address.GetAddressBytes());
         var peer = BinaryPrimitives.ReadUInt32BigEndian(remote.GetAddressBytes());
@@ -42,7 +45,7 @@ internal sealed record CastInterface(IPAddress Address, int Index, int PrefixLen
                 gateway.Address.AddressFamily == AddressFamily.InterNetwork))
             .ThenByDescending(item => item.Adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
             .SelectMany(item => item.Properties.UnicastAddresses
-                .Where(address => IsPrivateAddress(address.Address) && address.PrefixLength is > 0 and <= 32)
+                .Where(address => IsPrivateAddress(address.Address) && address.PrefixLength is > 0 and < 32)
                 .Select(address => new CastInterface(address.Address, item.Ipv4Index,
                     address.PrefixLength, item.Adapter.Name)))
             .DistinctBy(network => network.Address)

@@ -4,6 +4,10 @@ namespace TV.Services.Http;
 
 internal static class MediaRequestHeaders
 {
+    internal static bool MayContainCredentials(IReadOnlyDictionary<string, string> headers) =>
+        headers.Keys.Any(key => key.Trim().ToLowerInvariant() is not
+            ("referer" or "user-agent" or "origin" or "accept" or "accept-language" or "accept-encoding" or "range" or "connection"));
+
     public static bool SameOrigin(Uri left, Uri right) =>
         left.Scheme == right.Scheme && left.IdnHost == right.IdnHost && left.Port == right.Port;
 

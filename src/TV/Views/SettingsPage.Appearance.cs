@@ -42,11 +42,11 @@ public sealed partial class SettingsPage
             {
                 PaletteChoices.ItemsSource = new[]
                 {
-                    Sample("深色", 0x18181F, 0xF6F4EF, 0xE8503E, 0x64646F, 0x474751),
-                    Sample("浅色", 0xFAF9F5, 0x212229, 0xCE402D, 0xCCD1D6, 0xA1A6AD),
+                    Sample("深色", 0x101218, 0xF4F3EE, 0xE8503E, 0x64646F, 0x474751),
+                    Sample("浅色", 0xF2F4F6, 0x1F2024, 0xC93A2B, 0xCCD1D6, 0xA1A6AD),
                     Sample("跟随系统", 0xD8E3F0, 0x222632, 0xFDFEFF, 0x8099B1, 0x252F40),
-                    Sample("晴夏 · 浅色", 0xF3F7FF, 0x1B2843, 0xE9334D, 0x255BD8, 0x13AC82),
-                    Sample("夏夜 · 深色", 0x101B32, 0xF1F5FF, 0xFF5971, 0x87B0FF, 0x54E4B8)
+                    Sample("晴夏 · 浅色", 0xF5F8FF, 0x1B2843, 0xD32641, 0x255BD8, 0x006F55),
+                    Sample("夏夜 · 深色", 0x0C1322, 0xF1F5FF, 0xFF5971, 0x91B8FF, 0x54E4B8)
                 };
                 TypeScale.Minimum = ScaleValue.Minimum = TypePreferences.MinScale;
                 TypeScale.Maximum = ScaleValue.Maximum = TypePreferences.MaxScale;
@@ -155,6 +155,16 @@ public sealed partial class SettingsPage
         var columns = width >= 620 * AppTypography.Scale ? 5 : width >= 410 ? 3 : 2;
         cells.ItemWidth = Math.Max(90, Math.Floor((width - 6) / columns));
         cells.ItemHeight = Math.Round(114 + AppTypography.Scale * 22);
+    }
+
+    private void OnAppearanceChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(SettingsViewModel.ThemeIndex) || !_appearanceReady || _populating ||
+            !IsLoaded || !ReferenceEquals(DataContext, sender) || sender is not SettingsViewModel vm ||
+            PaletteChoices.SelectedIndex == vm.ThemeIndex) return;
+        _populating = true;
+        try { PaletteChoices.SelectedIndex = vm.ThemeIndex; }
+        finally { _populating = false; }
     }
 
     private void OnPalettePicked(object sender, SelectionChangedEventArgs e)

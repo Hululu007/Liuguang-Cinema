@@ -1,0 +1,74 @@
+<UserControl
+    x:Class="TV.Controls.CastPickerPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:TV.Controls"
+    RequestedTheme="Dark">
+    <StackPanel Spacing="12" Margin="2,0,8,2">
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button x:Name="BackButton" Visibility="Collapsed" Click="OnBack" Style="{StaticResource PlayerIconButtonStyle}"
+                    ToolTipService.ToolTip="返回设备列表" AutomationProperties.Name="返回设备列表">
+                <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="18" Foreground="White" />
+            </Button>
+            <TextBlock x:Name="Heading" Grid.Column="1" Text="投屏" Foreground="White" FontSize="19" FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            <Button x:Name="RefreshButton" Grid.Column="2" Style="{StaticResource PlayerIconButtonStyle}" Click="OnRefresh"
+                    ToolTipService.ToolTip="重新搜索" AutomationProperties.Name="重新搜索">
+                <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="18" Foreground="White" />
+            </Button>
+        </Grid>
+
+        <Button x:Name="ScanButton" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                Background="#2647BDFE" BorderBrush="#4B80D4F8" Foreground="White" Padding="13,12" CornerRadius="13"
+                Click="OnScan" AutomationProperties.Name="扫码播放，iPhone、iPad 或 Mac">
+            <Grid ColumnSpacing="13">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Viewbox Width="26" Height="26" VerticalAlignment="Center">
+                    <Path Fill="#FF98DBFF" Data="M0,0H10V10H0ZM2.2,2.2V7.8H7.8V2.2ZM4,4H6V6H4Z M14,0H24V10H14ZM16.2,2.2V7.8H21.8V2.2ZM18,4H20V6H18Z M0,14H10V24H0ZM2.2,16.2V21.8H7.8V16.2ZM4,18H6V20H4Z M14,14H17V17H14Z M20,14H24V17H20Z M17,17H20V21H17Z M14,21H17V24H14Z M21,20H24V24H21Z" />
+                </Viewbox>
+                <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                    <TextBlock Text="扫码播放" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock Text="iPhone · iPad · Mac" FontSize="14" Foreground="#FFD1E5FC" TextWrapping="Wrap" />
+                </StackPanel>
+                <controls:LineIcon Grid.Column="2" PathData="{StaticResource IconChevronRight}" IconSize="15" Foreground="White" />
+            </Grid>
+        </Button>
+
+        <StackPanel x:Name="PairPanel" Visibility="Collapsed" Spacing="12">
+            <ComboBox x:Name="Adapter" HorizontalAlignment="Stretch" SelectionChanged="OnNetworkSelected"
+                      AutomationProperties.Name="选择同一局域网" Visibility="Collapsed" />
+            <Border Background="White" Padding="5" CornerRadius="12" HorizontalAlignment="Center">
+                <Image x:Name="CodeImage" Width="210" Height="210" Stretch="Uniform" AutomationProperties.Name="播放配对二维码" />
+            </Border>
+            <Button x:Name="CopyLinkButton" Content="复制配对链接" Click="OnCopy" CornerRadius="10"
+                    HorizontalAlignment="Stretch" MinHeight="40" />
+        </StackPanel>
+
+        <StackPanel x:Name="Nearby" Spacing="6">
+            <Grid ColumnSpacing="10" Padding="2,4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <ProgressRing x:Name="Busy" Width="18" Height="18" IsActive="True" Foreground="#FF8DC7FF" />
+                <TextBlock x:Name="DiscoveryStatus" Grid.Column="1" Text="正在搜索设备…" Foreground="#FFDBE4F2"
+                           FontSize="14" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            </Grid>
+            <StackPanel x:Name="Devices" Spacing="6" />
+        </StackPanel>
+
+        <TextBlock x:Name="Feedback" Foreground="#FFF2F6FF" Visibility="Collapsed" FontSize="15"
+                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" HorizontalAlignment="Center" />
+        <Button x:Name="EndButton" Visibility="Collapsed" MinHeight="42" HorizontalAlignment="Stretch"
+                Content="回到本机播放" CornerRadius="10" Click="OnEnd" />
+    </StackPanel>
+</UserControl>

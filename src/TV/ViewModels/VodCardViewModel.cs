@@ -90,6 +90,34 @@ public sealed partial class VodCardViewModel : ObservableObject
 
     private bool _largeArtwork;
     private int _visualRevision;
+    private int _visibleViews;
+    // The async loader owns and disposes its token even when a card is recycled.
+    private Action? _cancelVisual;
+
+    // A card may be on the search page, the detail page and a grid at
+    // the same time. Only the last ordinary grid releases its bitmap.
+    internal void AttachCover()
+    {
+        _visibleViews++;
+        _ = LoadVisualAsync();
+    }
+
+    internal void DetachCover()
+    {
+        if (_visibleViews == 0 || --_visibleViews > 0 || _priorityLoaded || _largeArtwork) return;
+        StopVisual();
+        Poster = null;
+    }
+
+    private void StopVisual()
+    {
+        ++_visualRevision;
+        _visualLoad = null;
+        IsMetadataLoading = false;
+        var previous = _cancelVisual;
+        _cancelVisual = null;
+        previous?.Invoke();
+    }
 
     public Task LoadVisualAsync(bool priority = false, bool largeArtwork = false)
     {
@@ -97,13 +125,34 @@ public sealed partial class VodCardViewModel : ObservableObject
             (!priority || _priorityLoaded) && (!largeArtwork || _largeArtwork)) return _visualLoad;
         _priorityLoaded |= priority;
         _largeArtwork |= priority || largeArtwork;
-        _visualLoad = LoadCoreAsync(priority, _largeArtwork, ++_visualRevision);
-        return _visualLoad;
+        var previous = _cancelVisual;
+        var work = new CancellationTokenSource();
+        _cancelVisual = work.Cancel;
+        var current = RunVisualAsync(_priorityLoaded, _largeArtwork, ++_visualRevision, work);
+        _visualLoad = current;
+        previous?.Invoke();
+        return current;
+    }
+
+    private async Task RunVisualAsync(bool priority, bool large, int revision, CancellationTokenSource work)
+    {
+        try { await LoadCoreAsync(priority, large, revision, work.Token); }
+        catch (OperationCanceledException) when (work.IsCancellationRequested) { }
+        catch (Exception ex) { Diagnostics.Log($"封面加载失败 {ex.GetType().Name}"); }
+        finally
+        {
+            if (_visualRevision == revision) _cancelVisual = null;
+            work.Dispose();
+        }
     }
 
     // Only the wide lead tile requests a second image. A failed or portrait
     // "slide" must never replace the normal cover used by the grid or detail.
-    internal Task LoadFeatureAsync() => _featureLoad ??= LoadFeatureCoreAsync(Item);
+    internal Task LoadFeatureAsync()
+    {
+        if (_featureLoad is { IsCompleted: false } || _widePoster is not null) return _featureLoad ?? Task.CompletedTask;
+        return _featureLoad = LoadFeatureCoreAsync(Item);
+    }
 
     private async Task LoadFeatureCoreAsync(VodItem item)
     {
@@ -124,11 +173,10 @@ public sealed partial class VodCardViewModel : ObservableObject
         _featureLoad = null;
         if (Item.WidePicture != item.WidePicture) _widePoster = null;
         var changed = !string.Equals(Item.BestPicture, item.BestPicture, StringComparison.Ordinal);
-        var reload = _visualLoad is { IsCompleted: false } || changed && _visualLoad is not null;
+        var reload = _visualLoad is { IsCompleted: false } || changed && (_visibleViews > 0 || _visualLoad is not null);
         var large = _largeArtwork;
         var priority = _priorityLoaded;
-        _visualRevision++;
-        _visualLoad = null;
+        StopVisual();
         _priorityLoaded = false;
         _largeArtwork = false;
         IsMetadataLoading = false;
@@ -146,16 +194,31 @@ public sealed partial class VodCardViewModel : ObservableObject
         OnPropertyChanged(nameof(SpotlightMetadata));
     }
 
-    private async Task LoadCoreAsync(bool priority, bool large, int revision)
+    private async Task LoadCoreAsync(bool priority, bool large, int revision, CancellationToken token)
     {
         var item = Item;
         IsMetadataLoading = false;
         var primaryUrl = item.BestPicture;
         if (Poster is null || large)
         {
-            var fetched = await _services.Images.GetImageAsync(primaryUrl, highRes: large);
+            if (Poster == null && large && _services.Images.TryGetPreview(primaryUrl) is { } preview)
+                Poster = preview;
+            var fetched = await _services.Images.GetImageAsync(primaryUrl, large, token);
             if (revision != _visualRevision) return;
             if (fetched is not null) Poster = fetched;
+            if (Poster == null && item.WidePicture is { Length: > 0 } alternate && alternate != primaryUrl)
+            {
+                var fallback = await _services.Images.GetImageAsync(alternate, large, token);
+                if (revision != _visualRevision) return;
+                if (fallback != null) Poster = fallback;
+            }
+            if (Poster == null && item.DoubanPicture is { Length: > 0 } linked && linked != primaryUrl &&
+                NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite))
+            {
+                var fallback = await _services.Images.GetImageAsync(linked, large, token);
+                if (revision != _visualRevision) return;
+                if (fallback != null) Poster = fallback;
+            }
         }
         Rating = item.Rating ?? string.Empty;
         if (!NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite)) return;
@@ -163,14 +226,14 @@ public sealed partial class VodCardViewModel : ObservableObject
         IsMetadataLoading = true;
         try
         {
-            var metadata = priority ? await _services.Douban.GetMetadataAsync(item) : await _services.Douban.GetCachedMetadataAsync(item);
+            var metadata = priority ? await _services.Douban.GetMetadataAsync(item, token) : await _services.Douban.GetCachedMetadataAsync(item, token);
             if (revision != _visualRevision) return;
             if (metadata is null) return;
             item.DoubanId = metadata.SubjectId;
             if (Poster is null && !string.IsNullOrWhiteSpace(metadata.Picture))
             {
                 item.DoubanPicture = metadata.Picture;
-                var fetched = await _services.Images.GetImageAsync(metadata.Picture, highRes: large);
+                var fetched = await _services.Images.GetImageAsync(metadata.Picture, large, token);
                 if (revision != _visualRevision) return;
                 if (fetched is not null) Poster = fetched;
             }
@@ -182,6 +245,7 @@ public sealed partial class VodCardViewModel : ObservableObject
             }
             if (string.IsNullOrWhiteSpace(item.Description) && !string.IsNullOrWhiteSpace(metadata.Summary)) item.Content = metadata.Summary;
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Diagnostics.Log($"海报元数据加载失败: {ex.GetType().Name}"); }
         finally
         {

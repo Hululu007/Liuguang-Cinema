@@ -99,13 +99,21 @@ public static class MotionService
         {
             if (!state.TactileWired || !(state.IsPressed || state.IsHovered) ||
                 !element.DispatcherQueue.HasThreadAccess || !ReferenceEquals(element.XamlRoot, root)) continue;
-            state.IsPressed = state.IsHovered = false;
-            var visual = ElementCompositionPreview.GetElementVisual(element);
-            visual.StopAnimation(nameof(Visual.Scale));
-            visual.StopAnimation("Translation");
-            visual.Scale = Vector3.One;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
+            ReleaseTactile(element);
         }
+    }
+
+    internal static bool HasTactile(UIElement element) => States.TryGetValue(element, out var state) && state.TactileWired;
+
+    internal static void ReleaseTactile(UIElement element)
+    {
+        if (!States.TryGetValue(element, out var state) || !state.TactileWired || !(state.IsPressed || state.IsHovered)) return;
+        state.IsPressed = state.IsHovered = false;
+        var visual = ElementCompositionPreview.GetElementVisual(element);
+        visual.StopAnimation(nameof(Visual.Scale));
+        visual.StopAnimation("Translation");
+        visual.Scale = Vector3.One;
+        visual.Properties.InsertVector3("Translation", Vector3.Zero);
     }
 
     private static CompositorCache GetCache(Compositor compositor) =>
@@ -232,11 +240,30 @@ public static class MotionService
         visual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(compositor, Vector3.One, 220, EaseOutQuint(compositor), new Vector3(scale, scale, 1f)));
     }
 
-    public static void EnterPage(FrameworkElement page, PageTransitionKind kind)
+    // A Frame may reattach a cached Page while a hide animation is still
+    // unloading its children. Animate only the arriving composition visual.
+    public static void EnterPage(FrameworkElement page, PageTransitionKind kind, int direction = 0)
     {
-        // Top-level navigation, player startup and refresh are immediate. Only a change
-        // of hierarchy has a direction. Keep the first frame opaque, at native scale.
-        SlideAcross(page, kind switch { PageTransitionKind.DrillIn => 12, PageTransitionKind.DrillOut => -9, _ => 0 });
+        var visual = PrepareVisual(page);
+        visual.StopAnimation(nameof(Visual.Opacity));
+        visual.Opacity = 1;
+        visual.StopAnimation("Translation");
+        visual.Properties.InsertVector3("Translation", Vector3.Zero);
+        if (!CanAnimate || kind == PageTransitionKind.Immersive) return;
+
+        var c = visual.Compositor;
+        var distance = kind switch
+        {
+            PageTransitionKind.DrillIn => 14,
+            PageTransitionKind.DrillOut => -11,
+            _ => 8 * Math.Sign(direction)
+        };
+        var reveal = CreateScalarKeyFrame(c, 1, 196, EaseOutQuint(c), .36f);
+        reveal.InsertKeyFrame(.42f, .84f, EaseInOutSine(c));
+        visual.StartAnimation(nameof(Visual.Opacity), reveal);
+        if (distance != 0)
+            visual.StartAnimation("Translation", CreateVector3KeyFrame(c, Vector3.Zero, 236,
+                EaseOutQuint(c), new Vector3(distance, 0, 0)));
     }
 
     public static void SlideAcross(FrameworkElement element, double distance)
@@ -246,8 +273,8 @@ public static class MotionService
         visual.Properties.InsertVector3("Translation", Vector3.Zero);
         if (!CanAnimate || distance == 0) return;
         var c = visual.Compositor;
-        var from = new Vector3((float)Math.Clamp(distance, -14, 14), 0, 0);
-        visual.StartAnimation("Translation", CreateVector3KeyFrame(c, Vector3.Zero, 158, EaseOutQuint(c), from));
+        var from = new Vector3((float)Math.Clamp(distance, -12, 12), 0, 0);
+        visual.StartAnimation("Translation", CreateVector3KeyFrame(c, Vector3.Zero, 206, EaseOutQuint(c), from));
     }
 
     public static void GlideVerticalIndicator(FrameworkElement indicator, double targetY, bool animate) =>
@@ -323,6 +350,14 @@ public static class MotionService
     /// <summary>
     /// Interruptible spring-physics hover lift for poster cards and featured gallery tiles.
     /// </summary>
+    internal static void ReleaseCardHover(FrameworkElement card, FrameworkElement? overlay,
+        FrameworkElement? badge, FrameworkElement? artwork)
+    {
+        if (!States.TryGetValue(card, out var state) || !(state.IsPressed || state.IsHovered)) return;
+        state.IsPressed = false;
+        SetCardHover(card, overlay, badge, artwork, hovered: false);
+    }
+
     public static void SetCardHover(FrameworkElement card, FrameworkElement? playOverlay, FrameworkElement? playBadge, bool hovered)
         => SetCardHover(card, playOverlay, playBadge, null, hovered);
 
@@ -509,27 +544,30 @@ public static class MotionService
                 visual.StartAnimation("Translation", CreateVector3KeyFrame(c, new Vector3(0f, y, 0f), duration, EaseOutQuint(c)));
         }
 
-        void ResetPose()
-        {
-            if (!state.IsPressed && !state.IsHovered) return;
-            state.IsPressed = state.IsHovered = false;
-            var visual = PrepareVisual(element, centerPivot: true);
-            visual.StopAnimation(nameof(Visual.Scale));
-            visual.StopAnimation("Translation");
-            visual.Scale = Vector3.One;
-            visual.Properties.InsertVector3("Translation", Vector3.Zero);
-        }
-
-        element.Unloaded += (_, _) => ResetPose();
-        if (element is Control button) button.IsEnabledChanged += (_, _) => { if (!button.IsEnabled) ResetPose(); };
-        element.PointerCaptureLost += (_, _) =>
+        element.Unloaded += (_, _) => ReleaseTactile(element);
+        if (element is Control button) button.IsEnabledChanged += (_, _) => { if (!button.IsEnabled) ReleaseTactile(element); };
+        element.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) =>
         {
             if (!state.IsPressed) return;
             state.IsPressed = false;
             UpdatePose();
-        };
-        element.PointerEntered += (_, _) => { state.IsHovered = true; UpdatePose(); };
-        element.PointerExited += (_, _) => { state.IsHovered = false; state.IsPressed = false; UpdatePose(); };
+        }), handledEventsToo: true);
+        element.AddHandler(UIElement.PointerEnteredEvent, new PointerEventHandler((_, _) =>
+        {
+            if (state.IsHovered) return;
+            state.IsHovered = true;
+            UpdatePose();
+        }), handledEventsToo: true);
+        element.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler((_, args) =>
+        {
+            if (!ReferenceEquals(args.OriginalSource, element))
+            {
+                var point = args.GetCurrentPoint(element).Position;
+                if (point.X >= 0 && point.Y >= 0 && point.X < element.ActualWidth && point.Y < element.ActualHeight) return;
+            }
+            state.IsHovered = state.IsPressed = false;
+            UpdatePose();
+        }), handledEventsToo: true);
         element.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => { state.IsPressed = true; UpdatePose(); }), handledEventsToo: true);
         element.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => { state.IsPressed = false; UpdatePose(); }), handledEventsToo: true);
         element.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => { state.IsPressed = false; state.IsHovered = false; UpdatePose(); }), handledEventsToo: true);

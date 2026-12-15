@@ -278,6 +278,8 @@ public sealed partial class MainWindow
             var activeRows = LayoutElements(settings).OfType<TextBlock>().Count(t => t.Text == "使用中" && t.ActualHeight > 0);
             var lights = sourceButtons.Select(button => new { button.Content, ambient = AppBackdrop.TestTracking(button),
                 local = GlassOpticsEngine.CheckControlLight(button) }).ToArray();
+            foreach (var button in sourceButtons)
+                if (button.IsEnabled && button.IsLoaded) GlassOpticsEngine.CheckPointerExit(button, settings);
             Write(new { actions, lights, activeRows, primary = (NavList.SelectedItem as ListViewItem)?.Tag,
                 focus = NavList.Items.OfType<ListViewItem>().Select(item => item.FocusState.ToString()).ToArray() });
             if (activeRows != 1 || NavList.SelectedIndex != -1 ||
@@ -293,7 +295,7 @@ public sealed partial class MainWindow
             await Capture(name + "-accounts");
             var preferences = (Grid)settings.FindName("BiliPreferences");
             var choices = preferences.Children.OfType<AnchoredChoice>().ToArray();
-            var library = ViewModel.CloudDrive.Bilibili;
+            var library = ViewModel.Bilibili;
             var target = full ? 2 : 1;
             if (choices.Length != 2 || !ReferenceEquals(preferences.DataContext, library))
                 throw new InvalidOperationException("Bilibili preference ownership");
@@ -341,16 +343,27 @@ public sealed partial class MainWindow
             await CheckMusicCatalog();
             await SettingsCheck("summer", true);
             await NavigateAsync("cloud", false);
-            ViewModel.CloudDrive.SelectBilibili(0);
+            if (ViewModel.CloudDrive.Destinations.Any(x => x.Provider is null) ||
+                ((CloudDrivePage)ContentFrame.Content).FindName("BiliGrid") != null)
+                throw new InvalidOperationException("Bilibili retained in cloud navigation");
+            await Capture("summer-cloud");
+            await NavigateAsync("library", false);
+            await Task.Delay(300);
+            if (((LibraryPage)ContentFrame.Content).FindName("BiliLibraryEntry") is not Button { IsLoaded: true, ActualWidth: > 0 })
+                throw new InvalidOperationException("No Bilibili library entry");
+            OpenBilibiliLibrary(0);
             await Capture("summer-favorites");
-            var account = ViewModel.CloudDrive.Bilibili;
+            if (ContentFrame.Content is not BilibiliLibraryPage || NavList.SelectedItem is not ListViewItem { Tag: "library" } ||
+                !_back.TryPeek(out var previous) || previous.Tag != "library")
+                throw new InvalidOperationException("Bilibili library navigation");
+            var account = ViewModel.Bilibili;
             if (!account.NeedsLogin || account.SignedIn || account.Videos.Count != 0)
                 throw new InvalidOperationException("expected signed-out fixture");
-            var cloudFilters = LayoutElements((FrameworkElement)ContentFrame.Content)
+            var biliFilters = LayoutElements((FrameworkElement)ContentFrame.Content)
                 .OfType<AnchoredChoice>().Where(c => c.Header is "收藏排序" or "观看状态").ToArray();
-            if (cloudFilters.Length != 2 || cloudFilters[0].SelectedIndex != 2 || cloudFilters[1].SelectedIndex != 3)
+            if (biliFilters.Length != 2 || biliFilters[0].SelectedIndex != 2 || biliFilters[1].SelectedIndex != 3)
                 throw new InvalidOperationException("Bilibili shared filters");
-            cloudFilters[0].SelectedIndex = 1;
+            biliFilters[0].SelectedIndex = 1;
             await Task.Delay(260);
             var prefs = await App.Services.Database.GetSettingPairAsync("ui.bilibili.favoriteOrder", "ui.bilibili.followStatus", default);
             if (prefs != ("1", "3")) throw new InvalidOperationException("Bilibili stored filters");
@@ -360,6 +373,8 @@ public sealed partial class MainWindow
                 await NavigateAsync(tag, false);
                 await Capture("summer-" + tag, tag == "library" ? 1200 : 390);
                 if (tag == "widgets") await CheckStore();
+                if (ContentFrame.Content is CastPage cast) await cast.VerifyDockExitAsync(Write);
+                if (ContentFrame.Content is SearchPage search) search.VerifySuggestionExit();
             }
             await Frame(970, 680, 4, 125);
             await NavigateAsync("vod", false);
@@ -370,6 +385,8 @@ public sealed partial class MainWindow
             {
                 await NavigateAsync(tag, false);
                 await Capture("night-" + tag);
+                if (ContentFrame.Content is CastPage cast) await cast.VerifyDockExitAsync(Write);
+                if (ContentFrame.Content is SearchPage search) search.VerifySuggestionExit();
             }
             await Frame(1540, 900, 0, 106.75);
             await NavigateAsync("vod", false);
@@ -386,7 +403,7 @@ public sealed partial class MainWindow
         finally { if (!_closing) await ShutdownAsync(); }
     }
 
-    private static IEnumerable<DependencyObject> LayoutElements(DependencyObject element)
+    internal static IEnumerable<DependencyObject> LayoutElements(DependencyObject element)
     {
         var count = VisualTreeHelper.GetChildrenCount(element);
         for (var index = 0; index < count; index++)

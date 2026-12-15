@@ -274,7 +274,7 @@ public sealed partial class DetailPage : Page
         PickerRow.Visibility = many || vm.Lines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         PlaylistTitle.Text = many ? $"选集 · {count}" : $"播放来源 · {vm.DetailSources.Count}";
         FindSourcesButton.IsEnabled = !vm.IsFindingSources && !vm.IsDetailLoading;
-        DownloadAction.Visibility = vm.IsDownloading || play && !local && !live && !NetEaseMusicProvider.Supports(vm.SelectedCard?.SourceSite) ? Visibility.Visible : Visibility.Collapsed;
+        DownloadAction.Visibility = vm.IsDownloading || play && !local && !live && !DjMusicProvider.Supports(vm.SelectedCard?.SourceSite) && !NetEaseMusicProvider.Supports(vm.SelectedCard?.SourceSite) ? Visibility.Visible : Visibility.Collapsed;
         SearchAction.Visibility = search || local ? Visibility.Collapsed : Visibility.Visible;
         PlayAction.IsEnabled = play || search || original != null;
         PlayText.Text = original is not null ? "打开原站" : search ? "全站找片" :
@@ -402,7 +402,6 @@ public sealed partial class DetailPage : Page
     {
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _relatedCards.Reset(card);
-        if (!e.InRecycleQueue && e.Item is VodCardViewModel vm) _ = vm.LoadVisualAsync();
     }
 
     private void OnRelatedScroll(object sender, RoutedEventArgs e)
@@ -421,7 +420,7 @@ public sealed partial class DetailPage : Page
     {
         if (site is not null)
         {
-            if (MusicChartCatalogProvider.Supports(site) || NetEaseMusicProvider.Supports(site))
+            if (MusicChartCatalogProvider.Supports(site) || DjMusicProvider.Supports(site) || NetEaseMusicProvider.Supports(site))
                 return ("歌曲信息", "专辑", "歌手", "歌手");
             if (TangDouVodProvider.Supports(site))
                 return ("课程信息", "标签", "发布者", "演示");

@@ -48,7 +48,8 @@ public sealed class NativeVodProviderRouter : IDisposable
         Http.SourceHttpClient http,
         Cloud.CloudDriveService cloud,
         BilibiliVodProvider bilibili,
-        Playback.SniffService? browser = null) =>
+        Playback.SniffService? browser = null,
+        Persistence.DatabaseService? database = null) =>
         new([
             new ZhinanVodProvider(http, cloud),
             new WoggNativeProvider(http, cloud),
@@ -59,13 +60,27 @@ public sealed class NativeVodProviderRouter : IDisposable
             new QingtingRadioProvider(http),
             new NetEaseMusicProvider(http),
             new MusicChartCatalogProvider(http),
+            new DjMusicProvider(http),
+            new PublicIndexProvider(http, cloud),
+            new ShortDramaCatalogProvider(http),
             new TangDouVodProvider(http),
             new WweHighlightsProvider(http),
+            // Cold WebView + async fixtures can exceed the ordinary 12 s page budget.
+            new RenderedFeedProvider(browser is null ? null : (page, selector, token) =>
+                browser.ReadPageHtmlAsync(page, selector, RenderedFeedProvider.WeeklySelector, TimeSpan.FromSeconds(18), token)),
+            new GuaziScheduleProvider(browser is null ? null : (page, selector, token) =>
+                browser.ReadPageHtmlAsync(page, selector, TimeSpan.FromSeconds(18), token)),
+            new SportsRoomProvider(http),
             new LiveDirectoryVodProvider(http),
             new AcFunVodProvider(http),
             new FirstAidVodProvider(http),
             new XifanCatalogProvider(http),
             new AkiAnimeVodProvider(http),
+            new PublishedMacCmsProvider(http),
+            new ModuAnimeProvider(http),
+            new GiriVodProvider(http),
+            new HuaziCatalogProvider(http),
+            new DiyVodProvider(database),
             new LocalCmsCatalogProvider(),
             new ChangZhangVodProvider(http, browser is null ? null : browser.ReadPageHtmlAsync),
             new DoubanVodProvider(http),
@@ -77,11 +92,12 @@ public sealed class NativeVodProviderRouter : IDisposable
             new GimyVodProvider(http),
             new HanjuVodProvider(http),
             new ReboVodProvider(http, cloud),
-            new SeedhubVodProvider(http, cloud),
+            new SeedhubVodProvider(http, cloud, browser is null ? null : browser.ReadPageHtmlAsync),
             new ShortDramaVodProvider(http),
             new PanSouVodProvider(http, cloud),
             new PanTaVodProvider(http, cloud),
             new PanSearchVodProvider(http, cloud),
+            new PanSooVodProvider(http, cloud, database),
             new KanqiuVodProvider(http),
             new PushVodProvider(cloud),
             new MyDriveVodProvider(cloud),
@@ -96,8 +112,13 @@ public sealed class NativeVodProviderRouter : IDisposable
         ]);
 
     public static bool IsLiveRoom(SourceSite? site) =>
-        site is not null && (BilibiliLiveVodProvider.Supports(site) || LiveDirectoryVodProvider.Supports(site) ||
+        site is not null && (GuaziScheduleProvider.Supports(site) || SportsRoomProvider.Supports(site) ||
+            BilibiliLiveVodProvider.Supports(site) || LiveDirectoryVodProvider.Supports(site) ||
             QingtingRadioProvider.Supports(site) || AmnsVodProvider.IsFeiqLive(site));
+
+    // Neither expired schedules nor a previous user-entered CMS belong in the next home page.
+    internal static bool DynamicCatalog(SourceSite site) =>
+        IsLiveRoom(site) || RenderedFeedProvider.Supports(site) || KanqiuVodProvider.Supports(site) || DiyVodProvider.Supports(site);
 
     // A personal library title, radio show, first-aid lesson or creator video
     // is not a movie lookup. An explicit cross-site search remains available.
@@ -105,17 +126,24 @@ public sealed class NativeVodProviderRouter : IDisposable
         key is not ("local" or BilibiliVodProvider.LibraryKey) &&
         (site is null || site.Key != BilibiliVodProvider.LibraryKey && !IsLiveRoom(site) &&
             !FirstAidVodProvider.Supports(site) && !TangDouVodProvider.Supports(site) && !WweHighlightsProvider.Supports(site) &&
+            !RenderedFeedProvider.Supports(site) && !ShortDramaCatalogProvider.Supports(site) && !HuaziCatalogProvider.Supports(site) && !PublicIndexProvider.CatalogOnly(site) && !PublishedMacCmsProvider.CatalogOnly(site) &&
+            !DjMusicProvider.Supports(site) &&
             !MusicChartCatalogProvider.Supports(site) && !NetEaseMusicProvider.Supports(site) && !AcFunVodProvider.Supports(site));
 
-    internal static Uri? CatalogPage(SourceSite? site, VodItem? item)
+    public static Uri? CatalogPage(SourceSite? site, VodItem? item)
     {
         if (site == null || item == null || site.Key != item.SiteKey || !string.IsNullOrEmpty(item.PlayUrl)) return null;
         // Build from a validated ID and a fixed official origin. Do not launch repository URLs.
-        return MusicChartCatalogProvider.SongPage(site, item.Id) ?? XifanCatalogProvider.TitlePage(site, item.Id);
+        return MusicChartCatalogProvider.SongPage(site, item.Id) ?? XifanCatalogProvider.TitlePage(site, item.Id)
+            ?? PublicIndexProvider.TitlePage(site, item.Id) ?? HuaziCatalogProvider.TitlePage(site, item.Id)
+            ?? PublishedMacCmsProvider.TitlePage(site, item.Id) ?? SportsRoomProvider.TitlePage(site, item.Id)
+            ?? RenderedFeedProvider.TitlePage(site, item.Id) ?? GuaziScheduleProvider.TitlePage(site, item.Id) ?? ShortDramaCatalogProvider.TitlePage(site, item.Id);
     }
 
     public static bool IsSearchOnly(SourceSite site) =>
-        PanSouVodProvider.Supports(site) || PanTaVodProvider.Supports(site) || PanSearchVodProvider.Supports(site);
+        PanSouVodProvider.Supports(site) || PanTaVodProvider.Supports(site) || PanSearchVodProvider.Supports(site) || PanSooVodProvider.Supports(site);
+    internal SeedhubVodProvider? SeedCatalog => _providers.OfType<SeedhubVodProvider>().FirstOrDefault();
+
     public bool TryGet(SourceSite site, out INativeVodProvider provider)
     {
         provider = _providers.FirstOrDefault(item => item.CanHandle(site))!;

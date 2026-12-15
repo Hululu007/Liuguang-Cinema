@@ -59,6 +59,7 @@ public sealed class SourceHttpClient : IDisposable
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             MaxConnectionsPerServer = 10,
             EnableMultipleHttp2Connections = true,
+            UseProxy = !_publicOnly, // PublicHttpRoute applies the system route after validating the origin.
             ConnectCallback = _publicOnly ? ConnectPublicAsync : useSystemDns ? null : _dns.ConnectAsync,
             UseCookies = false
         });
@@ -201,6 +202,22 @@ public sealed class SourceHttpClient : IDisposable
     /// Reads at most <paramref name="maxBytes"/> from the start of a remote media segment (using HTTP Range when supported)
     /// without downloading the full object. Used for fast bounded container/bitstream metadata probing.
     /// </summary>
+    // A preview may stop as soon as its frame is decoded. Keep reads on the
+    // same loopback proxy and never attach a site session or follow it off-host.
+    internal async Task<T> ReadLocalMediaAsync<T>(Uri source, string agent, Func<Stream, CancellationToken, Task<T>> read,
+        CancellationToken cancellationToken)
+    {
+        if (!source.IsLoopback || !MediaRequestHeaders.IsHttpAddress(source)) throw new InvalidDataException();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        var headers = new Dictionary<string, string> { ["User-Agent"] = agent };
+        using var response = await SendFollowingAsync(HttpMethod.Get, source, headers, null, true, timeout.Token,
+            allowDestination: target => MediaRequestHeaders.SameOrigin(source, target)).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException("本地预览分片不可用。");
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        return await read(stream, timeout.Token).ConfigureAwait(false);
+    }
+
     public async Task<byte[]?> ReadHeadBytesAsync(
         Uri uri,
         IReadOnlyDictionary<string, string>? headers = null,
@@ -327,6 +344,22 @@ public sealed class SourceHttpClient : IDisposable
         return await ReadPayloadAsync(response, uri, maxBytes, token).ConfigureAwait(false);
     }
 
+    // Public directory forms have a fixed HTTPS destination. Do not attach
+    // a browser verification session or follow redirects with the form body.
+    internal async Task<HttpExchangeResult> PostPublicDirectoryAsync(Uri uri, IReadOnlyDictionary<string, string> headers,
+        IReadOnlyDictionary<string, string> fields, CancellationToken token)
+    {
+        if (uri.Scheme != "https" || !uri.IsDefaultPort || !IsPublicHttpAddress(uri))
+            throw new InvalidDataException("目录地址无效。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var content = new FormUrlEncodedContent(fields);
+        using var response = await SendWithSessionAsync(_client, HttpMethod.Post, uri, headers, content, timeout.Token,
+            addDefaultReferer: false, allowSession: false).ConfigureAwait(false);
+        var payload = await ReadPayloadAsync(response, uri, 2 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
+        return new HttpExchangeResult(payload, response.StatusCode, [], false);
+    }
+
     internal async Task<HttpExchangeResult> SendTrustedApiAsync(Uri uri, IReadOnlyDictionary<string, string> headers,
         string? jsonBody, int maxBytes, TimeSpan requestTimeout, CancellationToken token, Func<Uri, bool>? allowRedirect = null)
     {
@@ -388,41 +421,40 @@ public sealed class SourceHttpClient : IDisposable
     }
 
     internal static ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken token) =>
-        ConnectPublicAsync(context, 1, token);
+        ConnectPublicCoreAsync(context, 1, HttpClient.DefaultProxy, token);
 
-    internal static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, int fallbackResolver, CancellationToken token)
+    internal static readonly HttpRequestOptionsKey<bool> RecheckWidgetDns = new("TV.Widget.RecheckDns");
+
+    internal static bool CanRecheckWidgetDns(string host, IPAddress[] addresses) =>
+        addresses.Length > 0 && !IPAddress.TryParse(host, out _) && !DnsResolverService.IsLocalOrLanHost(host) &&
+        addresses.All(IsPublicAddress);
+
+    // The host chooses an HTTPS route after pinning public addresses. Widgets
+    // never supply a proxy, see its details, or send credentials to CONNECT.
+    internal static ValueTask<Stream> ConnectWidgetAsync(SocketsHttpConnectionContext context, CancellationToken token) =>
+        ConnectPublicCoreAsync(context, DnsResolverService.WidgetPublicDns,
+            context.InitialRequestMessage.RequestUri?.Scheme == "https" ? HttpClient.DefaultProxy : null, token);
+
+    private static async ValueTask<Stream> ConnectPublicCoreAsync(SocketsHttpConnectionContext context, int fallbackResolver,
+        IWebProxy? systemProxy, CancellationToken token)
     {
         var host = context.DnsEndPoint.Host;
+        var origin = context.InitialRequestMessage.RequestUri;
+        if (origin is null || !string.Equals(origin.IdnHost, host, StringComparison.OrdinalIgnoreCase) ||
+            origin.Port != context.DnsEndPoint.Port)
+            throw new HttpRequestException("连接目标与已验证的请求不一致。");
         if (DnsResolverService.IsLocalOrLanHost(host) && !IPAddress.TryParse(host, out _)) throw new HttpRequestException("禁止访问本地网络地址。");
         var addresses = IPAddress.TryParse(host, out var literal)
             ? [literal]
             : await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
-        if (NeedsPublicDnsFallback(host, addresses))
+        var recheck = fallbackResolver == DnsResolverService.WidgetPublicDns &&
+            context.InitialRequestMessage.Options.TryGetValue(RecheckWidgetDns, out var retry) && retry &&
+            CanRecheckWidgetDns(host, addresses);
+        if (NeedsPublicDnsFallback(host, addresses) || recheck)
             addresses = await ResolvePublicDnsAsync(host, fallbackResolver, token).ConfigureAwait(false);
-        if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address)))
-            throw new HttpRequestException("目标地址未通过公网安全校验。");
-        Exception? last = null;
-        foreach (var address in addresses)
-        {
-            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            try
-            {
-                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), token).AsTask()
-                    .WaitAsync(TimeSpan.FromSeconds(8), token).ConfigureAwait(false);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch (Exception ex) when (!token.IsCancellationRequested)
-            {
-                last = ex;
-                socket.Dispose();
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
-        }
-        throw new HttpRequestException("无法连接公网目标。", last);
+        var routeOrigin = fallbackResolver == DnsResolverService.WidgetPublicDns
+            ? new Uri(origin.GetLeftPart(UriPartial.Authority)) : origin;
+        return await PublicHttpRoute.OpenAsync(routeOrigin, addresses, systemProxy, token).ConfigureAwait(false);
     }
 
     private static readonly HttpClient PublicDnsHttp = new(new SocketsHttpHandler
@@ -442,10 +474,24 @@ public sealed class SourceHttpClient : IDisposable
         return bytes.Length == 4 && bytes[0] == 198 && bytes[1] is 18 or 19;
     }
 
-    private static async Task<IPAddress[]> ResolvePublicDnsAsync(string host, int provider, CancellationToken token)
+    // A screenful of covers may create several connections to one CDN at
+    // once. Share the bounded DNS lookup; cancellation belongs to each waiter.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<IPAddress[]>>> PublicDnsReads =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static Task<IPAddress[]> ResolvePublicDnsAsync(string host, int provider, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         var cacheKey = $"{provider}/{host}";
-        if (PublicDnsCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Addresses;
+        if (PublicDnsCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+            return Task.FromResult(cached.Addresses);
+        return SharedRequests.ReadAsync(PublicDnsReads, cacheKey, () => LookupPublicDnsAsync(host, provider, cacheKey), token);
+    }
+
+    private static async Task<IPAddress[]> LookupPublicDnsAsync(string host, int provider, string cacheKey)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var token = timeout.Token;
         // A VPN's synthetic DNS address is never connected to. Resolve the hostname through
         // the fixed HTTPS resolver, validate every result, then pin the actual socket to that IP.
         var addresses = await DnsResolverService.QueryDohAsync(PublicDnsHttp, host, provider, token).ConfigureAwait(false);

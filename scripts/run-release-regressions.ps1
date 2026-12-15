@@ -7,6 +7,7 @@ param(
     [switch]$DesktopOnly,
     [switch]$WidgetsOnly,
     [switch]$VerifyWidgetNetwork,
+    [switch]$VerifyCastDiscovery,
     [switch]$VerifyPublishedWidgets,
     [string]$WidgetPath,
     [ValidateRange(1, 64)][int]$WidgetModule,
@@ -25,7 +26,7 @@ if ($WidgetCategory -and !$WidgetModule) { throw '-WidgetCategory requires -Widg
 if ($WidgetModule -and !$WidgetPath) { throw '-WidgetModule requires -WidgetPath.' }
 if ($WidgetPath) {
     if ($VerifyDefaultService -or $RepositoryAdaptationOnly -or $DesktopOnly -or $WidgetsOnly -or
-        $VerifyWidgetNetwork -or $VerifyPublishedWidgets -or $ShaderOnly -or $VerifyPython -or
+        $VerifyWidgetNetwork -or $VerifyCastDiscovery -or $VerifyPublishedWidgets -or $ShaderOnly -or $VerifyPython -or
         $VerifyBundledRuntimes -or $PlaybackStressMedia -or $DecodeToMemory) {
         throw 'Run -WidgetPath separately from regression checks.'
     }
@@ -67,6 +68,7 @@ $regressionExitCode = 1
     ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/widget-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/casting-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/debug-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/amns-native-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/shader-regressions.cs"' -f $PSScriptRoot) |
@@ -82,6 +84,7 @@ try {
     if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
     if ($DesktopOnly) { $launchArgs += '--desktop-only' }
     if ($WidgetsOnly) { $launchArgs += '--widgets-only' }
+    if ($VerifyCastDiscovery) { $launchArgs += '--verify-cast-discovery' }
     if ($VerifyWidgetNetwork) { $launchArgs += '--widget-network' }
     if ($VerifyPublishedWidgets) { $launchArgs += '--published-widgets' }
     if ($ShaderOnly) { $launchArgs += '--shader-only' }

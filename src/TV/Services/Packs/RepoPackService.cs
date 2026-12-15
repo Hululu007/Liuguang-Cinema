@@ -119,6 +119,7 @@ public sealed class RepoPackService : IDisposable
             MaxConnectionsPerServer = 8,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             UseCookies = false,
+            UseProxy = false, // PublicHttpRoute selects the system proxy after validation.
             ConnectCallback = SourceHttpClient.ConnectPublicAsync
         };
         _downloads = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };

@@ -8,14 +8,14 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
     private readonly object _sync = new();
     private readonly List<byte[]> _chunks = [];
     private readonly List<TaskCompletionSource<bool>> _waiters = [];
-    private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _length;
     private long _expectedLength = -1;
     private bool _completed;
     private Exception? _error;
     private bool _disposed;
 
-    internal Task Ready => _ready.Task;
+    internal Task<bool> Ready => _ready.Task;
     internal string ContentType { get; private set; } = "video/mp2t";
     internal long ContentLength => Volatile.Read(ref _expectedLength);
     internal int Length => Volatile.Read(ref _length);
@@ -30,7 +30,7 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
             _expectedLength = expectedLength;
             ContentType = contentType;
         }
-        _ready.TrySetResult();
+        _ready.TrySetResult(true);
     }
 
     internal void Append(ReadOnlySpan<byte> data)
@@ -86,7 +86,9 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
             notify = [.. _waiters];
             _waiters.Clear();
         }
-        _ready.TrySetException(error);
+        // An abandoned look-ahead download may never have a reader. Report
+        // failure as data. Error and ReadAsync retain the original exception.
+        _ready.TrySetResult(false);
         foreach (var waiter in notify) waiter.TrySetResult(false);
     }
 

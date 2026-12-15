@@ -38,14 +38,8 @@ internal sealed class AndroidCompatCmsFallback(SourceHttpClient http)
                 var payload = await http.GetBytesAsync(builder.Uri.AbsoluteUri, headers, maxBytes: 4 * 1024 * 1024,
                     cancellationToken: token, requestTimeout: timeout, scopeRedirectHeaders: true).ConfigureAwait(false);
                 var text = SourceHttpClient.DecodeText(payload.Content).TrimStart('\uFEFF', '\r', '\n', ' ', '\t');
-                if (text.Length == 0 || text[0] != '{') continue;
-                using var document = JsonDocument.Parse(text);
-                var root = document.RootElement;
-                var hasList = root.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array;
-                var hasClasses = root.TryGetProperty("class", out var classes) && classes.ValueKind == JsonValueKind.Array;
-                if (!hasList && !hasClasses || root.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.False ||
-                    root.TryGetProperty("code", out var code) && int.TryParse(code.ToString(), out var status) && status >= 400) continue;
-                var response = JsonSerializer.Deserialize<CmsResponse>(text, JsonUtil.Options);
+                if (text.Length == 0 || text[0] is not ('{' or '[')) continue;
+                var response = Vod.CmsPayload.ReadJson(text, out var hasList);
                 if (response is null) continue;
                 response.List ??= [];
                 response.Categories ??= [];
@@ -53,6 +47,12 @@ internal sealed class AndroidCompatCmsFallback(SourceHttpClient http)
                 response.Categories.RemoveAll(item => item is null || string.IsNullOrWhiteSpace(item.Id));
                 if (action == "home" && response.List.Count == 0 && response.Categories.Count == 0 ||
                     action != "home" && !hasList || action == "detail" && response.List.Count == 0) continue;
+                if (action == "detail")
+                {
+                    if (!request.TryGetValue("id", out var wanted) || wanted is null ||
+                        Vod.CmsPayload.MatchDetail(response.List, wanted.ToString() ?? "") is not { } match) continue;
+                    response.List = [match];
+                }
                 response.Page = NormalizePage(response.Page, 1);
                 response.PageCount = NormalizePage(response.PageCount, 1);
                 response.Limit = NormalizePage(response.Limit, 0);

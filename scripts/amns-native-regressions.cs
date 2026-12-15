@@ -112,7 +112,9 @@ internal static class AmnsNativeRegressions
                 api + " accepts saved public media in C# without forwarding catalog credentials");
             check(await Throws<InvalidDataException>(() => router.ResolvePlayAsync(site, "line", "http://127.0.0.1/private.mp4")),
                 api + " rejects loopback in a saved URL");
-            check(site.IsSupported && router.CanSearch(site), api + " keeps incomplete protocols distinct from a site without a catalog");
+            check(site.IsSupported && router.CanSearch(site) == (api == "Bddj") &&
+                (api == "Bddj" || router.DescribeCatalog(site) == "AmnsPending"),
+                api + " retains saved-link support and only dispatches search if the catalog has a mapping");
             if (api == "Bddj")
             {
                 check(await Throws<InvalidDataException>(() => router.ResolvePlayAsync(site, "line", "malformed!")),

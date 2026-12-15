@@ -98,7 +98,7 @@ public sealed class SpiderVodClient
             ? SearchHuaziAsync(site, keyword, page, _http, cancellationToken)
             : SendAsync(site, "search", new() { ["keyword"] = keyword, ["pg"] = page.ToString(System.Globalization.CultureInfo.InvariantCulture) }, cancellationToken);
 
-    private static async Task<CmsResponse> SearchHuaziAsync(SourceSite site, string keyword, int page,
+    internal static async Task<CmsResponse> SearchHuaziAsync(SourceSite site, string keyword, int page,
         SourceHttpClient http, CancellationToken token)
     {
         keyword = keyword.Trim();

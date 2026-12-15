@@ -10,20 +10,9 @@
         <Grid Grid.Column="1" ColumnSpacing="10">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <TextBlock Text="{Binding Destination.Title}" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-            <Grid Grid.Column="1" Visibility="{Binding InBilibili, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
-                <Button x:Name="GoUpButton" Content="返回上级" Command="{Binding GoUpCommand}"
+                <Button Grid.Column="1" x:Name="GoUpButton" Content="返回上级" Command="{Binding GoUpCommand}"
                         Visibility="{Binding CanGoUp, Converter={StaticResource BoolToVisibility}}"
                         Click="OnGoUpVisualClick" Style="{StaticResource SecondaryButtonStyle}" />
-            </Grid>
-            <Grid Grid.Column="1" Visibility="{Binding InBilibili, Converter={StaticResource BoolToVisibility}}">
-                <Button x:Name="BiliManage" Style="{StaticResource SecondaryButtonStyle}" Click="OnBiliLogin"
-                        Visibility="{Binding Bilibili.SignedIn, Converter={StaticResource BoolToVisibility}}" AutomationProperties.Name="管理 B 站账号">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <controls:LineIcon IconSize="19" PathData="{StaticResource IconBili}" />
-                        <TextBlock Text="{Binding Bilibili.AccountLabel}" MaxWidth="184" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                    </StackPanel>
-                </Button>
-            </Grid>
             <Button x:Name="CloudRefreshButton" Grid.Column="2" Style="{StaticResource IconButtonStyle}" Click="OnRefreshClick"
                     AutomationProperties.Name="刷新" ToolTipService.ToolTip="刷新 (F5)">
                 <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="19" />
@@ -33,7 +22,7 @@
             <Grid x:Name="AccountTrackHost">
                 <ListView x:Name="AccountStrip" ItemsSource="{Binding Destinations}" SelectedItem="{Binding Destination, Mode=TwoWay}"
                           ItemContainerStyle="{StaticResource SearchScopeNavItemStyle}" SelectionMode="Single"
-                          ContainerContentChanging="OnAccountContainerChanging" AutomationProperties.Name="云盘与 B 站"
+                          ContainerContentChanging="OnAccountContainerChanging" AutomationProperties.Name="云盘账号"
                           Background="Transparent" BorderThickness="0" Padding="0,0,5,0" ScrollViewer.HorizontalScrollMode="Disabled">
                     <ListView.ItemContainerTransitions><TransitionCollection /></ListView.ItemContainerTransitions>
                     <ListView.ItemTemplate>
@@ -54,8 +43,7 @@
                         HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4,0,0,0" Opacity="0" IsHitTestVisible="False" />
             </Grid>
         </controls:GlassSurface>
-        <Grid Grid.Row="1" Grid.Column="1">
-        <Grid x:Name="DriveHost" RowSpacing="10" Visibility="{Binding InBilibili, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
+        <Grid x:Name="DriveHost" Grid.Column="1" Grid.Row="1" RowSpacing="10">
             <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
         <controls:GlassSurface x:Name="PathBar" Style="{StaticResource AppBarGlassStyle}" Padding="12,8"
                                Visibility="{Binding HasRequiredLogin, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
@@ -173,67 +161,6 @@
 
             <TextBlock Grid.Row="2" Text="{Binding StatusMessage}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis"
                        Visibility="{Binding ShowFooter, Converter={StaticResource BoolToVisibility}}" />
-        </Grid>
-        <Grid x:Name="BiliHost" Visibility="{Binding InBilibili, Converter={StaticResource BoolToVisibility}}">
-            <Grid DataContext="{Binding Bilibili}" RowSpacing="10">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-                <Grid Visibility="{Binding SignedIn, Converter={StaticResource BoolToVisibility}}" ColumnSpacing="10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                    <Grid Visibility="{Binding IsFavorites, Converter={StaticResource BoolToVisibility}}" ColumnSpacing="10">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <controls:AnchoredChoice Header="收藏夹" ShowHeader="False" PlaceholderText="收藏夹" ItemsSource="{Binding Folders}"
-                            SelectedItem="{Binding SelectedFolder, Mode=TwoWay}" MinWidth="100" HorizontalAlignment="Stretch"
-                            Height="44" AutomationProperties.Name="选择收藏夹" />
-                        <controls:AnchoredChoice Grid.Column="1" Header="收藏排序" ShowHeader="False" Height="44" MinWidth="120"
-                            Options="最近收藏|最近投稿|最多播放" SelectedIndex="{Binding FavoriteOrder, Mode=TwoWay}" AutomationProperties.Name="收藏排序" />
-                    </Grid>
-                    <controls:AnchoredChoice Header="观看状态" Options="全部|想看|在看|看过" Height="44" MinWidth="202"
-                        HorizontalAlignment="Left" SelectedIndex="{Binding FollowStatus, Mode=TwoWay}" AutomationProperties.Name="筛选观看状态"
-                        Visibility="{Binding IsFavorites, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
-                    <Grid x:Name="BiliSearchGroup" Grid.Column="1" ColumnSpacing="10">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <TextBox x:Name="BiliQuery" Width="236" Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                            MinHeight="44" MaxLength="100" PlaceholderText="{Binding Placeholder}" KeyDown="OnBiliSearchKeyDown" AutomationProperties.Name="查找 B 站内容" />
-                        <Button Grid.Column="1" Content="{Binding SearchLabel}" Style="{StaticResource PrimaryButtonStyle}" Command="{Binding SearchCommand}" />
-                    </Grid>
-                </Grid>
-                <GridView Grid.Row="1" x:Name="BiliGrid" ItemsSource="{Binding Videos}" SelectionMode="None" IsItemClickEnabled="True"
-                          Background="Transparent" ItemClick="OnBiliClick" AutomationProperties.Name="{Binding SectionName}"
-                          Loaded="OnBiliGridLoaded" SizeChanged="OnBiliGridSizeChanged" Padding="0,2,0,10"
-                          controls:ViewportPaging.Command="{Binding MoreCommand}" controls:ViewportPaging.More="{Binding HasMore}"
-                          controls:ViewportPaging.Busy="{Binding Busy}" ScrollViewer.HorizontalScrollMode="Disabled">
-                    <GridView.ItemsPanel><ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal" /></ItemsPanelTemplate></GridView.ItemsPanel>
-                    <GridView.ItemContainerStyle>
-                        <Style TargetType="GridViewItem">
-                            <Setter Property="Padding" Value="0" />
-                            <Setter Property="Margin" Value="0" />
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
-                            <Setter Property="CornerRadius" Value="{StaticResource RadiusControl}" />
-                        </Style>
-                    </GridView.ItemContainerStyle>
-                    <GridView.ItemTemplate>
-                        <DataTemplate>
-                            <controls:LibraryPoster Title="{Binding Item.Name}" Subtitle="{Binding Item.Director}" EpisodeLabel="{Binding Badge}"
-                                                    Picture="{Binding Item.Picture}" Margin="0,4,14,16" />
-                        </DataTemplate>
-                    </GridView.ItemTemplate>
-                </GridView>
-                <ProgressBar Grid.Row="1" VerticalAlignment="Top" Height="2" IsIndeterminate="{Binding Busy}" Visibility="{Binding Busy, Converter={StaticResource BoolToVisibility}}" />
-                <StackPanel Grid.Row="1" Spacing="15" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460"
-                            Visibility="{Binding EmptyText, Converter={StaticResource StringToVisibility}}">
-                    <controls:LineIcon PathData="{StaticResource IconBili}" IconSize="46" Foreground="{ThemeResource SelectionIndicatorBrush}" HorizontalAlignment="Center" />
-                    <TextBlock Text="{Binding EmptyText}" Style="{StaticResource SectionTitleText}" TextAlignment="Center" TextWrapping="Wrap" />
-                    <Button Content="扫码登录" Style="{StaticResource PrimaryButtonStyle}" Click="OnBiliLogin" HorizontalAlignment="Center"
-                            Visibility="{Binding NeedsLogin, Converter={StaticResource BoolToVisibility}}" AutomationProperties.Name="扫码登录哔哩哔哩" />
-                </StackPanel>
-                <TextBlock Grid.Row="2" Text="{Binding Notice}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"
-                           Visibility="{Binding Notice, Converter={StaticResource StringToVisibility}}" />
-            </Grid>
-        </Grid>
         </Grid>
     </Grid>
 </Page>

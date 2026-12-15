@@ -35,6 +35,7 @@ public sealed partial class BailianSubtitleService : IDisposable
             MaxConnectionsPerServer = 8,
             AllowAutoRedirect = false
         };
+        handler.UseProxy = false; // PublicHttpRoute selects the system proxy after validation.
         handler.ConnectCallback = SourceHttpClient.ConnectPublicAsync;
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
         _ownsHttp = true;

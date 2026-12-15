@@ -12,6 +12,8 @@ public sealed class CmsClient
 
     public CmsClient(SourceHttpClient http) => _http = http;
 
+    internal bool PublicDirectory { get; init; }
+
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
     {
         EnsureSupported(site);
@@ -41,7 +43,16 @@ public sealed class CmsClient
     {
         EnsureSupported(site);
         var response = await FetchAsync(site, BuildUrl(site.Api, ("ac", "videolist"), ("ids", id)), cancellationToken).ConfigureAwait(false);
-        var item = Prepare(response, site).List.FirstOrDefault() ?? throw new InvalidDataException("详情接口没有返回该资源。");
+        var item = CmsPayload.MatchDetail(Prepare(response, site).List, id);
+        if (item is null)
+        {
+            // Some MacCMS variants treat videolist as the latest list and
+            // only honour ids on detail. Never fall through to the first row.
+            cancellationToken.ThrowIfCancellationRequested();
+            response = await FetchAsync(site, BuildUrl(site.Api, ("ac", "detail"), ("ids", id)), cancellationToken).ConfigureAwait(false);
+            item = CmsPayload.MatchDetail(Prepare(response, site).List, id)
+                ?? throw new InvalidDataException("详情接口没有返回该资源。");
+        }
         item.Content = PlaybackParsing.StripHtml(item.Content);
         item.Blurb = PlaybackParsing.StripHtml(item.Blurb);
         return item;
@@ -49,7 +60,10 @@ public sealed class CmsClient
 
     private async Task<CmsResponse> FetchAsync(SourceSite site, string url, CancellationToken cancellationToken)
     {
-        var text = (await _http.GetStringAsync(url, site.GetHeaders(), cancellationToken).ConfigureAwait(false)).Trim().Trim('\uFEFF');
+        var content = PublicDirectory
+            ? await Native.PublicCatalog.ReadAsync(_http, new Uri(url), cancellationToken).ConfigureAwait(false)
+            : await _http.GetStringAsync(url, site.GetHeaders(), cancellationToken).ConfigureAwait(false);
+        var text = content.Trim().Trim('\uFEFF').TrimStart();
         try
         {
             if (text.StartsWith('<')) return ParseXml(text);
@@ -60,8 +74,8 @@ public sealed class CmsClient
                 if (open < 0 || close <= open) throw new InvalidDataException("站点返回了不完整的 JSONP 响应。");
                 text = text[(open + 1)..close].Trim();
             }
-            if (!text.StartsWith('{')) throw new InvalidDataException("站点返回了非 JSON/XML 内容。");
-            return JsonSerializer.Deserialize<CmsResponse>(text, JsonUtil.Options) ?? new CmsResponse();
+            if (!text.StartsWith('{') && !text.StartsWith('[')) throw new InvalidDataException("站点返回了非 JSON/XML 内容。");
+            return CmsPayload.ReadJson(text) ?? throw new InvalidDataException("站点未返回有效的 CMS 目录。");
         }
         catch (Exception ex) when (ex is JsonException or FormatException or System.Xml.XmlException)
         {
@@ -71,11 +85,14 @@ public sealed class CmsClient
 
     private static CmsResponse Prepare(CmsResponse response, SourceSite site)
     {
+        response.List.RemoveAll(item => item is null);
+        response.Categories.RemoveAll(category => category is null);
         foreach (var item in response.List)
         {
             item.SiteKey = site.Key;
             item.SiteName = site.Name;
             item.Picture = NormalizeUrl(item.Picture, site.Api);
+            item.WidePicture = NormalizeUrl(item.WidePicture, site.Api);
             item.Content = PlaybackParsing.StripHtml(item.Content);
             item.Blurb = PlaybackParsing.StripHtml(item.Blurb);
         }
@@ -93,38 +110,47 @@ public sealed class CmsClient
         });
         var document = XDocument.Load(reader);
         var root = document.Root ?? throw new InvalidDataException("XML 根节点为空。");
+        var ns = root.Name.Namespace;
+        var list = root.Element(ns + "list");
+        var classes = root.Element(ns + "class");
+        if (list == null && classes == null) throw new InvalidDataException("XML 缺少 CMS 目录。");
+        int Number(string key) => ParseInt(list?.Attribute(key)?.Value ?? root.Element(ns + key)?.Value ?? root.Attribute(key)?.Value);
         var response = new CmsResponse
         {
-            Page = ParseInt(root.Element("page")?.Value),
-            PageCount = ParseInt(root.Element("pagecount")?.Value),
-            Total = ParseInt(root.Element("total")?.Value),
-            Limit = ParseInt(root.Element("limit")?.Value)
+            Page = Number("page"),
+            PageCount = Number("pagecount"),
+            Total = Number("total"),
+            Limit = Number("limit") is > 0 and var size ? size : Number("pagesize")
         };
-        response.Categories = root.Element("class")?.Elements("ty").Select(element => new VodCategory
+        CmsPayload.CompletePaging(response);
+        response.Categories = classes?.Elements(ns + "ty").Select(element => new VodCategory
         {
             Id = element.Attribute("id")?.Value ?? string.Empty,
             Name = element.Value.Trim()
         }).Where(item => item.Name.Length > 0).ToList() ?? [];
-        response.List = root.Element("list")?.Elements("video").Select(ParseXmlVideo).ToList() ?? [];
+        response.List = list?.Elements(ns + "video").Select(ParseXmlVideo).ToList() ?? [];
         return response;
     }
 
     private static VodItem ParseXmlVideo(XElement video)
     {
+        var ns = video.Name.Namespace;
+        var type = video.Element(ns + "type");
         var item = new VodItem
         {
             Id = Value(video, "id"), Name = Value(video, "name"), Picture = Value(video, "pic"),
             Remarks = Value(video, "note"), Year = Value(video, "year"), Area = Value(video, "area"),
             Director = Value(video, "director"), Actor = Value(video, "actor"), Content = Value(video, "des"),
-            TypeId = Value(video, "type"), TypeName = video.Element("type")?.Attribute("name")?.Value ?? string.Empty
+            TypeId = Value(video, "tid") is { Length: > 0 } categoryId ? categoryId : type?.Attribute("id")?.Value ?? Value(video, "type"),
+            TypeName = type?.Attribute("name")?.Value ?? (Value(video, "tid").Length > 0 ? Value(video, "type") : "")
         };
-        var lines = video.Element("dl")?.Elements("dd").ToList() ?? [];
+        var lines = video.Element(ns + "dl")?.Elements(ns + "dd").Where(line => !string.IsNullOrWhiteSpace(line.Value)).ToList() ?? [];
         item.PlayFrom = string.Join("$$$", lines.Select(line => line.Attribute("flag")?.Value ?? "默认"));
         item.PlayUrl = string.Join("$$$", lines.Select(line => line.Value.Trim()));
         return item;
     }
 
-    private static string Value(XElement element, string name) => element.Element(name)?.Value.Trim() ?? string.Empty;
+    private static string Value(XElement element, string name) => element.Element(element.Name.Namespace + name)?.Value.Trim() ?? string.Empty;
     private static int ParseInt(string? value) => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) ? number : 0;
 
     private static string NormalizeUrl(string value, string baseUrl)
@@ -140,22 +166,18 @@ public sealed class CmsClient
             : string.Empty;
     }
 
+    internal static bool HasEndpoint(SourceSite site) =>
+        Uri.TryCreate(site.Api, UriKind.Absolute, out var api) && api.Scheme is "http" or "https" && api.UserInfo.Length == 0;
+
     private static void EnsureSupported(SourceSite site)
     {
         if (!site.IsSupported) throw new NotSupportedException($"{site.Name} 依赖专用爬虫，当前版本无法直接运行。");
-        if (!Uri.TryCreate(site.Api, UriKind.Absolute, out var api) || api.Scheme is not ("http" or "https") || api.UserInfo.Length > 0)
+        if (!HasEndpoint(site))
             throw new InvalidDataException($"{site.Name} 的 API 地址无效。");
     }
 
     private static string BuildUrl(string api, params (string Key, string Value)[] parameters) => BuildUrl(api, (IEnumerable<(string Key, string Value)>)parameters);
 
-    private static string BuildUrl(string api, IEnumerable<(string Key, string Value)> parameters)
-    {
-        var builder = new UriBuilder(api);
-        var query = new List<string>();
-        if (!string.IsNullOrWhiteSpace(builder.Query)) query.Add(builder.Query.TrimStart('?'));
-        query.AddRange(parameters.Select(pair => $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value)}"));
-        builder.Query = string.Join('&', query);
-        return builder.Uri.ToString();
-    }
+    private static string BuildUrl(string api, IEnumerable<(string Key, string Value)> parameters) =>
+        CmsPayload.WithQuery(new Uri(api), parameters).AbsoluteUri;
 }

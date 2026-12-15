@@ -12,18 +12,18 @@ using TV.Services.Playback;
 
 namespace TV.Services.Casting;
 
-internal sealed record CastOffer(Guid Id, string Title, IPAddress Sender, Uri? InternetMedia, string? LocalMedia, bool IsMusic = false);
+internal sealed record CastOffer(Guid Id, string Title, IPAddress Sender, Uri? InternetMedia, string? LocalMedia, bool IsMusic = false, bool FromBrowser = false);
 internal sealed record CastLaunch(CastOffer Offer, bool Paused, TimeSpan? Position, int? Volume, bool? Muted);
 internal enum CastOperation { Play, Pause, Stop, Seek, Volume, Mute }
 internal enum CastOfferResult { Ready, Busy, Unavailable }
-internal sealed record CastControl(Guid Id, CastOperation Operation, double Value = 0);
+internal sealed record CastControl(Guid Id, CastOperation Operation, double Value = 0, long Sequence = 0);
 internal sealed record CastStatus(string State, TimeSpan Position, TimeSpan Duration, int Volume, bool Muted, bool CanSeek = false)
 {
     public static readonly CastStatus Idle = new("NO_MEDIA_PRESENT", TimeSpan.Zero, TimeSpan.Zero, 100, false);
 }
 internal sealed record CastDiscovery(CastInterface[] Interfaces, bool IsDiscoverable);
 
-internal sealed class CastNetwork : IAsyncDisposable
+internal sealed partial class CastNetwork : IAsyncDisposable
 {
     private const long MaximumVideoBytes = 2L * 1024 * 1024 * 1024;
     private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -42,12 +42,14 @@ internal sealed class CastNetwork : IAsyncDisposable
     private CastStatus _status = CastStatus.Idle;
     private Task? _discoveryTask;
     private int _port;
-    private int _uploading;
     private int _searches;
     private int _disposed;
 
-    internal CastNetwork()
+    private readonly bool _loopbackOnly;
+
+    internal CastNetwork(bool loopbackOnly = false)
     {
+        _loopbackOnly = loopbackOnly;
         DeviceName = $"流光影院 · {Environment.MachineName}";
         var identity = SHA256.HashData(Encoding.UTF8.GetBytes("LiuguangCinema:Dlna:" + Environment.MachineName + ":" + AppPaths.Root));
         var uuid = "uuid:" + new Guid(identity.AsSpan(0, 16)).ToString("D");
@@ -59,7 +61,7 @@ internal sealed class CastNetwork : IAsyncDisposable
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(server =>
         {
-            server.Listen(IPAddress.Any, 0);
+            server.Listen(loopbackOnly ? IPAddress.Loopback : IPAddress.Any, 0);
             server.AddServerHeader = false;
             server.Limits.MaxConcurrentConnections = 24;
             server.Limits.MaxRequestBodySize = MaximumVideoBytes;
@@ -80,13 +82,19 @@ internal sealed class CastNetwork : IAsyncDisposable
     {
         await _host.StartAsync(cancellationToken).ConfigureAwait(false);
         _port = new Uri(_host.Urls.Single()).Port;
-        UpdateDiscovery(CastInterface.ReadAvailable(), false);
+        if (_loopbackOnly)
+        {
+            UpdateDiscovery([new CastInterface(IPAddress.Loopback, 0, 8, "Local")], false);
+            return;
+        }
+        UpdateDiscovery(await Task.Run(CastInterface.ReadAvailable, cancellationToken).ConfigureAwait(false), false);
         _discoveryTask = Task.Run(() => _ssdp.RunAsync(_lifetime.Token), CancellationToken.None);
     }
 
     internal void UpdateDiscovery(CastInterface[] networks, bool discoverable) =>
         Volatile.Write(ref _discovery, new CastDiscovery(networks, discoverable));
 
+    internal void RefreshDiscovery() => _ssdp.Refresh();
     internal void RecordSearch() => Interlocked.Increment(ref _searches);
     public Uri SenderAddress(CastInterface network) => Address(network, "sender/" + _session);
     internal Uri DeviceDescriptionAddress(CastInterface network) => Address(network, "upnp/device.xml");
@@ -107,7 +115,8 @@ internal sealed class CastNetwork : IAsyncDisposable
             {
                 // 手机重试同一个 SetAVTransportURI 时保留原来的确认卡和已收到的控制状态。
                 if (SameStream(pending.Offer, offer)) return CastOfferResult.Ready;
-                if (!pending.Offer.Sender.Equals(offer.Sender) || offer.LocalMedia is not null) return CastOfferResult.Busy;
+                if (pending.Offer.FromBrowser || offer.FromBrowser ||
+                    !pending.Offer.Sender.Equals(offer.Sender) || offer.LocalMedia is not null) return CastOfferResult.Busy;
                 DeleteVideo(pending.Offer.LocalMedia);
             }
             else if (_active is { } active && SameStream(active, offer)) return CastOfferResult.Ready;
@@ -120,6 +129,7 @@ internal sealed class CastNetwork : IAsyncDisposable
     }
 
     private static bool SameStream(CastOffer first, CastOffer second) =>
+        !first.FromBrowser && !second.FromBrowser &&
         first.InternetMedia is not null && first.InternetMedia.Equals(second.InternetMedia) && first.Sender.Equals(second.Sender);
 
     private void ExpireOffer()
@@ -188,8 +198,9 @@ internal sealed class CastNetwork : IAsyncDisposable
         lock (_gate)
         {
             ExpireOffer();
-            if (_pending is { Offer.InternetMedia: { } pendingMedia } pending && pending.Offer.Sender.Equals(sender))
+            if (_pending is { Offer.FromBrowser: false, Offer.InternetMedia: { } pendingMedia } pending && pending.Offer.Sender.Equals(sender))
                 return (_status with { State = "TRANSITIONING", Position = TimeSpan.Zero, Duration = TimeSpan.Zero, CanSeek = false }, pendingMedia);
+            if (_active is { FromBrowser: true }) return (CastStatus.Idle, null);
             return (_status, _active?.Sender.Equals(sender) == true ? _active.InternetMedia : null);
         }
     }
@@ -200,7 +211,7 @@ internal sealed class CastNetwork : IAsyncDisposable
         lock (_gate)
         {
             ExpireOffer();
-            if (_pending is { Offer.InternetMedia: not null } pending && pending.Offer.Sender.Equals(sender))
+            if (_pending is { Offer.FromBrowser: false, Offer.InternetMedia: not null } pending && pending.Offer.Sender.Equals(sender))
             {
                 _pending = operation switch
                 {
@@ -214,7 +225,7 @@ internal sealed class CastNetwork : IAsyncDisposable
                 if (_pending is null) _dlna.NotifyChanged();
                 return true;
             }
-            if (_active is not { LocalMedia: null } active || !active.Sender.Equals(sender))
+            if (_active is not { LocalMedia: null, FromBrowser: false } active || !active.Sender.Equals(sender))
                 return operation == CastOperation.Stop && _active is null && _pending is null;
             id = active.Id;
         }
@@ -236,13 +247,23 @@ internal sealed class CastNetwork : IAsyncDisposable
             return;
         }
 
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        context.Response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
         var path = context.Request.Path.Value;
+        if (context.Request.Headers.Origin.Count > 0 &&
+            context.Request.Headers.Origin.ToString() != $"http://{local}:{_port}")
+        {
+            context.Response.StatusCode = 403;
+            return;
+        }
         if (context.Request.Method == "GET" && path == "/sender/" + _session)
         {
             context.Response.ContentType = "text/html; charset=utf-8";
             context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
-            await context.Response.WriteAsync(SenderPage).ConfigureAwait(false);
+            await context.Response.WriteAsync(SenderPage.Value, context.RequestAborted).ConfigureAwait(false);
         }
+        else if (context.Request.Method == "POST" && path == "/control/" + _session)
+            await BrowserControlAsync(context).ConfigureAwait(false);
         else if (context.Request.Method == "POST" && path == "/file/" + _session)
             await ReceiveFileAsync(context).ConfigureAwait(false);
         else if (context.Request.Method == "POST" && path == "/link/" + _session)
@@ -267,8 +288,9 @@ internal sealed class CastNetwork : IAsyncDisposable
             return;
         }
         var title = MagnetPlayback.TryParse(media.AbsoluteUri, out var magnet) ? magnet.Name : null;
-        RespondToOffer(context, Offer(new CastOffer(Guid.NewGuid(), CleanTitle(title), context.Connection.RemoteIpAddress!,
-            media, null, AudioMedia.IsAudio(media.AbsoluteUri))));
+        var offer = new CastOffer(Guid.NewGuid(), CleanTitle(title), context.Connection.RemoteIpAddress!,
+            media, null, AudioMedia.IsAudio(media.AbsoluteUri), FromBrowser: true);
+        RespondToOffer(context, Offer(offer), offer.Id);
     }
 
     internal static bool TryReadMediaUri(string text, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Uri? uri)
@@ -285,76 +307,73 @@ internal sealed class CastNetwork : IAsyncDisposable
         return false;
     }
 
-    private static void RespondToOffer(HttpContext context, CastOfferResult result) =>
+    private static void RespondToOffer(HttpContext context, CastOfferResult result, Guid id)
+    {
+        if (result == CastOfferResult.Ready) context.Response.Headers["X-Cast-Offer"] = id.ToString("N");
         context.Response.StatusCode = result switch
         {
             CastOfferResult.Ready => 204,
             CastOfferResult.Busy => 409,
             _ => 503
         };
+    }
 
-    private async Task ReceiveFileAsync(HttpContext context)
+    private async Task BrowserControlAsync(HttpContext context)
     {
-        var header = context.Request.Headers["X-Video-Name"].ToString();
-        if (header.Length is 0 or > 1600)
+        var request = context.Request;
+        if (request.ContentLength is > 0 || !Guid.TryParseExact(request.Headers["X-Cast-Offer"], "N", out var id))
         {
             context.Response.StatusCode = 400;
             return;
         }
-        string filename;
-        try { filename = Path.GetFileName(Uri.UnescapeDataString(header)); }
-        catch (UriFormatException)
+        var action = request.Headers["X-Cast-Control"].ToString();
+        var sequence = 0L;
+        if (action == "seek" && request.Headers.TryGetValue("X-Cast-Sequence", out var order) &&
+            (!long.TryParse(order.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out sequence) ||
+             sequence <= 0))
         {
             context.Response.StatusCode = 400;
             return;
         }
-        var extension = Path.GetExtension(filename);
-        var isMusic = AudioMedia.IsAudio(filename);
-        if ((!VideoExtensions.Contains(extension) && !isMusic) || context.Request.ContentLength is 0 or > MaximumVideoBytes)
+        var sender = context.Connection.RemoteIpAddress;
+        CastStatus status;
+        CastControl? control = null;
+        lock (_gate)
         {
-            context.Response.StatusCode = 415;
-            return;
-        }
-        if (Pending is not null || Interlocked.CompareExchange(ref _uploading, 1, 0) != 0)
-        {
-            context.Response.StatusCode = 409;
-            return;
-        }
-
-        var file = Path.Combine(_directory, Guid.NewGuid().ToString("N") + extension.ToLowerInvariant());
-        var complete = false;
-        try
-        {
-            Directory.CreateDirectory(_directory);
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, _lifetime.Token);
-            deadline.CancelAfter(TimeSpan.FromMinutes(30));
-            await using (var target = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous))
+            ExpireOffer();
+            bool Matches(CastOffer? offer) => offer is { FromBrowser: true } && offer.Id == id && offer.Sender.Equals(sender);
+            if (Matches(_pending?.Offer))
             {
-                await context.Request.Body.CopyToAsync(target, deadline.Token).ConfigureAwait(false);
-                if (target.Length == 0 || context.Request.ContentLength is { } expected && target.Length != expected)
+                if (action == "stop")
                 {
-                    context.Response.StatusCode = 400;
-                    return;
+                    DeleteVideo(_pending!.Offer.LocalMedia);
+                    _pending = null;
+                    status = CastStatus.Idle;
                 }
+                else status = CastStatus.Idle with { State = "PENDING" };
             }
-            var title = CleanTitle(Path.GetFileNameWithoutExtension(filename));
-            var result = Offer(new CastOffer(Guid.NewGuid(), title, context.Connection.RemoteIpAddress!, null, file, isMusic));
-            complete = result == CastOfferResult.Ready;
-            RespondToOffer(context, result);
+            else if (Matches(_active))
+            {
+                status = _status;
+                control = action switch
+                {
+                    "play" => new(id, CastOperation.Play),
+                    "pause" => new(id, CastOperation.Pause),
+                    "stop" => new(id, CastOperation.Stop),
+                    "seek" when status.CanSeek && long.TryParse(request.Headers["X-Cast-Position"], out var ms) &&
+                        ms >= 0 && ms <= status.Duration.TotalMilliseconds => new(id, CastOperation.Seek, ms / 1000d, sequence),
+                    _ => null
+                };
+                if (control == null && action != "status") { context.Response.StatusCode = 400; return; }
+            }
+            else { context.Response.StatusCode = 410; return; }
         }
-        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested || _lifetime.IsCancellationRequested) { }
-        catch (OperationCanceledException) { context.Response.StatusCode = 408; }
-        catch (BadHttpRequestException ex) { context.Response.StatusCode = ex.StatusCode; }
-        catch (IOException ex)
+        if (control != null) Controlled?.Invoke(control);
+        await context.Response.WriteAsJsonAsync(new
         {
-            Diagnostics.Log($"保存手机上传视频失败 ({ex.GetType().Name} 0x{ex.HResult:X8})");
-            context.Response.StatusCode = 507;
-        }
-        finally
-        {
-            if (!complete) DeleteVideo(file);
-            Volatile.Write(ref _uploading, 0);
-        }
+            state = status.State, position = (long)status.Position.TotalMilliseconds,
+            duration = (long)status.Duration.TotalMilliseconds, seekable = status.CanSeek
+        }, context.RequestAborted).ConfigureAwait(false);
     }
 
     internal static string CleanTitle(string? title)
@@ -378,6 +397,7 @@ internal sealed class CastNetwork : IAsyncDisposable
         try
         {
             if (_discoveryTask is not null) await _discoveryTask.ConfigureAwait(false);
+            if (_uploadCleanup is not null) await _uploadCleanup.ConfigureAwait(false);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await _host.StopAsync(timeout.Token).ConfigureAwait(false);
         }
@@ -396,41 +416,11 @@ internal sealed class CastNetwork : IAsyncDisposable
         }
     }
 
-    private const string SenderPage = """
-        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <meta name="color-scheme" content="light dark"><title>投屏 · 流光影院</title><style>
-        body{font:16px system-ui,sans-serif;margin:0}main{max-width:30rem;margin:12vh auto;padding:0 24px}h1{font-size:2rem;margin-bottom:2rem}
-        input,button,progress{box-sizing:border-box;width:100%;margin:8px 0;font:inherit}button,input[type=url]{padding:12px;border-radius:8px}
-        button{font-weight:650;border:0;color:white;background:#9e3026}button:disabled{opacity:.55}section{margin-bottom:24px}
-        </style></head><body><main><h1>投屏到流光影院</h1>
-        <section><label for="video">相册或文件中的音视频</label><input id="video" type="file" accept="video/*,audio/*,.mkv,.avi,.flac">
-        <button id="send" disabled>发送文件</button><progress id="progress" max="100" value="0" hidden></progress></section>
-        <section><form id="linkForm"><label for="link">音视频、直播或磁力直链</label><input id="link" type="text" inputmode="url" placeholder="https://… 或 magnet:…" required>
-        <button id="sendLink">发送链接</button></form></section><p id="status" role="status"></p></main><script>
-        const files=document.querySelector('#video'), send=document.querySelector('#send'), status=document.querySelector('#status'),
-          bar=document.querySelector('#progress'), link=document.querySelector('#link'), sendLink=document.querySelector('#sendLink');
-        let busy=false;
-        const update=()=>{files.disabled=sendLink.disabled=link.disabled=busy;send.disabled=busy||!files.files.length;};
-        files.onchange=update;
-        function post(route,header,value,data){
-          busy=true;update();bar.hidden=route!=='file';bar.value=0;status.textContent='正在发送…';
-          const request=new XMLHttpRequest();
-          request.open('POST',location.pathname.replace('/sender/','/'+route+'/'));
-          request.setRequestHeader(header,value);
-          request.upload.onprogress=e=>{if(e.lengthComputable)bar.value=e.loaded/e.total*100;};
-          request.onloadend=()=>{
-            busy=false;update();bar.hidden=true;
-            const messages={204:'已发送，请在电脑上确认接收。',400:'请检查视频或直链格式。',409:'电脑还有一条投屏请求待处理，请稍后重试。',
-              413:'视频大小不能超过 2 GB。',415:'请选择受支持的视频，大小不能超过 2 GB。',507:'电脑无法保存视频，请检查磁盘空间。'};
-            status.textContent=messages[request.status]||'发送失败，请确认电脑仍在接收。';
-          };
-          request.send(data);
-        }
-        send.onclick=()=>{const video=files.files[0];if(!video||busy)return;
-          if(video.size>2147483648){status.textContent='视频大小不能超过 2 GB。';return;}
-          post('file','X-Video-Name',encodeURIComponent(video.name),video);
-        };
-        document.querySelector('#linkForm').onsubmit=e=>{e.preventDefault();if(!busy)post('link','X-Cast-Link','1',link.value.trim());};
-        </script></body></html>
-        """;
+    private static readonly Lazy<string> SenderPage = new(() =>
+    {
+        using var stream = typeof(CastNetwork).Assembly.GetManifestResourceStream("TV.Cast.Sender.html")
+            ?? throw new InvalidOperationException("投屏页面未安装。");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
+    });
 }

@@ -9,7 +9,8 @@ namespace TV.Services.Http;
 public enum SiteVerificationKind
 {
     ImageCaptcha,
-    BrowserChallenge
+    BrowserChallenge,
+    SeedCatalog
 }
 
 public sealed record ImageCaptchaChallenge(

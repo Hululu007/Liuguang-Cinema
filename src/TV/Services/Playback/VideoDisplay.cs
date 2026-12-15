@@ -8,6 +8,29 @@ namespace TV.Services.Playback;
 
 internal static class VideoDisplay
 {
+    // Use the default hardware adapter that VideoView and D3D11CreateDevice select.
+    // Checking the primary monitor would misidentify hybrid-graphics machines.
+    private static readonly Lazy<bool> FrameQueue = new(ProbeFrameQueue);
+    internal static bool PreferFrameQueue => FrameQueue.Value;
+
+    private static bool ProbeFrameQueue()
+    {
+        try
+        {
+            using var factory = new Factory1();
+            using var adapter = factory.GetAdapter1(0);
+            var gpu = adapter.Description1;
+            if (adapter.IsInterfaceSupported<Device>(out long revision) &&
+                SmartPlaybackOrchestrator.NeedsFrameQueue(gpu.VendorId, gpu.DeviceId, revision))
+            {
+                Diagnostics.Log("D3D11 命中已复测的呈现等待问题，常规点播使用独立帧队列");
+                return true;
+            }
+        }
+        catch (Exception ex) { Diagnostics.Log($"DXGI adapter query unavailable: {ex.GetType().Name}"); }
+        return false;
+    }
+
     public static bool IsHdrActive(WindowId window)
     {
         try

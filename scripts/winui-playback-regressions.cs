@@ -1,6 +1,7 @@
 // Compiled only for -p:WinUIPlaybackQA=true. Requires a disposable fixture profile.
 using System.Diagnostics;
 using System.Text.Json;
+using D3D = SharpDX.Direct3D11;
 using LibVLCSharp.Shared;
 using TV.Models;
 using TV.Services;
@@ -16,7 +17,7 @@ namespace TV
 internal static class WindowPlaybackAudio
 {
     internal static bool ToMemory { get; } = Environment.GetEnvironmentVariable("TV_QA_PCM") == "1" &&
-        Environment.GetEnvironmentVariable("TV_QA_SITE") == "CloudFixture" &&
+        Environment.GetEnvironmentVariable("TV_QA_SITE") is ("CloudFixture" or "Qmdj" or "AiGua" or "Aiyf" or "DMmodu" or "giri" or "JPian" or "RepositorySync" or "CoverLoading" or "SeedVerification" or "SportsSchedule" or "RenderedCatalog" or "DesktopLayout" or "DesktopRoundTrip") &&
         Environment.GetEnvironmentVariable("TV_QA_EXPECT_UNAVAILABLE") != "1" &&
         Environment.GetEnvironmentVariable("TV_DATA_ROOT") is { Length: > 0 } root &&
         File.Exists(Path.Combine(root, "winui-qa.fixture"));
@@ -33,6 +34,338 @@ internal static class WindowPlaybackAudio
 
 public sealed partial class MainWindow
 {
+    // VLC's Windows FFmpeg plug-in uses msvcrt. A redirected stderr can otherwise
+    // arrive in one batch at process exit, obscuring which transition emitted it.
+    [System.Runtime.InteropServices.LibraryImport("msvcrt.dll", EntryPoint = "fflush")]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+    private static partial int FlushNativeStreams(nint stream);
+
+    private static System.Threading.Timer? TraceFlushTimer() =>
+        WindowPlaybackAudio.ToMemory && Environment.GetEnvironmentVariable("TV_QA_NATIVE_LOG") == "1"
+            ? new System.Threading.Timer(static _ =>
+            {
+                if (FlushNativeStreams(0) != 0) Diagnostics.Log("QA native flush failed");
+            }, null, 250, 125)
+            : null;
+
+    // Win32 dwmapi.h uses one-byte packing for DWM_TIMING_INFO. Read a
+    // few desktop-wide counters separately from the application's own clock.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Pack = 1, Size = 292)]
+    private struct DesktopTime
+    {
+        [System.Runtime.InteropServices.FieldOffset(0)] internal uint Size;
+        [System.Runtime.InteropServices.FieldOffset(12)] internal long Period;
+        [System.Runtime.InteropServices.FieldOffset(28)] internal long VBlank;
+        [System.Runtime.InteropServices.FieldOffset(36)] internal long Refresh;
+        [System.Runtime.InteropServices.FieldOffset(48)] internal long Compose;
+        [System.Runtime.InteropServices.FieldOffset(56)] internal long Frame;
+        [System.Runtime.InteropServices.FieldOffset(112)] internal long Late;
+        [System.Runtime.InteropServices.FieldOffset(124)] internal long Displayed;
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("dwmapi.dll")]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+    private static partial int DwmGetCompositionTimingInfo(nint window, ref DesktopTime info);
+
+    private sealed class DesktopTimeProbe : IDisposable
+    {
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _watch;
+        internal DesktopTimeProbe() => _watch = Task.WhenAll(Task.Run(ObserveAsync),
+            Task.Factory.StartNew(GpuWorker, _stop.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+
+        // A tiny independent GPU copy on a separate device. The rendering and
+        // decoder contexts are never touched from this observer.
+        private void GpuWorker()
+        {
+            try
+            {
+                using var device = new D3D.Device(SharpDX.Direct3D.DriverType.Hardware, D3D.DeviceCreationFlags.BgraSupport);
+                using var context = device.ImmediateContext;
+                var desc = new D3D.Texture2DDescription
+                {
+                    Width = 64, Height = 64, ArraySize = 1, MipLevels = 1, Format = SharpDX.DXGI.Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SharpDX.DXGI.SampleDescription(1, 0),
+                    Usage = D3D.ResourceUsage.Default, BindFlags = D3D.BindFlags.RenderTarget
+                };
+                using var source = new D3D.Texture2D(device, desc);
+                using var target = new D3D.RenderTargetView(device, source);
+                desc.BindFlags = D3D.BindFlags.None;
+                desc.Usage = D3D.ResourceUsage.Staging;
+                desc.CpuAccessFlags = D3D.CpuAccessFlags.Read;
+                using var read = new D3D.Texture2D(device, desc);
+                var before = Stopwatch.GetTimestamp();
+                int total = 0;
+                while (!_stop.Token.WaitHandle.WaitOne(47))
+                {
+                    var start = Stopwatch.GetTimestamp();
+                    context.ClearRenderTargetView(target, new SharpDX.Mathematics.Interop.RawColor4(0, 0, total % 2, 1));
+                    context.CopyResource(source, read);
+                    var copied = Stopwatch.GetTimestamp();
+                    _ = context.MapSubresource(read, 0, D3D.MapMode.Read, D3D.MapFlags.None);
+                    context.UnmapSubresource(read, 0);
+                    var after = Stopwatch.GetTimestamp();
+                    var submit = Stopwatch.GetElapsedTime(start, copied).TotalMilliseconds;
+                    var sync = Stopwatch.GetElapsedTime(copied, after).TotalMilliseconds;
+                    var idle = Stopwatch.GetElapsedTime(before, start).TotalMilliseconds;
+                    if (total++ == 0 || idle > 135 || sync + submit > 65)
+                        Diagnostics.Log($"QA GPU copy={total} submit={submit:F1}ms sync={sync:F1}ms idle={idle:F1}ms");
+                    before = after;
+                }
+            }
+            catch (Exception error) { Diagnostics.Log($"QA GPU: {error.GetType().Name}"); }
+        }
+
+        private async Task ObserveAsync()
+        {
+            var before = Stopwatch.GetTimestamp();
+            long changed = before, lastFrame = -1, lastRefresh = -1;
+            bool first = true;
+            try
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    await Task.Delay(50, _stop.Token).ConfigureAwait(false);
+                    var sample = new DesktopTime { Size = 292 };
+                    var request = Stopwatch.GetTimestamp();
+                    int result = DwmGetCompositionTimingInfo(0, ref sample);
+                    var now = Stopwatch.GetTimestamp();
+                    if (result != 0) { Diagnostics.Log($"QA DWM unavailable {result:X8}"); break; }
+                    var call = Stopwatch.GetElapsedTime(request, now).TotalMilliseconds;
+                    var gap = Stopwatch.GetElapsedTime(before, now).TotalMilliseconds;
+                    var frozen = Stopwatch.GetElapsedTime(changed, now).TotalMilliseconds;
+                    var refreshAge = Stopwatch.GetElapsedTime(sample.VBlank, now).TotalMilliseconds;
+                    var compositionAge = Stopwatch.GetElapsedTime(sample.Compose, now).TotalMilliseconds;
+                    if (first || gap > 160 || call > 65 || frozen > 185 || compositionAge > 100 || refreshAge > 100)
+                    {
+                        Diagnostics.Log($"QA DWM gap={gap:F1}ms request={call:F1}ms same={frozen:F1}ms " +
+                            $"refresh={sample.Refresh-lastRefresh} frames={sample.Frame-lastFrame} vblank={refreshAge:F1}ms " +
+                            $"composition={compositionAge:F1}ms late={sample.Late} displayed={sample.Displayed} period={sample.Period}");
+                        changed = now;
+                    }
+                    if (sample.Frame != lastFrame) changed = now;
+                    first = false;
+                    lastFrame = sample.Frame;
+                    lastRefresh = sample.Refresh;
+                    before = now;
+                }
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+            catch (Exception error) { Diagnostics.Log($"QA DWM observer: {error.GetType().Name}"); }
+        }
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _ = _watch.ContinueWith(_ => _stop.Dispose(), TaskScheduler.Default);
+        }
+    }
+
+    // A low-frequency independent thread distinguishes a delayed UI dispatch
+    // from a stall affecting the entire process. No interaction with playback.
+    private sealed class WindowTimerProbe : IDisposable
+    {
+        private readonly ManualResetEventSlim _stop = new();
+        private readonly Thread _worker;
+        private long _longest;
+        internal long LongestMs => Interlocked.Read(ref _longest);
+
+        internal WindowTimerProbe()
+        {
+            _worker = new Thread(Sample) { Name = "QA scheduling probe", IsBackground = true };
+            _worker.Start();
+        }
+
+        private void Sample()
+        {
+            var clock = Stopwatch.StartNew();
+            var before = clock.ElapsedMilliseconds;
+            while (!_stop.Wait(40))
+            {
+                var now = clock.ElapsedMilliseconds;
+                Interlocked.Exchange(ref _longest, Math.Max(LongestMs, now - before));
+                before = now;
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Set();
+            if (_worker.Join(1000)) _stop.Dispose();
+        }
+    }
+
+    private async Task CheckRenderedCatalogAsync(string root)
+    {
+        var output = Path.Combine(root, "window.jsonl");
+        void Write(object row) => File.AppendAllText(output, JsonSerializer.Serialize(row) + Environment.NewLine);
+        var current = "configuration";
+        try
+        {
+            if (!WindowPlaybackAudio.ToMemory) throw new InvalidOperationException();
+            await App.Services.Database.SetSettingAsync("source.autoRefresh", "false");
+            await Task.Delay(1100);
+            var config = await App.Services.Config.LoadAsync();
+            var sites = config.Sites.Where(Services.Vod.Native.RenderedFeedProvider.Supports).ToArray();
+            if (sites.Length != 2) throw new InvalidDataException();
+            foreach (var site in sites)
+            {
+                current = site.Key;
+                using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+                var watch = Stopwatch.StartNew();
+                var home = await App.Services.Vod.GetHomeAsync(site, budget.Token);
+                if (!home.UsesFirstCategory || home.Categories.Count < 2 || home.List.Count < 2 ||
+                    !home.Categories.Any(c => c.Id == "本周追剧") ||
+                    App.Services.Vod.CanSearch(site)) throw new InvalidDataException();
+                var counts = new List<int>();
+                var covers = 0;
+                foreach (var category in home.Categories)
+                {
+                    var list = await App.Services.Vod.GetCategoryAsync(site, category.Id, 1, budget.Token);
+                    var selected = list.List.First();
+                    var detail = await App.Services.Vod.GetDetailAsync(site, selected.Id, budget.Token);
+                    var page = Services.Vod.Native.NativeVodProviderRouter.CatalogPage(site, detail);
+                    if (page?.IdnHost != (site.Key == "kanju" ? "kanju30.com" : "dongpian13.com") ||
+                        !page.AbsolutePath.StartsWith("/player/av_", StringComparison.Ordinal) ||
+                        detail.Name != selected.Name || !string.IsNullOrEmpty(detail.PlayUrl)) throw new InvalidDataException();
+                    counts.Add(list.List.Count);
+                    covers += list.List.Count(item => !string.IsNullOrEmpty(item.Picture));
+                }
+                Write(new { site.Key, counts, covers, entries = home.List.Count, elapsed = watch.ElapsedMilliseconds });
+            }
+            Write(new { completed = true });
+        }
+        catch (Exception ex) { Write(new { current, error = ex.GetType().Name }); }
+        finally { if (!_closing) await ShutdownAsync(); }
+    }
+
+    private async Task CheckSportsScheduleAsync(string root)
+    {
+        var output = Path.Combine(root, "window.jsonl");
+        try
+        {
+            if (!WindowPlaybackAudio.ToMemory) throw new InvalidOperationException();
+            await Task.Delay(1100);
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(28));
+            var config = await App.Services.Config.LoadAsync();
+            var site = config.Sites.Single(Services.Vod.Native.GuaziScheduleProvider.Supports);
+            var home = await App.Services.Vod.GetHomeAsync(site, budget.Token);
+            var selected = home.List.First();
+            var detail = await App.Services.Vod.GetDetailAsync(site, selected.Id, budget.Token);
+            var page = Services.Vod.Native.NativeVodProviderRouter.CatalogPage(site, detail);
+            if (page?.AbsoluteUri != "https://gz360.tv/sport" || detail.Name != selected.Name ||
+                !home.UsesFirstCategory || !string.IsNullOrEmpty(detail.PlayUrl)) throw new InvalidDataException();
+            File.AppendAllText(output, JsonSerializer.Serialize(new
+            {
+                site.Key, entries = home.List.Count, categories = home.Categories.Count, selected.Name, selected.Remarks, completed = true
+            }) + Environment.NewLine);
+        }
+        catch (Exception ex) { File.AppendAllText(output, JsonSerializer.Serialize(new { error = ex.GetType().Name }) + Environment.NewLine); }
+        finally { if (!_closing) await ShutdownAsync(); }
+    }
+
+    private async Task CheckRepositorySyncAsync(string root)
+    {
+        var output = Path.Combine(root, "window.jsonl");
+        var stage = "prepare";
+        try
+        {
+            if (!WindowPlaybackAudio.ToMemory) throw new InvalidOperationException();
+            await App.Services.Database.SetSettingAsync("source.autoRefresh", "false");
+            await App.Services.Database.SetSettingAsync("vod.recommendations", "0");
+            await Task.Delay(900);
+            var config = App.Services.Config;
+            var archive = Path.Combine(root, "sync.zip");
+            static string Catalog(string key, string title, int revision) => JsonSerializer.Serialize(new
+            {
+                sites = new[] { new { key, name = title, type = 3, api = "csp_HBcms10CAT", searchable = revision == 2 ? 0 : 1, ext = $"./r{revision}.json" } }
+            });
+            using (var zip = System.IO.Compression.ZipFile.Open(archive, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                void Add(string name, string content)
+                {
+                    using var writer = new StreamWriter(zip.CreateEntry(name).Open());
+                    writer.Write(content);
+                }
+                Add("config.json", Catalog("sync", "初版", 1));
+                for (int i = 1; i <= 3; i++) Add($"r{i}.json", JsonSerializer.Serialize(new { list = new[] { new { vod_id = 7, vod_name = $"节目{i}" } } }));
+            }
+            await config.ImportLocalAsync(archive);
+            var file = new Uri(config.ActiveUrl);
+            if (!Services.Configuration.LocalRepositoryStorage.IsManagedFile(file) ||
+                !Path.GetFullPath(file.LocalPath).StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException();
+            await NavigateAsync("vod", false);
+            await ViewModel.Settings.LoadAsync();
+            await ViewModel.Search.PrepareAsync();
+            var vod = ViewModel.Vod;
+            async Task Check(string key, string title, int revision)
+            {
+                stage = title;
+                for (var i = 0; i < 160; i++)
+                {
+                    if (vod.SelectedSite?.Key == key && vod.SelectedSite.Name == title && ReferenceEquals(vod.SelectedSite, config.FindSite(key)) &&
+                        !vod.IsLoading && vod.Sites.Count == 1 && vod.Items.Count == 1 && vod.Items[0].Item.Name == $"节目{revision}" &&
+                        ViewModel.Settings.VisibleImportedRepositories.Any(row => row.Current &&
+                            ReferenceEquals(row.Source.Document, config.Current) && row.Source.Document.Sites.Single().Name == title) &&
+                        ViewModel.Search.Scopes.Any(x => x.Site?.Key == key) == (revision != 2) &&
+                        (revision != 3 || ViewModel.Search.Scopes.All(x => x.Site?.Key != "sync"))) return;
+                    await Task.Delay(50);
+                }
+                throw new TimeoutException();
+            }
+            await Check("sync", "初版", 1);
+            await File.WriteAllTextAsync(file.LocalPath, Catalog("sync", "改名", 2));
+            await config.LoadAsync(true);
+            await Check("sync", "改名", 2);
+            await File.WriteAllTextAsync(file.LocalPath, Catalog("added", "替换", 3));
+            await config.LoadAsync(true);
+            await Check("added", "替换", 3);
+            stage = "unavailable";
+            var disabled = new
+            {
+                sites = new object[]
+                {
+                    new { key = "added", name = "保留", type = 3, api = "csp_HBcms10CAT", ext = "./r3.json" },
+                    new { key = "pending", name = "等待协议", type = 3, api = "csp_TstyAmns", searchable = 1 },
+                    new { key = "invalid", name = "地址错误", type = 1, api = "invalid-cms", searchable = 1 },
+                    new { key = "unknown", name = "等待映射", type = 3, api = "csp_NoMappingFixture", searchable = 1 }
+                }
+            };
+            await File.WriteAllTextAsync(file.LocalPath, JsonSerializer.Serialize(disabled));
+            await config.LoadAsync(true);
+            for (int i = 0; i < 120 && (vod.Sites.Count != 4 || vod.IsLoading || !vod.Items.Any()); i++)
+                await Task.Delay(50);
+            await ViewModel.Search.PrepareAsync();
+            if (vod.Sites.Count != 4 || !ViewModel.Search.Scopes.Where(x => x.Site != null)
+                .Select(x => x.Site!.Key).SequenceEqual(["added"])) throw new InvalidDataException("Search scope");
+            foreach (var site in vod.Sites.Where(x => x.Key != "added").ToArray())
+            {
+                stage = site.Key;
+                vod.SelectedSite = site;
+                for (int i = 0; i < 40 && !vod.ShowSiteUnavailablePage; i++) await Task.Delay(50);
+                await Task.Delay(120);
+                if (site.PickerAvailable || !vod.ShowSiteUnavailablePage || vod.Items.Count != 0 || vod.HasMore ||
+                    string.IsNullOrWhiteSpace(vod.SiteUnavailableCause) || string.IsNullOrWhiteSpace(vod.SiteUnavailableMessage) ||
+                    ContentFrame.Content is not VodPage page || page.FindName("SiteUnavailableHost") is not
+                        Microsoft.UI.Xaml.FrameworkElement { Visibility: Microsoft.UI.Xaml.Visibility.Visible, ActualHeight: > 0 })
+                    throw new InvalidDataException("No visible reason");
+            }
+            stage = "restored";
+            await File.WriteAllTextAsync(file.LocalPath, Catalog("unknown", "恢复", 1));
+            await config.LoadAsync(true);
+            await Check("unknown", "恢复", 1);
+            if (vod.ShowSiteUnavailablePage) throw new InvalidDataException("Obsolete reason");
+            File.AppendAllText(output, JsonSerializer.Serialize(new { completed = true, revised = true, removed = true,
+                excluded = 3, visibleNotices = 3, restored = true }) + Environment.NewLine);
+        }
+        catch (Exception ex)
+        {
+            File.AppendAllText(output, JsonSerializer.Serialize(new { error = ex.GetType().Name, stage, ViewModel.Vod.Items.Count,
+                selected = ViewModel.Vod.SelectedSite?.Key, scopes = ViewModel.Search.Scopes.Count }) + Environment.NewLine);
+        }
+        finally { if (!_closing) await ShutdownAsync(); }
+    }
+
     private async Task CheckDesktopLifecycleAsync(string root)
     {
         var output = Path.Combine(root, "window.jsonl");
@@ -63,6 +396,31 @@ public sealed partial class MainWindow
         var root = Environment.GetEnvironmentVariable("TV_DATA_ROOT");
         if (string.IsNullOrEmpty(root) || !File.Exists(Path.Combine(root, "winui-qa.fixture"))) return;
         var key = Environment.GetEnvironmentVariable("TV_QA_SITE");
+        if (key == "SeedVerification")
+        {
+            await CheckSeedVerificationAsync(root);
+            return;
+        }
+        if (key == "CoverLoading")
+        {
+            await CheckCoversAsync(root);
+            return;
+        }
+        if (key == "RenderedCatalog")
+        {
+            await CheckRenderedCatalogAsync(root);
+            return;
+        }
+        if (key == "SportsSchedule")
+        {
+            await CheckSportsScheduleAsync(root);
+            return;
+        }
+        if (key == "RepositorySync")
+        {
+            await CheckRepositorySyncAsync(root);
+            return;
+        }
         if (key == "DesktopLayout")
         {
             await CheckDesktopLayoutAsync(root);
@@ -74,17 +432,21 @@ public sealed partial class MainWindow
             return;
         }
         var outputLoss = Environment.GetEnvironmentVariable("TV_QA_EXPECT_UNAVAILABLE") == "1" && key == "CloudFixture";
+        var pairedCast = Environment.GetEnvironmentVariable("TV_QA_PAIRED_CAST") == "1" && key == "CloudFixture" && WindowPlaybackAudio.ToMemory;
         var playerLayout = Environment.GetEnvironmentVariable("TV_QA_PLAYER_LAYOUT") == "1" && key == "CloudFixture" && WindowPlaybackAudio.ToMemory;
         var lineRecovery = Environment.GetEnvironmentVariable("TV_QA_LINE_RECOVERY") == "1" && key == "CloudFixture" && WindowPlaybackAudio.ToMemory;
-        var id = key switch { "Qmdj" => "29027", "AiGua" => "2@185233", "Aiyf" => "33763_0,1,6,52", "CloudFixture" => "qa-range", _ => null };
+        var genre = Environment.GetEnvironmentVariable("TV_QA_GENRE");
+        var longForm = !string.IsNullOrEmpty(genre);
+        using var flushTimer = TraceFlushTimer();
+        var id = key switch { "JPian" when longForm => "", "giri" => "27194", "DMmodu" => "86423", "Qmdj" => "29027", "AiGua" => "2@185233", "Aiyf" => "33763_0,1,6,52", "CloudFixture" => "qa-range", _ => null };
         if (id is null) return;
         var software = Environment.GetEnvironmentVariable("TV_QA_MODE") == "software";
         var longPause = Environment.GetEnvironmentVariable("TV_QA_LONG_PAUSE") == "1";
         var hover = Environment.GetEnvironmentVariable("TV_QA_HOVER") == "1";
         var output = Path.Combine(root, "window.jsonl");
         void Write(object row) => File.AppendAllText(output, JsonSerializer.Serialize(row) + Environment.NewLine);
-        var observe = key == "CloudFixture" && int.TryParse(Environment.GetEnvironmentVariable("TV_QA_STEADY"),
-            out var seconds) && seconds is >= 12 and <= 120 ? seconds : 0;
+        var observe = (key == "CloudFixture" || WindowPlaybackAudio.ToMemory) && int.TryParse(Environment.GetEnvironmentVariable("TV_QA_STEADY"),
+            out var seconds) && seconds >= 12 && seconds <= (longForm ? 1800 : 120) ? seconds : 0;
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(100 + observe));
         var token = limit.Token;
         var clock = Stopwatch.StartNew();
@@ -92,11 +454,21 @@ public sealed partial class MainWindow
         try
         {
             var memory = WindowPlaybackAudio.ToMemory;
+            if (!memory && Environment.GetEnvironmentVariable("TV_QA_PCM") == "1")
+                throw new InvalidOperationException("PCM output required");
             Write(new { key, software, App.PlayerOnly, processors = Environment.ProcessorCount, memory });
             await services.Database.InitializeAsync();
+            await services.Database.SetSettingAsync("updates.autoCheck", "false", token);
             await services.Database.SetSettingAsync("playback.hardware", software ? "false" : "true", token);
             var cloud = key == "CloudFixture";
-            var measureAudio = !outputLoss && (cloud || longPause || hover);
+            if (memory && cloud && Environment.GetEnvironmentVariable("TV_QA_NO_LOOKAHEAD") == "1")
+            {
+                await services.Database.SetSettingAsync(PlaybackFeatures.SmartPrefetchKey, "false", token);
+                if (PlaybackFeatures.IsEnabled(services.Database, PlaybackFeatures.SmartPrefetchKey))
+                    throw new InvalidOperationException("Smart prefetch still active");
+                Write(new { lookahead = false });
+            }
+            var measureAudio = !outputLoss && (memory || cloud || longPause || hover);
             await services.Database.SetSettingAsync("playback.volume", measureAudio ? "35" : "0", token);
             using var origin = cloud ? new PlaybackStabilityRegressions.PacedMediaOrigin(
                 Environment.GetEnvironmentVariable("TV_QA_MEDIA") ?? throw new InvalidOperationException()) : null;
@@ -104,10 +476,15 @@ public sealed partial class MainWindow
             int audioChunks = 0;
             int measuring = 0, quietSamples = 0, longestQuiet = 0;
             var samplesPerMs = memory ? 96 : 16;
-            long signalFrames = 0;
+            long signalFrames = 0, pcmFrames = 0, lastPcmAt = 0, firstSignalFrame = 0;
             void ReadAudio(ReadOnlySpan<short> samples)
             {
                 Interlocked.Increment(ref audioChunks);
+                if (memory)
+                {
+                    Interlocked.Add(ref pcmFrames, samples.Length / 2);
+                    Interlocked.Exchange(ref lastPcmAt, clock.ElapsedMilliseconds);
+                }
                 if (Volatile.Read(ref measuring) != 0)
                 {
                     foreach (var value in samples)
@@ -121,6 +498,8 @@ public sealed partial class MainWindow
                     if (Math.Abs((int)samples[i]) <= 2) continue;
                     // Timestamp the sample inside the 100 ms, 16 kHz mono buffer.
                     Interlocked.Add(ref signalFrames, samples.Length / (memory ? 2 : 1));
+                    if (memory) Interlocked.CompareExchange(ref firstSignalFrame,
+                        Interlocked.Read(ref pcmFrames) - (samples.Length - i) / 2 + 1, 0);
                     var at = clock.ElapsedMilliseconds - (samples.Length - i) / samplesPerMs;
                     Interlocked.Exchange(ref lastSignal, at);
                     var start = Volatile.Read(ref resume);
@@ -131,12 +510,24 @@ public sealed partial class MainWindow
             if (memory) WindowPlaybackAudio.Read = ReadAudio;
             using var capture = measureAudio && !memory ? new Services.AI.ProcessAudioLoopbackCapture(bytes =>
                 ReadAudio(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, short>(bytes)), processOnly: true) : null;
+            if (memory && cloud && Environment.GetEnvironmentVariable("TV_QA_RECEPTION") == "1")
+            {
+                await NavigateAsync("cast", false);
+                if (ContentFrame.Content is not CastPage receivePage) throw new InvalidOperationException("No receiver page");
+                var clean = await receivePage.CheckReceptionAsync(root, () => Volatile.Read(ref audioChunks), Write, token);
+                await NavigateAsync("vod", false);
+                Write(new { completed = true, reception = true, clean });
+                return;
+            }
             if (origin is not null)
             {
-                var url = services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "video/mp4")
+                var url = pairedCast
+                    ? new Uri(Environment.GetEnvironmentVariable("TV_QA_MEDIA")!).AbsoluteUri
+                    : origin.SlowHls ? services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "application/vnd.apple.mpegurl"))
+                    : services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "video/mp4")
                     { UseBoundedRanges = true });
                 var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "QA Range", Url = url,
-                    SiteKey = "CloudFixture", VodId = id };
+                    SiteKey = pairedCast ? "local" : "CloudFixture", VodId = id };
                 if (playerLayout)
                 {
                     request.Title = "沿着海岸向北 · 极光与星空的漫长冬夜（第 42 集）";
@@ -172,13 +563,43 @@ public sealed partial class MainWindow
                 var config = await services.Config.LoadAsync();
                 var site = config.Sites.Single(x => x.Key == key);
                 await services.Vod.GetHomeAsync(site, token);
+                Random? sampler = null;
+                if (longForm)
+                {
+                    if (!memory) throw new InvalidOperationException("Long-form sampling must use PCM memory");
+                    var pageNumber = int.Parse(Environment.GetEnvironmentVariable("TV_QA_SAMPLE_PAGE")!, System.Globalization.CultureInfo.InvariantCulture);
+                    var seed = int.Parse(Environment.GetEnvironmentVariable("TV_QA_SAMPLE_SEED")!, System.Globalization.CultureInfo.InvariantCulture);
+                    var rank = int.Parse(Environment.GetEnvironmentVariable("TV_QA_SAMPLE_RANK")!, System.Globalization.CultureInfo.InvariantCulture);
+                    var candidates = (key, genre) switch
+                    {
+                        ("JPian", "drama" or "movie") => await services.Vod.GetCategoryAsync(site, genre == "drama" ? "2" : "1", pageNumber, token),
+                        ("DMmodu", "animation") => await services.Vod.GetCategoryAsync(site, "5", pageNumber, token),
+                        ("giri", "animation") => await services.Vod.SearchAsync(site, "劇場版", pageNumber, token),
+                        _ => throw new InvalidOperationException("Unsupported long-form sample")
+                    };
+                    var pool = candidates.List.ToArray();
+                    sampler = new Random(seed);
+                    sampler.Shuffle(pool);
+                    var chosen = pool.Where(x => !System.Text.RegularExpressions.Regex.IsMatch(x.Name,
+                        "(?:AI|ＡＩ|短剧|微剧|竖屏|动态漫|解说|先导|预告)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        .ElementAtOrDefault(rank) ?? throw new InvalidOperationException("No matching sample");
+                    id = chosen.Id;
+                    var shortId = id.Split("$$$", 2)[0];
+                    if (shortId.Length is 0 or > 15 || !shortId.All(char.IsAsciiDigit) ||
+                        Environment.GetEnvironmentVariable("TV_QA_SAMPLE_ID") is { Length: > 0 } expected && expected != shortId)
+                        throw new InvalidOperationException("Sample identity changed");
+                    Write(new { genre, pageNumber, seed, rank, shortId, title = chosen.Name, population = pool.Length });
+                }
                 var item = await services.Vod.GetDetailAsync(site, id, token);
                 var lines = PlaybackParsing.ParseLines(item).ToList();
-                var line = lines.First(x => x.Episodes.Count > 0);
+                var line = longForm ? lines[int.Parse(Environment.GetEnvironmentVariable("TV_QA_SAMPLE_LINE")!, System.Globalization.CultureInfo.InvariantCulture)]
+                    : lines.First(x => x.Episodes.Count > 0);
+                var episode = sampler?.Next(line.Episodes.Count) ?? 0;
+                if (longForm) Write(new { episode = episode + 1, episodes = line.Episodes.Count, line = lines.IndexOf(line) });
                 ViewModel.Play(new PlaybackRequest
                 {
-                    Kind = PlaybackKind.Vod, Title = item.Name, Url = line.Episodes[0].Url, SiteKey = site.Key,
-                    VodId = id, Item = item, Lines = lines, LineIndex = lines.IndexOf(line), EpisodeIndex = 0,
+                    Kind = PlaybackKind.Vod, Title = item.Name, Url = line.Episodes[episode].Url, SiteKey = site.Key,
+                    VodId = id, Item = item, Lines = lines, LineIndex = lines.IndexOf(line), EpisodeIndex = episode,
                     Headers = site.GetHeaders().ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
                 });
             }
@@ -203,10 +624,21 @@ public sealed partial class MainWindow
                 Write(new { phase, elapsed = clock.ElapsedMilliseconds, winui = ContentFrame.Content is PlayerPage,
                     state = snap.State.ToString(), vm.IsPlaying, vm.PositionMs,
                     snap.TimeMs, snap.LengthMs, snap.SeekGeneration, snap.PositionPending, snap.AudioTrack,
+                    cleanup = player.CurrentRequest is { } active && services.HasCloud ? services.Cloud.GetHlsCleanupReport(active.Url) : null,
+                    vm.CanSkipRepeat,
                     diag.HardwareDecoding, diag.HardwareDecoderUnavailable, diag.AudioLateDrops,
                     diag.AudioOutputFlushes, diag.AudioSilenceInserts, diag.VideoWidth, diag.VideoHeight,
                     stats.DisplayedPictures, stats.LostPictures, stats.PlayedAudioBuffers, stats.LostAudioBuffers,
+                    pcmFrames = Interlocked.Read(ref pcmFrames), firstSignalFrame = Interlocked.Read(ref firstSignalFrame),
                     signalFrames = Interlocked.Read(ref signalFrames) });
+            }
+            if (pairedCast)
+            {
+                await WaitFor(x => x.State == VLCState.Playing && x.TimeMs >= 1200 && x.AudioTrack >= 0 && vm.IsPlaying, 16000);
+                if (ContentFrame.Content is not PlayerPage castPage) throw new InvalidOperationException("No player page");
+                await CheckPairedMediaAsync(castPage, root, Write, token);
+                Write(new { completed = true, pairedCast });
+                return;
             }
             if (playerLayout)
             {
@@ -227,7 +659,11 @@ public sealed partial class MainWindow
                     if (AppWindow.Presenter.Kind != target || _currentTag != "player") throw new InvalidOperationException("Presenter " + name);
                     await surface.VerifyWindowChromeAsync(_compact, Write, token);
                     Mark(name + "-ready");
-                    if (renderFrame) await CaptureRootAsync(root, "player-" + name, 120, Write);
+                    if (renderFrame)
+                    {
+                        if (!_compact && memory) await surface.VerifyPointerAndLevelAsync(Write, token);
+                        await CaptureRootAsync(root, "player-" + name, 120, Write);
+                    }
                     else await Task.Delay(520, token);
                     Sample(name);
                 }
@@ -298,33 +734,75 @@ public sealed partial class MainWindow
             await WaitFor(x => x.State == VLCState.Playing && x.AudioTrack >= 0 && x.TimeMs > 1000 &&
                 !x.PositionPending, 36000);
             Sample("opening");
+            using var desktopTiming = memory && Environment.GetEnvironmentVariable("TV_QA_NATIVE_LOG") == "1"
+                ? new DesktopTimeProbe() : null;
+            if (longForm && player.LastSnapshot.LengthMs <= 1_800_000)
+                throw new InvalidOperationException("Sample must exceed 30 minutes in the player");
             // Start the observer only after the real render endpoint has opened. Activating
             // process loopback and the render client together can stall a cold audio service.
             // No opening signal is inferred. The first required signal precedes hover/pause.
             capture?.Start();
             if (observe > 0)
             {
-                // No XAML rendering or disk writes in the measurement loop. Record the UI
+                // Only one heartbeat per minute, no UI captures. Record the UI
                 // dispatcher, the decoder and GC independently for naturally occurring stalls.
+                using var probe = new WindowTimerProbe();
+                long maxPresentReadMs = 0, maxNativeStatsMs = 0;
                 using var tracked = player.MediaPlayer.Media!;
-                using var presentation = await player.RetainPresentationProbeAsync(token);
-                var firstCount = presentation.LastPresentCount;
+                var enhanced = vm.ActiveVideoRenderer;
+                // The two render paths own distinct swap chains. Count only completed
+                // Present calls for the surface actually attached to the player.
+                var renderProbe = enhanced is null ? "DXGI" : "frame queue";
+                using var presentation = enhanced != null ? null : await player.RetainPresentationProbeAsync(token);
+                int ReadRendered() => enhanced?.RenderedForProbe ?? presentation!.LastPresentCount;
+                var firstCount = ReadRendered();
                 var lastCount = firstCount;
                 var previous = tracked.Statistics;
+                var startPosition = player.LastSnapshot.TimeMs;
+                var previousTime = startPosition;
+                var maxClockJumpMs = 0L;
+                var startFrames = Interlocked.Read(ref pcmFrames);
                 var baseline = clock.ElapsedMilliseconds;
                 var tick = baseline;
+                var checkpoint = baseline;
+                var initialGeneration = player.LastSnapshot.MediaGeneration;
+                var maxPcmAgeMs = 0L;
                 var picture = tick;
                 var gc = GC.GetTotalPauseDuration();
                 var refresh = tick;
                 long maxUiMs = 0, maxPictureGapMs = 0, maxStatsMs = 0, maxReadMs = 0;
                 int checks = 0;
                 var anomalies = new List<object>();
-                while (player.LastSnapshot.TimeMs < observe * 1000 || !vm.CanSeekTimeline)
+                while (player.LastSnapshot.TimeMs < observe * 1000 + (longForm ? startPosition : 0) ||
+                       longForm && clock.ElapsedMilliseconds - baseline < observe * 1000 || !vm.CanSeekTimeline)
                 {
                     await Task.Delay(75, token);
                     var now = clock.ElapsedMilliseconds;
-                    var presented = presentation.LastPresentCount;
+                    var presented = ReadRendered();
+                    var afterPresent = clock.ElapsedMilliseconds;
                     var stats = tracked.Statistics;
+                    var afterStats = clock.ElapsedMilliseconds;
+                    maxPresentReadMs = Math.Max(maxPresentReadMs, afterPresent - now);
+                    maxNativeStatsMs = Math.Max(maxNativeStatsMs, afterStats - afterPresent);
+                    var currentTime = player.LastSnapshot.TimeMs;
+                    maxClockJumpMs = Math.Max(maxClockJumpMs, Math.Abs((currentTime - previousTime) - (now - tick)));
+                    previousTime = currentTime;
+                    if (longForm && player.LastSnapshot.MediaGeneration != initialGeneration)
+                    {
+                        Write(new { interrupted = now - baseline, initialGeneration, player.LastSnapshot.MediaGeneration,
+                            lastMediaMs = currentTime, maxUiMs, maxPictureGapMs, maxPresentReadMs, maxNativeStatsMs, probe.LongestMs });
+                        throw new InvalidOperationException("Continuous playback changed the media session");
+                    }
+                    if (memory) maxPcmAgeMs = Math.Max(maxPcmAgeMs, now - Interlocked.Read(ref lastPcmAt));
+                    if (longForm && now - checkpoint >= 60_000)
+                    {
+                        checkpoint = now;
+                        Write(new { heartbeat = now - baseline, player.LastSnapshot.TimeMs, stats.DisplayedPictures, stats.LostPictures,
+                            stats.PlayedAudioBuffers, stats.LostAudioBuffers, maxUiMs, maxPictureGapMs,
+                            maxPresentReadMs, maxNativeStatsMs, probe.LongestMs, maxReadMs, maxClockJumpMs,
+                            pcmMs = (Interlocked.Read(ref pcmFrames) - startFrames) / 48.0,
+                            mediaMs = currentTime - startPosition, maxPcmAgeMs, signalFrames = Interlocked.Read(ref signalFrames) });
+                    }
                     maxReadMs = Math.Max(maxReadMs, clock.ElapsedMilliseconds - now);
                     if (_closing || now - baseline > observe * 1000 + 10000)
                         throw new TimeoutException("Continuous playback did not settle");
@@ -335,12 +813,19 @@ public sealed partial class MainWindow
                     maxPictureGapMs = Math.Max(gap, maxPictureGapMs);
                     maxStatsMs = Math.Max(now - refresh, maxStatsMs);
                     if (anomalies.Count < 60 && (ui > 180 || gap > 260 || stats.LostPictures != previous.LostPictures))
-                        anomalies.Add(new
+                    {
+                        var anomaly = new
                         {
-                            at = DateTimeOffset.UtcNow, now, ui, gap, presented, gcMs = (GC.GetTotalPauseDuration() - gc).TotalMilliseconds,
+                            at = DateTimeOffset.UtcNow, now, ui, gap, presented,
+                            presentMs = afterPresent - now, nativeMs = afterStats - afterPresent,
+                            maxPresentReadMs, maxNativeStatsMs, probe.LongestMs,
+                            gcMs = (GC.GetTotalPauseDuration() - gc).TotalMilliseconds,
                             player.LastSnapshot.TimeMs, stats.DecodedVideo, stats.DisplayedPictures,
                             stats.LostPictures, stats.PlayedAudioBuffers, stats.LostAudioBuffers
-                        });
+                        };
+                        anomalies.Add(anomaly);
+                        Write(new { anomaly });
+                    }
                     // LibVLC refreshes cumulative statistics in batches. Use DXGI
                     // Present counts for timing and keep decoder counters for losses.
                     if (stats.DisplayedPictures != previous.DisplayedPictures) refresh = now;
@@ -349,9 +834,14 @@ public sealed partial class MainWindow
                     tick = now;
                     previous = stats;
                 }
-                Write(new { continuous = observe, checks, maxUiMs, maxPictureGapMs, maxReadMs, maxStatsMs,
-                    presents = lastCount - firstCount,
+                if (vm.ActiveVideoRenderer != enhanced) throw new InvalidOperationException("Video renderer changed");
+                    Write(new { continuous = observe, renderProbe, enhanced?.DroppedFrames, checks, maxPresentReadMs, maxNativeStatsMs, probe.LongestMs, maxUiMs, maxPictureGapMs, maxReadMs, maxStatsMs, maxPcmAgeMs,
+                    wallMs = clock.ElapsedMilliseconds - baseline, maxClockJumpMs,
+                    presents = lastCount - firstCount, mediaMs = player.LastSnapshot.TimeMs - startPosition,
+                    decodedPcmMs = memory ? (Interlocked.Read(ref pcmFrames) - startFrames) / 48.0 : (double?)null,
                     pauseMs = (GC.GetTotalPauseDuration() - gc).TotalMilliseconds, anomalies });
+            if (enhanced?.DroppedFrames > 0)
+                throw new InvalidOperationException($"Enhanced renderer lost {enhanced.DroppedFrames} frames");
             }
             else await WaitFor(x => x.TimeMs >= 10500 && !x.PositionPending && vm.CanSeekTimeline, 20000);
             Sample("steady");
@@ -430,6 +920,48 @@ public sealed partial class MainWindow
                 Write(new { completed = true });
                 return;
             }
+            if (origin?.SlowHls == true)
+            {
+                await WaitFor(x => origin.StallInProgress && x.TimeMs > 17300, 4300);
+                Write(new { stalledSegment = 5, player.LastSnapshot.TimeMs });
+                if (Environment.GetEnvironmentVariable("TV_QA_STOP_STALLED") == "1")
+                {
+                    var stopStart = clock.ElapsedMilliseconds;
+                    await player.StopAsync();
+                    var stopMs = clock.ElapsedMilliseconds - stopStart;
+                    if (player.CurrentRequest != null || player.LastSnapshot.State != VLCState.Stopped || stopMs > 2500)
+                        throw new InvalidOperationException("Stop waited for obsolete HLS data");
+                    Write(new { completed = true, stopMs });
+                    return;
+                }
+            }
+            // A demux position acknowledgement can precede a new frame. Count
+            // completed presents on the actual surface until each transition settles.
+            var transitionRenderer = vm.ActiveVideoRenderer;
+            using var transitionChain = transitionRenderer != null ? null : await player.RetainPresentationProbeAsync(token);
+            int Presented() => transitionRenderer?.RenderedForProbe ?? transitionChain!.LastPresentCount;
+            async Task CheckTransitionAsync(string transition, long issued, Func<PlayerSnapshot, bool> settled, int limitMs)
+            {
+                var first = Presented();
+                var last = first;
+                long frameAt = 0, firstMs = -1, maxGap = 0;
+                await WaitFor(x =>
+                {
+                    var count = Presented();
+                    var now = clock.ElapsedMilliseconds;
+                    if (frameAt > 0) maxGap = Math.Max(maxGap, now - frameAt);
+                    if (count != last && x.State == VLCState.Playing && !x.PositionPending)
+                    {
+                        if (frameAt == 0) firstMs = now - issued;
+                        frameAt = now;
+                    }
+                    last = count;
+                    return frameAt > 0 && settled(x) && count - first >= 2;
+                }, limitMs);
+                if (vm.ActiveVideoRenderer != transitionRenderer)
+                    throw new InvalidOperationException("Transition output changed");
+                Write(new { transition, firstMs, maxGap, presents = last - first, drops = transitionRenderer?.DroppedFrames });
+            }
             foreach (var target in new[] { 0.55, 0.14 })
             {
                 var prior = player.LastSnapshot.SeekGeneration;
@@ -447,8 +979,29 @@ public sealed partial class MainWindow
                     x.State == VLCState.Playing && Math.Abs(x.TimeMs - duration * target) < 3500, 15000);
                 var landed = player.LastSnapshot.TimeMs;
                 Write(new { target, landed, settleMs = clock.ElapsedMilliseconds - issued });
-                await WaitFor(x => x.AudioTrack >= 0 && x.TimeMs > landed + 2100, 9000);
-                Sample(target > 0.5 ? "forward" : "backward");
+                // Position, actual frame presentation and PCM are independent.
+                var phase = target > 0.5 ? "forward" : "backward";
+                using var current = player.MediaPlayer.Media!;
+                var pictures = current.Statistics.DisplayedPictures;
+                var frames = Interlocked.Read(ref pcmFrames);
+                bool advancing = !memory;
+                await CheckTransitionAsync(phase, issued, x =>
+                {
+                    if (!advancing && x.State == VLCState.Playing && x.TimeMs > landed + 150 &&
+                        current.Statistics.DisplayedPictures > pictures && Interlocked.Read(ref pcmFrames) > frames)
+                    {
+                        advancing = true;
+                        Write(new { target, progressMs = clock.ElapsedMilliseconds - issued });
+                        if (origin?.SlowHls == true && target > 0.5)
+                        {
+                            Write(new { origin.TargetArrivedDuringStall });
+                            if (!origin.TargetArrivedDuringStall || clock.ElapsedMilliseconds - issued > 3500)
+                                throw new InvalidOperationException("New seek waited behind obsolete HLS data");
+                        }
+                    }
+                    return advancing && x.AudioTrack >= 0 && x.TimeMs > landed + 2100;
+                }, 9000);
+                Sample(phase);
             }
             vm.TogglePauseCommand.Execute(null);
             await WaitFor(x => x.State == VLCState.Paused && !vm.IsPlaying, 5000);
@@ -463,8 +1016,9 @@ public sealed partial class MainWindow
             await Task.Delay(650, token);
             Sample("paused");
             if (vm.IsPlaying || player.LastSnapshot.State != VLCState.Paused) throw new InvalidOperationException();
+            var resumeAt = clock.ElapsedMilliseconds;
             vm.TogglePauseCommand.Execute(null);
-            await WaitFor(x => !x.PositionPending && x.SeekGeneration == 17 && x.State == VLCState.Playing &&
+            await CheckTransitionAsync("resumed", resumeAt, x => !x.PositionPending && x.SeekGeneration == 17 && x.State == VLCState.Playing &&
                 x.TimeMs > pausedTarget + 2200 && x.TimeMs < pausedTarget + 6500 && x.AudioTrack >= 0, 16000);
             Sample("resumed");
             Write(new { completed = true });
@@ -485,6 +1039,54 @@ public sealed partial class MainWindow
 
 namespace TV.Views
 {
+    public sealed partial class SearchPage
+    {
+        internal void VerifySuggestionExit()
+        {
+            var feedback = App.Window.PointerFeedback;
+            _pointerOverSuggestions = true;
+            feedback.Observe(SuggestionsOverlay);
+            feedback.Observe(QueryBox);
+            if (_pointerOverSuggestions) throw new InvalidOperationException("search retained a lost pointer");
+            feedback.Clear();
+        }
+    }
+
+    public sealed partial class CastPage
+    {
+        internal async Task VerifyDockExitAsync(Action<object> write)
+        {
+            var feedback = App.Window.PointerFeedback;
+            _overDock = true;
+            feedback.Observe(PreviewDock);
+            feedback.Observe(PreviewFrame);
+            if (_overDock) throw new InvalidOperationException("cast retained a lost pointer");
+            feedback.Clear();
+            if (_playing != null) throw new InvalidOperationException("cast fixture is not idle");
+            var original = VolumeSlider.Value;
+            try
+            {
+                VolumeFlyout.ShowAt(this);
+                await Task.Delay(300);
+                foreach (var level in new[] { 0, 7, 68, 100 })
+                {
+                    VolumeSlider.Value = level;
+                    await Task.Delay(40);
+                    var text = MainWindow.LayoutElements(ReceiverVolumeLevel).OfType<Microsoft.UI.Xaml.Controls.TextBlock>()
+                        .Single(t => t.Name == "VolumeFigureText");
+                    if (text.Text != $"{level}%" || text.ActualWidth <= 0 || text.IsTextTrimmed || VolumeSlider.IsThumbToolTipEnabled)
+                        throw new InvalidOperationException("cast volume level mismatch");
+                    write(new { castLevel = level, text.Text, text.ActualWidth });
+                }
+            }
+            finally
+            {
+                VolumeSlider.Value = original;
+                VolumeFlyout.Hide();
+            }
+        }
+    }
+
     public sealed partial class PlayerPage
     {
         private Windows.Foundation.Point? _testHover;
@@ -511,6 +1113,125 @@ namespace TV.Views
                 throw new InvalidOperationException("Playback buttons not reachable");
         }
 
+        internal async Task VerifyPointerAndLevelAsync(Action<object> write, CancellationToken token)
+        {
+            var buttons = new Microsoft.UI.Xaml.Controls.Control[] { SkipButton, PlaylistButton, SubtitleSettingsButton,
+                DanmakuToggleButton, FullScreenButton, RateButton, QualityButton, PlayerBackButton, PlaybackOptionsButton,
+                InlineMute, VolumeButton, CastButton, PiPButton };
+            int count = 0;
+            foreach (var button in buttons)
+            {
+                if (!button.IsEnabled || !button.IsLoaded || button.ActualWidth < 1 ||
+                    button.Visibility != Microsoft.UI.Xaml.Visibility.Visible) continue;
+                Controls.GlassOpticsEngine.CheckPointerExit(button, ProgressRow);
+                count++;
+            }
+            if (count < 7) throw new InvalidOperationException("too few active hover probes");
+            var inline = InlineSound.Visibility == Microsoft.UI.Xaml.Visibility.Visible;
+            var original = ViewModel.Volume;
+            if (CastButton.IsLoaded && CastButton.ActualWidth > 1 && CastButton.IsEnabled)
+            {
+                for (var cycle = 0; cycle < 2; cycle++)
+                {
+                    var openedAt = Stopwatch.StartNew();
+                    var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(CastButton);
+                    ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(
+                        Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+                    Controls.CastPickerPanel? castPanel = null;
+                    for (var tick = 0; tick < 50 && castPanel == null; tick++)
+                    {
+                        await Task.Delay(25, token);
+                        castPanel = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(XamlRoot)
+                            .Where(p => p.IsOpen && p.Child != null).SelectMany(p => MainWindow.LayoutElements(p.Child).Prepend(p.Child))
+                            .OfType<Controls.CastPickerPanel>().FirstOrDefault(p => p.IsLoaded && p.ActualWidth > 1);
+                    }
+                    if (castPanel == null || !AnyFlyoutOpen()) throw new InvalidOperationException("cast did not open");
+                    var openingMs = openedAt.ElapsedMilliseconds;
+                    await Task.Delay(220, token);
+                    var scan = MainWindow.LayoutElements(castPanel).OfType<Microsoft.UI.Xaml.Controls.Button>()
+                        .Single(b => b.Name == "ScanButton");
+                    var state = MainWindow.LayoutElements(castPanel).OfType<Microsoft.UI.Xaml.Controls.TextBlock>()
+                        .Single(b => b.Name == "DiscoveryStatus");
+                    if (!scan.IsEnabled || scan.ActualWidth < 170 || scan.ActualHeight < 44 || state.IsTextTrimmed)
+                        throw new InvalidOperationException("cast picker unreachable");
+                    write(new { castPicker = cycle, openingMs, state.Text, scan.ActualWidth, scan.ActualHeight });
+                    castPanel.Hide();
+                    await Task.Delay(200, token);
+                    if (ViewModel.IsCastPanelOpen || ViewModel.IsCasting || castPanel.IsShowing)
+                        throw new InvalidOperationException("cast picker remained open");
+                }
+            }
+            try
+            {
+                if (!inline)
+                {
+                    VolumeFlyout.ShowAt(VolumeButton);
+                    await Task.Delay(300, token);
+                }
+                var slider = inline ? InlineVolume : PopupVolume;
+                var presenter = inline ? InlineVolumeLevel : PopupVolumeLevel;
+                var levels = new[] { 0, 9, 10, 35, 99, 100 };
+                double first = 0;
+                foreach (var level in levels)
+                {
+                    ViewModel.Volume = level;
+                    await Task.Delay(48, token);
+                    presenter.UpdateLayout();
+                    var figure = MainWindow.LayoutElements(presenter).OfType<Microsoft.UI.Xaml.Controls.TextBlock>()
+                        .Single(t => t.Name == "VolumeFigureText");
+                    var track = slider.TransformToVisual(null).TransformPoint(default);
+                    var label = figure.TransformToVisual(null).TransformPoint(default);
+                    if (level == 0) first = track.X;
+                    write(new { volumeLevel = level, inline, count, figure.Text, figure.ActualWidth,
+                        trackX = track.X, width = slider.ActualWidth, labelX = label.X, shift = track.X - first });
+                    if (figure.Text != $"{level}%" || slider.Value != level || slider.IsThumbToolTipEnabled ||
+                        figure.ActualWidth <= 0 || figure.IsTextTrimmed || slider.ActualWidth < 74 ||
+                        Math.Abs(track.X - first) > 1 || track.X + slider.ActualWidth > label.X + 1 ||
+                        Math.Abs(track.Y + slider.ActualHeight / 2 - label.Y - figure.ActualHeight / 2) > 2)
+                        throw new InvalidOperationException("volume text, spacing or position");
+                }
+                Controls.GlassOpticsEngine.CheckPointerExit(slider, ProgressRow);
+                var mute = inline ? InlineMute : PopupMute;
+                ViewModel.Volume = 37;
+                ViewModel.Volume = 0;
+                await Task.Delay(40, token);
+                string ActionLabel() => Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(mute);
+                if (ActionLabel() != "恢复音量" || !ViewModel.IsMuted || slider.Value != 0)
+                    throw new InvalidOperationException("mute action did not follow zero volume");
+                ViewModel.SetMuted(true);
+                ViewModel.SetMuted(false);
+                ViewModel.SetMuted(false);
+                await Task.Delay(40, token);
+                if (ViewModel.Volume != 37 || slider.Value != 37 || ActionLabel() != "静音")
+                    throw new InvalidOperationException("unmute did not restore previous level");
+                write(new { restoredVolume = slider.Value, label = ActionLabel(), inline });
+                if (inline)
+                {
+                    var left = SoundControls.TransformToVisual(this).TransformPoint(default).X + SoundControls.ActualWidth;
+                    var center = TransportControls.TransformToVisual(this).TransformPoint(default).X;
+                    var right = MediaControls.TransformToVisual(this).TransformPoint(default).X;
+                    if (left + 4 > center || center + TransportControls.ActualWidth + 4 > right)
+                        throw new InvalidOperationException("player control groups overlap");
+                    if (!mute.Focus(Microsoft.UI.Xaml.FocusState.Keyboard))
+                        throw new InvalidOperationException("keyboard focus unavailable");
+                    _lastPointerActivityTick = Environment.TickCount64 - HideIdleMs - 1;
+                    OnHideTimer(_hideTimer, this);
+                    if (!_controlsVisible || mute.FocusState != Microsoft.UI.Xaml.FocusState.Keyboard)
+                        throw new InvalidOperationException("auto-hide stole keyboard focus");
+                    Controls.GlassOpticsEngine.CheckPointerExit(mute, ProgressRow);
+                    Focus(Microsoft.UI.Xaml.FocusState.Programmatic);
+                    ProgressRow.VerifyPreviewExit(mute);
+                    write(new { keyboardFocus = true, previewExit = true });
+                }
+            }
+            finally
+            {
+                ViewModel.Volume = original;
+                if (!inline) VolumeFlyout.Hide();
+                ShowControls();
+            }
+        }
+
         internal async Task CheckHoverAsync(Action<object> write, CancellationToken token)
         {
             ShowControls();
@@ -523,7 +1244,7 @@ namespace TV.Views
                 var random = new Random(seed);
                 var fractions = new[] { 0.0, 0.23, 0.79, 0.331, 0.999, 0.23,
                     0.05 + random.NextDouble() * 0.15, 0.4 + random.NextDouble() * 0.25, 0.82 + random.NextDouble() * 0.14 };
-                if (Environment.GetEnvironmentVariable("TV_QA_SITE") == "CloudFixture" && ProgressRow.Duration > 7600000)
+                if (Environment.GetEnvironmentVariable("TV_QA_SITE") is ("CloudFixture" or "Qmdj" or "AiGua" or "Aiyf" or "DMmodu" or "giri" or "JPian") && ProgressRow.Duration > 7600000)
                 {
                     fractions[6] = 5940000d / ProgressRow.Duration;
                     fractions[7] = 7593000d / ProgressRow.Duration;
@@ -565,6 +1286,16 @@ namespace TV.Controls
         internal double TestTimeSize => CurrentTime.FontSize;
         internal bool TestImageVisible => IsPreviewOpen && _hasPreviewImage && PreviewImage.Opacity == 1 &&
             PreviewImageHost.Visibility == Microsoft.UI.Xaml.Visibility.Visible && PreviewImage.Source is not null;
+
+        internal void VerifyPreviewExit(Microsoft.UI.Xaml.FrameworkElement next)
+        {
+            var feedback = App.Window.PointerFeedback;
+            feedback.Observe(Track);
+            SyncMousePreview(TestPointer(.38));
+            if (!IsPreviewOpen) throw new InvalidOperationException("preview did not open");
+            feedback.Observe(next);
+            if (IsPreviewOpen || IsScrubbing) throw new InvalidOperationException("preview remained visible after leaving");
+        }
 
         internal Windows.Foundation.Point TestPointer(double fraction)
         {

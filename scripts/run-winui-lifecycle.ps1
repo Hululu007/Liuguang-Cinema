@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$AppDirectory,
     [Parameter(Mandatory)][string]$FixtureDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('DesktopRoundTrip', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
+    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
     [ValidateSet('software','hardware')][string]$Mode = 'software',
     [ValidateRange(1,15)][int]$Repeat = 1,
     [string]$Media
@@ -21,8 +21,10 @@ if (![Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$app/TV.dll")).Con
 $loss = $Scenario -eq 'OutputLoss'
 $recovery = $Scenario -eq 'LineRecovery'
 $timing = $Scenario -eq 'PresenterTiming'
+$pairedCast = $Scenario -eq 'PairedCast'
+$reception = $Scenario -eq 'CastReception'
 $playerLayout = $timing -or $Scenario -eq 'PlayerLayout'
-if ($loss -or $recovery -or $playerLayout) {
+if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) {
     $mediaFile = Get-Item -LiteralPath $Media
     if ($mediaFile.PSIsContainer -or $mediaFile.Extension -ne '.mp4') { throw 'This scenario requires a test MP4.' }
 }
@@ -33,14 +35,16 @@ for ($i = 1; $i -le $Repeat; $i++) {
     $start.WorkingDirectory = $app
     $start.UseShellExecute = $false
     $start.Environment['TV_DATA_ROOT'] = $root
-    $start.Environment['TV_QA_SITE'] = if ($loss -or $recovery -or $playerLayout) { 'CloudFixture' } else { $Scenario }
+    $start.Environment['TV_QA_SITE'] = if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { 'CloudFixture' } else { $Scenario }
     $start.Environment['TV_QA_EXPECT_UNAVAILABLE'] = if ($loss) { '1' } else { '0' }
     $start.Environment['TV_QA_MODE'] = $Mode
-    $start.Environment['TV_QA_PCM'] = if ($recovery -or $playerLayout) { '1' } else { '0' }
+    $start.Environment['TV_QA_PCM'] = if ($loss) { '0' } else { '1' }
     $start.Environment['TV_QA_LINE_RECOVERY'] = if ($recovery) { '1' } else { '0' }
     $start.Environment['TV_QA_PRESENTER_TIMING'] = if ($timing) { '1' } else { '0' }
+    $start.Environment['TV_QA_RECEPTION'] = if ($reception) { '1' } else { '0' }
+    $start.Environment['TV_QA_PAIRED_CAST'] = if ($pairedCast) { '1' } else { '0' }
     $start.Environment['TV_QA_PLAYER_LAYOUT'] = if ($playerLayout) { '1' } else { '0' }
-    if ($loss -or $recovery -or $playerLayout) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
+    if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
     $process = [Diagnostics.Process]::Start($start)
     try {
         if (!$process.WaitForExit(115000)) { throw "Window did not close, PID $($process.Id)." }
@@ -74,10 +78,38 @@ for ($i = 1; $i -le $Repeat; $i++) {
             $previous = $snap.DisplayedPictures
         }
         "PASS $Scenario $Mode $i (silent video only, max preview $(($samples.elapsed | Measure-Object -Maximum).Maximum) ms, exit 0)"
+    } elseif ($reception) {
+        $accepted = @($events | Where-Object { $_.receiver })
+        if (!$events[0].memory -or !$events[-1].reception -or !$events[-1].clean -or
+            ($accepted.receiver -join ',') -ne 'music,video,music,video' -or
+            ($accepted | Where-Object { $_.chunks -lt 1 -or !$_.previousReleased -or ($_.receiver -eq 'video' -and (!$_.retired -or $_.presents -lt 8)) })) {
+            throw "Incomplete cast page check. Inspect $root"
+        }
+        "PASS $Scenario $Mode $i (receiver page, QR, decline, accept, pause, seek, resume, stop, 4 items, clean shutdown)"
+    } elseif ($pairedCast) {
+        $pair = @($events | Where-Object { $_.pairing })
+        $routes = @($events | Where-Object { $_.switchOutput })
+        $screens = @(Get-ChildItem -LiteralPath $root -Filter 'paired-*.png' -File | Where-Object Length -GT 1024)
+        if (!$events[0].memory -or !$events[-1].pairedCast -or ($pair.pairing -join ',') -ne 'renewed,started,returned,incoming-unshared,incoming' -or
+            $pair[3].IsCasting -ne $false -or $pair[3].CanCastToDevice -ne $false -or !$pair[3].IsMuted -or
+            !$pair[-1].released -or !$pair[-1].IsMuted -or $screens.Count -ne 8 -or
+            ($routes.switchOutput -join ',') -ne 'native,custom,music,custom,native,custom' -or
+            ($routes | Where-Object { $_.switchOutput -ne 'music' -and $_.frames -lt 8 }) -or
+            !($events | Where-Object { $_.receivedVideo -gt 0 -and $_.CurrentVideoWidth -gt 0 }) -or
+            !($events | Where-Object { $_.sentMusic -ge 15900 -and $_.IsMuted }) -or
+            !($events | Where-Object { $_.reconnect -and !$_.IsPlaying })) {
+            throw "Incomplete browser cast check. Inspect $root"
+        }
+        "PASS $Scenario $Mode $i (loopback, QR renewal, video handoff $($pair[1].elapsed) ms, reconnected, paused return, incoming isolated, WAV and MP4 both directions, muted browser, six output switches, exit 0)"
     } elseif ($playerLayout) {
         $phases = @($events | Where-Object phase)
         $frames = @($events | Where-Object PixelWidth)
         $expected = if ($timing) { 0 } else { 4 }
+        if (!$timing) {
+            $levels = @($events | Where-Object { $null -ne $_.volumeLevel })
+            if ($levels.Count -ne 18 -or @($levels | Where-Object { $_.Text -ne "$($_.volumeLevel)%" -or
+                $_.count -lt 7 -or [Math]::Abs($_.shift) -gt 1 }).Count -ne 0) { throw 'Missing hover or volume readbacks.' }
+        }
         $marks = @($events | Where-Object step)
         if (!$events[0].memory -or !$events[-1].playerLayout -or $frames.Count -ne $expected -or
             $marks.Count -lt 14 -or $events[-1].capture -eq $timing -or
@@ -109,6 +141,24 @@ for ($i = 1; $i -le $Repeat; $i++) {
             throw "Opening failure did not preserve line, episode, position or A/V progression. Inspect $root"
         }
         "PASS $Scenario $Mode $i (410, same episode, PCM and video, $($phases[0].elapsed) ms including 1.6s playback, exit 0)"
+    } elseif ($Scenario -eq 'RenderedCatalog') {
+        $feeds = @($events | Where-Object entries)
+        if ($feeds.Count -ne 2 -or ($feeds | Where-Object { $_.counts.Count -lt 2 -or $_.entries -lt 2 })) {
+            throw 'Missing visible titles, categories or detail links.'
+        }
+        "PASS $Scenario $i (two public feeds, $($feeds.entries -join '/') recommendations, $($feeds.covers -join '/') covers, exit 0)"
+    } elseif ($Scenario -eq 'SportsSchedule') {
+        if (!$events[-1].entries -or !$events[-1].categories) { throw 'No visible fixtures in rendered sports page' }
+        "PASS $Scenario $i ($($events[-1].entries) matches, $($events[-1].categories) categories, exit 0)"
+    } elseif ($Scenario -eq 'SeedVerification') {
+        if (!$events[-1].blocked -or !$events[-1].crossOriginRejected -or $events[-1].distinct -ne 2) { throw 'Seed browser guard failed.' }
+        "PASS $Scenario $i (challenge, cross-origin, duplicate links, dynamic catalog, exit 0)"
+    } elseif ($Scenario -eq 'CoverLoading') {
+        if (!$events[-1].covers) { throw 'No live cover decoded.' }
+        "PASS $Scenario $i ($($events[-1].covers) decoded covers, exit 0)"
+    } elseif ($Scenario -eq 'RepositorySync') {
+        if (!$events[-1].revised -or !$events[-1].removed -or $events[-1].visibleNotices -ne 3 -or !$events[-1].restored) { throw 'Repository refresh did not reach search and VOD' }
+        "PASS $Scenario $i (same-key refresh, search, replacement, exit 0)"
     } elseif ($Scenario -eq 'DesktopLayout') {
         $frames = @($events | Where-Object PixelWidth)
         $files = @(Get-ChildItem -LiteralPath $root -Filter '*.png' -File)

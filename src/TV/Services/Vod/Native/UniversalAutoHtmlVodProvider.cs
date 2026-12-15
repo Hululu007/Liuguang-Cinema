@@ -220,7 +220,7 @@ public sealed partial class UniversalAutoHtmlVodProvider(SourceHttpClient http, 
                 !(Uri.TryCreate(id, UriKind.Absolute, out var absolute) && MediaRequestHeaders.IsHttpAddress(absolute)))
             {
                 var response = await ReadCmsAsync(site, cms, route.HomeUri, 1, token, ("ac", "detail"), ("ids", id)).ConfigureAwait(false);
-                return response.List.FirstOrDefault() ?? throw new InvalidDataException("站点未返回视频详情。");
+                return CmsPayload.MatchDetail(response.List, id) ?? throw new InvalidDataException("站点未返回匹配的视频详情。");
             }
 
             var target = ResolveAddress(route.HomeUri, id, sameOrigin: true)

@@ -321,6 +321,25 @@ public sealed partial class VodPage : Page
         }
     }
 
+    private async void OnDiyEndpointClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.SelectedSite is not { } site || !DiyVodProvider.Supports(site) || XamlRoot is null) return;
+        var input = new TextBox
+        {
+            Header = "公开 CMS 接口", MaxLength = 1024, PlaceholderText = "https://…/api.php/provide/vod/",
+            Text = App.Services.Database.TryGetCachedSetting(DiyVodProvider.Setting(site)) ?? ""
+        };
+        try
+        {
+            var dialog = DialogKit.CreatePrompt(XamlRoot, "设置接口", input, null, "保存", theme: ActualTheme);
+            input.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled =
+                string.IsNullOrWhiteSpace(input.Text) || DiyVodProvider.Normalize(input.Text.Trim()) != null;
+            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary)
+                await ViewModel.SetDiyEndpointAsync(site, input.Text.Trim());
+        }
+        catch (Exception) { if (site == ViewModel.SelectedSite) ViewModel.StatusMessage = "保存接口失败，请重试。"; }
+    }
+
     private void OnRefreshRepositoryClick(object sender, RoutedEventArgs e) =>
         ViewModel.RefreshRepositoryCommand.Execute(null);
 
@@ -465,7 +484,6 @@ public sealed partial class VodPage : Page
     {
         if (args.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _posterCards.Reset(card);
-        if (!args.InRecycleQueue && args.Item is VodCardViewModel vm) _ = vm.LoadVisualAsync();
     }
 
     private void OnPosterViewportChanged(object sender, SizeChangedEventArgs args) => ResizeShelf();
@@ -605,13 +623,13 @@ public sealed partial class VodPage : Page
         var viewport = _postersScroll?.ViewportWidth ?? 0;
         var available = viewport > 0 ? Math.Min(Posters.ActualWidth, viewport) : Posters.ActualWidth;
         var layout = CoverLayout.Measure(available, wide, CoverSize.SelectedIndex, XamlRoot?.RasterizationScale ?? 1);
-        var strip = Math.Max(1, layout.CellWidth * layout.Columns - 14);
+        var strip = Math.Max(1, layout.CellWidth * layout.Columns - CoverLayout.ColumnGap);
         GalleryHost.Width = strip;
         var height = wide
             ? Math.Clamp(Math.Min(ActualHeight * .39, strip * .185), 172, 346)
             : Math.Clamp(Math.Min(ActualHeight * .475, strip * .315), 215, 388);
         GalleryHost.Height = height;
-        var side = wide ? (strip - 28) * .273 : Math.Clamp(height * .692, strip * .182, strip * .255);
+        var side = wide ? (strip - 2 * CoverLayout.ColumnGap) * .273 : Math.Clamp(height * .692, strip * .182, strip * .255);
         SideColumnA.Width = SideColumnB.Width = new GridLength(Math.Max(1, Math.Floor(side)));
         if (Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
         if (Math.Abs(panel.ItemHeight - layout.CellHeight) > .01) panel.ItemHeight = layout.CellHeight;

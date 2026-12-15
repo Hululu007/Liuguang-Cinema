@@ -32,7 +32,10 @@ public sealed class CardHoverTracker
         var art = VisualTreeHelpers.FindDescendantByName(card, _artName);
         var parts = new CardParts(overlay, badge, art);
         if (art is not null || overlay is not null)
+        {
             _cache.AddOrUpdate(card, parts);
+            PointerFeedback.OnLeave(card, () => MotionService.ReleaseCardHover(card, overlay, badge, art));
+        }
         return parts;
     }
 
@@ -46,7 +49,8 @@ public sealed class CardHoverTracker
     {
         if (sender is not FrameworkElement element) return;
         var parts = Resolve(element);
-        MotionService.SetCardHover(element, parts.Overlay, parts.Badge, parts.Art, hovered);
+        if (hovered) MotionService.SetCardHover(element, parts.Overlay, parts.Badge, parts.Art, true);
+        else MotionService.ReleaseCardHover(element, parts.Overlay, parts.Badge, parts.Art);
     }
 
     public static void SetPressed(object sender, bool pressed)

@@ -182,6 +182,8 @@ public sealed class CloudDriveService : IDisposable
 
     internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
 
+    internal bool CanShareMedia(Uri root, Uri address) =>
+        _mediaProxy.IsValueCreated && _mediaProxy.Value.CanShareMedia(root, address);
     internal bool OwnsMediaAddress(Uri address) => _mediaProxy.IsValueCreated && _mediaProxy.Value.OwnsAddress(address);
     internal void ResetPlaybackTelemetry()
     {
@@ -207,6 +209,17 @@ public sealed class CloudDriveService : IDisposable
 
     internal (long FreedBytes, int ClearedItems) ClearVideoMemoryCaches() =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.ClearMemoryCaches() : (0L, 0);
+
+    internal Task<(Uri Origin, byte[] Prefix)?> ReadHlsStartAsync(string address, CancellationToken token) =>
+        _mediaProxy.Value.ReadHlsStartAsync(address, token);
+
+    internal void CancelVodReads(string address)
+    {
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.CancelVodReads(address);
+    }
+
+    internal Task? NotifyVodSeek(string address, long beforeMs, long targetMs, VodSeekPhase phase) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.NotifyVodSeek(address, beforeMs, targetMs, phase) : null;
 
     internal Task PrewarmMediaAsync(string? address, long startPositionMs, long durationMs, CancellationToken token) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrewarmAddressAsync(address, startPositionMs, durationMs, token) : Task.CompletedTask;

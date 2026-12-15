@@ -56,7 +56,6 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
     private ScrollViewer? _lyricScroller;
     private long _resumeLyricFollowAt;
     private long _nextLightAt;
-    private int _volumeBeforeMute = 85;
     private SolarFieldVisuals? _solarField;
     private int _audioEpoch;
 
@@ -806,12 +805,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
 
     private void OnMuteClick(object sender, RoutedEventArgs e)
     {
-        if (_player.Volume == 0) _player.Volume = _volumeBeforeMute > 0 ? _volumeBeforeMute : 85;
-        else
-        {
-            _volumeBeforeMute = _player.Volume;
-            _player.Volume = 0;
-        }
+        _player.SetMuted(!_player.IsMuted);
     }
 
     private void OnLyricClick(object sender, ItemClickEventArgs e)

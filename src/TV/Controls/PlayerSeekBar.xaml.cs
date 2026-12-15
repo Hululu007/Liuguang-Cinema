@@ -61,6 +61,7 @@ public sealed partial class PlayerSeekBar : UserControl
     {
         _thumbnails = new(DisplayThumbnail, ClearDisplayedThumbnail);
         InitializeComponent();
+        PointerFeedback.OnLeave(Track, ReleasePreview);
         Track.AddHandler(PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
         Track.AddHandler(PointerEnteredEvent, new PointerEventHandler(OnPointerEntered), true);
         Track.AddHandler(PointerMovedEvent, new PointerEventHandler(OnPointerMoved), true);
@@ -159,10 +160,11 @@ public sealed partial class PlayerSeekBar : UserControl
         ShowPreview(x, explicitTimeMs: IsScrubbing ? Track.Value : null);
     }
 
-    private void OnPointerExited(object sender, PointerRoutedEventArgs args)
+    private void OnPointerExited(object sender, PointerRoutedEventArgs args) => ReleasePreview();
+
+    private void ReleasePreview()
     {
-        if (IsScrubbing) return;
-        HidePreview();
+        if (!IsScrubbing && IsPreviewOpen) HidePreview();
     }
 
     internal void SyncMousePreview(Windows.Foundation.Point? clientDip)

@@ -16,7 +16,8 @@ internal readonly record struct SmartPlaybackContext(
     bool WeakNetworkActive,
     double GpuFrameCostMs,
     double GpuFrameBudgetMs,
-    bool IsNetworkStream);
+    bool IsNetworkStream,
+    bool PreferFrameQueue = false);
 
 internal readonly record struct SmartPlaybackPlan(
     bool UseCustomRenderer,
@@ -30,7 +31,8 @@ internal readonly record struct SmartPlaybackPlan(
     long ProxyOwnerCacheCapBytes,
     int PrewarmTimeoutMs,
     bool PauseRemoteSeekThumbnails,
-    string SynergySummary);
+    string SynergySummary,
+    bool UseFrameQueue = false);
 
 /// <summary>
 /// Deep cross-feature orchestrator coordinating Native Advanced Color, Color Restoration,
@@ -42,6 +44,12 @@ internal readonly record struct SmartPlaybackPlan(
 internal static class SmartPlaybackOrchestrator
 {
     private const long Mb = 1024L * 1024L;
+
+    // LibVLC 3.0.24 Direct3D11 occasionally waits ~500 ms at its render fence
+    // on this adapter and user-mode driver (32.0.101.8332). Keep the exception
+    // narrow. A driver update gets the native zero-copy path automatically.
+    internal static bool NeedsFrameQueue(int vendor, int device, long revision) =>
+        vendor == 0x8086 && device == 0x7d67 && revision == 0x0020_0000_0065_208c;
 
     internal static SmartPlaybackPlan Evaluate(in SmartPlaybackContext context)
     {
@@ -56,7 +64,9 @@ internal static class SmartPlaybackOrchestrator
         var requiresCustomColor = context.SourceColorKind == VideoColorKind.DolbyVisionProfile5 ||
             (f.ColorRestoration && isEnhancedColor && !wantsNativeHdr);
         var preferNativeHighResolution = context.IsHighResolution && !isTenBit && !requiresCustomColor;
-        var useCustom = requiresCustomColor || (f.ClarityEnhancement && !preferNativeHighResolution);
+        var queueFrames = context.PreferFrameQueue && !context.IsHighResolution &&
+            context.SourceColorKind is VideoColorKind.Unknown or VideoColorKind.Sdr;
+        var useCustom = queueFrames || requiresCustomColor || (f.ClarityEnhancement && !preferNativeHighResolution);
         var outputHdr10 = wantsNativeHdr;
         var skipVideoViewPreInit = useCustom;
 
@@ -139,7 +149,8 @@ internal static class SmartPlaybackOrchestrator
             proxyOwnerCap,
             prewarmTimeoutMs,
             pauseRemoteSeekThumbs,
-            summary);
+            summary,
+            queueFrames);
     }
 
     private static string BuildSummary(

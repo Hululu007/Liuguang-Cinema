@@ -60,6 +60,55 @@ internal static class PlaybackStabilityRegressions
         }
     }
 
+    internal static async Task CheckResamplingAsync(string directory, Action<bool, string> check)
+    {
+        // 44.1 kHz on input, 48 kHz at the isolated player sink. Confirm the actual
+        // loaded VLC module too, so a missing or renamed plugin cannot silently fall back.
+        const int rate = 44100;
+        const int frames = 2 * rate;
+        var path = Path.Combine(directory, "sample-clock.wav");
+        using (var wave = new BinaryWriter(File.Create(path)))
+        {
+            wave.Write("RIFF"u8);
+            wave.Write(36 + frames * 4);
+            wave.Write("WAVEfmt "u8);
+            wave.Write(16);
+            wave.Write((short)1);
+            wave.Write((short)2);
+            wave.Write(rate);
+            wave.Write(rate * 4);
+            wave.Write((short)4);
+            wave.Write((short)16);
+            wave.Write("data"u8);
+            wave.Write(frames * 4);
+            for (int i = 0; i < frames; i++)
+            {
+                short sample = (short)(1000 * Math.Sin(2 * Math.PI * i * 440 / rate));
+                wave.Write(sample);
+                wave.Write(sample);
+            }
+        }
+        var sink = new PcmMeter();
+        using var player = sink.CreatePlayer(true);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var speex = 0;
+        player.LibVLC.Log += (_, log) =>
+        {
+            if (log.Message.Contains("using audio resampler module \"speex", StringComparison.Ordinal))
+                Interlocked.Exchange(ref speex, 1);
+        };
+        player.MediaPlayer.EndReached += (_, _) => done.TrySetResult();
+        await player.PlayAsync(new PlaybackRequest
+        {
+            Kind = PlaybackKind.Vod, Title = "PCM clock", IsMusic = true, Url = new Uri(path).AbsoluteUri
+        }, deadline.Token);
+        await done.Task.WaitAsync(deadline.Token);
+        check(Volatile.Read(ref speex) == 1 && sink.HasSignal && Math.Abs(sink.Frames - 96000) <= 1,
+            $"44.1 kHz stereo uses Speex for 48 kHz output ({sink.Frames} frames in two seconds)");
+        await player.StopAsync();
+    }
+
     internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check, bool automaticQuality = false,
         bool hardwareDecoding = false, bool decodeToMemory = false)
     {
@@ -409,12 +458,61 @@ internal static class PlaybackStabilityRegressions
         private int _gone, _wrong;
         internal int GoneRequests => Volatile.Read(ref _gone);
         internal int WrongRequests => Volatile.Read(ref _wrong);
+#if WINUI_PLAYBACK_QA
+        private int _stalled, _target;
+        internal bool StallInProgress => Volatile.Read(ref _stalled) == 1;
+        internal bool TargetArrivedDuringStall => Volatile.Read(ref _target) == 1;
+        internal bool SlowHls => _file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+        // Exercise the real transport with a 200-second, closed, four-second TS
+        // playlist. Never follow a URL, key declaration or path from the file.
+        private async Task SendHlsAsync(string line, NetworkStream stream, CancellationToken token)
+        {
+            var parts = line.Split(' ');
+            if (parts.Length < 2 || parts[0] is not ("GET" or "HEAD")) return;
+            var path = parts[1];
+            var head = parts[0] == "HEAD";
+            if (path == "/index.m3u8")
+            {
+                var chunks = Enumerable.Range(0, 50).Select(i => $"#EXTINF:4.000000,\nchunk-{i:000}.ts\n");
+                var text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
+                    string.Concat(chunks) + "#EXT-X-ENDLIST\n";
+                var bytes = Encoding.ASCII.GetBytes(text);
+                await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n"), token);
+                if (!head) await stream.WriteAsync(bytes, token);
+                return;
+            }
+            if (path.Length != "/chunk-000.ts".Length || !path.StartsWith("/chunk-", StringComparison.Ordinal) ||
+                !path.EndsWith(".ts", StringComparison.Ordinal) ||
+                !int.TryParse(path.AsSpan(7, 3), NumberStyles.None, CultureInfo.InvariantCulture, out var index) ||
+                index is < 0 or >= 50) return;
+            var file = new FileInfo(Path.Combine(Path.GetDirectoryName(_file)!, $"chunk-{index:000}.ts"));
+            if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0 || file.Length is < 65536 or > 16 * 1024 * 1024) return;
+            if (!head && index is 26 or 27 or 28 && StallInProgress) Interlocked.Exchange(ref _target, 1);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {file.Length}\r\nConnection: close\r\n\r\n"), token);
+            if (head) return;
+            await using var source = file.OpenRead();
+            if (index == 5)
+            {
+                var start = new byte[188 * 256];
+                await source.ReadExactlyAsync(start, token);
+                await stream.WriteAsync(start, token);
+                Diagnostics.Log("QA stalled segment 5");
+                Interlocked.Exchange(ref _stalled, 1);
+                await Task.Delay(TimeSpan.FromSeconds(34), token);
+                Interlocked.Exchange(ref _stalled, 2);
+            }
+            await source.CopyToAsync(stream, token);
+        }
+#endif
         internal PacedMediaOrigin(string file)
         {
             if (!File.Exists(file)) throw new FileNotFoundException("The paced media sample is missing.");
             _file = file;
             _listener.Start();
             Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/sample.mp4";
+#if WINUI_PLAYBACK_QA
+            if (SlowHls) Url = new Uri(new Uri(Url), "index.m3u8").AbsoluteUri;
+#endif
             _loop = Task.Run(AcceptAsync);
         }
         private async Task AcceptAsync()
@@ -439,6 +537,14 @@ internal static class PlaybackStabilityRegressions
                     var stream = connection.GetStream();
                     using var reader = new StreamReader(stream, Encoding.ASCII, false, 4096, true);
                     var request = await reader.ReadLineAsync(token) ?? "";
+#if WINUI_PLAYBACK_QA
+                    if (SlowHls)
+                    {
+                        while (await reader.ReadLineAsync(token) is { Length: > 0 }) { }
+                        await SendHlsAsync(request, stream, token);
+                        return;
+                    }
+#endif
                     var size = new FileInfo(_file).Length;
                     long from = 0, end = size - 1;
                     var partial = false;

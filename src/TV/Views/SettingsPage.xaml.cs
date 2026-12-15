@@ -43,6 +43,7 @@ public sealed partial class SettingsPage : Page
             _loginFlyout?.Hide();
             if (_storageSegmentsWired && DataContext is SettingsViewModel vm)
             {
+                vm.PropertyChanged -= OnAppearanceChanged;
                 vm.StorageSegments.CollectionChanged -= OnStorageSegmentsChanged;
                 _storageSegmentsWired = false;
             }
@@ -118,6 +119,7 @@ public sealed partial class SettingsPage : Page
             if (!_storageSegmentsWired)
             {
                 _storageSegmentsWired = true;
+                ViewModel.PropertyChanged += OnAppearanceChanged;
                 ViewModel.StorageSegments.CollectionChanged += OnStorageSegmentsChanged;
             }
             await ViewModel.LoadAsync();
@@ -297,7 +299,7 @@ public sealed partial class SettingsPage : Page
         _biliState = cts;
         try
         {
-            var library = App.Window.ViewModel.CloudDrive.Bilibili;
+            var library = App.Window.ViewModel.Bilibili;
             await library.EnsureOptionsAsync();
             if (cts.IsCancellationRequested || !IsLoaded) return;
             BiliPreferences.DataContext = library;

@@ -106,7 +106,7 @@ public sealed partial class MainWindow
         var account = App.Services.BilibiliAccount;
         if (!WindowBilibiliFixture.IsEnabled || await account.HasStoredSessionAsync(default))
             throw new InvalidOperationException("expected isolated Bilibili test profile");
-        var vm = ViewModel.CloudDrive.Bilibili;
+        var vm = ViewModel.Bilibili;
         static async Task Expect(Func<bool> predicate, string stage)
         {
             for (var i = 0; i != 100; i++)
@@ -137,22 +137,21 @@ public sealed partial class MainWindow
             await previous;
             await Expect(() => !vm.Busy && vm.Videos.Count == 1 && vm.Videos[0].Item.Id == "102" && vm.Query == "", "stale response");
 
-            ViewModel.CloudDrive.SelectBilibili(1);
+            ((BilibiliLibraryPage)ContentFrame.Content).SelectSection(1);
             await Expect(() => !vm.Busy && vm.Videos.Count == 9 && vm.Videos[0].Item.Id == "ss300", "anime");
             await capture("fixture-following", 320);
             vm.Query = "测试 3";
             await vm.SearchCommand.ExecuteAsync(null);
             if (vm.Videos.Count != 1 || vm.Videos[0].Item.Id != "ss302")
                 throw new InvalidOperationException("Bilibili filter results");
-            ViewModel.CloudDrive.SelectBilibili(2);
+            ((BilibiliLibraryPage)ContentFrame.Content).SelectSection(2);
             await Expect(() => !vm.Busy && vm.Videos.Count == 9 && vm.Videos[0].Item.Id == "ss400", "drama");
             await NavigateAsync("settings", false);
             var settings = (SettingsPage)ContentFrame.Content;
             ((ListView)settings.FindName("SettingsSections")).SelectedIndex = 3;
             await Expect(() => ((TextBlock)settings.FindName("BiliStatus")).Text == "离线测试", "shared account");
             await capture("fixture-accounts", 320);
-            await NavigateAsync("cloud", false);
-            ViewModel.CloudDrive.SelectBilibili(0);
+            OpenBilibiliLibrary(0);
             await Expect(() => !vm.Busy && vm.SignedIn && vm.Videos.Count == 1 && vm.Videos[0].Item.Id == "102", "return to folder");
         }
         finally

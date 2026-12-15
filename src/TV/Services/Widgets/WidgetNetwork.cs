@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using TV.Services.Http;
@@ -8,16 +9,44 @@ using TV.Services.Playback;
 
 namespace TV.Services.Widgets;
 
-// No application cookies, credentials, system HTTP proxy, custom DNS or implicit redirects.
+// No application cookies, credentials or implicit redirects.
 internal static class WidgetNetwork
 {
-    private static readonly HttpClient Client = new(new SocketsHttpHandler
+    // Installation uses the host network policy. Scripts cannot choose a proxy.
+    // Runtime scripts and their poster requests stay on an isolated connection pool.
+    private static readonly HttpClient Client = CreateClient(install: false);
+    private static readonly HttpClient Downloads = CreateClient(install: true);
+
+    private static HttpClient CreateClient(bool install) => new(new SocketsHttpHandler
     {
         UseProxy = false, UseCookies = false, AllowAutoRedirect = false,
-        ConnectCallback = (ctx, ct) => SourceHttpClient.ConnectPublicAsync(ctx, DnsResolverService.WidgetPublicDns, ct),
+        ConnectCallback = install
+            ? SourceHttpClient.ConnectPublicAsync
+            : SourceHttpClient.ConnectWidgetAsync,
         AutomaticDecompression = DecompressionMethods.All, MaxResponseHeadersLength = 32,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2), ConnectTimeout = TimeSpan.FromSeconds(6)
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2), ConnectTimeout = TimeSpan.FromSeconds(install ? 6 : 4)
     });
+
+    // Re-resolve once on a failed connection, never after an HTTP response or
+    // certificate error. Reuse the original request budget and the same TLS name.
+    internal static async Task<HttpResponseMessage> SendRuntimeAsync(HttpClient client, HttpRequestMessage request, CancellationToken token)
+    {
+        try
+        {
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && request.Method == HttpMethod.Get &&
+            request.RequestUri is { Scheme: "https", HostNameType: UriHostNameType.Dns } &&
+            (ex is OperationCanceledException { InnerException: TimeoutException } ||
+             ex is HttpRequestException { StatusCode: null, HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError } &&
+             ex.GetBaseException() is SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.TimedOut or SocketError.HostUnreachable }))
+        {
+            using var retry = new HttpRequestMessage(HttpMethod.Get, request.RequestUri);
+            foreach (var header in request.Headers) retry.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            retry.Options.Set(SourceHttpClient.RecheckWidgetDns, true);
+            return await client.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        }
+    }
 
     internal static bool IsAllowed(string? value, bool httpsOnly = false) =>
         value is { Length: > 0 and <= 4096 } && Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
@@ -26,7 +55,7 @@ internal static class WidgetNetwork
         !uri.IsLoopback && !uri.IsUnc && !uri.IdnHost.TrimEnd('.').EndsWith(".localhost", StringComparison.OrdinalIgnoreCase);
 
     // Artwork is fetched by the host after the sandbox exits. Give it the same public-only
-    // connection policy, no system proxy or cookies and no legacy site header/URL unwrapping.
+    // runtime policy, no application credentials or cookies and no legacy site header/URL unwrapping.
     internal static async Task<byte[]> FetchPosterAsync(string address, CancellationToken token)
     {
         if (!IsAllowed(address, true)) throw new InvalidDataException("组件图片须使用公开 HTTPS 地址。");
@@ -38,7 +67,7 @@ internal static class WidgetNetwork
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             request.Headers.UserAgent.ParseAdd("Liuguang-Cinema/3.0 (https://github.com/binchen6/Liuguang-Cinema)");
             request.Headers.Accept.ParseAdd("image/jpeg,image/png,image/webp,image/*;q=0.8");
-            using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            using var response = await SendRuntimeAsync(Client, request, token).ConfigureAwait(false);
             if (MediaRequestHeaders.IsRedirect(response.StatusCode) && response.Headers.Location is { } destination)
             {
                 current = MediaRequestHeaders.RedirectTarget(current, destination);
@@ -60,12 +89,17 @@ internal static class WidgetNetwork
             throw new InvalidDataException("请填写公开的 HTTPS 地址，不要包含令牌、查询参数或片段。");
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
         limit.CancelAfter(TimeSpan.FromSeconds(20));
-        var (code, body, _) = await SendAsync(address, null, default, WidgetWorker.MaxSource, limit.Token).ConfigureAwait(false);
+        var (code, body, _) = await SendCoreAsync(Downloads, address, null, default, WidgetWorker.MaxSource, limit.Token).ConfigureAwait(false);
         if (code is < 200 or >= 300) throw new InvalidDataException($"下载失败，服务器返回 HTTP {code}。");
         return body.TrimStart('\uFEFF');
     }
 
-    internal static async Task<(int Code, string Body, Dictionary<string, string[]> Headers)> SendAsync(string address, string? body,
+    internal static Task<(int Code, string Body, Dictionary<string, string[]> Headers)> SendAsync(string address, string? body,
+        JsonElement headers, int maxBytes, CancellationToken token, bool base64 = false, bool followRedirects = true) =>
+        SendCoreAsync(Client, address, body, headers, maxBytes, token, base64, followRedirects);
+
+    private static async Task<(int Code, string Body, Dictionary<string, string[]> Headers)> SendCoreAsync(
+        HttpClient transport, string address, string? body,
         JsonElement headers, int maxBytes, CancellationToken token, bool base64 = false, bool followRedirects = true)
     {
         if (!IsAllowed(address) || body?.Length > 65536) throw new InvalidDataException("请求超出组件网络范围。");
@@ -95,7 +129,9 @@ internal static class WidgetNetwork
                 }
             }
             if (body is not null) request.Content = new StringContent(body, Encoding.UTF8, contentType);
-            using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            using var response = ReferenceEquals(transport, Client)
+                ? await SendRuntimeAsync(transport, request, token).ConfigureAwait(false)
+                : await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
             if (followRedirects && MediaRequestHeaders.IsRedirect(response.StatusCode) && response.Headers.Location is { } destination)
             {
                 if (body is not null) throw new InvalidDataException("组件提交不能重定向。");

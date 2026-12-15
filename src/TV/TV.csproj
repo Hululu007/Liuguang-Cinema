@@ -6,6 +6,9 @@
     <Compile Include="..\..\scripts\winui-playback-regressions.cs" Link="QA\WinUIPlayback.cs" />
     <Compile Include="..\..\scripts\winui-bilibili-regressions.cs" Link="QA\WinUIBilibili.cs" />
     <Compile Include="..\..\scripts\winui-optics-regressions.cs" Link="QA\WinUIOptics.cs" />
+    <Compile Include="..\..\scripts\winui-casting-regressions.cs" Link="QA\WinUICasting.cs" />
+    <Compile Include="..\..\scripts\winui-cover-regressions.cs" Link="QA\WinUICovers.cs" />
+    <Compile Include="..\..\scripts\winui-seed-regressions.cs" Link="QA\WinUISeed.cs" />
     <Compile Include="..\..\scripts\winui-layout-regressions.cs" Link="QA\WinUILayout.cs" />
     <Compile Include="..\..\scripts\playback-stability-regressions.cs" Link="QA\PacedMediaOrigin.cs" />
   </ItemGroup>
@@ -50,16 +53,18 @@
     <EmbeddedResource Include="..\..\docs\legal\免责声明.md" LogicalName="TV.Legal.Disclaimer" />
     <EmbeddedResource Include="..\..\LICENSE" LogicalName="TV.Legal.License" />
     <EmbeddedResource Include="Assets\RepoPacks\manifest.json" LogicalName="TV.RepoPacks.Manifest" />
+    <EmbeddedResource Include="Services\Casting\Sender.html" LogicalName="TV.Cast.Sender.html" />
+    <EmbeddedResource Include="Services\Casting\Receiver.html" LogicalName="TV.Cast.Receiver.html" />
     <EmbeddedResource Include="Services\Widgets\WidgetBridge.js" LogicalName="TV.WidgetBridge.js" />
     <EmbeddedResource Include="Assets\Widgets\*.js" LogicalName="TV.Widgets.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Assets\Shaders\EnhancedVideo.hlsl" LogicalName="TV.Assets.Shaders.EnhancedVideo.hlsl" />
-    <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.feimao-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\moyu-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.moyu-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\xiaosa-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.xiaosa-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\xiaohuban-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.xiaohuban-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\fantaitang-v1.0.3.zip" LogicalName="TV.RepoPacks.fantaitang" />
-    <EmbeddedResource Include="Assets\RepoPacks\aowu-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.aowu-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\wangerxiao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.wangerxiao-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.feimao-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\moyu-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.moyu-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\xiaosa-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.xiaosa-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\xiaohuban-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.xiaohuban-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\fantaitang-v1.0.4.zip" LogicalName="TV.RepoPacks.fantaitang" />
+    <EmbeddedResource Include="Assets\RepoPacks\aowu-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.aowu-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\wangerxiao-desktop-v1.0.4.zip" LogicalName="TV.RepoPacks.wangerxiao-desktop" />
     <InternalsVisibleTo Include="TV.ReleaseRegression" />
     <AssemblyMetadata Include="DanDanPlayRelayUrl" Value="$(DanDanPlayRelayUrl)" Condition="'$(DanDanPlayRelayUrl)' != ''" />
   </ItemGroup>

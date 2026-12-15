@@ -220,7 +220,7 @@
                                     VerticalAlignment="Center" Spacing="6">
                             <Button Style="{StaticResource PlayerIconButtonStyle}" Width="34" Height="34" MinWidth="34" MinHeight="34"
                                     CornerRadius="17" controls:GlassOpticsEngine.RadiusOverride="17"
-                                    Click="OnMuteClick" AutomationProperties.Name="静音" ToolTipService.ToolTip="静音 (M)">
+                                    Click="OnMuteClick" AutomationProperties.Name="{Binding MuteAction}" ToolTipService.ToolTip="{Binding MuteShortcut}">
                                 <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="16" Foreground="#FFF8F7F2"
                                                        Visibility="{Binding IsMuted, Converter={StaticResource MusicBoolVisibility}, ConverterParameter=Inverse}" />
@@ -228,9 +228,12 @@
                                                        Visibility="{Binding IsMuted, Converter={StaticResource MusicBoolVisibility}}" />
                                 </Grid>
                             </Button>
-                            <Slider Width="92" Minimum="0" Maximum="100" Value="{Binding Volume, Mode=TwoWay}"
-                                    Style="{StaticResource GlassSliderStyle}"
+                            <Slider x:Name="MusicVolume" Width="92" Minimum="0" Maximum="100" Value="{Binding Volume, Mode=TwoWay}"
+                                    Style="{StaticResource VolumeSliderStyle}"
                                     VerticalAlignment="Center" AutomationProperties.Name="音乐音量" />
+                            <ContentPresenter x:Name="MusicVolumeLevel" VerticalAlignment="Center" IsHitTestVisible="False"
+                                              Content="{Binding ElementName=MusicVolume, Path=Value, Mode=OneWay}"
+                                              ContentTemplate="{StaticResource VolumeLevelTemplate}" />
                         </StackPanel>
                     </Grid>
 

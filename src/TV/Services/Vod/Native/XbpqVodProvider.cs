@@ -92,23 +92,28 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
             categories = ExtractFallbackCategories(html);
 
         var items = ExtractCards(html, finalUri, rule, site);
-        if (items.Count == 0 && categories.Count > 0 && !string.IsNullOrWhiteSpace(rule.CategoryUrl))
+        var firstCatUrl = categories.Count > 0 && !string.IsNullOrWhiteSpace(rule.CategoryUrl)
+            ? BuildCategoryUrl(rule.CategoryUrl, categories[0].Id, 1) : null;
+        var firstCategory = firstCatUrl != null && string.Equals(firstCatUrl, targetUrl, StringComparison.Ordinal);
+        if (items.Count == 0 && firstCatUrl != null)
         {
-            var firstCatUrl = BuildCategoryUrl(rule.CategoryUrl, categories[0].Id, 1);
-            if (!string.Equals(firstCatUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
+            if (!firstCategory)
             {
                 var (catHtml, catUri) = await FetchHtmlAsync(firstCatUrl, rule, site, cancellationToken).ConfigureAwait(false);
                 items = ExtractCards(catHtml, catUri, rule, site);
+                firstCategory = true;
             }
         }
 
         return new CmsResponse
         {
-            HomeCategoryName = categories.FirstOrDefault()?.Name ?? "推荐",
+            HomeCategoryId = firstCategory ? categories[0].Id : null,
+            HomeCategoryName = firstCategory ? categories[0].Name : "推荐",
             Categories = categories,
             List = items,
             Page = 1,
-            PageCount = items.Count > 0 ? 2 : 1,
+            PageCount = firstCategory && items.Count > 0 &&
+                BuildCategoryUrl(rule.CategoryUrl, categories[0].Id, 2) != firstCatUrl ? 2 : 1,
             Total = items.Count
         };
     }

@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using TV.Services;
+using TV.ViewModels;
 
 namespace TV.Controls;
 
@@ -18,9 +19,57 @@ public static class PosterImage
     private sealed class LoadState
     {
         public int Version;
+        public Action? Cancel;
     }
 
     private static readonly ConditionalWeakTable<Image, LoadState> LoadStates = new();
+
+    private sealed class CoverBinding
+    {
+        private VodCardViewModel? _current;
+        internal void OnContext(FrameworkElement sender, DataContextChangedEventArgs args) =>
+            Bind(sender.IsLoaded ? args.NewValue as VodCardViewModel : null);
+        internal void OnLoaded(object sender, RoutedEventArgs args) =>
+            Bind(((FrameworkElement)sender).DataContext as VodCardViewModel);
+        internal void OnUnloaded(object sender, RoutedEventArgs args) => Bind(null);
+        internal void Bind(VodCardViewModel? item)
+        {
+            if (ReferenceEquals(_current, item)) return;
+            var previous = _current;
+            _current = item;
+            item?.AttachCover();
+            previous?.DetachCover();
+        }
+    }
+
+    private static readonly ConditionalWeakTable<Image, CoverBinding> Covers = new();
+
+    public static readonly DependencyProperty ObserveCardProperty = DependencyProperty.RegisterAttached(
+        "ObserveCard", typeof(bool), typeof(PosterImage), new PropertyMetadata(false, OnObserveCardChanged));
+
+    public static bool GetObserveCard(Image image) => (bool)image.GetValue(ObserveCardProperty);
+    public static void SetObserveCard(Image image, bool value) => image.SetValue(ObserveCardProperty, value);
+
+    private static void OnObserveCardChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+    {
+        if (sender is not Image image) return;
+        var binding = Covers.GetOrCreateValue(image);
+        if ((bool)args.NewValue)
+        {
+            image.Loaded += binding.OnLoaded;
+            image.Unloaded += binding.OnUnloaded;
+            image.DataContextChanged += binding.OnContext;
+            if (image.IsLoaded) binding.Bind(image.DataContext as VodCardViewModel);
+        }
+        else
+        {
+            image.Loaded -= binding.OnLoaded;
+            image.Unloaded -= binding.OnUnloaded;
+            image.DataContextChanged -= binding.OnContext;
+            binding.Bind(null);
+            Covers.Remove(image);
+        }
+    }
 
     // One small local illustration per palette, shared by all realized cards on
     // this UI thread. No request, per-card bitmap or timer when a cover is absent.
@@ -103,30 +152,56 @@ public static class PosterImage
         else image.ImageOpened -= OnImageOpened;
     }
 
-    private static async void OnCachedSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private static void OnCachedSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not Image image) return;
-        var state = LoadStates.GetOrCreateValue(image);
-        var version = ++state.Version;
-        var url = e.NewValue as string;
-        if (string.IsNullOrWhiteSpace(url))
+        if (!LoadStates.TryGetValue(image, out var state))
         {
-            image.Source = null;
-            return;
+            state = LoadStates.GetOrCreateValue(image);
+            image.Loaded += OnCacheLoaded;
+            image.Unloaded += OnCacheUnloaded;
         }
+        ResetCachedImage(image, state);
+        if (image.IsLoaded) _ = BindCachedAsync(image, state);
+    }
 
-        // Clear stale image when container recycles to a different URL
+    private static void OnCacheLoaded(object sender, RoutedEventArgs args)
+    {
+        if (sender is Image image && image.Source is null && LoadStates.TryGetValue(image, out var state) &&
+            state.Cancel is null) _ = BindCachedAsync(image, state);
+    }
+
+    private static void OnCacheUnloaded(object sender, RoutedEventArgs args)
+    {
+        if (sender is Image image && LoadStates.TryGetValue(image, out var state)) ResetCachedImage(image, state);
+    }
+
+    private static void ResetCachedImage(Image image, LoadState state)
+    {
+        ++state.Version;
+        var cancel = state.Cancel;
+        state.Cancel = null;
+        cancel?.Invoke();
         image.Source = null;
-        if (App.Services?.Images is not { } cache) return;
+    }
+
+    private static async Task BindCachedAsync(Image image, LoadState state)
+    {
+        var url = GetCachedSource(image);
+        if (string.IsNullOrWhiteSpace(url) || App.Services?.Images is not { } cache) return;
+        int version = state.Version;
+        using var owner = new CancellationTokenSource();
+        state.Cancel = owner.Cancel;
         try
         {
-            var bitmap = await cache.GetImageAsync(url);
-            if (state.Version != version) return;
+            var bitmap = await cache.GetImageAsync(url, owner.Token);
+            if (state.Version != version || !image.IsLoaded) return;
             image.Source = bitmap;
             if (bitmap is not null && GetAutoFit(image)) Apply(image);
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Diagnostics.Log($"封面绑定失败: {ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}"); }
+        catch (Exception ex) { Diagnostics.Log($"封面绑定失败 {ex.GetType().Name} 0x{ex.HResult:X8}"); }
+        finally { if (version == state.Version) state.Cancel = null; }
     }
 
     private static void OnImageOpened(object sender, RoutedEventArgs e)

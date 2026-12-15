@@ -18,10 +18,17 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 ### 播放与主窗口
 
 - 通过 `scripts/run-playback-stress.ps1` 和已知音视频样片检查冷起、连续播放、暂停、倍速、快速定位、弹幕与限速代理。比较掉帧增量时也保留首帧之前和刚打开时的数据。
-- 单独用 `-p:WinUIPlaybackQA=true` 构建，指定独立输出目录。使用无账号、含仓库配置的临时数据夹作为 `-FixtureDirectory`。用 `scripts/run-winui-playback.ps1` 分别运行长暂停、连续定位和 `-Site CloudFixture -Media <样片> -Hover`，检查真实图像、时间误差、悬停时的声音和关闭。一次只开一个测试窗口。对 CloudFixture 追加 `-SteadySeconds 55` 可在操作前连续观察 55 秒，取值 12–120 秒。使用长度足够的样片。测试同时记录 UI 调度、[DXGI 提交次数](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getlastpresentcount)、解码器统计和 GC 停顿。提交计数用于定位停顿，不等于显示器实际刷新时间。仅限受控样片可加 `-TraceNative`，将标准错误的接收时间和事件类别写到 `native-events.log`，与 `diagnostic.log` 中的预览、播放及关闭事件对照。接收时间受缓冲、管道和调度影响。另在缩略图解码器的原生日志回调中记录分类和时刻，以区分缓冲输出和实际解码阶段。
-- `scripts/run-winui-lifecycle.ps1` 默认循环切页。用 `-Scenario DesktopLayout` 检查不同窗口宽度、字号、主题、光心与离线模拟的 B 站账户切换。用 `-Scenario PlayerLayout` 检查主窗口、全屏、画中画和暂停返回，核对画面帧、解码音频和控件范围。用 `-Scenario PresenterTiming` 在相同切换时序下停用 XAML 抓帧，对照画面丢帧和音频计数。用 `-Scenario LineRecovery` 检查上游 410 后同集换线和断点。用 `-Scenario OutputLoss` 检查无播放设备时的视频、暂停恢复和悬浮预览。按场景指定 `-Mode software` 或 `-Mode hardware`。
+- 单独用 `-p:WinUIPlaybackQA=true` 构建，指定独立输出目录。使用无账号、含仓库配置的临时数据夹作为 `-FixtureDirectory`。用 `scripts/run-winui-playback.ps1` 分别运行长暂停、连续定位和 `-Site CloudFixture -Media <样片> -Hover`，检查真实图像、时间误差、悬停时的声音和关闭。一次只开一个测试窗口。对 CloudFixture 或使用内存音频的真实站点追加 `-SteadySeconds 55` 可在操作前连续观察 55 秒，普通样本可选 12–120 秒，指定长片类型后可选 12–1800 秒。使用长度足够的样片。测试同时记录 UI 调度、[DXGI 提交次数](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getlastpresentcount)、解码器统计和 GC 停顿。独立帧队列按成功提交次数和队列丢帧另行计数。检查锁帧、解锁、显示回调间隔，以及超时帧的纹理上传、绘制和提交耗时。连续定位时分别列出落点耗时 TimingsMs 和恢复推进耗时 ProgressMs。连续跳转和恢复同时记录新画面首次提交及后续间隔。任一步出现 3 帧及以上集中丢失、独立队列丢帧或持续画面提交间隔超过 500 毫秒，需要复核。保留更小的解码丢帧数。使用内存音频并加上 `-TraceNative` 时，还会记录原生 D3D11 首次等待及超过 12 毫秒的帧等待。异常发生时单独写入事件行，持续长播每分钟记录一次，切换媒体会话会中止同次稳态验收。提交计数用于定位停顿，不等于显示器实际刷新时间。受控本地样片或已固定类型、作品编号且只向内存解码的长片可加 `-TraceNative`，将标准错误的接收时间和事件类别写到 `native-events.log`，与 `diagnostic.log` 中的预览、播放及关闭事件对照。内存音频诊断会定期刷新进程内的原生输出流。接收时间仍受缓冲、管道和调度影响。另在缩略图解码器的原生日志回调中记录分类和时刻，以区分缓冲输出和实际解码阶段。
+- `scripts/run-winui-lifecycle.ps1` 默认循环切页。用 `-Scenario DesktopLayout` 检查不同窗口宽度、字号、主题、光心与离线模拟的 B 站账户切换。用 `-Scenario PlayerLayout` 检查主窗口、全屏、画中画和暂停返回，核对画面帧、解码音频和控件范围。用 `-Scenario PresenterTiming` 在相同切换时序下停用 XAML 抓帧，对照画面丢帧和音频计数。用内存音频跑布局时，核对 0、9、10、35、99、100% 的文字和轨道位置，检查失去离开事件、静音恢复、键盘焦点和缩略图撤回。用 `-Scenario LineRecovery` 检查上游 410 后同集换线和断点。用 `-Scenario OutputLoss` 检查无播放设备时的视频、暂停恢复和悬浮预览。按场景指定 `-Mode software` 或 `-Mode hardware`。
+- 使用上述 QA 构建和隔离目录运行 `scripts/run-winui-lifecycle.ps1 -Scenario RepositorySync`，在临时副本中替换站名、目录和检索开关，再验证站点增删、首页数据和搜索范围。测试窗口自动关闭。
+- 真实站点以超过 30 分钟的电视剧、动画和电影为样本。给 `scripts/run-winui-playback.ps1` 传入 `-AppDirectory`、`-FixtureDirectory`、`-OutputDirectory`、`-Processors` 和 `-DecodeToMemory`。电视剧用 `-Site JPian -Genre drama`，电影用 `-Site JPian -Genre movie`，动画用 `-Site DMmodu -Genre animation` 与 `-Site giri -Genre animation`。用 `-SamplePage` 选候选页，脚本记录随机种子并打乱片单，再在所选线路上抽集。排除明显的短剧、解说、预告与动态漫，复核片名，播放器实际读出的片长必须超过 30 分钟。复测用 `-SampleSeed`、`-SampleRank`、`-SampleLine` 与 `-ExpectedSampleId`，源端变更后要再次核对片名和集号。对有插播的原片，同时核对 `window.jsonl` 中的 `cleanup`、实际播放时长与跳转后的音画。清单识别与播放验收分别记录。
+- 分片阻塞测试使用本机 200 秒连续音画样本，`index.m3u8` 包含 50 个 4 秒的独立分片，文件依次为 `chunk-000.ts` 至 `chunk-049.ts`。给 `scripts/run-winui-playback.ps1` 传入 `-Site CloudFixture -Media <清单> -DecodeToMemory -SteadySeconds 16`，分别追加 `-SeekDuringStall` 和 `-StopDuringStall`。再加 `-DisableSmartPrefetch` 各跑一次。第 6 片只传开头，随后停 34 秒。检查快进目的片在阻塞期间已请求且 3.5 秒内音画推进，单独停止在 2.5 秒内完成。检查自动退出和后续重开。
+- 长稳态用 `-SteadySeconds 1800`。从片头正常播放，稳态期间不得定位或更换媒体会话。实际时间与播放位置都至少推进 30 分钟，两者之差最多 2 秒。解码 PCM 累计时长与媒体推进之差最多 1 秒。UI 调度、画面提交间隔和回调间隔分别验收。暂停和连续拖动分开看定位回报 `settleMs` 与画面、PCM 和时钟共同推进耗时 `progressMs`，后者含 150 毫秒时钟推进阈值。门槛仍包括时间戳告警和丢缓冲。
+- 用 `scripts/run-winui-lifecycle.ps1 -Scenario PairedCast` 和本地带音轨的 MP4（至少 45 秒）检查按钮、旧码撤销、浏览器播放、短时重连、暂停接回与反向发送。用相同样本加 `-Scenario CastReception` 另测实际接收页。通过界面开启接收、打开扫码框、拒绝后再接收、远端控制、逐项替换、清理和关闭。验证迟到的旧指令不能回滚定位，暂停静音首开后能恢复原音量。测试续传时中断第二段并丢弃一次已写入的回执，比较完整原件与接收文件的 SHA-256。另测主动取消和关页后的回收。仅限带测试标记的独立目录。电脑端 PCM 只进内存，浏览器在导航前静音。随后在同一页面按原生、增强、音乐、增强、原生、增强的顺序切换。逐次验证新媒体时间、音轨、输出类型及至少 8 次视频提交。可给完整回归脚本加 `-VerifyCastDiscovery`，在可用的局域网接口上检查本机测试接收端的五次定向 SSDP 应答，含手动刷新。单独记录真机 Safari、局域网、实际扬声器和无线接收端验证范围。
+- 用 `-Scenario SportsSchedule` 做瓜子体育公开赛程的主窗口联网检查，验证当日条目、详情和原站入口，不据此认定体育视频可播。小虎斑参考配置下运行 `-Scenario RenderedCatalog`，确认看剧 AI 与懂片帝的分栏、追剧周表及作品链接均按原站隔离。
 - 当没有可用的扬声器端点时，只有明确传入 `-DecodeToMemory` 才使用测试音频回调。验证非零 PCM、时钟、定位和音画推进，单独注明实际输出设备、听感和回环采集未测。CI 也采用该模式。不要改系统音量或把静音当成音频通过。
-- 测试结束重新构建常规 Release。`Test-PublishedAssets.ps1` 从程序集元数据拒绝测试入口，核对协议、免责声明、内置组件、缺图插画、MiSans 字体及许可。完整检查清单见[3.0 复验](项目经验/复验/流光影院3.0-2026-12-14.md)。
+- 构建正式包时，先裁剪插件，再用独立的 PowerShell 进程调用 `scripts/New-LibVlcPluginCache.ps1`。仅索引随包的 x64 插件，不打开音视频。用 `scripts/Test-PublishedAssets.ps1 -AppDirectory $app -RequireVlcCache` 校验发布树和安装结果。插件列表、路径或修改时间变化后应重新构建。仍保留 LibVLC 对陈旧索引的扫描回退。
+- 测试结束重新构建常规 Release。`Test-PublishedAssets.ps1` 从程序集元数据拒绝测试入口，核对协议、免责声明、扫码发送与接收页面、内置组件、缺图插画、MiSans 字体及许可。完整检查清单见[3.0 复验](项目经验/复验/流光影院3.0-2026-12-14.md)。
 
 ### 安装与升级
 
@@ -29,14 +36,16 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 - 用 `scripts/Test-InstallerLaunchSpeed.ps1 -InstallerPath <安装包> -Runs 4 -AssertIssSettings` 检查两个安装脚本及可见向导。分别报告进程创建、启动命令返回和窗口可见时间。默认冷、热上限是 2500、1000 毫秒，CI 显式指定 3500、1200 毫秒。请保留第一次结果。系统检查、文件签名、磁盘和运行负载都可能影响结果，不能把任一区间直接归因于安全软件。
 - 在独立用户环境验证全新安装和卸载。Windows 发布任务用新建的临时数据目录执行注册版卸载，传入 `/KEEPDATA`，检查主程序、随附运行时和字体移除且测试数据完整保留。用户当前会话内测试便携覆盖时使用 `/PORTABLE /NOICONS /NORELAUNCH /NOCLOSEAPPLICATIONS` 与明确的隔离目标目录，确认旧清单文件被清理、自建文件保留。再核对附件哈希、全量文件、中文路径启动和本地媒体二次唤起。
 
-## GitHub 预发行
+补测 `-Scenario CoverLoading` 和 `-Scenario SeedVerification`。前者核对图片解码与真实控件，后者用本地页面检查验证窗口，不能据此宣称上游已放行。QA 编译后必须另做未定义 `WINUI_PLAYBACK_QA` 的正式构建，再运行安装包和便携版检查。
+
+## GitHub 正式发布
 
 Windows 流水线运行适配包校验时，保持该步骤的 `PYTHONIOENCODING=utf-8`。重定向输出时按系统代码页编码可能导致中文报告写入失败。Java SQLite 回归须用独立进程读回中文路径下的原数据库。
 
 1. 对照上一个公开版本整理 `docs/releases/release-<版本>.md`，同步 Directory.Build.props。核对远端提交、标签与发行状态。确认无敏感内容，检查主文档和经验。
-2. 先创建同名、无附件的 Release 草稿，标明预发行。beta 采用完整更新。3.0.0 同样在发布说明中保留 `[FORCE-FULL-UPDATE]`，推送目标提交和新标签，检查[发布工作流](../.github/workflows/release.yml)。
+2. 先创建同名、无附件的 Release 草稿，关闭预发行标志。使用正式版本号和新标签。3.0.1 的版本说明和草稿保留 `[FORCE-FULL-UPDATE]`，只影响这个版本。后续稳定版不带此标记时自动恢复增量构建。推送目标提交和新标签，检查[发布工作流](../.github/workflows/release.yml)。
 3. 检查构建、安装、升级、回归及附件上传。内置组件发布至主分支后，在对应提交上运行 `run-release-regressions.ps1 -AppDirectory $app -WidgetsOnly -VerifyPublishedWidgets`。逐个核对官方下载地址与包内脚本，以独立目录的临时旧版本验证更新预览、确认替换和重新读回。用 `scripts/archive-release.ps1 -Tag <标签>` 归档到本机 `artifacts/installers`。逐项验证安装包、便携包、适用的增量包和 SHA-256。完整更新不得混入增量包。
-4. 只有验证通过才公开，核对远端提交、标签、预发行标志与下载文件。失败保留草稿和日志，避免改写公开标签或覆盖其他版本。撤回后明确基线，验证保留版本仍可下载。
+4. 只有验证通过才从草稿直接公开为正式版，并设为 Latest。核对远端提交、标签、正式版标志、更新通道、下载地址及资产清单。七仓适配包有变动时，主程序发布后再发布同版 ZIP 和索引，核对两端 SHA-256。失败保留草稿和日志，避免改写公开标签或覆盖其他版本。撤回后明确基线，验证保留版本仍可下载。
 
 更多细节见 [构建与归档](项目经验/专题/development.md) 和 [签名与系统提示](项目经验/专题/smart-app-control.md)。
 

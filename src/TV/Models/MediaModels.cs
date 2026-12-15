@@ -65,6 +65,10 @@ public sealed class CmsResponse
     [JsonPropertyName("class")] public List<VodCategory> Categories { get => _categories; set => _categories = value ?? []; }
     [JsonPropertyName("list")] public List<VodItem> List { get => _list; set => _list = value ?? []; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? HomeCategoryName { get; set; }
+    // Set only when home is exactly the first page of a real category.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? HomeCategoryId { get; set; }
+    [JsonIgnore] public bool UsesFirstCategory => !string.IsNullOrEmpty(HomeCategoryId) &&
+        Categories.Count > 0 && string.Equals(Categories[0].Id, HomeCategoryId, StringComparison.Ordinal);
     [JsonPropertyName("page"), JsonConverter(typeof(FlexibleIntConverter))] public int Page { get; set; }
     [JsonPropertyName("pagecount"), JsonConverter(typeof(FlexibleIntConverter))] public int PageCount { get; set; }
     [JsonPropertyName("total"), JsonConverter(typeof(FlexibleIntConverter))] public int Total { get; set; }
@@ -143,6 +147,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
     [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
+    [JsonIgnore] internal bool Has48KhzSbr { get; set; }
     [JsonIgnore] internal bool UnwrapPngHlsSegments { get; set; }
     [JsonIgnore] internal string? PreviewUrl { get; set; }
     [JsonIgnore] internal Dictionary<string, string>? PreviewHeaders { get; set; }
@@ -174,6 +179,7 @@ public sealed class PlaybackRequest
         HlsVodTimelineProvider = HlsVodTimelineProvider,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         ForceSoftwareDecoding = ForceSoftwareDecoding,
+        Has48KhzSbr = Has48KhzSbr,
         UnwrapPngHlsSegments = UnwrapPngHlsSegments,
         PreviewUrl = PreviewUrl,
         PreviewHeaders = PreviewHeaders is null ? null : new(PreviewHeaders, StringComparer.OrdinalIgnoreCase),

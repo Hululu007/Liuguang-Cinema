@@ -34,7 +34,6 @@ public sealed partial class CloudDrivePage : Page
         if (IsLoaded && ReferenceEquals(_observed, vm))
         {
             _lastAccountIndex = DestinationIndex(vm);
-            UpdateBiliGrid();
             _accountNav.Sync(animate: false);
         }
     }
@@ -68,8 +67,7 @@ public sealed partial class CloudDrivePage : Page
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (!IsLoaded || _lastAccountIndex != next) return;
-                    if (vm.InBilibili) UpdateBiliGrid();
-                    MotionService.SlideAcross(vm.InBilibili ? BiliHost : DriveHost, offset);
+                    MotionService.SlideAcross(DriveHost, offset);
                 });
             }
             _lastAccountIndex = next;
@@ -126,11 +124,6 @@ public sealed partial class CloudDrivePage : Page
         CloudRoot.ColumnSpacing = width < 900 ? 12 : 20;
         AccountColumn.Width = new GridLength(width < 860 ? 170 : width < 1100 ? 196 : 224);
         SearchBox.Width = width < 760 ? 150 : width < 1000 ? 192 : 236;
-        var stack = width < 920 + 240 * Math.Max(0, AppTypography.Scale - 1);
-        Grid.SetRow(BiliSearchGroup, stack ? 1 : 0);
-        Grid.SetColumn(BiliSearchGroup, stack ? 0 : 1);
-        BiliSearchGroup.Margin = new Thickness(0, stack ? 10 : 0, 0, 0);
-        BiliQuery.Width = stack ? double.NaN : width < 1100 ? 190 : 236;
     }
 
     private static int DestinationIndex(CloudDriveViewModel vm)
@@ -140,47 +133,10 @@ public sealed partial class CloudDrivePage : Page
         return -1;
     }
 
-    private void OnBiliGridLoaded(object sender, RoutedEventArgs e) => UpdateBiliGrid();
-    private void OnBiliGridSizeChanged(object sender, SizeChangedEventArgs e) => UpdateBiliGrid();
-
-    private void UpdateBiliGrid()
-    {
-        if (BiliGrid.ItemsPanelRoot is not ItemsWrapGrid panel || BiliGrid.ActualWidth < 32 || _observed is not { InBilibili: true } vm) return;
-        var layout = CoverLayout.Measure(BiliGrid.ActualWidth, vm.Bilibili.IsFavorites, 0, XamlRoot?.RasterizationScale ?? 1);
-        var height = layout.CellHeight + Math.Ceiling(47 * Math.Max(0, AppTypography.Scale - 1));
-        if (double.IsNaN(panel.ItemWidth) || Math.Abs(panel.ItemWidth - layout.CellWidth) > .01) panel.ItemWidth = layout.CellWidth;
-        if (double.IsNaN(panel.ItemHeight) || Math.Abs(panel.ItemHeight - height) > .01) panel.ItemHeight = height;
-    }
-
-    private void OnBiliSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
-    {
-        if (e.Key != VirtualKey.Enter) return;
-        ViewModel.Bilibili.SearchCommand.Execute(null);
-        e.Handled = true;
-    }
-
-    private void OnBiliClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is VodCardViewModel card) ViewModel.Bilibili.Open(card);
-    }
-
     private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
         try { await ViewModel.RefreshCurrentAsync(); }
         catch (Exception ex) { if (_observed is { } vm) vm.StatusMessage = ex.Message; }
-    }
-
-    private async void OnBiliLogin(object sender, RoutedEventArgs e)
-    {
-        if (XamlRoot is null || !IsLoaded || sender is not Button button) return;
-        button.IsEnabled = false;
-        try
-        {
-            using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
-            await DialogKit.ShowAsync(dialog);
-        }
-        catch (Exception) { if (_observed is { } vm) vm.Bilibili.Notice = "暂时无法打开 B 站登录"; }
-        finally { button.IsEnabled = true; }
     }
 
     private void OnCloudLoginClick(object sender, RoutedEventArgs e) => _ = ShowCloudLoginAsync();

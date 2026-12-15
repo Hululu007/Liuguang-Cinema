@@ -14,6 +14,7 @@ using TV.Services.Maintenance;
 using TV.Services.Playback;
 using TV.Services.Spider;
 using TV.Services.Updates;
+using TV.Services.Vod.Native;
 using TV.Views;
 
 namespace TV.ViewModels;
@@ -69,7 +70,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             try
             {
                 if (!_hasLoaded) return;
-                SyncRepositories();
+                await LoadImportsAsync();
                 ActiveSource = _services.Config.ActiveUrl;
                 SyncSourceNotice();
                 await UpdateSourceSummaryAsync();
@@ -217,6 +218,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _cloudChunkMb = 2;
     [ObservableProperty] private int _themeIndex;
     [ObservableProperty] private int _dnsIndex;
+    [ObservableProperty] private string _panSooKey = string.Empty;
+    [ObservableProperty] private bool _panSooConfigured;
     [ObservableProperty] private string _aliToken = string.Empty;
     [ObservableProperty] private string _quarkCookie = string.Empty;
     [ObservableProperty] private string _ucCookie = string.Empty;
@@ -308,6 +311,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         await Task.WhenAll(RefreshCloudAccountsAsync(), UpdateSourceSummaryAsync(),
             RefreshStorageCoreAsync(forceRefresh: false));
         await LoadPreferencesAsync();
+        PanSooKey = string.Empty;
         AliToken = string.Empty;
         QuarkCookie = string.Empty;
         UcCookie = string.Empty;
@@ -1004,10 +1008,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex) { StatusMessage = ex.Message; }
     }
 
+    private int _importRevision;
+
     private async Task LoadImportsAsync()
     {
         await _services.Config.LoadAsync(false);
+        var revision = ++_importRevision;
         var repositories = await _services.Config.GetImportsAsync();
+        if (revision != _importRevision) return;
         ImportedRepositories.Clear();
         foreach (var repository in repositories) ImportedRepositories.Add(repository);
         ApplySourcePaging();
@@ -1019,7 +1027,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         var config = _services.Config.Current;
         SourceSummary = config is null || _services.Config.ActiveRepository is null ? "未导入仓库"
             : $"{Repositories.Count} 个仓库";
-        if (DateTimeOffset.TryParse(await _services.Database.GetSettingAsync("source.lastRefresh"), System.Globalization.CultureInfo.InvariantCulture,
+        if (DateTimeOffset.TryParse(await _services.Database.GetSettingAsync(Services.Configuration.SourceConfigService.RefreshSetting(_services.Config.ActiveRepositoryId)), System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.RoundtripKind, out var refreshed))
             LastSourceRefresh = "最近刷新 " + refreshed.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
         else LastSourceRefresh = "尚未记录刷新时间";
@@ -1032,6 +1040,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         // an independent persisted read, so there is no reason to serialize them.
         var accounts = await Task.WhenAll(Enum.GetValues<CloudProviderKind>()
             .Select(provider => _services.Cloud.GetAccountAsync(provider)));
+        PanSooConfigured = !string.IsNullOrEmpty(_services.Database.TryGetCachedSetting(PanSooVodProvider.Setting));
         CloudAccounts.Clear();
         foreach (var account in accounts) CloudAccounts.Add(account);
     }
@@ -1190,10 +1199,31 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private static string FormatSize(long bytes) => CleanupCategory.FormatSize(bytes);
 
     [RelayCommand]
+    private async Task RemovePanSooKeyAsync()
+    {
+        try
+        {
+            await _services.Database.SetSettingAsync(PanSooVodProvider.Setting, string.Empty);
+            PanSooKey = string.Empty;
+            PanSooConfigured = false;
+            StatusMessage = "已移除九七盘搜密钥";
+        }
+        catch (Exception) { StatusMessage = "九七盘搜密钥移除失败"; }
+    }
+
+    [RelayCommand]
     private async Task SaveCloudAsync()
     {
         try
         {
+            var searchKey = PanSooKey.Trim();
+            if (searchKey.Length != 0)
+            {
+                if (!PanSooVodProvider.ValidKey(searchKey)) { StatusMessage = "请检查九七盘搜密钥格式"; return; }
+                await _services.Database.SetSettingAsync(PanSooVodProvider.Setting, SecretStore.Protect(searchKey));
+                PanSooKey = string.Empty;
+                PanSooConfigured = true;
+            }
             if (!string.IsNullOrWhiteSpace(AliToken)) await _services.Cloud.SaveCredentialAsync(CloudProviderKind.Ali, AliToken);
             if (!string.IsNullOrWhiteSpace(QuarkCookie)) await _services.Cloud.SaveCredentialAsync(CloudProviderKind.Quark, QuarkCookie);
             if (!string.IsNullOrWhiteSpace(UcCookie)) await _services.Cloud.SaveCredentialAsync(CloudProviderKind.UC, UcCookie);

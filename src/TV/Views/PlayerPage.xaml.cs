@@ -64,7 +64,6 @@ public sealed partial class PlayerPage : Page, IDisposable
     private ContentDialog? _danmakuSearchDialog;
     private Flyout? _timingFlyout;
     private long? _manualDanDanPlayEpisodeId;
-    private int _volumeBeforeMute = 85;
     private bool _danmakuPrefsLoaded;
     private bool _pointerHandlersWired;
     private readonly PointerEventHandler _pointerMovedHandler;
@@ -268,6 +267,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         };
         AddHandler(PointerPressedEvent, new PointerEventHandler(OnVideoPointerPressed), true);
         _hideTimer.Tick += OnHideTimer;
+        ControlsLayer.LostFocus += (_, _) =>
+        {
+            if (IsLoaded && _controlsVisible && !_hideTimer.IsRunning) EnsureHideTimerArmed();
+        };
 
         _osdTimer = DispatcherQueue.CreateTimer();
         _osdTimer.Interval = TimeSpan.FromMilliseconds(1400);
@@ -291,7 +294,25 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnVideoOutputRequested(object? sender, EventArgs e)
     {
-        if (VideoView is not null || _enhancedVideo is not null) return;
+        // A stopped receiver can stay on this page for the next item. Its old
+        // panel has no active callbacks and must not block native attachment.
+        if (_enhancedVideo is not null)
+        {
+            if (ViewModel.ActiveVideoRenderer is not null) return;
+            RemoveCustomVideoOutput();
+        }
+        if (VideoView is { } current)
+        {
+            // The same page can outlive a stopped audio/video session. Resetting
+            // the ready task does not cause WinUI to initialize its view again.
+            if (!current.IsLoaded || current.MediaPlayer == null || ViewModel.Service.BindingVideoOutput) return;
+            if (ViewModel.Service.IsCurrentVideoOutput(current.MediaPlayer))
+            {
+                ViewModel.NotifyVideoReady();
+                return;
+            }
+            DetachVideoOutput();
+        }
         // Always create a fresh VideoView whenever attaching to the visual tree so WinUI issues a live SwapChainPanel
         // and OnVideoViewInitialized synchronizes LibVLC before NotifyVideoReady() unblocks playback.
         var view = new LibVLCSharp.Platforms.Windows.VideoView
@@ -360,6 +381,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.MusicPresentationRequested += OnMusicPresentationRequested;
         ViewModel.CustomVideoOutputRequested = EnableCustomVideoOutput;
         ViewModel.NativeVideoOutputRequested = DisableCustomVideoOutput;
+        ViewModel.DetachNativeVideoOutput = RemoveNativeVideoView;
         ViewModel.CustomVideoOutputDetached = () => _enhancedVideo?.DetachCallbacks();
         ViewModel.CustomVideoMetrics = ReadCustomVideoMetrics;
         ViewModel.CustomEnhancementScaleChanged = scale => _enhancedVideo?.SetEnhancementScale(scale);
@@ -408,6 +430,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         Diagnostics.Log($"Player page loaded, output ready={ViewModel.Service.IsVideoOutputReady}, appMotion={MotionService.Enabled}, motion={MotionService.CanAnimate}");
         if (RateFlyout.Items.Count == 0) BuildFlyouts();
         SyncMusicStage();
+        ViewModel.NotifyOutputHostReady();
         if (ViewModel.NeedsVideoOutput) OnVideoOutputRequested(this, EventArgs.Empty);
         if (ViewModel.MusicRequest is { } musicRequest && ViewModel.IsMusicMode) OnMusicPresentationRequested(this, musicRequest);
         Focus(FocusState.Programmatic);
@@ -420,7 +443,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         Diagnostics.Log("VideoView initialization callback");
         try
         {
-            if (sender is not LibVLCSharp.Platforms.Windows.VideoView view) return;
+            if (sender is not LibVLCSharp.Platforms.Windows.VideoView view || !ReferenceEquals(view, VideoView)) return;
             view.MediaPlayer = null;
             // Always route through EnsureInitializedAsync: it fast-paths identical swapchain options,
             // and safely rebinds LibVLC whenever WinUI recreates a retained VideoView's SwapChainPanel.
@@ -499,6 +522,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _hasLastScreenCursorPos = false;
         ViewModel.CustomVideoOutputRequested = null;
         ViewModel.NativeVideoOutputRequested = null;
+        ViewModel.DetachNativeVideoOutput = null;
         ViewModel.CustomVideoOutputDetached = null;
         ViewModel.CustomVideoMetrics = null;
         ViewModel.CustomEnhancementScaleChanged = null;
@@ -531,10 +555,16 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         _videoSwapChainPanel = null;
         RemoveCustomVideoOutput();
+        RemoveNativeVideoView();
+    }
+
+    private void RemoveNativeVideoView()
+    {
         if (VideoView is { } view)
         {
             view.Initialized -= OnVideoViewInitialized;
             view.MediaPlayer = null;
+            _videoSwapChainPanel = null;
             VideoStageHost.Children.Remove(view);
             VideoView = null;
             ViewModel.Service.MarkVideoOutputDetached();
@@ -571,14 +601,6 @@ public sealed partial class PlayerPage : Page, IDisposable
                 visibleWidth: 0,
                 visibleHeight: 0,
                 animateClarityOnFirstFrame: animateClarity);
-            if (VideoView is { } view)
-            {
-                view.Initialized -= OnVideoViewInitialized;
-                view.MediaPlayer = null;
-                VideoStageHost.Children.Remove(view);
-                VideoView = null;
-                ViewModel.Service.MarkVideoOutputDetached();
-            }
             _videoSwapChainPanel = _enhancedVideo.VideoPanel;
             ApplyCursorToVideoTree(ProtectedCursor);
             return true;
@@ -737,7 +759,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 ViewModel.TryHarvestPassiveThumbnail(snapshot.TimeMs, snapshot.LengthMs, renderer.TryCaptureCurrentFrameBgra);
             // Swap-chain input can swallow the routed mouse event. Sample the owned pointer with the playback clock.
             if (_controlsVisible && !_compactLayout && !ProgressRow.IsScrubbing)
-                ProgressRow.SyncMousePreview(!AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer, requireForeground: false) ? pointer : null);
+            {
+                Windows.Foundation.Point? hit = !AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer, requireForeground: false)
+                    ? pointer : null;
+                App.Window.PointerFeedback.CheckPosition(hit);
+                ProgressRow.SyncMousePreview(hit);
+            }
         }
         if (ViewModel.ShowMediaInfo) UpdateMediaInfoDetails(snapshot);
     }
@@ -2837,10 +2864,10 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void ArrangeTransport(double width)
     {
         var labelSpace = Math.Max(0, AppTypography.Scale - 1) * 220;
-        var wide = width >= 906 + labelSpace;
+        var wide = width >= 976 + labelSpace;
         var stacked = width < 754 + labelSpace;
         InlineSound.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
-        InlineVolume.Width = Math.Clamp((width - labelSpace - 750) * .36, 74, 132);
+        InlineVolume.Width = Math.Clamp((width - labelSpace - 794) * .42, 80, 132);
         VolumeButton.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
         BottomChromeExtraRow.Height = stacked ? GridLength.Auto : new GridLength(0);
         Grid.SetColumn(TransportControls, stacked ? 0 : 1);
@@ -2985,6 +3012,11 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void SetChromeVisible(bool visible, bool fromPointerMove = false)
     {
+        if (!visible)
+        {
+            App.Window.PointerFeedback.Clear();
+            ProgressRow.SyncMousePreview(null);
+        }
         if (_compactLayout)
         {
             CompactPlaybackControls.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
@@ -3015,7 +3047,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         MotionService.SetFloatingVisible(CenterPlayHost, show, offsetY: 0, hiddenScale: 0.86f);
     }
 
-    private bool AnyFlyoutOpen() => DialogKit.HasActiveDialog || _openMenus.Any(menu => menu.IsOpen) ||
+    private bool AnyFlyoutOpen() => ViewModel.IsCastPanelOpen || DialogKit.HasActiveDialog || _openMenus.Any(menu => menu.IsOpen) ||
         _danmakuFlyout is { IsOpen: true } || _subtitleFlyout is { IsOpen: true } || _timingFlyout is { IsOpen: true } ||
         _sourceDialog is not null || _onlineSubtitleDialog is not null || _danmakuSearchDialog is not null ||
         _bilibiliLoginDialog is not null || _cloudLoginDialog is not null || _colorPromptDialog is not null || _liveGuide is not null;
@@ -3029,6 +3061,8 @@ public sealed partial class PlayerPage : Page, IDisposable
             return;
         }
         if (!ViewModel.IsPlaying || ViewModel.IsMusicMode) return;
+        if (XamlRoot != null && FocusManager.GetFocusedElement(XamlRoot) is
+            FrameworkElement { FocusState: FocusState.Keyboard } focused && IsInsideControls(focused)) return;
         if (AnyFlyoutOpen() || ProgressRow.IsScrubbing || IsCursorOverControls())
         {
             // Capture, flyout dismissal and layout changes can suppress a routed PointerExited.
@@ -3517,7 +3551,15 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private async void OnCastClick(object sender, RoutedEventArgs e) => await ViewModel.ShowCastingPickerAsync(CastButton);
 
-    private async void OnStopCastingClick(object sender, RoutedEventArgs e) => await ViewModel.StopCastingAsync(resume: true);
+    private async void OnStopCastingClick(object sender, RoutedEventArgs e)
+    {
+        try { await ViewModel.StopCastingAsync(resume: true); }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"接回播放失败 (0x{ex.HResult:X8})");
+            if (IsLoaded) ShowPlaybackToast("请在本机重新打开此媒体", positive: false);
+        }
+    }
 
     private void OnDanmakuToggleClick(object sender, RoutedEventArgs e)
     {
@@ -3562,13 +3604,9 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnMuteClick(object sender, RoutedEventArgs e)
     {
-        MotionService.PulseElement(VolumeButton, 0.88f);
-        if (ViewModel.Volume == 0) ViewModel.Volume = _volumeBeforeMute;
-        else
-        {
-            _volumeBeforeMute = ViewModel.Volume;
-            ViewModel.Volume = 0;
-        }
+        var anchor = sender as ButtonBase ?? (InlineSound.Visibility == Visibility.Visible ? InlineMute : VolumeButton);
+        if (anchor.IsLoaded && !ViewModel.IsMusicMode) MotionService.PulseElement(anchor, 0.88f);
+        ViewModel.SetMuted(!ViewModel.IsMuted);
         ShowOsd(ViewModel.Volume == 0 ? "已静音" : $"音量 {ViewModel.Volume}%");
     }
 
@@ -3607,10 +3645,25 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (ctrl && !alt && e.Key == VirtualKey.O)
         {
             e.Handled = true;
-            _ = OpenLocalFilesInteractiveAsync();
+            if (!e.KeyStatus.WasKeyDown) _ = OpenLocalFilesInteractiveAsync();
             return;
         }
         if (ctrl || alt) return;
+        if (e.Key == VirtualKey.Tab)
+        {
+            if (!_controlsVisible) ShowControls();
+            return;
+        }
+        // Space belongs to the keyboard-focused control. A pointer click must
+        // still leave the familiar space-to-pause shortcut available.
+        if (e.Key == VirtualKey.Space && focused is Control { FocusState: FocusState.Keyboard } &&
+            focused is ButtonBase or ToggleSwitch or Selector or ComboBoxItem) return;
+        if (e.KeyStatus.WasKeyDown && e.Key is VirtualKey.M or VirtualKey.F or VirtualKey.P or
+            VirtualKey.D or VirtualKey.N or VirtualKey.A)
+        {
+            e.Handled = true;
+            return;
+        }
         var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
         switch (e.Key)
         {

@@ -37,6 +37,29 @@ public sealed partial class LiquidBackdrop
 
 public static partial class GlassOpticsEngine
 {
+    // Simulate a lost routed exit by leaving WinUI in PointerOver, then moving
+    // to a sibling, to the video surface, and finally outside the window.
+    internal static void CheckPointerExit(Microsoft.UI.Xaml.Controls.Control control, FrameworkElement next)
+    {
+        var feedback = App.Window.PointerFeedback;
+        var template = (FrameworkElement)Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(control, 0);
+        var states = VisualStateManager.GetVisualStateGroups(template).Single(group => group.Name == "CommonStates");
+        var focus = control.FocusState;
+        Sessions.TryGetValue(control, out var session);
+        foreach (var exit in new[] { "sibling", "video", "deactivated" })
+        {
+            feedback.Observe(control);
+            if (!VisualStateManager.GoToState(control, "PointerOver", false) || states.CurrentState?.Name != "PointerOver")
+                throw new InvalidOperationException("hover did not enter " + control.Name);
+            session?.TestTracking();
+            if (exit == "sibling") feedback.Observe(next);
+            else if (exit == "video") feedback.CheckPosition(new Windows.Foundation.Point(-100, -100));
+            else feedback.Clear();
+            if (states.CurrentState?.Name != "Normal" || session?.HasPointer == true || focus != control.FocusState)
+                throw new InvalidOperationException("hover did not leave " + control.Name + " " + exit);
+        }
+    }
+
     internal static int CheckControlLight(FrameworkElement control)
     {
         if (!Sessions.TryGetValue(control, out var session))

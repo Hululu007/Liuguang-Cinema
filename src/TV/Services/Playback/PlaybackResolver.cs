@@ -21,6 +21,7 @@ public sealed class PlaybackResolver(AppServices services)
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool forDownload = false)
     {
         var request = source.Copy();
+        request.Has48KhzSbr = false;
         var episodeName = request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex)?.Name ?? "";
         request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudio(episodeName);
         request.IsDiscImage |= IsoMediaReader.IsIsoPath(request.Url) || IsoMediaReader.IsIsoPath(episodeName) || IsoMediaReader.IsIsoPath(request.Title);
@@ -67,6 +68,8 @@ public sealed class PlaybackResolver(AppServices services)
         var useHttpProxy = false;
         var unwrapPngHlsSegments = false;
         var usesDeclaredAudioVariant = false;
+        var probePrefetchedAudio = false;
+        var probePrefetchedColor = false;
         if (CloudShareLink.TryParse(request.Url, out _))
         {
             var share = await services.Cloud.GetShareAsync(request.Url, token);
@@ -124,7 +127,7 @@ public sealed class PlaybackResolver(AppServices services)
 
         if (site?.Type is 3 or 4)
         {
-            if (forDownload && NetEaseMusicProvider.Supports(site))
+            if (forDownload && (NetEaseMusicProvider.Supports(site) || DjMusicProvider.Supports(site)))
                 throw new NotSupportedException("站点仅提供在线试听。");
             var isBilibili = BilibiliVodProvider.Supports(site);
             var nativeAdvanced = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
@@ -321,6 +324,10 @@ public sealed class PlaybackResolver(AppServices services)
                             Diagnostics.Log($"HLS selected: {quality.Name}, {selection.Range}, {selection.VariantCount} variants, HDR output={hdrOutput.Value}");
                         var needsHlsProbe = request.ColorKind == VideoColorKind.Unknown &&
                             (colorRestoration || nativeAdvanced || (clarityEnhancement && request.MainVideoHeight <= 0));
+                        if (!forDownload && !request.IsMusic && !unwrapPngHlsSegments && request.Kind == PlaybackKind.Vod &&
+                            site != null && ModuAnimeProvider.Supports(site) && !PreserveHlsTimeline(request, forDownload) &&
+                            await TryBindModuPlaylistAsync(request, payload.FinalUri, master, selection, needsHlsProbe, getHdrOutput, token))
+                            return request;
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod && needsHlsProbe)
                         {
                             await TryProbeHlsMediaInfoAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
@@ -359,9 +366,17 @@ public sealed class PlaybackResolver(AppServices services)
                     else if (request.Kind == PlaybackKind.Vod && HlsManifest.IsMediaPlaylist(master))
                     {
                         request.HasFixedVideoTrack = !request.IsMusic;
-                        if (!forDownload && !request.IsMusic && request.ColorKind == VideoColorKind.Unknown && (colorRestoration || nativeAdvanced || clarityEnhancement))
+                        var probeAudio = site != null && GiriVodProvider.Supports(site) && GiriVodProvider.IsMediaOrigin(payload.FinalUri);
+                        var probeColor = request.ColorKind == VideoColorKind.Unknown && (colorRestoration || nativeAdvanced || clarityEnhancement);
+                        if (!forDownload && !request.IsMusic && probeAudio && useHttpProxy && HlsPlaylistCleaner.IsClosedVod(master) &&
+                            await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token))
                         {
-                            await TryProbeHlsMediaInfoAsync(request, master, payload.FinalUri, getHdrOutput, token);
+                            probePrefetchedAudio = true;
+                            probePrefetchedColor = probeColor;
+                        }
+                        else if (!forDownload && !request.IsMusic && (probeAudio || probeColor))
+                        {
+                            await TryProbeHlsMediaInfoAsync(request, master, payload.FinalUri, getHdrOutput, token, probeAudio, probeColor);
                         }
                         if (HlsPlaylistCleaner.IsClosedVod(master))
                         {
@@ -429,8 +444,20 @@ public sealed class PlaybackResolver(AppServices services)
             // Use Windows' HTTPS transport for live feeds as well as providers that require it.
             var liveHttps = request.Kind == PlaybackKind.Live && mediaUri.Scheme == "https" && !mediaUri.IsLoopback;
             var isHls = HlsManifest.IsPlaylist(request.Url, contentType);
+            // A closed playlist already served by this proxy owns its own resources,
+            // cancellation scope and seek timeline. Re-wrapping it would let
+            // lookahead and thumbnails compete with the decoder for a second cursor.
+            if (isHls && !forDownload && request.Kind == PlaybackKind.Vod && closedHls != null &&
+                mediaUri.IsLoopback && services.Cloud.OwnsMediaAddress(mediaUri))
+            {
+                AttachProxiedHlsTimeline(request);
+                request.Headers.Clear();
+                return request;
+            }
             var cleanHls = isHls && !forDownload && !string.Equals(
                 await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
+            if (closedHls != null && !unwrapPngHlsSegments && !PreserveHlsTimeline(request, forDownload))
+                AdjustHlsResume(request, mediaUri, closedHls, cleanHls);
             var needsAudioType = AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
             var prefetchVideo = !forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
                 !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
@@ -445,6 +472,19 @@ public sealed class PlaybackResolver(AppServices services)
                     UseBoundedRanges = prefetchVideo || AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
                 }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
                     preserveTimeline: PreserveHlsTimeline(request, forDownload));
+                if (probePrefetchedAudio && closedHls != null)
+                {
+                    try
+                    {
+                        await ProbePrefetchedAudioAsync(request, mediaUri, closedHls, probePrefetchedColor, getHdrOutput, token);
+                        token.ThrowIfCancellationRequested();
+                    }
+                    catch
+                    {
+                        services.Cloud.ReleaseMedia(request.Url);
+                        throw;
+                    }
+                }
                 request.Headers.Clear();
                 if (isHls && request.Kind == PlaybackKind.Vod && !forDownload)
                     AttachProxiedHlsTimeline(request);
@@ -454,6 +494,61 @@ public sealed class PlaybackResolver(AppServices services)
                 request.HlsVodTimelineProvider = () => timeline;
         }
         return request;
+    }
+
+    // A one-rendition VOD is sometimes reissued with the intermissions at different
+    // positions on each read. Resolve its media playlist once so the proxy, history
+    // and thumbnail worker all see exactly the same edit.
+    private async Task<bool> TryBindModuPlaylistAsync(PlaybackRequest request, Uri masterUri, string master,
+        HlsSelection selection, bool probeColor, Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+    {
+        if (selection.SingleVideoVariantUri is not { Length: > 0 } path || selection.AudioOnly ||
+            !ModuAnimeProvider.IsPlaylist(masterUri) || !Uri.TryCreate(masterUri, path, out var variant) ||
+            !ModuAnimeProvider.IsPlaylist(variant) || master.Contains("#EXT-X-MEDIA:", StringComparison.Ordinal) ||
+            master.Contains("#EXT-X-SESSION-KEY", StringComparison.Ordinal) ||
+            master.Contains("#EXT-X-CONTENT-STEERING:", StringComparison.Ordinal) ||
+            master.Contains("#EXT-X-DEFINE:", StringComparison.Ordinal)) return false;
+
+        var original = new Uri(request.Url);
+        HttpPayload payload;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            payload = await services.Http.GetBytesAsync(variant.AbsoluteUri,
+                MediaRequestHeaders.ForTarget(request.Headers, original, variant), maxBytes: 1024 * 1024,
+                cancellationToken: deadline.Token, scopeRedirectHeaders: true);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or InvalidDataException or IOException)
+        {
+            Diagnostics.Log($"保留 HLS 主清单: {ex.GetType().Name}");
+            return false;
+        }
+        var body = Encoding.UTF8.GetString(payload.Content);
+        if (!ModuAnimeProvider.IsPlaylist(payload.FinalUri) || !HlsPlaylistCleaner.IsClosedVod(body) ||
+            HlsPlaylistCleaner.HasSeparateRenditions(body)) return false;
+
+        var clean = !string.Equals(await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token),
+            "false", StringComparison.OrdinalIgnoreCase);
+        AdjustHlsResume(request, payload.FinalUri, body, clean);
+        if (probeColor) await TryProbeHlsMediaInfoAsync(request, body, payload.FinalUri, getHdrOutput, token);
+        token.ThrowIfCancellationRequested();
+        var headers = MediaRequestHeaders.ForTarget(request.Headers, original, payload.FinalUri);
+        request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(payload.FinalUri.AbsoluteUri,
+            new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase), "application/vnd.apple.mpegurl"), body);
+        request.Headers.Clear();
+        request.HasFixedVideoTrack = true;
+        AttachProxiedHlsTimeline(request);
+        return true;
+    }
+
+    internal static void AdjustHlsResume(PlaybackRequest request, Uri origin, string playlist, bool clean)
+    {
+        if (request.PreserveRequestedPosition || request.StartPositionMs < 0 || request.KnownDurationMs <= 0 ||
+            HlsRepeatFilter.Inspect(origin, playlist) is not { Verified: true } filter) return;
+        (request.StartPositionMs, request.KnownDurationMs) =
+            filter.Resume(request.StartPositionMs, request.KnownDurationMs, clean);
     }
 
     private void AttachProxiedHlsTimeline(PlaybackRequest request)
@@ -506,9 +601,9 @@ public sealed class PlaybackResolver(AppServices services)
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
     {
         if (info.Height > 0) request.MainVideoHeight = Math.Max(request.MainVideoHeight, info.Height);
+        if (info.FullRange.HasValue) request.FullColorRange = info.FullRange;
         if (info.ColorKind == VideoColorKind.Unknown) return;
         request.ColorKind = info.ColorKind;
-        request.FullColorRange = info.FullRange;
         request.MasteringPeakNits = info.MasteringPeakNits;
         if (!VideoColorCompatibility.IsEnhancedColor(info.ColorKind)) return;
         var nativeAdvanced = await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
@@ -541,7 +636,7 @@ public sealed class PlaybackResolver(AppServices services)
     }
 
     private async Task TryProbeHlsMediaInfoAsync(PlaybackRequest request, string playlistText, Uri playlistUri,
-        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool probeAudio = false, bool probeColor = true)
     {
         try
         {
@@ -550,7 +645,7 @@ public sealed class PlaybackResolver(AppServices services)
             var origin = Uri.TryCreate(request.Url, UriKind.Absolute, out var orig) ? orig : playlistUri;
 
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-            budget.CancelAfter(TimeSpan.FromMilliseconds(850));
+            budget.CancelAfter(TimeSpan.FromMilliseconds(probeAudio ? 3000 : 850));
 
             // If this is a master playlist missing VIDEO-RANGE tags, follow its first variant down to the media playlist.
             if (mediaText.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
@@ -572,25 +667,79 @@ public sealed class PlaybackResolver(AppServices services)
             if (string.IsNullOrWhiteSpace(sampleRef) || !Uri.TryCreate(mediaUri, sampleRef, out var sampleUri) ||
                 sampleUri.Scheme is not ("http" or "https")) return;
 
-            var headBytes = await services.Http.ReadHeadBytesAsync(
-                sampleUri,
-                MediaRequestHeaders.ForTarget(request.Headers, origin, sampleUri),
-                maxBytes: 64 * 1024,
-                requestTimeout: TimeSpan.FromMilliseconds(600),
+            probeAudio &= GiriVodProvider.IsMediaOrigin(sampleUri);
+            if (!probeAudio && !probeColor) return;
+            const int maxBytes = 64 * 1024;
+            var head = await services.Http.ReadMediaRangeAsync(sampleUri, 0, maxBytes - 1,
+                MediaRequestHeaders.ForTarget(request.Headers, origin, sampleUri), maxBytes,
+                requestTimeout: TimeSpan.FromMilliseconds(probeAudio ? 2800 : 600),
                 cancellationToken: budget.Token);
-            if (headBytes is not { Length: >= 16 }) return;
-
-            var info = MediaColorProbe.ProbeBytes(headBytes);
-            if (info.ColorKind != VideoColorKind.Unknown || info.Height > 0)
-            {
-                Diagnostics.Log($"HLS 切片自动探测: color={info.ColorKind}, fullRange={info.FullRange}, size={info.Width}x{info.Height}");
-                await ApplyProbedColorAsync(request, info, getHdrOutput, token);
-            }
+            if (head?.Content is not { Length: >= 16 } headBytes) return;
+            token.ThrowIfCancellationRequested();
+            await ApplyHlsHeadAsync(request, head.FinalUri, headBytes, probeAudio, probeColor, getHdrOutput, token);
         }
         catch (Exception ex) when (!token.IsCancellationRequested &&
             ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException or InvalidDataException)
         {
-            Diagnostics.Log($"HLS 切片色彩探测跳过: {ex.GetType().Name}");
+            Diagnostics.Log($"HLS 切片探测跳过: {ex.GetType().Name}");
+        }
+    }
+
+    private async Task ProbePrefetchedAudioAsync(PlaybackRequest request, Uri original, string playlist, bool probeColor,
+        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var warm = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+            warm.CancelAfter(TimeSpan.FromMilliseconds(2200));
+            var head = await services.Cloud.ReadHlsStartAsync(request.Url, warm.Token);
+            if (head.HasValue)
+            {
+                await ApplyHlsHeadAsync(request, head.Value.Origin, head.Value.Prefix, true, probeColor, getHdrOutput, token);
+                return;
+            }
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && ex is IOException or HttpRequestException or
+            OperationCanceledException or ObjectDisposedException or TimeoutException)
+        {
+            Diagnostics.Log($"HLS 预读尚未就绪: {ex.GetType().Name}");
+        }
+
+        // Some edges wait for an entire large segment before sending the
+        // response. Bound the fallback to the same origin and the same budget.
+        var reference = ExtractFirstHlsUri(playlist, afterTag: "#EXTINF:");
+        if (reference == null || !Uri.TryCreate(original, reference, out var sample) ||
+            !GiriVodProvider.IsMediaOrigin(sample) || !MediaRequestHeaders.SameOrigin(original, sample)) return;
+        try
+        {
+            var head = await services.Http.ReadMediaRangeAsync(sample, 0, 65535, request.Headers,
+                maxBytes: 65536, requestTimeout: TimeSpan.FromMilliseconds(2600), cancellationToken: budget.Token);
+            if (head != null)
+                await ApplyHlsHeadAsync(request, head.FinalUri, head.Content, true, probeColor, getHdrOutput, token);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or IOException or
+            OperationCanceledException or TimeoutException or InvalidDataException)
+        {
+            Diagnostics.Log($"HLS 首段范围探测跳过: {ex.GetType().Name}");
+        }
+    }
+
+    private async Task ApplyHlsHeadAsync(PlaybackRequest request, Uri origin, byte[] headBytes, bool probeAudio,
+        bool probeColor, Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+    {
+        if (probeAudio && GiriVodProvider.IsMediaOrigin(origin) && HlsAudioProbe.Has48KhzSbr(headBytes))
+        {
+            request.Has48KhzSbr = true;
+            Diagnostics.Log("HLS 音轨探测: HE-AAC 24/48 kHz");
+        }
+        if (!probeColor) return;
+        var info = MediaColorProbe.ProbeBytes(headBytes);
+        if (info.ColorKind != VideoColorKind.Unknown || info.Height > 0)
+        {
+            Diagnostics.Log($"HLS 切片自动探测: color={info.ColorKind}, fullRange={info.FullRange}, size={info.Width}x{info.Height}");
+            await ApplyProbedColorAsync(request, info, getHdrOutput, token);
         }
     }
 
@@ -648,7 +797,12 @@ public sealed class PlaybackResolver(AppServices services)
     private async Task<HttpPayload?> ReadPlaylistAsync(PlaybackRequest request, bool automatic, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        if (automatic) deadline.CancelAfter(TimeSpan.FromMilliseconds(1600));
+        if (automatic)
+        {
+            var audioProbe = request.SiteKey == "giri" && Uri.TryCreate(request.Url, UriKind.Absolute, out var origin) &&
+                GiriVodProvider.IsMediaOrigin(origin);
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(audioProbe ? 5500 : 1600));
+        }
         try
         {
             return await services.Http.GetBytesAsync(request.Url, request.Headers, maxBytes: 1024 * 1024,
@@ -657,6 +811,7 @@ public sealed class PlaybackResolver(AppServices services)
         catch (Exception ex) when (automatic && !token.IsCancellationRequested &&
             ex is HttpRequestException or OperationCanceledException or InvalidDataException or IOException)
         {
+            Diagnostics.Log($"HLS/DASH 清单自动探测跳过: {ex.GetType().Name}");
             return null;
         }
     }

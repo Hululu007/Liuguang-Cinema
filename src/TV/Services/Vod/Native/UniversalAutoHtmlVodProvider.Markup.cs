@@ -17,22 +17,13 @@ public sealed partial class UniversalAutoHtmlVodProvider
         CmsResponse? result;
         try
         {
-            if (text.StartsWith('{'))
-            {
-                using var json = JsonDocument.Parse(text);
-                var content = json.RootElement;
-                if (content.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
-                    content = data;
-                if (!content.EnumerateObject().Any(property =>
-                    (property.Name.Equals("list", StringComparison.OrdinalIgnoreCase) || property.Name.Equals("class", StringComparison.OrdinalIgnoreCase)) &&
-                    property.Value.ValueKind == JsonValueKind.Array)) return null;
-                result = content.Deserialize<CmsResponse>(JsonUtil.Options);
-            }
+            if (text.StartsWith('{') || text.StartsWith('['))
+                result = CmsPayload.ReadJson(text);
             else if (text.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) || text.StartsWith("<rss", StringComparison.OrdinalIgnoreCase))
                 result = CmsClient.ParseXml(text);
             else return null;
         }
-        catch (Exception ex) when (ex is JsonException or XmlException) { return null; }
+        catch (Exception ex) when (ex is JsonException or XmlException or InvalidDataException) { return null; }
         if (result is null) return null;
         result.List ??= [];
         result.Categories ??= [];
@@ -53,15 +44,8 @@ public sealed partial class UniversalAutoHtmlVodProvider
         return result;
     }
 
-    private static Uri WithQuery(Uri address, params (string Key, string Value)[] query)
-    {
-        var builder = new UriBuilder(address);
-        var keys = query.Select(static part => part.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var existing = builder.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(part => !keys.Contains(Uri.UnescapeDataString(part.Split('=', 2)[0])));
-        builder.Query = string.Join('&', existing.Concat(query.Select(part => Uri.EscapeDataString(part.Key) + "=" + Uri.EscapeDataString(part.Value))));
-        return builder.Uri;
-    }
+    private static Uri WithQuery(Uri address, params (string Key, string Value)[] query) =>
+        CmsPayload.WithQuery(address, query);
 
     private static Uri? ResolveAddress(Uri page, string? value, bool sameOrigin) =>
         !string.IsNullOrWhiteSpace(value) && !value.TrimStart().StartsWith('#') && Uri.TryCreate(page, value.Trim(), out var uri) &&

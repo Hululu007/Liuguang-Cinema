@@ -89,8 +89,10 @@
                             <Button x:Name="StartButton" Content="开始接收" Style="{StaticResource PrimaryButtonStyle}" HorizontalAlignment="Stretch"
                                     Click="OnStartClick" AutomationProperties.Name="开始接收" />
                             <StackPanel x:Name="ReceiverActions" Visibility="Collapsed" Spacing="10">
-                                <Button x:Name="SenderButton" Content="手机扫码" Click="OnSenderClick" Style="{StaticResource PrimaryButtonStyle}"
-                                        HorizontalAlignment="Stretch" AutomationProperties.Name="手机扫码" />
+                                <Button x:Name="SenderButton" Content="扫码或复制链接" Click="OnSenderClick" Style="{StaticResource PrimaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" AutomationProperties.Name="扫码或复制链接" />
+                                <Button x:Name="RefreshDiscovery" Content="刷新设备发现" Style="{StaticResource SecondaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" Click="OnRefreshDiscovery" />
                                 <Button x:Name="StopReceiverButton" Content="停止接收" Click="OnStopClick" HorizontalAlignment="Stretch"
                                         Style="{StaticResource SecondaryButtonStyle}" AutomationProperties.Name="停止接收" />
                             </StackPanel>
@@ -192,13 +194,16 @@
                                                 <Flyout x:Name="VolumeFlyout" Placement="Top" FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
                                                         Opening="OnVolumeOpening" Closed="OnVolumeClosed">
                                                     <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}">
-                                                        <Button Click="OnMuteClick" Style="{StaticResource PlayerIconButtonStyle}"
-                                                                ToolTipService.ToolTip="切换静音" AutomationProperties.Name="静音">
-                                                            <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="17" Foreground="#FFF8F7F2" />
+                                                        <Button x:Name="CastMute" Click="OnMuteClick" Style="{StaticResource PlayerIconButtonStyle}"
+                                                                ToolTipService.ToolTip="{Binding MuteAction}" AutomationProperties.Name="{Binding MuteAction}">
+                                                            <controls:LineIcon x:Name="CastMuteIcon" PathData="{StaticResource IconVolumeMute}" IconSize="17" Foreground="#FFF8F7F2" />
                                                         </Button>
                                                         <Slider x:Name="VolumeSlider" Width="140" Minimum="0" Maximum="100" Value="100"
-                                                                Style="{StaticResource GlassSliderStyle}" ValueChanged="OnVolumeChanged"
+                                                                Style="{StaticResource VolumeSliderStyle}" ValueChanged="OnVolumeChanged"
                                                                 VerticalAlignment="Center" AutomationProperties.Name="音量滑块" />
+                                                        <ContentPresenter x:Name="ReceiverVolumeLevel" VerticalAlignment="Center" IsHitTestVisible="False"
+                                                                          Content="{Binding ElementName=VolumeSlider, Path=Value, Mode=OneWay}"
+                                                                          ContentTemplate="{StaticResource VolumeLevelTemplate}" />
                                                     </StackPanel>
                                                 </Flyout>
                                             </Button.Flyout>

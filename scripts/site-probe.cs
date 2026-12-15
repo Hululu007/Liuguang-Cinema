@@ -138,13 +138,26 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     try { implementation = router.DescribeCatalog(site); }
     catch (SiteUnavailableException ex)
     {
-        var unavailable = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), "NoRoute");
+        var unavailable = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), "NoRoute")
+        {
+            SearchEligible = router.CanSearch(site), PickerSupported = router.CanBrowse(site),
+            NoticeReason = router.CatalogNotice(site)?.Reason
+        };
+        if (unavailable.SearchEligible || unavailable.PickerSupported || string.IsNullOrWhiteSpace(unavailable.NoticeReason))
+            throw new InvalidOperationException("An unrouted site lacks a consistent notice");
         unavailable.Home = unavailable.Category = unavailable.Search = unavailable.Detail = unavailable.Play =
             new("BLOCKED", ex.Cause, new { ex.Reason });
         return unavailable;
     }
     var row = new Row(site.Key, site.Name, site.Type.ToString(), PublicAddress(site.Api), implementation)
-        { SearchEligible = router.CanSearch(site) };
+        { SearchEligible = router.CanSearch(site), PickerSupported = router.CanBrowse(site) };
+    var notice = router.CatalogNotice(site);
+    row.NoticeReason = notice?.Reason;
+    if (notice is not null && (row.SearchEligible || row.PickerSupported || string.IsNullOrWhiteSpace(notice.Reason) ||
+            string.IsNullOrWhiteSpace(notice.Cause) || string.IsNullOrWhiteSpace(notice.Message)) ||
+        !row.PickerSupported && notice is null ||
+        implementation is "Unadaptable" or "InfoOnly" or "AmnsPending" && notice is null)
+        throw new InvalidOperationException("Catalog availability, reason and search eligibility disagree");
     if (routesOnly) return row;
 
     var searchOnly = NativeVodProviderRouter.IsSearchOnly(site);
@@ -186,7 +199,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         if (FirstItem(first) is { } categoryHit) candidate = categoryHit;
     }
 
-    if (site.Searchable == 0) row.Search = Unavailable("配置关闭搜索");
+    if (!row.SearchEligible) row.Search = Unavailable(site.Searchable == 0 ? "配置关闭搜索" : "此路由不参与搜索");
     else
     {
         var queries = new List<Evidence>();
@@ -213,10 +226,16 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         return row;
     }
     var lines = PlaybackParsing.ParseLines(detail);
-    row.Detail = new(lines.Any(l => l.Episodes.Count > 0) ? "SAMPLE" : "INCOMPLETE", $"{detail.Name}，{lines.Count} 条线路，{lines.Sum(line => line.Episodes.Count)} 集",
+    var externalPage = NativeVodProviderRouter.CatalogPage(site, detail) != null;
+    row.Detail = new(lines.Any(l => l.Episodes.Count > 0) ? "SAMPLE" : externalPage ? "CATALOG" : "INCOMPLETE", $"{detail.Name}，{lines.Count} 条线路，{lines.Sum(line => line.Episodes.Count)} 集",
         new { ItemId = sampleId, SampledEpisodeIndex = episodeIndex, Fields = Fields([detail]),
             Metadata = new { detail.Year, detail.Area, detail.TypeName, detail.Remarks, detail.Rating, detail.Actor, detail.Director },
             Lines = lines.Select(line => new { line.Name, Count = line.Episodes.Count, Names = line.Episodes.Take(3).Select(episode => episode.Name) }) });
+    if (externalPage && !lines.Any(l => l.Episodes.Count > 0))
+    {
+        row.Play = new("EXTERNAL", "仅提供原站入口，未解析或播放媒体");
+        return row;
+    }
     var resolved = new List<Evidence>();
     var decodedLines = new List<Evidence>();
     Evidence? playbackProof = null;
@@ -225,6 +244,11 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     {
         if (episodeIndex >= line.Episodes.Count) { resolved.Add(new("PENDING", $"{line.Name} 没有所选第 {episodeIndex + 1} 集")); continue; }
         var address = line.Episodes[episodeIndex].Url;
+        if (address.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase))
+        {
+            resolved.Add(new("BLOCKED", $"{line.Name} 磁力资源，未启动下载或联网取流"));
+            continue;
+        }
         if (IsCloudAddress(address))
         {
             resolved.Add(new("BLOCKED", $"{line.Name} 需网盘会话"));
@@ -457,7 +481,7 @@ static string AddressType(string value) => PlayUrlResolver.IsDirectMediaUrl(valu
     Uri.TryCreate(value, UriKind.Absolute, out var uri) ? $"{uri.Scheme} 地址" : "站点内部 ID";
 
 static bool IsCloudAddress(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-    (uri.Scheme == "cloud" || uri.IdnHost is "pan.quark.cn" or "drive.uc.cn" or
+    (uri.Scheme == "cloud" || uri.IdnHost is "pan.baidu.com" or "pan.quark.cn" or "drive.uc.cn" or
         "alipan.com" or "www.alipan.com" or "aliyundrive.com" or "www.aliyundrive.com");
 
 async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operation) where T : class?
@@ -503,6 +527,8 @@ sealed record Evidence(string Status, string Summary, object? Data = null);
 sealed record Row(string Key, string Name, string Type, string Api, string Implementation)
 {
     public bool SearchEligible { get; set; }
+    public bool PickerSupported { get; set; }
+    public string? NoticeReason { get; set; }
     public string RepositoryFingerprint { get; set; } = string.Empty;
     public string RepositoryId { get; set; } = string.Empty;
     public string Repository { get; set; } = string.Empty;

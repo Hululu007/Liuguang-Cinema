@@ -4,6 +4,30 @@ namespace TV.Services.Playback;
 
 internal sealed record HlsVodTimeline(long DurationMs, long[] DiscontinuitiesMs)
 {
+    internal HlsRepeat[]? Repeats { get; init; }
+
+    internal HlsVodTimeline ForPlayback(HlsVodTimeline? previous, bool multipleRenditions)
+    {
+        if (!multipleRenditions) return this;
+        // A subtitle or audio playlist without boundaries must not erase the
+        // discontinuities that map native video timestamps to the full duration.
+        var clock = previous is { DiscontinuitiesMs.Length: > 0 } ? previous : this;
+        return clock.Repeats == null ? clock : clock with { Repeats = null };
+    }
+
+    // Unknown repeats remain part of the original programme. Only offer an
+    // explicit seek within the current occurrence, and never seek past EOF.
+    internal long SkipTarget(long positionMs, long durationMs)
+    {
+        if (Repeats == null || durationMs <= 0 || Math.Abs(durationMs - DurationMs) > 500) return 0;
+        foreach (var repeat in Repeats)
+        {
+            if (positionMs < repeat.StartMs) break;
+            if (positionMs < repeat.EndMs - 750 && repeat.EndMs < durationMs - 1500) return repeat.EndMs;
+        }
+        return 0;
+    }
+
     internal static HlsVodTimeline? Read(string playlist)
     {
         if (!HlsManifest.IsMediaPlaylist(playlist) || !HlsPlaylistCleaner.IsClosedVod(playlist)) return null;

@@ -72,13 +72,13 @@
         <!-- 底层影片与弹幕画布（避免在高频刷新 SwapChainPanel 上叠加 DWM ThemeShadow） -->
         <Grid x:Name="VideoStageHost" Background="Black">
             <controls:DanmakuOverlay x:Name="DanmakuLayer" />
-            <Grid Background="Black" Visibility="{Binding IsCasting, Converter={StaticResource BoolToVisibility}}">
+            <Grid Background="#FF0D1525" RequestedTheme="Dark" Visibility="{Binding IsCasting, Converter={StaticResource BoolToVisibility}}">
                 <StackPanel Spacing="12" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">
                     <controls:LineIcon PathData="{StaticResource IconCast}" Foreground="#FFF8F7F2" IconSize="48" />
-                    <TextBlock Text="正在投屏" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
-                    <TextBlock Text="{Binding CastingDeviceName}" Style="{StaticResource SecondaryText}"
+                    <TextBlock Text="正在投屏" Foreground="White" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
+                    <TextBlock Text="{Binding CastingDeviceName}" Foreground="#FFD2E0F1" Style="{StaticResource SecondaryText}"
                                TextAlignment="Center" TextWrapping="Wrap" />
-                    <Button Content="停止投送" Style="{StaticResource SecondaryButtonStyle}" Click="OnStopCastingClick"
+                    <Button Content="回到本机播放" Style="{StaticResource SecondaryButtonStyle}" Click="OnStopCastingClick"
                             HorizontalAlignment="Center" />
                 </StackPanel>
             </Grid>
@@ -387,9 +387,10 @@
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <Button Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick"
-                                                            ToolTipService.ToolTip="静音 (M)" AutomationProperties.Name="静音">
+                                                    <Button x:Name="PopupMute" Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick"
+                                                            ToolTipService.ToolTip="{Binding MuteShortcut}" AutomationProperties.Name="{Binding MuteAction}">
                                                         <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
                                                             <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="22" Foreground="#FFF8F7F2"
                                                                                Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
@@ -397,23 +398,29 @@
                                                                                Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
                                                         </Grid>
                                                     </Button>
-                                                    <Slider Grid.Column="1" Width="140" Minimum="0" Maximum="100"
-                                                            Style="{StaticResource GlassSliderStyle}"
+                                                    <Slider x:Name="PopupVolume" Grid.Column="1" Width="140" Minimum="0" Maximum="100"
+                                                            Style="{StaticResource VolumeSliderStyle}"
                                                             Value="{Binding Volume, Mode=TwoWay}"
                                                             VerticalAlignment="Center" AutomationProperties.Name="音量滑块" />
+                                                    <ContentPresenter x:Name="PopupVolumeLevel" Grid.Column="2" VerticalAlignment="Center" IsHitTestVisible="False"
+                                                                      Content="{Binding ElementName=PopupVolume, Path=Value, Mode=OneWay}"
+                                                                      ContentTemplate="{StaticResource VolumeLevelTemplate}" />
                                                 </Grid>
                                             </Flyout>
                                         </Button.Flyout>
                                     </Button>
                                     <StackPanel x:Name="InlineSound" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Margin="0,0,8,0">
-                                        <Button x:Name="InlineMute" Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick" ToolTipService.ToolTip="静音 / 恢复音量 (M)" AutomationProperties.Name="静音或恢复音量">
+                                        <Button x:Name="InlineMute" Style="{StaticResource PlayerIconButtonStyle}" Click="OnMuteClick" ToolTipService.ToolTip="{Binding MuteShortcut}" AutomationProperties.Name="{Binding MuteAction}">
                                             <Grid>
                                                 <controls:LineIcon PathData="{StaticResource IconVolume}" IconSize="22" Foreground="White" Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                                                 <controls:LineIcon PathData="{StaticResource IconVolumeMute}" IconSize="22" Foreground="White" Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibility}}" />
                                             </Grid>
                                         </Button>
-                                        <Slider x:Name="InlineVolume" Width="104" Minimum="0" Maximum="100" Style="{StaticResource GlassSliderStyle}" Foreground="#FFF8F7F2"
-                                                IsThumbToolTipEnabled="True" Value="{Binding Volume, Mode=TwoWay}" AutomationProperties.Name="音量" />
+                                        <Slider x:Name="InlineVolume" Width="104" Minimum="0" Maximum="100" Style="{StaticResource VolumeSliderStyle}"
+                                                Value="{Binding Volume, Mode=TwoWay}" AutomationProperties.Name="音量" />
+                                        <ContentPresenter x:Name="InlineVolumeLevel" VerticalAlignment="Center" IsHitTestVisible="False"
+                                                          Content="{Binding ElementName=InlineVolume, Path=Value, Mode=OneWay}"
+                                                          ContentTemplate="{StaticResource VolumeLevelTemplate}" />
                                     </StackPanel>
                                     <DropDownButton x:Name="RateButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="{Binding RateText}"
                                                     Margin="4,0,0,0" ToolTipService.ToolTip="倍速">
@@ -474,11 +481,13 @@
                                                 ToolTipService.ToolTip="回到当前直播进度" AutomationProperties.Name="回到直播" />
                                         <DropDownButton x:Name="SkipButton" Style="{StaticResource PlayerDropDownButtonStyle}" Content="跳过"
                                                         Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}"
-                                                        Margin="0,0,2,0" ToolTipService.ToolTip="片头片尾" AutomationProperties.Name="片头片尾">
+                                                        Margin="0,0,2,0" ToolTipService.ToolTip="跳过片头、片尾或重复内容" AutomationProperties.Name="跳过片头、片尾或重复内容">
                                             <DropDownButton.Flyout>
                                                 <MenuFlyout Placement="TopEdgeAlignedRight"
                                                             MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}"
                                                             Opening="OnMenuFlyoutOpening" Closed="OnMenuFlyoutClosed">
+                                                    <MenuFlyoutItem Text="跳过这段重复内容" Command="{Binding SkipRepeatCommand}"
+                                                                    Visibility="{Binding CanSkipRepeat, Converter={StaticResource BoolToVisibility}}" />
                                                     <MenuFlyoutItem Text="跳过片头" Command="{Binding SkipIntroCommand}" />
                                                     <MenuFlyoutItem Text="跳过片尾" Command="{Binding SkipOutroCommand}" />
                                                     <MenuFlyoutSeparator />

@@ -29,10 +29,11 @@ jobs:
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
           tag="$GITHUB_REF_NAME"
-          release_json="$(gh release view "$tag" -R "$repo" --json isDraft,assets,body)"
-          jq -e '.isDraft and (.assets | length == 0)' <<< "$release_json" > /dev/null
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable version tag"; exit 1; }
+          release_json="$(gh release view "$tag" -R "$repo" --json isDraft,isPrerelease,assets,body)"
+          jq -e '.isDraft and (.isPrerelease | not) and (.assets | length == 0)' <<< "$release_json" > /dev/null
           body="$(jq -r '.body // ""' <<< "$release_json")"
-          if [[ "$tag" == *-* ]] || grep -Eiq '\[FORCE-FULL-UPDATE\]' <<< "$body"; then
+          if grep -Eiq '\[FORCE-FULL-UPDATE\]' <<< "$body"; then
             echo "force_full=true" >> "$GITHUB_OUTPUT"
           else
             echo "force_full=false" >> "$GITHUB_OUTPUT"
@@ -324,8 +325,8 @@ jobs:
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
           tag="$GITHUB_REF_NAME"
-          test "$(gh release view "$tag" -R "$repo" --json isDraft,assets \
-            --jq '.isDraft and (.assets | length == 0)')" = true
+          test "$(gh release view "$tag" -R "$repo" --json isDraft,isPrerelease,assets \
+            --jq '.isDraft and (.isPrerelease | not) and (.assets | length == 0)')" = true
           commit="$(gh api "repos/$repo/commits/$GITHUB_SHA" --jq .sha)"
           gh run download "$GITHUB_RUN_ID" -R "$repo" --name liuguang-cinema-win-x64 --dir dist
           cd dist
@@ -346,8 +347,8 @@ jobs:
             verify_asset "TV-Update-${package_version}-from-$BASE_VERSION-x64.exe"
           fi
           gh release upload "$tag" -R "$repo" "${files[@]}"
-          uploaded="$(gh release view "$tag" -R "$repo" --json isDraft,assets)"
-          jq -e --argjson count "${#files[@]}" '.isDraft and (.assets | length == $count)' <<< "$uploaded"
+          uploaded="$(gh release view "$tag" -R "$repo" --json isDraft,isPrerelease,assets)"
+          jq -e --argjson count "${#files[@]}" '.isDraft and (.isPrerelease | not) and (.assets | length == $count)' <<< "$uploaded"
           for name in "${files[@]}"; do
             expected="$(sha256sum "$name" | cut -d ' ' -f 1)"
             actual="$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest' <<< "$uploaded")"

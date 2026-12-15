@@ -297,7 +297,10 @@ foreach ($native in "libvlc.dll", "libvlccore.dll", "plugins", "TV.exe", "vcrunt
     if (-not (Test-Path $path)) { throw "Publish asset is missing: $path" }
 }
 
-& (Join-Path $PSScriptRoot 'Test-PublishedAssets.ps1') -AppDirectory $publish
+# Index exactly the modules that will ship, after pruning and before hashing.
+& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'New-LibVlcPluginCache.ps1') -AppDirectory $publish
+if ($LASTEXITCODE -ne 0) { throw 'LibVLC plugin indexing failed.' }
+& (Join-Path $PSScriptRoot 'Test-PublishedAssets.ps1') -AppDirectory $publish -RequireVlcCache
 
 $builtXbf = Join-Path $currentOutput "Views/VodPage.xbf"
 $publishedXbf = Join-Path $publish "Views/VodPage.xbf"

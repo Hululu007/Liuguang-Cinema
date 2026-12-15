@@ -36,7 +36,7 @@ public sealed partial class ImageCacheService : IDisposable
     private const long MaxDiskCacheBytes = 160L * 1024 * 1024;
     private const int MaxDiskCacheAgeDays = 14;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromSeconds(45);
     private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
 
     private readonly HttpClient _client;
@@ -44,8 +44,8 @@ public sealed partial class ImageCacheService : IDisposable
     private readonly SemaphoreSlim _networkGate = new(16, 16);
     private readonly SemaphoreSlim _decodeGate = new(4, 4);
     private readonly SemaphoreSlim _diskGate = new(2, 2);
-    private readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _pending = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> _pendingBytes = new(StringComparer.Ordinal);
+    private readonly ArtworkRequests<BitmapImage?> _pending = new();
+    private readonly ArtworkRequests<ArtworkBytes?> _pendingBytes = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _failed = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Entry> _memory = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _lru = new();
@@ -70,6 +70,7 @@ public sealed partial class ImageCacheService : IDisposable
             EnableMultipleHttp2Connections = true,
             UseCookies = false
         };
+        handler.UseProxy = false; // PublicHttpRoute selects the system proxy after validation.
         handler.ConnectCallback = SourceHttpClient.ConnectPublicAsync;
         _client = new HttpClient(handler)
         {
@@ -96,8 +97,18 @@ public sealed partial class ImageCacheService : IDisposable
         return LoadImageAsync(url, highRes, cancellationToken);
     }
 
+    internal BitmapImage? TryGetPreview(string? url)
+    {
+        var key = Unwrap(url);
+        if (_disposed || string.IsNullOrWhiteSpace(key)) return null;
+        lock (_memoryLock)
+            return _memory.TryGetValue("H|" + key, out var high) ? high.Image :
+                _memory.TryGetValue(key, out var preview) ? preview.Image : null;
+    }
+
     private Task<BitmapImage?> LoadImageAsync(string url, bool highRes, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_disposed) return Task.FromResult<BitmapImage?>(null);
 
         var cacheKey = highRes ? "H|" + url : url;
@@ -112,190 +123,290 @@ public sealed partial class ImageCacheService : IDisposable
             }
         }
 
-        if (_failed.TryGetValue(url, out var failedUntil))
-        {
-            if (failedUntil > DateTimeOffset.UtcNow) return Task.FromResult<BitmapImage?>(null);
-            _failed.TryRemove(url, out _);
-        }
+        if (IsCoolingDown(url)) return Task.FromResult<BitmapImage?>(null);
 
         var dispatcher = _dispatcher ?? TryGetCurrentDispatcher();
         var decodeWidth = highRes ? HighResDecodeWidth : DefaultCardDecodeWidth;
-        return SharedRequests.ReadAsync(_pending, cacheKey, () => GetCoreWithRetryAsync(cacheKey, url, decodeWidth, dispatcher), cancellationToken);
+        var generation = Interlocked.Read(ref _generation);
+        return _pending.RunAsync(RequestKey(generation, cacheKey), token => GetCoreAsync(cacheKey, url, decodeWidth, dispatcher, generation, token), cancellationToken);
     }
 
-    /// <summary>
-    /// Pre-warms disk/network bytes for upcoming poster URLs without touching the UI thread.
-    /// </summary>
+    private static string RequestKey(long generation, string key) => generation == 0 ? key : $"{generation}|{key}";
+
+    private readonly record struct ArtworkBytes(byte[] Data, bool FromDisk);
+    private sealed record WarmItem(string Key, byte[] Data, long ValidUntil);
+
+    // Keep recently fetched bytes briefly. Rendering and disk normalization
+    // run in parallel, and a card can become visible before the write finishes.
+    private const int WarmLimit = 12 * 1024 * 1024;
+    private readonly LinkedList<WarmItem> _warm = new();
+    private int _warmBytes;
+    private readonly Queue<string> _lookahead = new();
+    private int _warming;
+
+    private byte[]? RecentlyFetched(string key)
+    {
+        lock (_memoryLock)
+        {
+            while (_warm.Last?.Value is { } item && item.ValidUntil <= Environment.TickCount64)
+            {
+                _warmBytes -= item.Data.Length;
+                _warm.RemoveLast();
+            }
+            foreach (var candidate in _warm)
+                if (candidate.Key == key) return candidate.Data;
+        }
+        return null;
+    }
+
+    private void Remember(string url, byte[] bytes, long generation)
+    {
+        lock (_memoryLock)
+        {
+            if (_disposed || generation != _generation || bytes.Length > WarmLimit) return;
+            _warm.AddFirst(new WarmItem(url, bytes, Environment.TickCount64 + 30000));
+            _warmBytes += bytes.Length;
+            while (_warmBytes > WarmLimit || _warm.Count > 48)
+            {
+                _warmBytes -= _warm.Last!.Value.Data.Length;
+                _warm.RemoveLast();
+            }
+        }
+    }
+
+    // Never queue an entire off-screen grid behind the network semaphore.
+    // At most three speculative loads compete with visible covers. Replace
+    // queued work when a new page or search group becomes current.
     public void Prefetch(IEnumerable<string?> urls, int maxCount = 16)
     {
-        if (_disposed) return;
-        var started = 0;
+        if (_disposed || maxCount <= 0) return;
+        var next = new List<string>();
         foreach (var raw in urls)
         {
-            if (started >= maxCount) break;
+            if (next.Count >= Math.Min(maxCount, 32)) break;
             var url = Unwrap(raw);
-            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
-                continue;
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                !SourceHttpClient.IsPublicHttpAddress(uri) || next.Contains(url, StringComparer.Ordinal)) continue;
             lock (_memoryLock)
-            {
                 if (_memory.ContainsKey(url) || _memory.ContainsKey("H|" + url)) continue;
-            }
-            if (_failed.TryGetValue(url, out var failedUntil) && failedUntil > DateTimeOffset.UtcNow) continue;
-            if (_pending.ContainsKey(url) || _pendingBytes.ContainsKey(url)) continue;
-
-            started++;
-            var captured = url;
-            _ = Task.Run(async () =>
+            if (IsCoolingDown(url) || RecentlyFetched(url) != null || _pendingBytes.Contains(RequestKey(Interlocked.Read(ref _generation), url))) continue;
+            next.Add(url);
+        }
+        lock (_memoryLock)
+        {
+            if (_disposed) return;
+            _lookahead.Clear();
+            foreach (var url in next) _lookahead.Enqueue(url);
+            while (_warming < Math.Min(3, _lookahead.Count))
             {
-                try { await GetBytesCachedAsync(captured).ConfigureAwait(false); }
-                catch { }
-            });
+                _warming++;
+                _ = Task.Run(WarmAsync);
+            }
         }
     }
 
-    private async Task<BitmapImage?> GetCoreWithRetryAsync(string cacheKey, string url, int decodeWidth, DispatcherQueue? dispatcher)
+    private async Task WarmAsync()
     {
-        var image = await GetCoreAsync(cacheKey, url, decodeWidth, dispatcher).ConfigureAwait(false);
-        if (image is not null) return image;
-        var path = DiskCachePath(url);
-        if (!File.Exists(path)) return null;
-        try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
-        _failed.TryRemove(url, out _);
-        return await GetCoreAsync(cacheKey, url, decodeWidth, dispatcher).ConfigureAwait(false);
+        while (true)
+        {
+            string key;
+            lock (_memoryLock)
+            {
+                if (_disposed || _lookahead.Count == 0)
+                {
+                    _warming--;
+                    return;
+                }
+                key = _lookahead.Dequeue();
+            }
+            try { await GetBytesCachedAsync(key, CancellationToken.None).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Diagnostics.Log($"封面预取失败 {ex.GetType().Name}"); }
+        }
     }
 
-    private async Task<BitmapImage?> GetCoreAsync(string cacheKey, string url, int decodeWidth, DispatcherQueue? dispatcher)
+    private async Task<BitmapImage?> GetCoreAsync(string key, string url, int width, DispatcherQueue? dispatcher,
+        long generation, CancellationToken token)
     {
-        var generation = Interlocked.Read(ref _generation);
         try
         {
-            var bytes = await GetBytesCachedAsync(url).ConfigureAwait(false);
-            if (bytes is null || bytes.Length == 0)
+            for (int pass = 0; pass < 2; pass++)
             {
-                RecordFailure(url);
-                return null;
-            }
-
-            await _decodeGate.WaitAsync().ConfigureAwait(false);
-            DecodedImage? decoded;
-            try
-            {
-                decoded = await DecodeBitmapAsync(bytes, decodeWidth, dispatcher).ConfigureAwait(false);
-                if (decoded is null)
+                token.ThrowIfCancellationRequested();
+                if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
+                if (await GetBytesCachedAsync(url, token).ConfigureAwait(false) is not { } response) return null;
+                await _decodeGate.WaitAsync(token).ConfigureAwait(false);
+                DecodedImage? decoded;
+                try
                 {
-                    // Fallback: transcode exotic formats (e.g. AVIF / unsupported WebP / CMYK JPEG) via SkiaSharp off-UI.
-                    var transcoded = await Task.Run(() => ForceTranscodeJpeg(bytes, decodeWidth)).ConfigureAwait(false);
-                    if (transcoded is not null)
-                        decoded = await DecodeBitmapAsync(transcoded, decodeWidth, dispatcher).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    var size = BoundedWidth(response.Data, width);
+                    decoded = await DecodeBitmapAsync(response.Data, size, dispatcher, token).ConfigureAwait(false);
+                    if (decoded == null)
+                    {
+                        // Worker thread only: WIC may lack the codec installed for this image.
+                        token.ThrowIfCancellationRequested();
+                        var converted = ForceTranscodeJpeg(response.Data, size);
+                        if (converted != null)
+                            decoded = await DecodeBitmapAsync(converted, size, dispatcher, token).ConfigureAwait(false);
+                    }
                 }
-            }
-            finally { _decodeGate.Release(); }
+                finally { _decodeGate.Release(); }
 
-            if (decoded is null)
-            {
-                RecordFailure(url);
-                return null;
-            }
-
-            var image = decoded.Image;
-            lock (_memoryLock)
-            {
-                if (_disposed || generation != _generation) return null;
-                if (_memory.TryGetValue(cacheKey, out var existing)) return existing.Image;
-                var node = _lru.AddFirst(cacheKey);
-                var pixels = decoded.Pixels;
-                _memory[cacheKey] = new Entry(image, node, pixels);
-                _memoryPixels += pixels;
-                while (_memory.Count > MaxMemoryItems || _memoryPixels > MaxMemoryPixels)
+                token.ThrowIfCancellationRequested();
+                if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
+                if (decoded == null)
                 {
-                    var last = _lru.Last!;
-                    _lru.RemoveLast();
-                    if (_memory.Remove(last.Value, out var evicted))
-                        _memoryPixels -= evicted.Pixels;
+                    // Only evict the corrupt disk entry we actually tried to
+                    // decode. A cancelled bind or a network miss is not one.
+                    if (pass == 0 && response.FromDisk)
+                    {
+                        try { File.Delete(DiskCachePath(url)); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+                        continue;
+                    }
+                    RecordFailure(url);
+                    return null;
                 }
+
+                lock (_memoryLock)
+                {
+                    if (_disposed || generation != _generation) return null;
+                    if (_memory.TryGetValue(key, out var existing)) return existing.Image;
+                    var node = _lru.AddFirst(key);
+                    _memory[key] = new Entry(decoded.Image, node, decoded.Pixels);
+                    _memoryPixels += decoded.Pixels;
+                    while ((_memory.Count > MaxMemoryItems || _memoryPixels > MaxMemoryPixels) && _lru.Last is { } last)
+                    {
+                        _lru.RemoveLast();
+                        if (_memory.Remove(last.Value, out var old)) _memoryPixels -= old.Pixels;
+                    }
+                }
+                return decoded.Image;
             }
-            return image;
         }
-        catch (OperationCanceledException)
-        {
-            RecordFailure(url);
-            return null;
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            RecordFailure(url);
-            Diagnostics.Log($"图片加载失败 {url}: {ex.GetType().Name} {ex.Message}");
-            return null;
+            if (!_disposed && generation == Interlocked.Read(ref _generation) && !token.IsCancellationRequested)
+            {
+                RecordFailure(url);
+                Diagnostics.Log($"封面加载失败 {ex.GetType().Name} 0x{ex.HResult:X8}");
+            }
         }
+        return null;
     }
 
-    private Task<byte[]?> GetBytesCachedAsync(string url) =>
-        SharedRequests.ReadAsync(_pendingBytes, url, () => LoadOrFetchBytesCoreAsync(url));
-
-    private async Task<byte[]?> LoadOrFetchBytesCoreAsync(string url)
+    private static int BoundedWidth(byte[] bytes, int requested)
     {
+        using var stream = new SKMemoryStream(bytes);
+        using var codec = SKCodec.Create(stream);
+        if (codec is null) return requested;
+        int width = codec.Info.Width, height = codec.Info.Height;
+        if (width <= 0 || height <= 0 || (long)width * height > 40_000_000 || height > (long)width * 1440)
+            throw new InvalidDataException("封面尺寸异常。");
+        return Math.Clamp((int)Math.Min(width, 1440L * width / height), 1, requested);
+    }
+
+    private Task<ArtworkBytes?> GetBytesCachedAsync(string url, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (RecentlyFetched(url) is { } data) return Task.FromResult<ArtworkBytes?>(new ArtworkBytes(data, false));
+        if (_disposed || IsCoolingDown(url)) return Task.FromResult<ArtworkBytes?>(null);
         var generation = Interlocked.Read(ref _generation);
+        return _pendingBytes.RunAsync(RequestKey(generation, url), ct => LoadOrFetchBytesCoreAsync(url, generation, ct), token);
+    }
+
+    private async Task<ArtworkBytes?> LoadOrFetchBytesCoreAsync(string url, long generation, CancellationToken token)
+    {
         try
         {
+            token.ThrowIfCancellationRequested();
+            if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
+            if (RecentlyFetched(url) is { } data) return new(data, false);
             if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && LocalArtworkPath(uri) is { } artwork)
             {
                 var artworkFile = new FileInfo(artwork);
                 if (!artworkFile.Exists || artworkFile.Length is <= 12 or > Library.LocalMediaArtwork.MaxPictureBytes) return null;
-                return await File.ReadAllBytesAsync(artwork).ConfigureAwait(false);
+                return new(await File.ReadAllBytesAsync(artwork, token).ConfigureAwait(false), false);
             }
+
             if (!_dirEnsured)
             {
                 AppPaths.EnsureCreated();
                 _dirEnsured = true;
             }
-
             var path = DiskCachePath(url);
             var info = new FileInfo(path);
-            if (info.Exists && info.Length is > 12 and <= MaxBytesPerImage && info.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-14))
+            if (info.Exists && info.Length is > 12 and <= MaxBytesPerImage &&
+                info.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-MaxDiskCacheAgeDays))
             {
                 try
                 {
-                    var cached = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
-                    if (LooksLikeImage(cached)) return cached;
+                    var cached = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+                    if (LooksLikeImage(cached)) return new(cached, true);
                     File.Delete(path);
                 }
-                catch (IOException) { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
 
-            await _networkGate.WaitAsync().ConfigureAwait(false);
+            var started = Environment.TickCount64;
             byte[] raw;
-            try
+            for (int attempt = 0; ; attempt++)
             {
-                raw = await FetchImageBytesAsync(url).ConfigureAwait(false);
+                try
+                {
+                    await _networkGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
+                        raw = await FetchImageBytesAsync(url, token).ConfigureAwait(false);
+                    }
+                    finally { _networkGate.Release(); }
+                    break;
+                }
+                catch (Exception ex) when (attempt == 0 && !token.IsCancellationRequested && !_disposed &&
+                    !url.StartsWith("W|", StringComparison.Ordinal) && IsTransient(ex) &&
+                    Environment.TickCount64 - started < 2500)
+                {
+                    await Task.Delay(180, token).ConfigureAwait(false);
+                }
             }
-            finally
-            {
-                _networkGate.Release();
-            }
-
-            if (!LooksLikeImage(raw))
-                throw new InvalidDataException("图片地址返回了非图片内容。");
-
-            // Paint first, normalize + persist to disk asynchronously so UI doesn't wait for Skia encode or file I/O.
-            _ = Task.Run(() => PersistNormalizedToDiskAsync(path, raw, generation));
-            return raw;
+            if (!LooksLikeImage(raw)) throw new InvalidDataException("图片地址返回了非图片内容。");
+            token.ThrowIfCancellationRequested();
+            _failed.TryRemove(url, out _);
+            Remember(url, raw, generation);
+            _ = Task.Run(() => PersistNormalizedToDiskAsync(path, raw, generation), CancellationToken.None);
+            return new(raw, false);
         }
-        catch (OperationCanceledException)
-        {
-            RecordFailure(url);
-            return null;
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            RecordFailure(url);
-            Diagnostics.Log($"图片下载失败 {url}: {ex.GetType().Name} {ex.Message}");
+            if (!_disposed && generation == Interlocked.Read(ref _generation) && !token.IsCancellationRequested)
+            {
+                var transient = IsTransient(ex) || ex is OperationCanceledException;
+                RecordFailure(url, transient);
+                Diagnostics.Log($"封面下载失败 {ex.GetType().Name} {(int?)((ex as HttpRequestException)?.StatusCode)}");
+            }
             return null;
         }
     }
 
-    private async Task<byte[]> FetchImageBytesAsync(string url)
+    private static bool IsTransient(Exception error) => error is HttpRequestException
     {
-        using var cts = new CancellationTokenSource(RequestTimeout);
+        StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout or HttpStatusCode.InternalServerError
+    } or HttpRequestException
+    {
+        StatusCode: null, HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded
+            or HttpRequestError.NameResolutionError
+    } or IOException;
+
+    private async Task<byte[]> FetchImageBytesAsync(string url, CancellationToken token)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        cts.CancelAfter(RequestTimeout);
         if (url.StartsWith("W|", StringComparison.Ordinal))
             return await Widgets.WidgetNetwork.FetchPosterAsync(url[2..], cts.Token).ConfigureAwait(false);
         var uri = new Uri(url);
@@ -304,14 +415,14 @@ public sealed partial class ImageCacheService : IDisposable
             if (!SourceHttpClient.IsPublicHttpAddress(uri)) throw new InvalidDataException("图片地址未通过公网安全校验。");
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
-            request.Headers.TryAddWithoutValidation("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+            request.Headers.TryAddWithoutValidation("Accept", "image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8");
             var referer = ResolveReferer(uri);
             if (referer is not null) request.Headers.TryAddWithoutValidation("Referer", referer);
 
             using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location && hop < 6)
             {
-                if (!Uri.TryCreate(uri, location, out var next) || next.Scheme != Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttps && next.Scheme != Uri.UriSchemeHttps)
+                if (!Uri.TryCreate(uri, location, out var next) || next.Scheme != Uri.UriSchemeHttps || next.UserInfo.Length != 0)
                     throw new InvalidDataException("图片重定向地址无效。");
                 uri = next;
                 continue;
@@ -359,28 +470,30 @@ public sealed partial class ImageCacheService : IDisposable
         }
     }
 
-    private static async Task<DecodedImage?> DecodeBitmapAsync(byte[] bytes, int decodeWidth, DispatcherQueue? dispatcher)
+    private static async Task<DecodedImage?> DecodeBitmapAsync(byte[] bytes, int decodeWidth, DispatcherQueue? dispatcher, CancellationToken token)
     {
         try
         {
+            token.ThrowIfCancellationRequested();
             if (dispatcher is not null && !dispatcher.HasThreadAccess)
             {
                 var tcs = new TaskCompletionSource<DecodedImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (!dispatcher.TryEnqueue(async () =>
                 {
+                    if (token.IsCancellationRequested) { tcs.TrySetCanceled(token); return; }
                     try { tcs.TrySetResult(await SetSourceOnUiAsync(bytes, decodeWidth)); }
                     catch (Exception ex) { tcs.TrySetException(ex); }
                 }))
                 {
                     return null;
                 }
-                return await tcs.Task.ConfigureAwait(false);
+                return await tcs.Task.WaitAsync(token).ConfigureAwait(false);
             }
             return await SetSourceOnUiAsync(bytes, decodeWidth).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Diagnostics.Log($"图片解码失败: {ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}");
+            Diagnostics.Log($"图片解码失败 {ex.GetType().Name} 0x{ex.HResult:X8}");
             return null;
         }
     }
@@ -401,11 +514,20 @@ public sealed partial class ImageCacheService : IDisposable
             DecodePixelType = DecodePixelType.Physical
         };
         await image.SetSourceAsync(stream);
-        var pixels = Math.Max(1L, (long)image.PixelWidth * image.PixelHeight);
+        var pixels = (long)image.PixelWidth * image.PixelHeight;
+        if (pixels <= 0) throw new InvalidDataException("封面为空。");
         return new DecodedImage(image, pixels);
     }
 
-    private void RecordFailure(string url)
+    private bool IsCoolingDown(string url)
+    {
+        if (!_failed.TryGetValue(url, out var until)) return false;
+        if (until > DateTimeOffset.UtcNow) return true;
+        _failed.TryRemove(new KeyValuePair<string, DateTimeOffset>(url, until));
+        return false;
+    }
+
+    private void RecordFailure(string url, bool transient = false)
     {
         if (_failed.Count >= 512)
         {
@@ -414,7 +536,7 @@ public sealed partial class ImageCacheService : IDisposable
                 if (pair.Value <= now) _failed.TryRemove(pair.Key, out _);
             if (_failed.Count >= 512) _failed.Clear();
         }
-        _failed[url] = DateTimeOffset.UtcNow.Add(NegativeCacheTtl);
+        _failed[url] = transient ? DateTimeOffset.UtcNow.AddSeconds(3) : DateTimeOffset.UtcNow.Add(NegativeCacheTtl);
     }
 
     /// <summary>
@@ -428,6 +550,9 @@ public sealed partial class ImageCacheService : IDisposable
         var evictedCount = 0;
         lock (_memoryLock)
         {
+            _warm.Clear();
+            _warmBytes = 0;
+            _lookahead.Clear();
             while (_memory.Count > target && _lru.Last is { } last)
             {
                 _lru.RemoveLast();
@@ -443,7 +568,16 @@ public sealed partial class ImageCacheService : IDisposable
 
     public void ClearMemory()
     {
-        lock (_memoryLock) { _generation++; _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
+        lock (_memoryLock)
+        {
+            _generation++;
+            _memory.Clear();
+            _lru.Clear();
+            _memoryPixels = 0;
+            _warm.Clear();
+            _warmBytes = 0;
+            _lookahead.Clear();
+        }
         _failed.Clear();
     }
 
@@ -547,6 +681,10 @@ public sealed partial class ImageCacheService : IDisposable
     internal static string? Unwrap(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return url;
+        url = url.Trim();
+        if (url.StartsWith("//", StringComparison.Ordinal)) url = "https:" + url;
+        if (url.Contains("&amp;", StringComparison.OrdinalIgnoreCase))
+            url = url.Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase);
         // Strip TVBox/CatVod inline image header suffixes such as `@Referer=...`, `@User-Agent=...`, `@Headers={...}`.
         var headerSuffixIndex = FindInlineHeaderSuffix(url);
         if (headerSuffixIndex > 0) url = url[..headerSuffixIndex].Trim();
@@ -554,7 +692,8 @@ public sealed partial class ImageCacheService : IDisposable
         string? nested = null;
         if (uri.Host.Equals("www.wogg.net", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath.Equals("/db.php", StringComparison.OrdinalIgnoreCase))
             nested = System.Web.HttpUtility.ParseQueryString(uri.Query)["url"];
-        else if (uri.Host.Contains("baidu.com", StringComparison.OrdinalIgnoreCase))
+        else if (uri.Host.Equals("baidu.com", StringComparison.OrdinalIgnoreCase) ||
+            uri.Host.EndsWith(".baidu.com", StringComparison.OrdinalIgnoreCase))
         {
             var rawNested = BaiduSrcPattern().Match(url).Groups[1].Value;
             if (!string.IsNullOrEmpty(rawNested))
@@ -563,18 +702,21 @@ public sealed partial class ImageCacheService : IDisposable
                 catch (UriFormatException) { nested = rawNested; }
             }
         }
-        if (!Uri.TryCreate(nested, UriKind.Absolute, out _)) return url;
+        if (!Uri.TryCreate(nested, UriKind.Absolute, out var target) || !SourceHttpClient.IsPublicHttpAddress(target)) return url;
         return nested;
     }
 
+    private static readonly string[] HeaderSuffixes = ["@Referer=", "@User-Agent=", "@Headers=", "@Cookie=", "@Origin="];
+
     private static int FindInlineHeaderSuffix(string url)
     {
-        foreach (var marker in new[] { "@Referer=", "@User-Agent=", "@Headers=", "@Cookie=", "@Origin=" })
+        var first = -1;
+        foreach (var marker in HeaderSuffixes)
         {
             var idx = url.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (idx > 8) return idx;
+            if (idx > 8 && (first < 0 || idx < first)) first = idx;
         }
-        return -1;
+        return first;
     }
 
     private static string? LocalArtworkPath(Uri uri)
@@ -601,7 +743,7 @@ public sealed partial class ImageCacheService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        lock (_memoryLock) { _generation++; _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
+        ClearMemory();
         _client.Dispose();
         // In-flight loaders still release these managed gates after HttpClient cancellation.
     }

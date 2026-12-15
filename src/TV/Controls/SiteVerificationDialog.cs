@@ -311,13 +311,35 @@ public sealed class SiteVerificationDialog
         return Verified;
     }
 
+    internal static async Task<string[]> ReadSeedPathsAsync(CoreWebView2 core)
+    {
+        const string inspect = """
+            (() => {
+              if (document.readyState === 'loading' || document.querySelector(
+                  '#challenge-form,#challenge-running,#cf-challenge-running,#challenge-stage,#cf-error-details')) return [];
+              if (/Just a moment|Attention Required|请稍候|安全验证|正在验证/i.test(document.title)) return [];
+              const links = new Set();
+              for (const a of document.querySelectorAll("a[href*='/movies/']")) {
+                if (a.origin === location.origin && /^\/movies\/[0-9]{1,16}\/?$/.test(a.pathname)) links.add(a.pathname);
+                if (links.size >= 3) break;
+              }
+              return Array.from(links);
+            })()
+            """;
+        var json = await core.ExecuteScriptAsync(inspect);
+        if (string.IsNullOrEmpty(json) || json.Length > 512 || json[0] != '[') return [];
+        return JsonSerializer.Deserialize<string[]>(json) ?? [];
+    }
+
     private async Task<bool> ShowBrowserChallengeAsync()
     {
+        bool seed = _challenge.Kind == SiteVerificationKind.SeedCatalog;
+        using var closed = new CancellationTokenSource();
         var viewWidth = DialogKit.ComputeResponsiveWidth(_xamlRoot, preferred: 520, min: 300, max: 540);
         var viewHeight = DialogKit.ComputeResponsiveHeight(_xamlRoot?.Size.Height ?? 0, preferred: 400, min: 220, max: 440);
         var hint = new TextBlock
         {
-            Text = $"请在下方页面中完成 {_challenge.SiteName} 的安全验证；验证通过后将自动保存会话并恢复访问。",
+            Text = seed ? "在原站完成验证，影片目录出现后自动返回。" : $"请在下方页面中完成 {_challenge.SiteName} 的安全验证，验证通过后将自动保存会话并恢复访问。",
             Style = (Style)Application.Current.Resources["BodyText"],
             TextWrapping = TextWrapping.Wrap,
             MaxWidth = viewWidth
@@ -350,7 +372,7 @@ public sealed class SiteVerificationDialog
             Content = panel,
             PrimaryButtonText = "我已完成验证",
             CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary
+            DefaultButton = seed ? ContentDialogButton.None : ContentDialogButton.Primary
         }, _xamlRoot, maxWidth: 580);
         _dialog = dialog;
 
@@ -380,6 +402,18 @@ public sealed class SiteVerificationDialog
                 !NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, displayed))
             {
                 status.Text = "请在原站完成验证。";
+                return false;
+            }
+            if (seed)
+            {
+                // Read only same-origin film paths. A title change, cookies or
+                // successful navigation alone do not prove the check passed.
+                var links = await ReadSeedPathsAsync(core);
+                if (closed.IsCancellationRequested || !ReferenceEquals(_webView?.CoreWebView2, core) ||
+                    core.Source != displayed.AbsoluteUri) return false;
+                if (_services.NativeVod.SeedCatalog?.ConfirmBrowserCatalog(_challenge.TargetUri, displayed, links) == true)
+                    return Verified = true;
+                status.Text = "等待原站显示影片目录…";
                 return false;
             }
             var header = await CollectSameSiteCookieHeaderAsync(core, displayed);
@@ -427,20 +461,67 @@ public sealed class SiteVerificationDialog
             return true;
         }
 
+        async Task WatchSeedAsync(CancellationToken token)
+        {
+            // Some challenges replace the current document without raising a
+            // second NavigationCompleted event. Never interact with the challenge.
+            try
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(650));
+                while (await timer.WaitForNextTickAsync(token) && !Verified)
+                {
+                    if (_completing) continue;
+                    _completing = true;
+                    try
+                    {
+                        if (await CaptureCookiesAndSaveAsync() && !token.IsCancellationRequested)
+                        {
+                            dialog.Hide();
+                            break;
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+                    {
+                        if (token.IsCancellationRequested) break;
+                    }
+                    finally { _completing = false; }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { Diagnostics.Log($"浏览器目录复查中断 {ex.GetType().Name}"); }
+        }
+
         dialog.Opened += async (_, _) =>
         {
             try
             {
                 var env = await WebViewRuntime.CreateEnvironmentAsync();
+                if (_webView != webView) return;
                 await webView.EnsureCoreWebView2Async(env);
+                if (_webView != webView) return;
                 var core = webView.CoreWebView2;
+                core.IsMuted = true;
+                core.Settings.AreHostObjectsAllowed = false;
+                core.Settings.IsWebMessageEnabled = false;
+                core.NewWindowRequested += (_, args) => args.Handled = true;
+                core.DownloadStarting += (_, args) => args.Cancel = true;
+                core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
+                if (seed)
+                {
+                    core.NavigationStarting += (_, args) =>
+                    {
+                        if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var next) ||
+                            !SeedhubVodProvider.IsBrowserOrigin(next) ||
+                            !NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, next)) args.Cancel = true;
+                    };
+                }
                 core.Settings.AreDefaultScriptDialogsEnabled = true;
                 core.Settings.IsStatusBarEnabled = false;
                 core.NavigationCompleted += async (sender, args) =>
                 {
                     try
                     {
-                        if (!args.IsSuccess || _completing || Verified) return;
+                        if (seed || !args.IsSuccess || _completing || Verified || _webView != webView) return;
                         var title = sender.DocumentTitle ?? string.Empty;
                         status.Text = string.IsNullOrWhiteSpace(title) ? "页面已加载，请完成安全验证。" : $"当前页面：{title}";
                         var isChallengeTitle =
@@ -471,6 +552,7 @@ public sealed class SiteVerificationDialog
                     catch (Exception ex) { Diagnostics.Log($"WebView 验证检测异常: {ex.Message}"); }
                 };
                 core.Navigate(_challenge.TargetUri.AbsoluteUri);
+                if (seed) await WatchSeedAsync(closed.Token);
             }
             catch (Exception ex)
             {
@@ -480,10 +562,10 @@ public sealed class SiteVerificationDialog
 
         dialog.PrimaryButtonClick += async (_, args) =>
         {
+            if (_completing) { args.Cancel = true; return; }
             var deferral = args.GetDeferral();
             try
             {
-                if (_completing) { args.Cancel = true; return; }
                 _completing = true;
                 if (!await CaptureCookiesAndSaveAsync()) args.Cancel = true;
             }
@@ -501,6 +583,7 @@ public sealed class SiteVerificationDialog
         }
         finally
         {
+            closed.Cancel();
             try { _webView?.Close(); } catch { }
             _webView = null;
         }

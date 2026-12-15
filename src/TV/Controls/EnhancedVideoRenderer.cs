@@ -171,6 +171,17 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     internal event EventHandler? Failed;
     internal double FrameCostMs => Volatile.Read(ref _frameCostMs);
     internal double PresentedFps => Volatile.Read(ref _presentedFps);
+#if WINUI_PLAYBACK_QA
+    internal int RenderedForProbe => Volatile.Read(ref _presentedFrames);
+    private long _lastQaLock, _lastQaUnlock, _lastQaDisplay;
+    private void ObserveFrame(ref long stage, string name)
+    {
+        var tick = Environment.TickCount64;
+        var last = Interlocked.Exchange(ref stage, tick);
+        if (last > 0 && tick - last > 145)
+            Diagnostics.Log($"QA output {name} gap={tick-last}ms lock={tick-_lastQaLock}ms unlock={tick-_lastQaUnlock}ms display={tick-_lastQaDisplay}ms");
+    }
+#endif
     internal long DroppedFrames => Interlocked.Read(ref _droppedFrames);
     internal UIElement VideoPanel => _panel;
 
@@ -624,6 +635,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     {
         try
         {
+#if WINUI_PLAYBACK_QA
+            ObserveFrame(ref _lastQaLock, "lock");
+#endif
             lock (_frameSync)
             {
                 if (_disposed || _planeSizes.Length == 0 || planes == 0) return 0;
@@ -719,6 +733,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         if (picture == 0) return;
         try
         {
+#if WINUI_PLAYBACK_QA
+            ObserveFrame(ref _lastQaUnlock, "unlock");
+#endif
             var id = picture.ToInt64();
             lock (_frameSync)
             {
@@ -743,6 +760,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         if (picture == 0) return;
         try
         {
+#if WINUI_PLAYBACK_QA
+            ObserveFrame(ref _lastQaDisplay, "display");
+#endif
             var id = picture.ToInt64();
             var shouldSignal = false;
             lock (_frameSync)
@@ -822,6 +842,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             if (_device is null || _context is null || _swapChain is null || _renderTarget is null || _settings is null)
                 return false;
 
+#if WINUI_PLAYBACK_QA
+            var upload = Stopwatch.GetTimestamp();
+#endif
             EnsureSources(width, height, inputFormat);
             if (_sourceView0 is null || _sourceViews is null || (inputFormat != InputPixelFormat.Rv32 && _sourceView1 is null))
                 return false;
@@ -841,6 +864,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 4, height);
             }
 
+#if WINUI_PLAYBACK_QA
+            var settingsStart = Stopwatch.GetTimestamp();
+#endif
             var visW = Volatile.Read(ref _visibleWidth);
             var visH = Volatile.Read(ref _visibleHeight);
             if (visW <= 0 || visW > width) visW = width;
@@ -954,6 +980,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 TransitionDirection = transitionDirection
             };
 
+#if WINUI_PLAYBACK_QA
+            var update = Stopwatch.GetTimestamp();
+#endif
             var mappedSettings = _context.MapSubresource(_settings, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
             try { Marshal.StructureToPtr(settings, mappedSettings.DataPointer, false); }
             finally { _context.UnmapSubresource(_settings, 0); }
@@ -973,9 +1002,22 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             _context.Draw(3, 0);
 
             // DWM already synchronizes SwapChainPanel composition to monitor VSync; syncInterval=0 avoids 16ms stall.
+#if WINUI_PLAYBACK_QA
+            var submit = Stopwatch.GetTimestamp();
+#endif
             _swapChain.Present(0, PresentFlags.None);
 
             var costMs = (Stopwatch.GetTimestamp() - started) * 1000d / Stopwatch.Frequency;
+#if WINUI_PLAYBACK_QA
+            if (costMs > 60)
+            {
+                static double Ms(long from, long to) => Stopwatch.GetElapsedTime(from, to).TotalMilliseconds;
+                var done = Stopwatch.GetTimestamp();
+                Diagnostics.Log($"QA output render={costMs:F1}ms mutex={Ms(started, upload):F1} " +
+                    $"upload={Ms(upload, settingsStart):F1} setup={Ms(settingsStart, update):F1} " +
+                    $"draw={Ms(update, submit):F1} present={Ms(submit, done):F1}");
+            }
+#endif
             var prevCost = Volatile.Read(ref _frameCostMs);
             Volatile.Write(ref _frameCostMs, prevCost <= 0.001 ? costMs : prevCost * 0.8 + costMs * 0.2);
 

@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.Json;
+using AngleSharp.Dom;
+using AngleSharp.Html.Parser;
 using TV.Services.Http;
 
 namespace TV.Services.Vod.Native;
@@ -7,7 +9,17 @@ namespace TV.Services.Vod.Native;
 // Public provider requests have fixed destinations. Never inherit repository cookies or headers.
 internal static class PublicCatalog
 {
-    internal static bool NumericId(string value) => value.Length is > 0 and <= 14 && value[0] != '0' && value.All(char.IsAsciiDigit);
+    internal static bool NumericId(string? value) => value is { Length: > 0 and <= 14 } && value[0] != '0' && value.All(char.IsAsciiDigit);
+
+    // TextContent includes inline script and style bodies. Strip non-visible nodes
+    // before extracting a title, credit, score, playlist label or synopsis.
+    internal static async Task<IDocument> ParseVisibleAsync(string body, CancellationToken token)
+    {
+        var doc = await new HtmlParser().ParseDocumentAsync(body, token).ConfigureAwait(false);
+        foreach (var element in doc.QuerySelectorAll("script, style, template, noscript"))
+            element.Remove();
+        return doc;
+    }
 
     internal static async Task<string> ReadAsync(SourceHttpClient http, Uri uri, CancellationToken token)
     {
@@ -39,6 +51,20 @@ internal static class PublicCatalog
     {
         var value = Field(obj, key);
         return value.ValueKind == JsonValueKind.Array ? value.EnumerateArray() : [];
+    }
+
+    // Third-party artwork is fetched independently of the page. Only known
+    // public image paths are eligible. Do not forward nested proxy queries.
+    internal static bool Poster(Uri uri)
+    {
+        if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length > 0 || uri.Query.Length > 0 ||
+            uri.Fragment.Length > 0 || !uri.AbsolutePath.StartsWith("/upload/vod/", StringComparison.Ordinal) ||
+            Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() is not (".jpg" or ".jpeg" or ".webp" or ".png")) return false;
+        return uri.IdnHost is "img.lzipic.com" or "p.bfvp26.com" or "p.lzp261118.com" or "img.picbf.com" or
+            "p.lzp261211.com" or "p.lztutu.com" or "p.bfp261112.com" or "img.bfzypic.com" or "pub2.bfzy.tv" or
+            "img.feifeiimg.vip" or "www.9881099.xyz" or "mtzy2.com" or "pic.ry-pic.com" or "ps.ryzypics.com" or
+            "p.bfp261211.com" or "tupian.ffeiimg.com" or "img1.wsyzy.org" or "pic3.yzzyimg.online" or
+            "web.feifeiacc.vip" or "kuaizi.cc";
     }
 
     internal static bool Media(string url, string suffix, out Uri? uri)

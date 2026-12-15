@@ -31,7 +31,7 @@ public sealed partial class CastPage
             AutomationProperties.SetName(link, "投屏链接");
             var adapters = new ComboBox
             {
-                Header = "手机所在的网络",
+                Header = "接收端所在网络",
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 ItemsSource = networks.Select(network => $"{network.Name} · {network.Address}").ToArray(),
                 Visibility = networks.Length > 1 ? Visibility.Visible : Visibility.Collapsed,
@@ -39,12 +39,12 @@ public sealed partial class CastPage
             };
             var dialog = new ContentDialog
             {
-                Title = Controls.DialogKit.BuildHeader("手机扫码投屏", "CAST · 局域网投屏"),
+                Title = Controls.DialogKit.BuildHeader("投到这台电脑", "局域网投屏"),
                 PrimaryButtonText = "复制链接", CloseButtonText = "关闭",
                 DefaultButton = ContentDialogButton.Primary,
                 Content = new StackPanel { Spacing = 12, Children =
                 {
-                    new TextBlock { Text = "连接同一 Wi-Fi 后，用 iPhone、iPad 或安卓手机相机扫码，即可发送音视频文件、直播直链或磁力链接。",
+                    new TextBlock { Text = "同一局域网内用手机或 iPad 扫码，Mac 可在浏览器打开配对链接。",
                         Style = (Style)Application.Current.Resources["BodyText"], TextWrapping = TextWrapping.Wrap },
                     adapters,
                     new Border { Background = new SolidColorBrush(Microsoft.UI.Colors.White), Padding = new Thickness(8),
@@ -84,7 +84,11 @@ public sealed partial class CastPage
                         {
                             var data = new DataPackage();
                             data.SetText(link.Text);
-                            Clipboard.SetContent(data);
+                            if (!Clipboard.SetContentWithOptions(data, new ClipboardContentOptions { IsAllowedInHistory = false, IsRoamable = false }))
+                        {
+                            dialog.PrimaryButtonText = "重试复制";
+                            return;
+                        }
                             dialog.PrimaryButtonText = "已复制";
                             return;
                         }
@@ -120,7 +124,7 @@ public sealed partial class CastPage
             DefaultButton = ContentDialogButton.Close,
             Content = new StackPanel { Spacing = 12, Children =
             {
-                new TextBlock { Text = "在手机视频应用的播放器内点 TV 图标。iPhone 或 iPad 还可用相机扫码，发送相册视频和视频直链。",
+                new TextBlock { Text = "在视频应用中点 TV 图标，也可扫码或在 Mac 打开配对链接，发送视频、音乐和直链。",
                     Style = bodyStyle, TextWrapping = TextWrapping.Wrap },
                 new TextBlock { Text = "请让手机和电脑连到同一个路由器。访客网络或路由器的设备隔离可能拦住投屏。iPhone 上还需给视频应用开启「本地网络」权限。",
                     Style = bodyStyle, TextWrapping = TextWrapping.Wrap },

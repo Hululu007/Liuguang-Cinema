@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AngleSharp.Dom;
 using TV.Models;
 using TV.Services.Http;
 using TV.Services.Spider;
@@ -59,15 +60,15 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
             if (page > 1) return new CmsResponse { Page = page, PageCount = 1 };
             var subjectId = id[4..];
             if (!DigitsOnlyRegex().IsMatch(subjectId)) return new CmsResponse { Page = 1, PageCount = 1 };
-            var html = await FetchTextAsync(site, $"{BaseUrl}subject/{subjectId}", cancellationToken).ConfigureAwait(false);
-            var items = ParsePlayLinks(site, html, id);
+            var html = await FetchTextAsync($"{BaseUrl}subject/{subjectId}", cancellationToken).ConfigureAwait(false);
+            var items = await ParsePlayLinksAsync(site, html, id, cancellationToken).ConfigureAwait(false);
             return new CmsResponse { List = items, Page = 1, PageCount = 1, Total = items.Count };
         }
 
         var typeId = id.StartsWith("api_", StringComparison.OrdinalIgnoreCase) ? id[4..] : id;
         if (!DigitsOnlyRegex().IsMatch(typeId)) typeId = "2";
         var url = $"{BaseUrl}list/mip-data?typeId={typeId}&page={page.ToString(CultureInfo.InvariantCulture)}&callback=jsonp";
-        var raw = await FetchTextAsync(site, url, cancellationToken).ConfigureAwait(false);
+        var raw = await FetchTextAsync(url, cancellationToken).ConfigureAwait(false);
         var match = JsonpRegex().Match(raw.Trim());
         var jsonText = match.Success ? match.Groups[1].Value : raw.Trim();
         using var document = JsonDocument.Parse(jsonText);
@@ -82,7 +83,7 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
                 if (entry.ValueKind != JsonValueKind.Object) continue;
                 var vid = NativeSiteToolkit.ReadJsonString(entry, "video_id");
                 var name = NativeSiteToolkit.ReadJsonString(entry, "name");
-                if (vid.Length == 0 || name.Length == 0) continue;
+                if (!PublicCatalog.NumericId(vid) || string.IsNullOrWhiteSpace(name)) continue;
                 var img = NormalizeImageUrl(NativeSiteToolkit.ReadJsonString(entry, "image"));
                 var remarks = NativeSiteToolkit.FirstNonEmpty(
                     NativeSiteToolkit.ReadJsonString(entry, "duration_string"),
@@ -103,7 +104,7 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
         {
             List = itemsList,
             Page = page,
-            PageCount = itemsList.Count > 0 ? page + 1 : page,
+            PageCount = itemsList.Count > 0 && page < int.MaxValue ? page + 1 : page,
             Total = itemsList.Count
         };
     }
@@ -112,15 +113,15 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
     {
         keyword = keyword.Trim();
         if (keyword.Length == 0 || page > 1) return new CmsResponse { Page = page, PageCount = 1 };
-        var html = await FetchTextAsync(site, $"{BaseUrl}search/index?key={Uri.EscapeDataString(keyword)}", cancellationToken).ConfigureAwait(false);
-        var items = ParsePlayLinks(site, html, "search");
+        var html = await FetchTextAsync($"{BaseUrl}search/index?key={Uri.EscapeDataString(keyword)}", cancellationToken).ConfigureAwait(false);
+        var items = await ParsePlayLinksAsync(site, html, "search", cancellationToken).ConfigureAwait(false);
         return new CmsResponse { List = items, Page = 1, PageCount = 1, Total = items.Count };
     }
 
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
     {
         var vid = ExtractVideoId(id);
-        var html = await FetchTextAsync(site, $"{BaseUrl}play/{vid}", cancellationToken).ConfigureAwait(false);
+        var html = await FetchTextAsync($"{BaseUrl}play/{vid}", cancellationToken).ConfigureAwait(false);
         var title = CleanTitle(MatchGroup(H1TitleRegex(), html) ?? MatchGroup(HtmlTitleRegex(), html) ?? $"兔小贝视频 {vid}");
         var mp4 = ExtractMp4Url(html);
         var poster = MatchGroup(PosterAttrRegex(), html) ?? MatchGroup(PosterFallbackRegex(), html) ?? string.Empty;
@@ -140,14 +141,12 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
     public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
     {
         var candidate = id.Trim();
-        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var mediaUri) ||
-            !MediaRequestHeaders.IsHttpAddress(mediaUri) || !SourceHttpClient.IsPublicHttpAddress(mediaUri))
+        if (!IsVideo(candidate, out var mediaUri))
         {
             var vid = ExtractVideoId(candidate);
-            var html = await FetchTextAsync(site, $"{BaseUrl}play/{vid}", token).ConfigureAwait(false);
+            var html = await FetchTextAsync($"{BaseUrl}play/{vid}", token).ConfigureAwait(false);
             var mp4 = ExtractMp4Url(html);
-            if (!Uri.TryCreate(mp4, UriKind.Absolute, out mediaUri) ||
-                !MediaRequestHeaders.IsHttpAddress(mediaUri) || !SourceHttpClient.IsPublicHttpAddress(mediaUri))
+            if (!IsVideo(mp4, out mediaUri))
                 throw new InvalidDataException("兔小贝未能解析出有效视频地址。");
         }
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -155,64 +154,72 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
             ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent,
             ["Referer"] = PlayReferer
         };
-        return new SpiderPlayResult(mediaUri.AbsoluteUri, headers, 0, 0);
+        return new SpiderPlayResult(mediaUri!.AbsoluteUri, headers, 0, 0);
     }
 
-    private async Task<string> FetchTextAsync(SourceSite site, string url, CancellationToken token)
-    {
-        var headers = new Dictionary<string, string>(site.GetHeaders(), StringComparer.OrdinalIgnoreCase);
-        headers.TryAdd("User-Agent", NativeSiteToolkit.BrowserUserAgent);
-        headers["Referer"] = BaseUrl;
-        var response = await http.GetExchangeAsync(url, headers, maxBytes: 4 * 1024 * 1024,
-            cancellationToken: token, scopeRedirectHeaders: true).ConfigureAwait(false);
-        if ((int)response.StatusCode is < 200 or >= 300)
-            throw new HttpRequestException("兔小贝页面请求失败。", null, response.StatusCode);
-        return SourceHttpClient.DecodeText(response.Payload.Content);
-    }
+    private Task<string> FetchTextAsync(string url, CancellationToken token) =>
+        PublicCatalog.ReadAsync(http, new Uri(url), token);
 
-    private static List<VodItem> ParsePlayLinks(SourceSite site, string html, string tag)
+    // The subject and search pages use two links to the same /play/id:
+    // the first has only an image, the next the title, type and duration.
+    private static async Task<List<VodItem>> ParsePlayLinksAsync(SourceSite site, string html, string tag, CancellationToken token)
     {
-        var items = new List<VodItem>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match match in PlayAnchorRegex().Matches(html))
+        using var document = await PublicCatalog.ParseVisibleAsync(html, token).ConfigureAwait(false);
+        var links = new Dictionary<string, VodItem>(StringComparer.Ordinal);
+        var root = new Uri(BaseUrl);
+        foreach (var link in document.QuerySelectorAll("a[href]"))
         {
-            var vid = match.Groups[1].Value;
-            if (!seen.Add(vid)) continue;
-            var body = match.Groups[2].Value;
-            var img = NormalizeImageUrl(MatchGroup(ImgSrcRegex(), body) ?? string.Empty);
-            var rawTitle = MatchGroup(TitleAttrRegex(), body) ?? MatchGroup(AltAttrRegex(), body) ?? StripTags(body);
-            var title = CleanTitle(WebUtility.HtmlDecode(rawTitle));
-            if (title.Length == 0) continue;
-            items.Add(new VodItem
+            token.ThrowIfCancellationRequested();
+            if (!Uri.TryCreate(root, link.GetAttribute("href"), out var target) ||
+                target.Scheme != "https" || !target.IsDefaultPort || target.UserInfo.Length > 0 ||
+                target.IdnHost is not ("bd.tuxiaobei.com" or "www.tuxiaobei.com") ||
+                !target.AbsolutePath.StartsWith("/play/", StringComparison.Ordinal)) continue;
+            var vid = target.AbsolutePath[6..];
+            if (vid.EndsWith(".html", StringComparison.OrdinalIgnoreCase)) vid = vid[..^5];
+            if (!PublicCatalog.NumericId(vid)) continue;
+            if (!links.TryGetValue(vid, out var item))
             {
-                Id = $"{vid}|||{tag}",
-                Name = title,
-                Picture = img,
-                SiteKey = site.Key,
-                SiteName = site.Name
-            });
-            if (items.Count >= 60) break;
+                if (links.Count >= 1000) continue;
+                links[vid] = item = new VodItem { Id = $"{vid}|||{tag}", SiteKey = site.Key, SiteName = site.Name };
+            }
+
+            var image = link.QuerySelector("mip-img, img");
+            if (image != null && string.IsNullOrEmpty(item.Picture))
+                item.Picture = NormalizeImageUrl(NativeSiteToolkit.FirstNonEmpty(image.GetAttribute("data-src"), image.GetAttribute("src")));
+            var label = link.QuerySelector(".title, .tit")?.TextContent.Trim();
+            if (!string.IsNullOrWhiteSpace(label))
+                item.Name = label;
+            else if (string.IsNullOrWhiteSpace(item.Name))
+                item.Name = NativeSiteToolkit.FirstNonEmpty(link.GetAttribute("title"), image?.GetAttribute("title"),
+                    image?.GetAttribute("alt"), link.ChildElementCount == 0 ? link.TextContent : null);
+            if (link.QuerySelector(".sort") is { } type) item.TypeName = type.TextContent.Trim();
+            if (link.QuerySelector(".time") is { } time) item.Remarks = time.TextContent.Trim();
         }
-        return items;
+        return links.Values.Where(x => !string.IsNullOrWhiteSpace(x.Name)).ToList();
     }
 
     private static string ExtractVideoId(string raw)
     {
         var part = raw.Split("|||", 2)[0].Trim();
-        var match = DigitsRegex().Match(part);
-        if (!match.Success) throw new InvalidDataException("兔小贝视频编号无效。");
-        return match.Value;
+        return PublicCatalog.NumericId(part) ? part : throw new InvalidDataException("兔小贝视频编号无效。");
     }
+
+    private static bool IsVideo(string value, out Uri? uri) =>
+        Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == "https" && uri.IsDefaultPort &&
+        uri.IdnHost == "resource-cdn.tuxiaobei.com" && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 &&
+        uri.AbsolutePath.StartsWith("/video/", StringComparison.Ordinal) &&
+        uri.AbsolutePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
 
     private static string ExtractMp4Url(string html) =>
         MatchGroup(VideoSrcRegex(), html) ?? MatchGroup(Mp4FallbackRegex(), html) ?? string.Empty;
 
     private static string NormalizeImageUrl(string url)
     {
-        url = url.Trim();
-        if (url.StartsWith("//", StringComparison.Ordinal)) return "https:" + url;
-        if (url.StartsWith('/')) return BaseUrl.TrimEnd('/') + url;
-        return url;
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(new Uri(BaseUrl), url.Trim(), out var poster) ||
+            poster.Scheme != "https" || !poster.IsDefaultPort || poster.UserInfo.Length > 0 ||
+            poster.IdnHost is not ("resource-cdn.tuxiaobei.com" or "bd.tuxiaobei.com" or "www.tuxiaobei.com") ||
+            poster.AbsolutePath.EndsWith("/web_poster.jpg", StringComparison.OrdinalIgnoreCase)) return string.Empty;
+        return poster.AbsoluteUri;
     }
 
     private static string CleanTitle(string raw)
@@ -223,8 +230,6 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
         return title;
     }
 
-    private static string StripTags(string html) => HtmlTagRegex().Replace(html, " ").Trim();
-
     private static string? MatchGroup(Regex regex, string input)
     {
         var match = regex.Match(input);
@@ -234,14 +239,8 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
     [GeneratedRegex(@"^\d+$")]
     private static partial Regex DigitsOnlyRegex();
 
-    [GeneratedRegex(@"\d+")]
-    private static partial Regex DigitsRegex();
-
     [GeneratedRegex(@"^jsonp\(([\s\S]*)\);?$", RegexOptions.CultureInvariant)]
     private static partial Regex JsonpRegex();
-
-    [GeneratedRegex(@"<a\b[^>]*href=""(?:https?://[^""]+)?/play/(\d+)(?:\.html)?""[^>]*>([\s\S]*?)</a>", RegexOptions.IgnoreCase)]
-    private static partial Regex PlayAnchorRegex();
 
     [GeneratedRegex(@"<h1[^>]*>([^<]+)</h1>", RegexOptions.IgnoreCase)]
     private static partial Regex H1TitleRegex();
@@ -260,16 +259,4 @@ public sealed partial class TuXiaoBeiVodProvider(SourceHttpClient http) : INativ
 
     [GeneratedRegex(@"(https://resource-cdn\.tuxiaobei\.com/video/[^""'\s]+\.(?:png|jpg|jpeg|webp))", RegexOptions.IgnoreCase)]
     private static partial Regex PosterFallbackRegex();
-
-    [GeneratedRegex(@"(?:data-src|src)=""([^""]+)""", RegexOptions.IgnoreCase)]
-    private static partial Regex ImgSrcRegex();
-
-    [GeneratedRegex(@"title=""([^""]+)""", RegexOptions.IgnoreCase)]
-    private static partial Regex TitleAttrRegex();
-
-    [GeneratedRegex(@"alt=""([^""]+)""", RegexOptions.IgnoreCase)]
-    private static partial Regex AltAttrRegex();
-
-    [GeneratedRegex(@"<[^>]+>")]
-    private static partial Regex HtmlTagRegex();
 }

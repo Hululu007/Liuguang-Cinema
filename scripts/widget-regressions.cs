@@ -2,12 +2,60 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using TV.Services.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using TV.Services.Widgets;
 
 internal static class WidgetRegressions
 {
+    private sealed class FailConnectOnce(Exception error) : HttpMessageHandler
+    {
+        public int Count;
+        public bool Verified;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (++Count == 1) return Task.FromException<HttpResponseMessage>(error);
+            Verified = request.Options.TryGetValue(SourceHttpClient.RecheckWidgetDns, out var retry) && retry &&
+                request.RequestUri?.AbsoluteUri == "https://example.com/data" && request.Headers.Accept.ToString() == "application/json";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }
+    }
+
+    private static async Task VerifyNetworkRetryAsync(Action<bool, string> check, CancellationToken token)
+    {
+        foreach (var (method, error, expected) in new (HttpMethod, Exception, int)[]
+        {
+            (HttpMethod.Get, new TaskCanceledException("connect", new TimeoutException()), 2),
+            (HttpMethod.Get, new HttpRequestException(HttpRequestError.SecureConnectionError, "invalid certificate"), 1),
+            (HttpMethod.Get, new OperationCanceledException(), 1),
+            (HttpMethod.Post, new TaskCanceledException("connect", new TimeoutException()), 1)
+        })
+        {
+            var handler = new FailConnectOnce(error);
+            using var client = new HttpClient(handler);
+            using var request = new HttpRequestMessage(method, "https://example.com/data");
+            request.Headers.Accept.ParseAdd("application/json");
+            bool success = false;
+            try
+            {
+                using var response = await WidgetNetwork.SendRuntimeAsync(client, request, token);
+                success = response.IsSuccessStatusCode;
+            }
+            catch (Exception ex) when (ex == error || ex.InnerException == error) { }
+            check(handler.Count == expected && (expected == 1 ? !success : success && handler.Verified),
+                $"widget {method} {error.GetType().Name} uses {expected} connection attempt(s)");
+        }
+        var external = IPAddress.Parse("1.1.1.1");
+        check(SourceHttpClient.CanRecheckWidgetDns("example.com", [external]) &&
+            !SourceHttpClient.CanRecheckWidgetDns("example.com", [external, IPAddress.Loopback]) &&
+            !SourceHttpClient.CanRecheckWidgetDns("localhost", [external]) &&
+            !SourceHttpClient.CanRecheckWidgetDns("1.1.1.1", [external]),
+            "widget DNS recovery cannot replace a private, mixed, local or literal destination");
+    }
+
     internal static async Task ProbeAsync(string path, int selected, int categoryIndex)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(50));
@@ -60,6 +108,7 @@ internal static class WidgetRegressions
             WidgetWorker.ResponseIssue(503, "https://example.org") == "upstream" &&
             WidgetWorker.ResponseIssue(200, "https://example.org") == null,
             "widget service errors distinguish missing authorization, access, rate and server failures without exposing URLs");
+        await VerifyNetworkRetryAsync(check, ct);
         if (verifyNetwork)
         {
             var catalog = await WidgetNetwork.DownloadAsync("https://raw.githubusercontent.com/InchStudio/ForwardWidgets/master/forward-widgets.fwd", ct);
@@ -73,6 +122,9 @@ internal static class WidgetRegressions
             catch (InvalidDataException) { check(true, purpose); return; }
             check(false, purpose);
         }
+        await Reject(() => WidgetNetwork.DownloadAsync("http://example.org/catalog.js", ct), "widget installation requires TLS");
+        await Reject(() => WidgetNetwork.DownloadAsync("https://127.0.0.1/catalog.js", ct), "widget installation rejects local destinations before a proxy lookup");
+        await Reject(() => WidgetNetwork.DownloadAsync("https://example.org/catalog.js?q=x", ct), "widget installation rejects parameterized sources");
         await Reject(() => WidgetNetwork.FetchPosterAsync("https://localhost/image.jpg", ct), "component artwork blocks local addresses");
         await Reject(() => WidgetNetwork.FetchPosterAsync("file:///c:/image.jpg", ct), "component artwork blocks local files");
         var art = WidgetFormat.Media(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>("""

@@ -47,6 +47,7 @@ public sealed partial class BilibiliLibraryViewModel : ObservableObject, IDispos
 
     public string SearchLabel => CanContinueSearch ? "继续查找" : "搜索";
 
+    internal int RequestedSection { get; set; }
     public bool IsFavorites => _section == 0;
     public string SectionName => _section switch { 0 => "B 站收藏", 1 => "我的追番", _ => "我的追剧" };
     public string Placeholder => IsFavorites ? "搜索当前收藏夹" : _section == 1 ? "搜索追番" : "搜索追剧";
@@ -117,6 +118,7 @@ public sealed partial class BilibiliLibraryViewModel : ObservableObject, IDispos
     internal Task ActivateAsync(int section, bool force = false)
     {
         if (_disposed || section is < 0 or > 2) return Task.CompletedTask;
+        RequestedSection = section;
         var changed = section != _section;
         _active = true;
         if (changed)

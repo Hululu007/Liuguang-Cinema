@@ -350,6 +350,7 @@ public sealed class App99VodProvider(SourceHttpClient http) : INativePlaybackPro
         var items = ParseCards(site, root, out var pageCount);
         return new CmsResponse
         {
+            HomeCategoryId = firstPid,
             HomeCategoryName = session.Categories.FirstOrDefault()?.Name ?? "推荐",
             Categories = session.Categories.Select(c => new VodCategory { Id = c.Id, Name = c.Name }).ToList(),
             List = items,

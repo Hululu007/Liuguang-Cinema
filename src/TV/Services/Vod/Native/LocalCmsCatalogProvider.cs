@@ -22,7 +22,7 @@ internal sealed class LocalCmsCatalogProvider : INativePlaybackProvider
     {
         var uri = Address(site) ?? throw new InvalidDataException("仅能读取已导入仓库中的 CMS 目录。");
         var bytes = await LocalRepositoryStorage.ReadAsync(uri, 4 * 1024 * 1024, cancellationToken).ConfigureAwait(false);
-        var response = JsonSerializer.Deserialize<CmsResponse>(SourceHttpClient.DecodeText(bytes).TrimStart('\uFEFF'), JsonUtil.Options)
+        var response = CmsPayload.ReadJson(SourceHttpClient.DecodeText(bytes).TrimStart('\uFEFF'))
             ?? throw new InvalidDataException("没有找到 CMS 目录。");
         var list = new List<VodItem>();
         foreach (var item in response.List)

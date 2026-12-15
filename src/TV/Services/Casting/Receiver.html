@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>流光影院 · 接收播放</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{font:16px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#f5f8ff;background:#08101f}
+body{margin:0;padding:max(18px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(22px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));min-height:100vh;min-height:100dvh;display:grid;grid-template-rows:auto 1fr;
+background:radial-gradient(ellipse at 82% -18%,#163f536b,transparent 53%),radial-gradient(ellipse at 7% 106%,#48458361,transparent 49%),#0a1222}
+header,main{width:100%;max-width:1120px;margin-inline:auto}
+header,.brand,.row,button{display:flex;align-items:center}
+header,.row{justify-content:space-between;gap:16px}
+.brand{gap:10px;font-weight:700;letter-spacing:.02em;font-size:18px}
+button{border:1px solid #cde3ff36;border-radius:99px;color:inherit;min-height:44px;justify-content:center;padding:9px 17px;background:#ddefff0e;cursor:pointer;font:inherit;font-weight:550;touch-action:manipulation}
+button:active{background:#ffffff28}
+button:focus-visible{outline:3px solid #84c6fb;outline-offset:4px}
+main{align-self:center;padding:24px 0;min-width:0}
+.eyebrow{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:550;color:#ccdbfa}
+.eyebrow::before{content:"";width:9px;height:9px;border-radius:50%;background:#8dbdff;box-shadow:0 0 12px #88acfe80}
+[data-state=online]::before{background:#61e8bc;box-shadow:0 0 14px #49dfa18f}
+[data-state=error]::before{background:#ff758b}
+h1{font-size:clamp(23px,3.2vw,37px);line-height:1.33;letter-spacing:.01em;margin:12px 0 22px;font-weight:650;overflow-wrap:anywhere}
+.player{width:100%;min-width:0;max-width:100%;overflow:hidden;position:relative;border-radius:20px;box-shadow:0 14px 60px #01071270;background:#02070f;aspect-ratio:16/9;max-height:69vh;max-height:69dvh;border:1px solid #dae4ff29}
+video{display:block;width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+.music{background:radial-gradient(ellipse at 20% 0%,#ee637455,transparent 70%),linear-gradient(120deg,#1b263c,#194268 65%,#175458);aspect-ratio:auto;height:clamp(250px,42vw,450px)}
+.disc{position:absolute;top:22px;left:0;right:0;height:calc(100% - 114px);width:auto;max-width:92%;aspect-ratio:1;margin:0 auto;border-radius:50%;background:radial-gradient(circle,#ffd6c9 0 3%,#f5576e 4% 24%,transparent 25%),repeating-radial-gradient(#0b1020 0 2px,#202642 3px 4px);box-shadow:0 12px 40px #0007}
+.disc::after{content:"";position:absolute;inset:0;border-radius:inherit;background:conic-gradient(from 8deg,#acc6fa00,#acc6fa36 9%,#acc6fa00 15%,#acc6fa00 52%,#abdaff1f 60%,#acc6fa00 70%)}
+@media(prefers-reduced-motion:no-preference){
+.disc::after{animation:spin 12s linear infinite;animation-play-state:paused}
+body.running .disc::after{animation-play-state:running}
+@keyframes spin{to{transform:rotate(360deg)}}
+}
+.music video{pointer-events:none;opacity:0}
+.disc{display:grid;place-items:center}
+#listen{position:relative;z-index:1;padding:0;width:clamp(50px,7vw,72px);aspect-ratio:1;background:#ff7486;border:0;color:#260b14;box-shadow:0 5px 22px #0005}
+#listen:active{background:#ffabb6}
+#deck{position:absolute;left:12px;right:12px;bottom:12px;display:flex;align-items:center;gap:9px;border-radius:17px;height:60px;padding:0 6px 0 15px;background:#061123ba;border:1px solid #d8eaff23;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);font-size:15px;line-height:1;font-variant-numeric:tabular-nums}
+#deck input{margin:0;height:44px;min-width:0;cursor:pointer;accent-color:#8fbaff}
+#deck input:disabled{cursor:default}
+#timeline{flex:1;width:100%}
+#deck #level{width:clamp(84px,11vw,132px);margin-right:11px}
+#quiet{background:none;border:none;width:44px;flex:none;padding:0}
+#quiet:active{background:#ffffff20}
+#quiet[aria-pressed="true"] .wave,#quiet[aria-pressed="false"] .cross{display:none}
+#listen:focus-visible,#deck :focus-visible{outline:3px solid white;outline-offset:1px}
+@media(max-width:560px){#level{display:none}#deck{gap:6px;padding-left:10px;left:8px;right:8px}}
+@media(max-height:360px) and (orientation:landscape){.music .disc{top:9px;height:calc(100% - 90px)}}
+#enter{margin:20px auto 0;background:#f3f7ff;color:#152742;min-height:50px;gap:10px;min-width:170px;font-weight:650;border:0}
+#enter:active{background:#cddaee}
+#hint{margin-top:17px;text-align:center;color:#cad5e8}
+@media(max-height:540px) and (orientation:landscape){
+body{display:block;padding:0;background:black}
+header{padding:8px max(14px,env(safe-area-inset-right)) 8px max(14px,env(safe-area-inset-left))}
+header button{min-height:36px;padding:4px 14px}
+main{padding:0}
+.player{max-height:none;border:none;border-radius:0;height:calc(100vh - 52px);height:calc(100dvh - 52px);width:100%;aspect-ratio:auto;min-height:0}
+.meta{position:absolute;left:18px;top:65px;pointer-events:none;z-index:1}
+h1{font-size:18px;margin:6px 0}
+body.started .meta{display:none}
+#hint{display:none}
+#enter{position:absolute;top:53%;left:50%;transform:translate(-50%,-50%);margin:0}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="brand">
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+<rect x="2" y="4" width="22" height="22" rx="7" stroke="#8dbbff" stroke-width="3"/>
+<path d="M12 10L22 16L12 22Z" fill="#fff"/>
+<circle cx="25" cy="24" r="5" fill="#5ae2ba"/><circle cx="27" cy="7" r="4" fill="#ff607b"/>
+</svg>流光影院</div>
+<button type="button" id="exit">结束投屏</button>
+</header>
+<main>
+<div class="meta"><div class="eyebrow" id="state" role="status" aria-live="polite">正在连接电脑…</div>
+<h1 id="title">接收播放</h1></div>
+<div id="player" class="player">
+<div class="disc" hidden>
+    <button type="button" id="listen" aria-label="播放" hidden>
+        <svg width="25" height="25" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path id="soundIcon" d="M6 4L20 12L6 20Z"/>
+        </svg>
+    </button>
+</div>
+<video id="media" playsinline preload="metadata"></video>
+<div id="deck" hidden>
+    <span id="elapsed">0:00</span>
+    <input id="timeline" type="range" min="0" max="1" step="0.1" value="0" aria-label="播放进度">
+    <span id="total">—</span>
+    <button id="quiet" type="button" aria-label="静音" aria-pressed="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M3 9H7L12 5V19L7 15H3Z"/>
+            <path class="wave" d="M16 9Q19 12 16 15M19 5.7Q25 12 19 18.3"/>
+            <path class="cross" d="M16 10L21 15M16 15L21 10"/>
+        </svg>
+    </button>
+    <input id="level" type="range" min="0" max="100" value="0" aria-label="播放音量">
+</div>
+</div>
+<button id="enter" hidden><svg width="18" height="18" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1L15 8L3 15Z" fill="currentColor"/></svg>在这里播放</button>
+<div id="hint" role="status" hidden></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const video = $("media"), enter = $("enter"), stage = $("player");
+const key = location.hash.slice(1);
+const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const device = ios ? (/iPhone/.test(navigator.userAgent) ? "iPhone" : "iPad") :
+    /Mac/.test(navigator.platform) ? "Mac" : /Android/.test(navigator.userAgent) ? "Android" : "浏览器";
+let ws, retry = 0, done = false, current = null, playingHere = false, initialized = false, waiting = false;
+let starting = true, switching = false, initialPosition = null, didPlay = false, reconnect;
+const deck = $("deck"), timeline = $("timeline"), listen = $("listen"), level = $("level");
+let scrubbing = false, savedLevel = 0.35;
+level.hidden = ios;
+function clock(time) {
+    const total = Math.floor(Math.max(0,time || 0));
+    const h = Math.floor(total/3600);
+    const m = String(Math.floor(total/60)%60);
+    return (h ? h+":"+m.padStart(2,"0") : m)+":"+String(total%60).padStart(2,"0");
+}
+function updateMusic() {
+    if (deck.hidden) return;
+    const length = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const paused = video.paused || video.ended;
+    listen.setAttribute("aria-label",video.ended ? "重播" : paused ? "播放" : "暂停");
+    $("soundIcon").setAttribute("d",paused ? "M6 4L20 12L6 20Z" : "M5 4H10V20H5ZM14 4H19V20H14Z");
+    timeline.disabled = !length || !video.seekable.length;
+    if (!scrubbing) {
+        timeline.max = length || 1;
+        timeline.value = video.currentTime || 0;
+    }
+    const shown = clock(scrubbing ? timeline.valueAsNumber : video.currentTime);
+    $("elapsed").textContent = shown;
+    $("total").textContent = length ? clock(length) : "—";
+    timeline.setAttribute("aria-valuetext",shown);
+    const quiet = video.muted || (!ios && video.volume === 0);
+    $("quiet").setAttribute("aria-pressed",String(quiet));
+    level.value = quiet ? 0 : Math.round(video.volume*100);
+}
+function controls(enable) {
+    video.controls = !!enable && !current?.music;
+    deck.hidden = listen.hidden = !(enable && current?.music);
+    scrubbing = false;
+    updateMusic();
+}
+listen.onclick = event => {
+    event.stopPropagation();
+    if (video.paused || video.ended) startVideo();
+    else video.pause();
+};
+timeline.oninput = () => { scrubbing = true; updateMusic(); };
+timeline.onchange = () => { scrubbing = false; position(timeline.valueAsNumber*1000); updateMusic(); };
+timeline.onpointercancel = timeline.onblur = () => { scrubbing = false; updateMusic(); };
+level.oninput = () => {
+    video.muted = level.valueAsNumber === 0;
+    video.volume = level.valueAsNumber/100;
+    if (video.volume > 0) savedLevel = video.volume;
+};
+$("quiet").onclick = () => {
+    if (video.muted || (!ios && video.volume === 0)) {
+        if (!ios && video.volume === 0) video.volume = savedLevel;
+        video.muted = false;
+    } else video.muted = true;
+    updateMusic();
+};
+for (const event of ["timeupdate","durationchange","volumechange","play","pause","ended","canplay"])
+    video.addEventListener(event,updateMusic);
+const status = (text, state = "online") => {
+    $("state").textContent = text;
+    $("state").dataset.state = state;
+};
+function transmit(payload) {
+    if (ws && ws.readyState === 1 && ws.bufferedAmount < 8192)
+        ws.send(JSON.stringify(payload));
+}
+function report() {
+    if (!current || !initialized || !playingHere || switching) { transmit({type:"idle"}); return; }
+    const duration = Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0;
+    // A resolved metadata request is not a playing frame. Until playback
+    // actually starts, leave the desktop in charge of its own transport.
+    const state = video.ended ? "ended" : video.seeking || (!video.paused && (waiting || !didPlay)) ? "waiting" : video.paused ? "paused" : "playing";
+    transmit({ type:"state", version:current.version, sequence:current.sequence, state, duration,
+        position: Math.round(video.currentTime * 1000) || 0, seekable:video.seekable.length > 0, rate:video.playbackRate });
+}
+function finish(message) {
+    if (done) return;
+    done = true;
+    clearTimeout(reconnect);
+    if (ws) ws.close();
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    stage.hidden = enter.hidden = $("exit").hidden = true;
+    document.body.classList.remove("started","running");
+    $("title").textContent = message;
+    $("hint").hidden = true;
+    status(message.includes("结束") ? "投屏结束" : "已断开", message.includes("结束") ? "idle" : "error");
+}
+function startVideo() {
+    if (!current) return;
+    playingHere = true;
+    enter.hidden = true;
+    controls(true);
+    const ver = current.version;
+    video.play().catch(error => {
+        if (done || !current || current.version !== ver || error.name === "AbortError") return;
+        if (error.name === "NotAllowedError") {
+            playingHere = false;
+            controls(false);
+            enter.hidden = false;
+            status("轻点播放");
+        } else fail();
+    });
+}
+function fail() {
+    if (done || !current || !ws || ws.readyState !== 1) return;
+    transmit({ type:"failed", version:current.version, sequence:current.sequence });
+    finish("浏览器无法播放此线路，请在电脑上换一条");
+}
+function position(ms) {
+    if (!Number.isFinite(ms) || ms <= 0 && !initialized) return;
+    if (video.readyState < 1) { initialPosition = ms; return; }
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+        try { video.currentTime = Math.min(Math.max(0, ms / 1000), video.duration); }
+        catch (_) { /* Live and nonseekable resources remain at the current edge. */ }
+    }
+}
+function apply(cmd) {
+    const last = current;
+    if (!cmd || !Number.isSafeInteger(cmd.sequence) || !/^\/media\/[A-F0-9]{40}\/\d+(?:\.[a-z0-9]+)?$/.test(cmd.path)) return;
+    if (last && cmd.sequence < last.sequence) return;
+    const changed = !last || cmd.version !== last.version;
+    const restart = changed || switching;
+    current = cmd;
+    switching = false;
+    if (restart) {
+        const hadGesture = didPlay;
+        waiting = didPlay = false;
+        starting = true;
+        document.body.classList.remove("started","running");
+        initialized = false;
+        initialPosition = cmd.position;
+        $("title").textContent = cmd.title || (cmd.music ? "音乐" : "视频");
+        stage.classList.toggle("music", cmd.music);
+        stage.querySelector(".disc").hidden = !cmd.music;
+        video.src = cmd.path;
+        video.load();
+        status("已连接电脑");
+        playingHere = hadGesture || cmd.paused;
+        controls(playingHere);
+        // A paused transfer can arrive on mobile data-saving mode, where
+        // Safari waits for a tap before it even fetches metadata.
+        enter.hidden = playingHere && !(ios && cmd.paused && !hadGesture);
+    }
+    if (restart || cmd.level !== last.level) {
+        video.muted = cmd.volume === 0;
+        if (!ios) {
+            video.volume = Math.max(0, Math.min(1, cmd.volume / 100));
+            if (video.volume > 0) savedLevel = video.volume;
+        }
+        $("hint").hidden = true;
+        if (ios && cmd.volume > 0) {
+            $("hint").hidden = false;
+            $("hint").textContent = "用设备音量键调节声音";
+        }
+    }
+    if (!restart && cmd.seek !== last.seek) position(cmd.position);
+    if (restart || cmd.pause !== last.pause) {
+        if (cmd.paused) video.pause();
+        else if (playingHere) startVideo();
+    }
+}
+function connect() {
+    if (done) return;
+    if (ws && ws.readyState <= 1) return;
+    clearTimeout(reconnect);
+    const socket = ws = new WebSocket("ws://" + location.host + "/connect", "tv-" + key);
+    const timeout = setTimeout(() => { if (socket.readyState === 0) socket.close(); }, 3500);
+    socket.onopen = () => {
+        clearTimeout(timeout);
+        if (socket !== ws || done) return;
+        // The reconnect key lives in this tab's memory, not in a history URL.
+        try { history.replaceState(null, "", location.pathname); } catch (_) {}
+        transmit({type:"hello",device});
+    };
+    socket.onmessage = event => {
+        if (ws !== socket || done) return;
+        retry = 0;
+        try {
+            const command = JSON.parse(event.data);
+            if (command.type === "end") { finish("电脑已结束投屏"); return; }
+            apply(command);
+        } catch (_) { fail(); }
+    };
+    socket.onclose = event => {
+        clearTimeout(timeout);
+        if (ws !== socket || done) return;
+        if (event.code === 1000 && event.reason === "desktop") { finish("电脑已结束投屏"); return; }
+        switching = true;
+        controls(false);
+        video.pause();
+        enter.hidden = true;
+        document.body.classList.remove("started","running");
+        if (retry >= 10 || !current && retry >= 2) { finish("请在电脑上重新扫码"); return; }
+        status("正在重新连接…", "waiting");
+        reconnect = setTimeout(connect, [300,550,950,1400,2000,2500,2900,3200,3500,3700][retry++]);
+    };
+}
+video.onloadedmetadata = () => {
+    if (done || !current || switching || video.currentSrc !== new URL(current.path,location.href).href) return;
+    initialized = true;
+    if (current.paused && video.paused) {
+        enter.hidden = true;
+        status("已暂停");
+    }
+    if (initialPosition != null) position(initialPosition);
+    initialPosition = null;
+    report();
+};
+video.onplay = () => {
+    if (switching || done || !current || !starting) return;
+    starting = false;
+    transmit({type:"start",version:current.version,sequence:current.sequence});
+};
+video.onplaying = () => {
+    if (switching || done) return;
+    playingHere = didPlay = true;
+    waiting = false;
+    enter.hidden = true;
+    document.body.classList.add("started","running");
+    status("正在播放");
+    report();
+};
+video.onpause = () => {
+    if (switching || done || !initialized || !playingHere) return;
+    waiting = false;
+    document.body.classList.remove("running");
+    status("已暂停");
+    report();
+};
+video.onended = () => { if (!switching && !done) { status("已播完"); report(); } };
+video.onwaiting = () => { document.body.classList.remove("running"); if (!switching && !done && playingHere) { waiting = true; status("正在缓冲…","waiting"); report(); } };
+video.oncanplay = () => { waiting = false; report(); };
+video.onseeked = report;
+video.onratechange = report;
+video.onerror = () => { if (!switching && video.error && video.error.code !== 1) fail(); };
+enter.onclick = startVideo;
+stage.onclick = event => {
+    if (!enter.hidden && !done && !event.target.closest("button,#deck")) startVideo();
+};
+$("exit").onclick = () => { transmit({type:"exit"}); finish("已结束投屏"); };
+window.addEventListener("pagehide", () => {
+    clearTimeout(reconnect);
+    if (ws) { ws.onclose = null; ws.close(); }
+    switching = true;
+    video.pause();
+});
+window.addEventListener("pageshow", e => { if (e.persisted && !done && switching) connect(); });
+window.addEventListener("online", () => { if (!done && switching) connect(); });
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden || done) return;
+    if (switching) connect();
+    else report();
+});
+if (/^[A-F0-9]{48}$/.test(key)) {
+    connect();
+    setInterval(report, 850);
+} else finish("请用播放器里的二维码配对");
+</script>
+</body>
+</html>

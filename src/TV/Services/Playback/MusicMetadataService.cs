@@ -46,9 +46,27 @@ internal sealed partial class MusicMetadataService(SourceHttpClient http)
             result = await Task.Run(() => ReadTags(media.LocalPath, result), token).ConfigureAwait(false);
         var local = media?.IsFile == true;
         var image = request.MusicCover ?? request.Picture;
-        var coverTask = TryAsync(() => ReadResourceAsync(image, local, MaxCoverBytes, token), token);
-        var lyricsTask = TryAsync(() => ReadSiteLyricsAsync(request.MusicLyrics, local, token), token);
-        var translationTask = TryAsync(() => ReadSiteLyricsAsync(request.MusicTranslatedLyrics, local, token), token);
+        // A library entry may persist a file: URI instead of a Windows path.
+        // Resolve it only for media opened locally, in this song's own folder.
+        string? Sidecar(string? value, bool cover)
+        {
+            if (value is null) return null;
+            if (request.IsIncomingCast && Path.IsPathFullyQualified(value)) return null;
+            if (!value.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return value;
+            if (!local || request.IsIncomingCast || request.SiteKey != "local" || media!.IsUnc ||
+                !Uri.TryCreate(value, UriKind.Absolute, out var sidecar) || !sidecar.IsFile || sidecar.IsUnc ||
+                sidecar.Host.Length != 0 || sidecar.Query.Length != 0 || sidecar.Fragment.Length != 0) return null;
+            var path = sidecar.LocalPath;
+            if (!Path.IsPathFullyQualified(path) || path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
+                path.AsSpan(2).IndexOfAny(':', '\0') >= 0 ||
+                !string.Equals(Path.GetDirectoryName(Path.GetFullPath(media.LocalPath)),
+                    Path.GetDirectoryName(Path.GetFullPath(path)), StringComparison.OrdinalIgnoreCase)) return null;
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            return (cover ? extension is ".jpg" or ".jpeg" or ".png" or ".webp" : extension is ".lrc" or ".txt") ? path : null;
+        }
+        var coverTask = TryAsync(() => ReadResourceAsync(Sidecar(image, true), local, MaxCoverBytes, token), token);
+        var lyricsTask = TryAsync(() => ReadSiteLyricsAsync(Sidecar(request.MusicLyrics, false), local, token), token);
+        var translationTask = TryAsync(() => ReadSiteLyricsAsync(Sidecar(request.MusicTranslatedLyrics, false), local, token), token);
         var savedTask = TryAsync(() => ReadSavedLyricsAsync(request, token), token);
         var saved = await savedTask.ConfigureAwait(false);
         var siteLyrics = await lyricsTask.ConfigureAwait(false);
@@ -227,8 +245,13 @@ internal sealed partial class MusicMetadataService(SourceHttpClient http)
     private async Task<string?> ReadSiteLyricsAsync(string? value, bool local, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
+        if (value.Length > MaxLyricsBytes) return null;
+        // A local song can carry an inline LRC from the library or a sidecar path.
+        // Never render a missing file path as lyrics.
+        if (local && value.AsSpan().TrimStart().StartsWith("[", StringComparison.Ordinal) && TimePattern().IsMatch(value))
+            return value;
         if (!local && (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")))
-            return value.Length <= MaxLyricsBytes ? value : null;
+            return value;
         var bytes = await ReadResourceAsync(value, local, MaxLyricsBytes, token).ConfigureAwait(false);
         return bytes is null ? null : SourceHttpClient.DecodeText(bytes);
     }
@@ -261,7 +284,7 @@ internal sealed partial class MusicMetadataService(SourceHttpClient http)
             var picture = tag.Pictures.FirstOrDefault(image => image.Type == TagLib.PictureType.FrontCover) ?? tag.Pictures.FirstOrDefault();
             return new MusicPresentation(
                 string.IsNullOrWhiteSpace(tag.Title) ? track.Title : tag.Title,
-                tag.FirstPerformer ?? track.Artist, tag.Album ?? "",
+                tag.FirstPerformer ?? track.Artist, string.IsNullOrWhiteSpace(tag.Album) ? track.Album : tag.Album,
                 picture?.Data.Count is > 0 and <= MaxCoverBytes ? picture.Data.Data : null,
                 tag.Lyrics?.Length <= MaxLyricsBytes ? tag.Lyrics : null);
         }

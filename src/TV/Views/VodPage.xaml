@@ -225,6 +225,9 @@
                             </Flyout>
                         </Button.Flyout>
                     </Button>
+                    <Button Content="设置接口" Click="OnDiyEndpointClick" Style="{StaticResource SecondaryButtonStyle}"
+                            AutomationProperties.Name="设置自定义 CMS 接口"
+                            Visibility="{Binding IsDiySite, Converter={StaticResource BoolToVisibility}}" />
                     <Button x:Name="ShelfMenu" Style="{StaticResource SecondaryButtonStyle}" ToolTipService.ToolTip="布局与封面" AutomationProperties.Name="布局与封面">
                         <StackPanel Orientation="Horizontal" Spacing="7">
                             <controls:LineIcon PathData="{StaticResource IconShelf}" IconSize="19" />
@@ -264,7 +267,7 @@
                       ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
                       ScrollViewer.IsVerticalScrollChainingEnabled="False">
                 <GridView.Header>
-                    <Grid x:Name="GalleryHost" ColumnSpacing="14" Height="218" Margin="0,0,0,14" HorizontalAlignment="Left" Visibility="Collapsed">
+                    <Grid x:Name="GalleryHost" ColumnSpacing="{StaticResource PosterColumnGap}" Height="218" Margin="0,0,0,14" HorizontalAlignment="Left" Visibility="Collapsed">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" /><ColumnDefinition x:Name="SideColumnA" Width="212" /><ColumnDefinition x:Name="SideColumnB" Width="212" />
                         </Grid.ColumnDefinitions>
@@ -315,7 +318,7 @@
                                     <Grid>
                                         <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
                                                 Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
-                                        <Image x:Name="PosterArt" Source="{Binding Poster}" Stretch="UniformToFill" />
+                                        <Image x:Name="PosterArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True" Stretch="UniformToFill" />
                                         <Rectangle VerticalAlignment="Bottom" Height="56" IsHitTestVisible="False">
                                             <Rectangle.Fill>
                                                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">

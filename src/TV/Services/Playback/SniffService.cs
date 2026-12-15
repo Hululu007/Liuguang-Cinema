@@ -60,26 +60,33 @@ public sealed partial class SniffService : IDisposable
         return view;
     }
 
-    internal async Task<string?> ReadPageHtmlAsync(Uri page, string readySelector, CancellationToken cancellationToken)
+    internal Task<string?> ReadPageHtmlAsync(Uri page, string readySelector, CancellationToken cancellationToken) =>
+        ReadPageHtmlAsync(page, readySelector, TimeSpan.FromSeconds(12), cancellationToken);
+
+    internal Task<string?> ReadPageHtmlAsync(Uri page, string readySelector, TimeSpan timeout,
+        CancellationToken cancellationToken) => ReadPageHtmlAsync(page, readySelector, null, timeout, cancellationToken);
+
+    internal async Task<string?> ReadPageHtmlAsync(Uri page, string readySelector, string? secondarySelector,
+        TimeSpan timeout, CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _disposed) != 0) return null;
         if (!MediaRequestHeaders.IsHttpAddress(page)) return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        deadline.CancelAfter(timeout);
         try
         {
             await _gate.WaitAsync(deadline.Token).ConfigureAwait(false);
             try
             {
                 if (!await EnsureReadyAsync().WaitAsync(deadline.Token).ConfigureAwait(false)) return null;
-                return await RunOnUi(token => ReadRenderedHtmlAsync(page, readySelector, token), deadline.Token).ConfigureAwait(false);
+                return await RunOnUi(token => ReadRenderedHtmlAsync(page, readySelector, secondarySelector, token), deadline.Token).ConfigureAwait(false);
             }
             finally { _gate.Release(); }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return null; }
     }
 
-    private async Task<string?> ReadRenderedHtmlAsync(Uri page, string selector, CancellationToken token)
+    private async Task<string?> ReadRenderedHtmlAsync(Uri page, string selector, string? secondary, CancellationToken token)
     {
         if (_webView?.CoreWebView2 is not { } core) return null;
         var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -102,6 +109,28 @@ public sealed partial class SniffService : IDisposable
             token.ThrowIfCancellationRequested();
             core.Navigate(page.AbsoluteUri);
             await loaded.Task.WaitAsync(token);
+            // Some feeds publish the weekly schedule after the main rail. Wait
+            // briefly for it without turning an optional section into a timeout.
+            if (secondary != null)
+            {
+                var ready = $$"""
+                    (() => document.querySelector({{JsonSerializer.Serialize(secondary)}}) &&
+                        document.querySelector({{JsonSerializer.Serialize(selector)}}) ? 2 :
+                        document.querySelector({{JsonSerializer.Serialize(selector)}}) ? 1 : 0)()
+                    """;
+                long firstRail = 0;
+                while (true)
+                {
+                    var state = await core.ExecuteScriptAsync(ready).AsTask().WaitAsync(token);
+                    if (state == "2") break;
+                    if (state == "1")
+                    {
+                        if (firstRail == 0) firstRail = Environment.TickCount64;
+                        else if (Environment.TickCount64 - firstRail >= 1800) break;
+                    }
+                    await Task.Delay(180, token);
+                }
+            }
             var script = $$"""
                 (() => {
                     if (!document.querySelector({{JsonSerializer.Serialize(selector)}})) return null;

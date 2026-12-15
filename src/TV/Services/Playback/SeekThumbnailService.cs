@@ -403,9 +403,9 @@ internal sealed class SeekThumbnailService : IDisposable
             _idleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             var cacheVersion = Volatile.Read(ref _cacheVersion);
             var frame = await CaptureCoreAsync(request, positionMs, ToleranceMs(durationMs), captureToken).ConfigureAwait(false);
-            if (frame is not null && !captureToken.IsCancellationRequested)
+            if (frame is not null)
             {
-                if (!Cache(key, request.Url, frame, cacheVersion))
+                if (captureToken.IsCancellationRequested || !Cache(key, request.Url, frame, cacheVersion))
                 {
                     ReturnFrameBuffer(frame.Bgra);
                     return null;
@@ -783,9 +783,40 @@ internal sealed class SeekThumbnailService : IDisposable
         {
             segment = await ResolveHlsPreviewSegmentAsync(request, captureUrl, captureHeaders, targetMs, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            // Keep first-frame previews streaming. For a short mid-segment scan,
-            // buffer a bounded local proxy response before accelerating the clock.
-            if (segment is not null && (segment.Key is not null ||
+            // Read only to the selected presentation timestamp on an ordinary local TS.
+            // Do not feed an encrypted payload or remote URI into the video transform.
+            if (segment is { Key: null } && targetMs - segment.StartMs <= 10_000 &&
+                uri is { IsLoopback: true } && !IsHeavySingleRendition(request) && !AudioPipelineUnderPressure &&
+                !LimitBackgroundDecoding && MediaRequestHeaders.SameOrigin(uri, new Uri(segment.Url)))
+            {
+                try
+                {
+                    using var preview = new HlsAvcPreview(segment.StartMs, targetMs - segment.StartMs,
+                        MainPlaybackActive && Environment.ProcessorCount <= 4 ? 1 : 2);
+                    var result = await _http.ReadLocalMediaAsync(new Uri(segment.Url), SegmentPreviewUserAgent,
+                        preview.ReadAsync, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (result.Frame is { } frame && IsFrameTimestampUsable(frame.TimestampMs, targetMs, toleranceMs))
+                    {
+                        foreach (var neighbor in preview.Neighbors)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            var bucket = neighbor.TimestampMs / 1000 * 1000;
+                            if (bucket == targetMs / 1000 * 1000) continue;
+                            var key = BuildKey(request.Url, bucket);
+                            if (!TryGetCached(key, out _)) Cache(key, request.Url, neighbor, scanCacheVersion);
+                        }
+                        return frame;
+                    }
+                    segmentBytes = result.Data;
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or IOException or
+                    InvalidDataException or OperationCanceledException or TimeoutException)
+                {
+                    Diagnostics.Log($"缩略图分片读取未完成: {ex.GetType().Name}");
+                }
+            }
+            else if (segment is not null && (segment.Key is not null ||
                 targetMs - segment.StartMs is > 500 and <= 10_000 && uri is { IsLoopback: true } &&
                 !IsHeavySingleRendition(request) && MediaRequestHeaders.SameOrigin(uri, new Uri(segment.Url))))
             {

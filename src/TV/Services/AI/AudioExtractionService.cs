@@ -85,6 +85,7 @@ public sealed class AudioExtractionService
             TV.Services.Playback.PlayerService.EnsureVlcRuntimeInitialized();
             using var vlc = new LibVLC(
                 TV.Services.Playback.PlayerService.PlaybackClockOption,
+                TV.Services.Playback.PlayerService.ResamplerOption,
                 "--no-video",
                 "--vout=none",
                 "--aout=none",

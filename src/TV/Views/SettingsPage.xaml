@@ -407,7 +407,7 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
-                                            <TextBlock x:Name="FindClean" Text="M3U8 净化" Style="{StaticResource LabelText}" ToolTipService.ToolTip="跳过网络点播中明确标记的广告插播，净化后在播放器右上角提示" />
+                                            <TextBlock x:Name="FindClean" Text="M3U8 净化" Style="{StaticResource LabelText}" ToolTipService.ToolTip="跳过已标记或核实的插播，其他重复片段可在播放时手动跳过" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding CleanHls, Mode=TwoWay}" AutomationProperties.Name="M3U8 净化"
                                                       OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
@@ -755,7 +755,7 @@
                                         </StackPanel>
                                         <Button Grid.Column="2" MinWidth="104" x:Name="BiliAccountButton" Click="OnBiliAccountClick" Style="{StaticResource SecondaryButtonStyle}"
                                                 Content="扫码登录" AutomationProperties.Name="管理 B 站账号" />
-                                        <Button Grid.Column="1" Content="收藏与追番" Click="OnBiliLibraryClick" Style="{StaticResource GhostButtonStyle}" />
+                                        <Button Grid.Column="1" Content="打开 B 站媒体库" Click="OnBiliLibraryClick" Style="{StaticResource GhostButtonStyle}" />
                                     </Grid>
                                     <Grid x:Name="BiliPreferences" ColumnSpacing="12">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
@@ -812,6 +812,19 @@
                                         <PasswordBox Grid.Column="1" MinWidth="220" MaxWidth="{StaticResource SettingsFormControlWidth}"
                                                      PlaceholderText="已保存凭据时留空即可"
                                                      Password="{Binding BaiduCookie, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Left" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="九七盘搜" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <PasswordBox Grid.Column="1" MinWidth="160" MaxWidth="{StaticResource SettingsFormControlWidth}"
+                                                     PlaceholderText="API Key" HorizontalAlignment="Left" AutomationProperties.Name="九七盘搜 API Key"
+                                                     Password="{Binding PanSooKey, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <Button Grid.Column="2" Content="移除密钥" IsEnabled="{Binding PanSooConfigured}" Command="{Binding RemovePanSooKeyCommand}" />
                                     </Grid>
                                     <Button Content="加密保存" Command="{Binding SaveCloudCommand}"
                                             Style="{StaticResource PrimaryButtonStyle}" HorizontalAlignment="Left" Margin="0,6,0,0" />

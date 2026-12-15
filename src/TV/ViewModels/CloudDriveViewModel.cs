@@ -7,12 +7,11 @@ using TV.Services.Cloud;
 
 namespace TV.ViewModels;
 
-public sealed partial class CloudDestination(string title, string icon, CloudProviderKind? provider = null, int section = -1) : ObservableObject
+public sealed partial class CloudDestination(string title, string icon, CloudProviderKind provider) : ObservableObject
 {
     public string Title { get; } = title;
     public string Icon { get; } = Microsoft.UI.Xaml.Application.Current.Resources[icon] as string ?? "";
     public CloudProviderKind? Provider { get; } = provider;
-    public int Section { get; } = section;
     [ObservableProperty] private string _state = "";
 }
 
@@ -31,32 +30,19 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     private bool _searchResults;
     private string _loadedQuery = string.Empty;
 
-    public CloudDriveViewModel(AppServices services, Action<PlaybackRequest> play, Action<VodCardViewModel> open)
+    public CloudDriveViewModel(AppServices services, Action<PlaybackRequest> play)
     {
         _services = services;
         _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         _services.Cloud.AccountChanged += OnAccountChanged;
         _play = play;
-        Bilibili = new BilibiliLibraryViewModel(services, open);
-        Destinations =
-        [
-            .. Enum.GetValues<CloudProviderKind>().Select(provider =>
-                new CloudDestination(CloudAccountInfo.DisplayName(provider), "IconCloud", provider)),
-            new("B 站收藏", "IconStar", section: 0),
-            new("B 站追番", "IconBili", section: 1),
-            new("B 站追剧", "IconFilm", section: 2)
-        ];
+        Destinations = Enum.GetValues<CloudProviderKind>()
+            .Select(provider => new CloudDestination(CloudAccountInfo.DisplayName(provider), "IconCloud", provider)).ToList();
     }
 
     public IReadOnlyList<CloudDestination> Destinations { get; }
-    public BilibiliLibraryViewModel Bilibili { get; }
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(InBilibili))]
-    private CloudDestination? _destination;
-    public bool InBilibili => Destination is { Section: >= 0 };
+    [ObservableProperty] private CloudDestination? _destination;
     private bool _active;
-
-    internal void SelectBilibili(int section = 0) =>
-        Destination = Destinations.First(item => item.Section == section);
 
     internal void SelectDrive() => Destination = Destinations.FirstOrDefault(item =>
         item.Provider is not null && item.Provider == SelectedAccount?.Provider) ?? Destinations[0];
@@ -70,14 +56,6 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     partial void OnDestinationChanged(CloudDestination? value)
     {
         if (_disposed || _suppressAccount || !_active || value is null) return;
-        if (value.Section >= 0)
-        {
-            BeginLoad();
-            IsLoading = false;
-            _ = Bilibili.ActivateAsync(value.Section);
-            return;
-        }
-        Bilibili.Suspend();
         var account = Accounts.FirstOrDefault(candidate => candidate.Provider == value.Provider);
         if (account is null) return;
         if (account != SelectedAccount) SelectedAccount = account;
@@ -103,13 +81,11 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
         _accountsGeneration++;
         _load.Cancel();
         IsLoading = false;
-        Bilibili.Suspend();
     }
 
     internal Task RefreshCurrentAsync()
     {
         if (_disposed || !_active) return Task.CompletedTask;
-        if (InBilibili) return Bilibili.ActivateAsync(Destination!.Section, force: true);
         if (SelectedAccount is { } selected && !IsCurrentAccount(selected.Provider)) return LoadFolderAsync();
         if (_searchResults && Query.Trim().Length > 0) return SearchAsync();
         if (_searchResults) ExitSearch();
@@ -122,7 +98,6 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
         if (_disposed) return;
         _disposed = true;
         _services.Cloud.AccountChanged -= OnAccountChanged;
-        Bilibili.Dispose();
         _accountsGeneration++;
         try { _load.Cancel(); } catch (ObjectDisposedException) { }
         try { _load.Dispose(); } catch (ObjectDisposedException) { }
@@ -162,8 +137,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
         }
         finally { _suppressAccount = false; }
         if (old != SelectedAccount || SelectedAccount is { } current && !IsCurrentAccount(current.Provider)) ClearFolder();
-        if (InBilibili) await Bilibili.ActivateAsync(Destination!.Section);
-        else if (SelectedAccount is not null && _folders.Count == 0) await LoadFolderAsync();
+        if (SelectedAccount is not null && _folders.Count == 0) await LoadFolderAsync();
         else if (SelectedAccount is not null && Entries.Count == 0 && EmptyText.Length == 0) await RefreshCurrentAsync();
         else if (_load.IsCancellationRequested) BeginLoad();
     }
@@ -191,7 +165,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
         }
         finally { _suppressAccount = false; }
         if (SelectedAccount is null || !IsCurrentAccount(SelectedAccount.Provider)) ClearFolder();
-        if (_active && !InBilibili && SelectedAccount is not null && _folders.Count == 0) await LoadFolderAsync();
+        if (_active && SelectedAccount is not null && _folders.Count == 0) await LoadFolderAsync();
     }
 
     partial void OnSelectedAccountChanged(CloudAccountInfo? value)
@@ -231,7 +205,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadFolderAsync()
     {
-        if (_disposed || InBilibili || !_active || SelectedAccount is not { } account) return;
+        if (_disposed || !_active || SelectedAccount is not { } account) return;
         var token = BeginLoad();
         _folderRevision = _services.Cloud.CredentialRevision(account.Provider);
         _searchResults = false;
@@ -282,7 +256,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task SearchAsync()
     {
-        if (_disposed || !_active || InBilibili || SelectedAccount is not { } account || !IsCurrentAccount(account.Provider)) return;
+        if (_disposed || !_active || SelectedAccount is not { } account || !IsCurrentAccount(account.Provider)) return;
         var query = Query.Trim();
         if (query.Length == 0)
         {
@@ -340,7 +314,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task LoadMoreAsync()
     {
-        if (_disposed || InBilibili || !_active || IsLoading || !HasMore || SelectedAccount is not { } account || !IsCurrentAccount(account.Provider)) return;
+        if (_disposed || !_active || IsLoading || !HasMore || SelectedAccount is not { } account || !IsCurrentAccount(account.Provider)) return;
         var token = _load.IsCancellationRequested ? BeginLoad() : _load.Token;
         if (_searchResults)
         {
@@ -365,7 +339,7 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task OpenEntryAsync(CloudDriveItem? entry)
     {
-        if (_disposed || !_active || InBilibili || entry is null || !IsCurrentAccount(entry.Provider) || !Entries.Contains(entry)) return;
+        if (_disposed || !_active || entry is null || !IsCurrentAccount(entry.Provider) || !Entries.Contains(entry)) return;
         if (entry.IsFolder)
         {
             if (_searchResults)

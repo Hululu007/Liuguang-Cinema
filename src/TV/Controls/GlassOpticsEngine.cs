@@ -154,6 +154,13 @@ public static partial class GlassOpticsEngine
             session.SyncGeometry();
     }
 
+    internal static bool TracksPointer(FrameworkElement element) => Sessions.TryGetValue(element, out _);
+
+    internal static void ReleaseHost(FrameworkElement element)
+    {
+        if (Sessions.TryGetValue(element, out var session) && session.HasPointer) session.ReleasePointer();
+    }
+
     internal static void ReleasePointer(XamlRoot? root)
     {
         if (root is null) return;
@@ -258,6 +265,7 @@ public static partial class GlassOpticsEngine
         private readonly PointerEventHandler _enteredHandler;
         private readonly PointerEventHandler _exitedHandler;
         private readonly PointerEventHandler _captureLostHandler;
+        private readonly PointerEventHandler _canceledHandler;
         private readonly PointerEventHandler _pressedHandler;
         private readonly PointerEventHandler _releasedHandler;
         private readonly PointerEventHandler _wheelHandler;
@@ -293,6 +301,7 @@ public static partial class GlassOpticsEngine
             _enteredHandler = OnPointerEntered;
             _exitedHandler = OnPointerExited;
             _captureLostHandler = OnCaptureLost;
+            _canceledHandler = (_, _) => ReleasePointer();
             _pressedHandler = OnPointerPressed;
             _releasedHandler = OnPointerReleased;
             _wheelHandler = OnPointerWheelChanged;
@@ -359,7 +368,7 @@ public static partial class GlassOpticsEngine
             _pointerHost.AddHandler(UIElement.PointerEnteredEvent, _enteredHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerMovedEvent, _movedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerExitedEvent, _exitedHandler, handledEventsToo: true);
-            _pointerHost.AddHandler(UIElement.PointerCanceledEvent, _exitedHandler, handledEventsToo: true);
+            _pointerHost.AddHandler(UIElement.PointerCanceledEvent, _canceledHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerCaptureLostEvent, _captureLostHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerPressedEvent, _pressedHandler, handledEventsToo: true);
             _pointerHost.AddHandler(UIElement.PointerReleasedEvent, _releasedHandler, handledEventsToo: true);
@@ -382,7 +391,7 @@ public static partial class GlassOpticsEngine
             _pointerHost.RemoveHandler(UIElement.PointerEnteredEvent, _enteredHandler);
             _pointerHost.RemoveHandler(UIElement.PointerMovedEvent, _movedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerExitedEvent, _exitedHandler);
-            _pointerHost.RemoveHandler(UIElement.PointerCanceledEvent, _exitedHandler);
+            _pointerHost.RemoveHandler(UIElement.PointerCanceledEvent, _canceledHandler);
             _pointerHost.RemoveHandler(UIElement.PointerCaptureLostEvent, _captureLostHandler);
             _pointerHost.RemoveHandler(UIElement.PointerPressedEvent, _pressedHandler);
             _pointerHost.RemoveHandler(UIElement.PointerReleasedEvent, _releasedHandler);
@@ -1154,7 +1163,9 @@ public static partial class GlassOpticsEngine
                 return;
             }
             OnPointerReleased(sender, e);
-            OnPointerMoved(sender, e);
+            // Capture can be lost to a popup after the exit. Stale coordinates
+            // from the captured element must not re-light it.
+            if (_isHovering) OnPointerMoved(sender, e);
         }
 
         private void OnPointerReleased(object sender, PointerRoutedEventArgs e)

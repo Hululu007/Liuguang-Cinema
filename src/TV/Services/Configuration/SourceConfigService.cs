@@ -105,6 +105,8 @@ public sealed partial class SourceConfigService : IDisposable
             await _database.SetSettingAsync(SettingActiveRepo, target.Id, cancellationToken).ConfigureAwait(false);
             _activeRepositoryId = target.Id;
             PublishCurrent();
+            EnsurePeriodicRefresh();
+            if (Uri.TryCreate(target.Url, UriKind.Absolute, out var uri) && !uri.IsFile) _ = RefreshBackgroundAsync();
         }
         finally { _loadLock.Release(); }
     }
@@ -291,6 +293,7 @@ public sealed partial class SourceConfigService : IDisposable
             _imports = imports;
             _activeRepositoryId = nextId;
             PublishCurrent();
+            EnsurePeriodicRefresh();
         }
         finally { _loadLock.Release(); }
     }
@@ -344,7 +347,7 @@ public sealed partial class SourceConfigService : IDisposable
             writes.Add((SettingActiveRepo, activeId == LegacyRepositoryId ? "" : activeId));
             await _database.SetSettingsAsync(writes, token).ConfigureAwait(false);
         }
-        foreach (var entry in imports) HydrateDocument(entry.Document, entry.Url, entry.GroupUrl, entry.AdapterIdentity);
+        foreach (var entry in imports) HydrateDocument(entry.Document, entry.ResolvedUrl ?? entry.Url, entry.GroupUrl, entry.AdapterIdentity);
         _activeRepositoryId = activeId == LegacyRepositoryId ? "" : activeId;
         _imports = imports;
     }
@@ -405,6 +408,7 @@ public sealed partial class SourceConfigService : IDisposable
         Repositories = repos;
         var active = repos.FirstOrDefault(r => r.Id.Equals(_activeRepositoryId, StringComparison.OrdinalIgnoreCase))
             ?? repos.FirstOrDefault();
+        if (active?.Id != ActiveRepository?.Id) LastRefreshNotice = null;
         _activeRepositoryId = active?.Id ?? "";
         ActiveRepository = active;
         Current = active?.Document ?? new ConfigDocument();
@@ -460,27 +464,39 @@ public sealed partial class SourceConfigService : IDisposable
         return Current!;
     }
 
-    private async Task RefreshActiveAsync(CancellationToken token)
+    internal static string RefreshSetting(string id) => "source.lastRefresh." + id;
+
+    // A stable adapter identity survives mirror changes. The home cache must instead
+    // follow the current endpoint, selectors, headers and display metadata.
+    internal static string HomeCatalogKey(SourceSite site)
     {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { site.RepositoryUrl, site.RepositorySpider, Site = site }, JsonUtil.Options);
+        return "vod.home:" + Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    private async Task RefreshActiveAsync(CancellationToken token, string? scheduledId = null)
+    {
+        var id = scheduledId ?? ActiveRepositoryId;
         await _refreshLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == ActiveRepositoryId);
+            if (id != ActiveRepositoryId || scheduledId != null && !await IsRefreshDueAsync(id, token).ConfigureAwait(false)) return;
+            var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == id);
             if (snapshot is null || !TryGetRepositoryUri(snapshot.Url, out var address)) return;
-            var (document, error, _) = await ReadRepositoryEntryAsync(address, snapshot.Name, token).ConfigureAwait(false);
+            var (document, error, finalAddress) = await ReadRepositoryEntryAsync(address, snapshot.Name, token).ConfigureAwait(false);
             static bool HasContent(ConfigDocument? candidate) => candidate is not null &&
-                (candidate.Sites.Count + candidate.Lives.Count + candidate.Urls.Count + candidate.StoreHouse.Count > 0);
+                (candidate.Sites.Count + candidate.Lives.Count > 0);
             if (!HasContent(document) && HasContent(snapshot.Document)) document = null;
-            var usedUrl = address.AbsoluteUri;
+            var usedUrl = (finalAddress ?? address).AbsoluteUri;
             string? notice = null;
             if (document is null && TryGetRepositoryUri(snapshot.BackupUrl, out var backupAddress))
             {
                 // 主地址失效时回退备用地址拉取，并把可执行的提示交给设置页展示
-                var (backupDocument, backupError, _) = await ReadRepositoryEntryAsync(backupAddress, snapshot.Name, token).ConfigureAwait(false);
+                var (backupDocument, backupError, finalBackup) = await ReadRepositoryEntryAsync(backupAddress, snapshot.Name, token).ConfigureAwait(false);
                 if (backupDocument is not null)
                 {
                     document = backupDocument;
-                    usedUrl = backupAddress.AbsoluteUri;
+                    usedUrl = (finalBackup ?? backupAddress).AbsoluteUri;
                     notice = $"「{snapshot.Name}」主地址失效，已使用备用地址刷新。可在仓库列表中调整备用地址。";
                     Diagnostics.Log($"仓库主地址失效，备用地址接管: {snapshot.Name}");
                 }
@@ -494,23 +510,32 @@ public sealed partial class SourceConfigService : IDisposable
             if (document is null) throw new InvalidOperationException("仓库刷新失败。" + (error ?? "未获取到可用片源。"));
             HydrateDocument(document, usedUrl, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
                 ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity);
-            LastRefreshNotice = notice;
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                var index = _imports!.FindIndex(entry => string.Equals(entry.Url, snapshot.Url, StringComparison.OrdinalIgnoreCase));
+                token.ThrowIfCancellationRequested();
+                if (_imports == null || id != ActiveRepositoryId) return;
+                var index = _imports.FindIndex(entry => string.Equals(entry.Url, snapshot.Url, StringComparison.OrdinalIgnoreCase));
                 if (index < 0) return;
                 var latest = _imports[index];
+                // A slow response must not undo a reimport, removal or new backup choice.
+                if (!ReferenceEquals(latest.Document, snapshot.Document) || latest.BackupUrl != snapshot.BackupUrl) return;
                 var updated = _imports.ToList();
+                if (usedUrl == (latest.ResolvedUrl ?? latest.Url) &&
+                    JsonSerializer.SerializeToUtf8Bytes(document, JsonUtil.Options).AsSpan().SequenceEqual(
+                        JsonSerializer.SerializeToUtf8Bytes(latest.Document, JsonUtil.Options)))
+                    document = latest.Document;
                 updated[index] = latest with
                 {
                     Document = document,
+                    ResolvedUrl = usedUrl == latest.Url ? null : usedUrl,
                     AdapterIdentity = string.IsNullOrWhiteSpace(latest.AdapterIdentity)
                         ? Packs.RepoPackService.ComputeRepositoryFingerprint(latest.Document)
                         : latest.AdapterIdentity
                 };
                 await _database.SetSettingsAsync([(SettingImports, JsonSerializer.Serialize(updated, JsonUtil.Options)),
-                    ("source.lastRefresh", DateTimeOffset.Now.ToString("O"))], token).ConfigureAwait(false);
+                    (RefreshSetting(id), DateTimeOffset.Now.ToString("O"))], token).ConfigureAwait(false);
+                LastRefreshNotice = notice;
                 _imports = updated;
                 PublishCurrent();
             }
@@ -540,9 +565,9 @@ public sealed partial class SourceConfigService : IDisposable
         catch (Exception ex) { Diagnostics.Log("迁移饭太硬适配包: " + ex.GetType().Name); }
         try
         {
-            if (ActiveRepository is not null && await _database.GetSettingAsync("source.autoRefresh", token).ConfigureAwait(false) != "false"
-                && await IsRefreshDueAsync(token).ConfigureAwait(false))
-                await RefreshActiveAsync(token).ConfigureAwait(false);
+            if (ActiveRepository is { } active && await _database.GetSettingAsync("source.autoRefresh", token).ConfigureAwait(false) != "false"
+                && await IsRefreshDueAsync(active.Id, token).ConfigureAwait(false))
+                await RefreshActiveAsync(token, active.Id).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { Diagnostics.Log("仓库后台刷新: " + ex.GetType().Name); }
@@ -556,11 +581,11 @@ public sealed partial class SourceConfigService : IDisposable
         return todaySlots.Where(slot => slot <= now).DefaultIfEmpty(todaySlots[^1].AddDays(-1)).Max();
     }
 
-    private async Task<bool> IsRefreshDueAsync(CancellationToken token)
+    private async Task<bool> IsRefreshDueAsync(string id, CancellationToken token)
     {
         try
         {
-            var raw = await _database.GetSettingAsync("source.lastRefresh", token).ConfigureAwait(false);
+            var raw = await _database.GetSettingAsync(RefreshSetting(id), token).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(raw) || !DateTimeOffset.TryParse(raw, out var last)) return true;
             return last < MostRecentSlotStart(DateTimeOffset.Now);
         }

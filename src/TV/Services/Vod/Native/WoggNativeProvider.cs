@@ -97,6 +97,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         api.Equals("csp_Wogg", StringComparison.OrdinalIgnoreCase);
 
     private static readonly Uri[] DuoDuo = [new("https://tv.yydsys.top/"), new("https://tv.yydsys.cc/")];
+    private static readonly Uri[] HuBan = [new("http://xhban.xyz/"), new("http://38.76.197.172:16969/")];
     private static readonly Uri[] HuaJuan = [new("https://www.huanjuanwp.shop/")];
 
     // Some guarded directories supply just a registry key. Do not reinterpret
@@ -112,17 +113,26 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         if (site.Ext.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
             return (site.Api, site.Key) switch
             {
+                ("csp_AiNewHuBanGuard", "AiNewHuBan") when site.Name.Contains("虎斑") => HuBan,
                 ("csp_AiNewWoggGuard", "玩偶") when site.Name.Contains("玩偶") => PublicOrigins,
                 ("csp_AiNewDuoDuoGuard", "AiNewDuoDuo") when site.Name.Contains("多多") => DuoDuo,
                 ("csp_AiNewHuaJuanGuard", "花卷") when site.Name.Contains("花卷") => HuaJuan,
                 _ => []
             };
-        return site.Api == "csp_WobgAmns" && site.Key == "ddWobg" && site.Name.Contains("多多") &&
-            site.Ext.ValueKind == JsonValueKind.String && site.Ext.GetString() == site.Key ? DuoDuo : [];
+        if (site.Ext.ValueKind != JsonValueKind.String || site.Ext.GetString() != site.Key) return [];
+        return (site.Api, site.Key) switch
+        {
+            ("csp_WobgAmns", "ddWobg") when site.Name.Contains("多多") => DuoDuo,
+            ("csp_WobgAmns", "hbWobg") when site.Name.Contains("虎斑") => HuBan,
+            ("csp_PanHjAmns", "PanHj") when site.Name.Contains("花卷") => HuaJuan,
+            _ => []
+        };
     }
 
     public static bool Supports(SourceSite site) => site.Type == 3 &&
-        (IsWoggApi(site.Api) || CloudCmsApis.Contains(site.Api) && Origins(site).Length > 0);
+        (IsWoggApi(site.Api) || CloudCmsApis.Contains(site.Api) && Origins(site).Length > 0 ||
+         site.Api == "csp_PanHjAmns" && site.Key == "PanHj" && site.Ext.ValueKind == JsonValueKind.String &&
+         site.Ext.GetString() == site.Key && Origins(site).Length > 0);
 
     private SiteState State(SourceSite site)
     {

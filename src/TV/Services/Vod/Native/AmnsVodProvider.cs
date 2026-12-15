@@ -65,7 +65,7 @@ public sealed partial class AmnsVodProvider : IQualityVodProvider, ICategoryFilt
          string.IsNullOrWhiteSpace(site.EffectiveJar));
     public bool CanHandle(SourceSite site) => Supports(site);
     private Session State(SourceSite site) => _sessions.GetValue(site, _ => new());
-    private static SiteUnavailableException Boundary(SourceSite site) => Name(site) switch
+    internal static SiteUnavailableException Boundary(SourceSite site) => Name(site) switch
     {
         "hxq" => new("韩剧的设备校验、请求签名和响应解密依赖 hxqSign 的三种模式，当前无法生成已验证的签名和解密密钥。", "amns-hxq-signature"),
         "hema" => new("盒马协议需要风控设备会话、匿名用户会话及 MyCrypto.awSign 签名；当前没有可验证的 Windows/C# 会话实现。", "amns-hema-session"),
@@ -99,14 +99,19 @@ public sealed partial class AmnsVodProvider : IQualityVodProvider, ICategoryFilt
         "aiyf" => YifanDetailAsync(site, id, cancellationToken), "aigua" => AiguaDetailAsync(site, id, cancellationToken),
         "feiqlive" => FeiqDetailAsync(site, id, cancellationToken), _ => Task.FromException<VodItem>(Boundary(site))
     };
-    public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
+    internal static SpiderPlayResult? SavedEpisode(SourceSite site, string id)
     {
-        token.ThrowIfCancellationRequested();
         // A saved episode can already contain a public media URL. Do not send
         // catalog credentials to that URL or treat an opaque ID as a web page.
         if (CanUseCatalogRule(site) &&
             Uri.TryCreate(id, UriKind.Absolute, out var media) && PlayUrlResolver.IsDirectMediaUrl(id))
             return Direct(site, media.AbsoluteUri, new Dictionary<string, string> { ["User-Agent"] = NativeSiteToolkit.BrowserUserAgent });
+        return null;
+    }
+    public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (SavedEpisode(site, id) is { } saved) return saved;
         return Name(site) switch
         {
             "bddj" => BaiduMedia(site, id),

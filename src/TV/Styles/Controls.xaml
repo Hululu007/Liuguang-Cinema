@@ -767,8 +767,8 @@
                                           ContentTemplate="{TemplateBinding HeaderTemplate}"
                                           Visibility="Collapsed" />
                         <Grid x:Name="SliderContainer" Background="Transparent" Control.IsTemplateFocusTarget="True"
-                              VerticalAlignment="Center" Height="24">
-                            <Grid x:Name="HorizontalTemplate" VerticalAlignment="Center" Height="24">
+                              VerticalAlignment="Center" Height="{TemplateBinding Height}">
+                            <Grid x:Name="HorizontalTemplate" VerticalAlignment="Center" Height="{TemplateBinding Height}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
@@ -828,6 +828,35 @@
             </Setter.Value>
         </Setter>
     </Style>
+
+    <Style x:Key="VolumeSliderStyle" TargetType="Slider" BasedOn="{StaticResource GlassSliderStyle}">
+        <Setter Property="Foreground" Value="#FFF8F7F2" />
+        <Setter Property="Background" Value="#52FFFFFF" />
+        <Setter Property="Height" Value="36" />
+        <Setter Property="StepFrequency" Value="1" />
+        <Setter Property="SmallChange" Value="1" />
+        <Setter Property="LargeChange" Value="5" />
+    </Style>
+    <converters:VolumePercentConverter x:Key="VolumePercent" />
+    <Style x:Key="VolumeFigure" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{ThemeResource MonoFontFamily}" />
+        <Setter Property="FontSize" Value="{ThemeResource TypeSize15}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="#FFF8F7F2" />
+        <Setter Property="TextAlignment" Value="Right" />
+        <Setter Property="TextWrapping" Value="NoWrap" />
+    </Style>
+    <!-- Measure once at the user's type size. Dragging through 9 / 10 / 100
+         does not shift either the thumb or the adjacent controls. -->
+    <DataTemplate x:Key="VolumeLevelTemplate">
+        <Grid IsHitTestVisible="False" VerticalAlignment="Center">
+            <TextBlock Style="{StaticResource VolumeFigure}" Text="100%" Opacity="0"
+                       AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock x:Name="VolumeFigureText" Style="{StaticResource VolumeFigure}"
+                       Text="{Binding Converter={StaticResource VolumePercent}}" />
+        </Grid>
+    </DataTemplate>
+
 
     <!-- 五层光学磨砂玻璃通用控件模板与风格预设（Controls/GlassSurface） -->
     <Style x:Key="BaseGlassSurfaceStyle" TargetType="controls:GlassSurface">

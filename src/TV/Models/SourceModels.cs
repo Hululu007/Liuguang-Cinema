@@ -6,6 +6,8 @@ namespace TV.Models;
 public sealed record ImportedRepository(string Url, string Name, ConfigDocument Document, string? GroupUrl = null, string? BackupUrl = null)
 {
     public string AdapterIdentity { get; init; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ResolvedUrl { get; init; }
     public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源";
     [JsonIgnore]
     public string Origin => Uri.TryCreate(Url, UriKind.Absolute, out var address) && address.Scheme is "https" or "http"
@@ -92,9 +94,18 @@ public sealed class SourceSite
         || Services.Vod.Native.XbpqVodProvider.Supports(this)
         || Services.Vod.Native.HtmlVodProvider.Supports(this)
         || Services.Vod.Native.WoggNativeProvider.Supports(this)
+        || Services.Vod.Native.PublicIndexProvider.Supports(this)
+        || Services.Vod.Native.RenderedFeedProvider.Supports(this)
+        || Services.Vod.Native.ShortDramaCatalogProvider.Supports(this)
+        || Services.Vod.Native.HuaziCatalogProvider.Supports(this)
+        || Services.Vod.Native.PublishedMacCmsProvider.Supports(this)
+        || Services.Vod.Native.ModuAnimeProvider.Supports(this)
+        || Services.Vod.Native.GiriVodProvider.Supports(this)
+        || Services.Vod.Native.DjMusicProvider.Supports(this)
         || Services.Vod.Native.BilibiliVodProvider.Supports(this)
-        || Services.Vod.Native.BilibiliLiveVodProvider.Supports(this)
-        || Services.Vod.Native.LiveDirectoryVodProvider.Supports(this)
+        || Services.Vod.Native.DiyVodProvider.Supports(this)
+        || Services.Vod.Native.KanqiuVodProvider.Supports(this)
+        || Services.Vod.Native.NativeVodProviderRouter.IsLiveRoom(this)
         || Services.Vod.Native.AcFunVodProvider.Supports(this)
         || Services.Vod.Native.LocalCmsCatalogProvider.Supports(this)
         || Services.Vod.Native.GuaziVodProvider.Supports(this)
@@ -169,6 +180,10 @@ public sealed class SourceSite
         return SourceTool.None;
     }
 
+    // A declared JAR is not proof that the current desktop routing policy can open it.
+    // The picker takes a fresh, non-persisted snapshot after each repository load.
+    [JsonIgnore] internal CatalogAccess PickerAccess { get; set; }
+    [JsonIgnore] internal bool PickerAvailable => PickerAccess == CatalogAccess.Unknown ? IsSupported : PickerAccess == CatalogAccess.Ready;
     [JsonIgnore] public string DisplayName => Tool switch
     {
         SourceTool.Settings => string.IsNullOrWhiteSpace(Name) ? "设置中心" : Name,
@@ -176,11 +191,15 @@ public sealed class SourceSite
         SourceTool.Files => string.IsNullOrWhiteSpace(Name) ? "文件浏览" : Name,
         SourceTool.Market => string.IsNullOrWhiteSpace(Name) ? "网盘市场" : Name,
         SourceTool.Push => string.IsNullOrWhiteSpace(Name) ? "推送接收" : Name,
-        _ => IsSupported ? Name : $"{Name}（无公开实现）"
+        _ when PickerAccess == CatalogAccess.Pending => $"{Name}（待适配）",
+        _ when PickerAccess == CatalogAccess.Information => $"{Name}（说明）",
+        _ => PickerAvailable ? Name : $"{Name}（受限）"
     };
 
     public IReadOnlyDictionary<string, string> GetHeaders() => HeaderValueParser.Parse(Header);
 }
+
+internal enum CatalogAccess { Unknown, Ready, Pending, Information, Restricted }
 
 internal enum SourceTool { None, Settings, CloudDrive, Files, Market, Push }
 

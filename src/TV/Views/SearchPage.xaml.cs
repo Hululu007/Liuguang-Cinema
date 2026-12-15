@@ -41,6 +41,7 @@ public sealed partial class SearchPage : Page
     public SearchPage()
     {
         InitializeComponent();
+        Controls.PointerFeedback.OnLeave(SuggestionsOverlay, ReleaseSuggestions);
         NavigationCacheMode = Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Required;
         _scopeNav = Controls.NavigationMotion.AttachVerticalList(ScopeList, ScopeRailHost, ScopeGlideIndicator);
         MotionService.AttachTactile(SearchSubmitButton, 1.02f, 0.96f, -1f);
@@ -218,10 +219,13 @@ public sealed partial class SearchPage : Page
 
     private void OnSuggestionsPointerEntered(object sender, PointerRoutedEventArgs e) => _pointerOverSuggestions = true;
 
-    private void OnSuggestionsPointerExited(object sender, PointerRoutedEventArgs e)
+    private void OnSuggestionsPointerExited(object sender, PointerRoutedEventArgs e) => ReleaseSuggestions();
+
+    private void ReleaseSuggestions()
     {
+        if (!_pointerOverSuggestions) return;
         _pointerOverSuggestions = false;
-        if (QueryBox.FocusState == FocusState.Unfocused) HideSuggestions();
+        if (IsLoaded && QueryBox.FocusState == FocusState.Unfocused) HideSuggestions();
     }
 
     private void OnSearchChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -428,7 +432,6 @@ public sealed partial class SearchPage : Page
     {
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _resultCards.Reset(card);
-        if (!e.InRecycleQueue && e.Item is VodCardViewModel vm) _ = vm.LoadVisualAsync();
     }
 
     private void OnResultCardIn(object sender, PointerRoutedEventArgs e) => _resultCards.SetHovered(sender, true);

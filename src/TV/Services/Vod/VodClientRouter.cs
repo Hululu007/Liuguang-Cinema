@@ -48,6 +48,9 @@ public sealed class VodClientRouter : IDisposable
         "csp_HuangYou", "csp_SuiYuan", "csp_TangPing", "csp_LaiChuang", "csp_BanDeng", "csp_DengFeng",
         "csp_AppGhg", "csp_DaDun", "csp_FanShu", "csp_XingHui", "csp_FishHxq", "csp_AppGet"
     };
+    private static bool IsFishGuardSite(SourceSite site) => site.Type == 3 &&
+        FishGuardArmApis.Contains(site.Api) && IsEncryptedFishGuardExtension(site.Ext);
+
     private enum JarArmorKind { None, ArmSoProtected, RemoteDexLoader }
     private static readonly ConcurrentDictionary<string, (long LastWriteUtcTicks, long Length, JarArmorKind Kind)> JarArmorCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -78,8 +81,9 @@ public sealed class VodClientRouter : IDisposable
 
     // Only an actual C# rule may replace a missing AMNS implementation.
     // An info row, a similarly named site or a Java-only route is not a mapping.
-    private INativePlaybackProvider? AmnsAlternative(SourceSite site)
+    private INativePlaybackProvider? AmnsAlternative(SourceSite site, INativeVodProvider native)
     {
+        if (native is not AmnsVodProvider && !(native is PublicIndexProvider && site.Api == "csp_HxqAmns")) return null;
         if (!AmnsVodProvider.CanUseCatalogRule(site)) return null;
         var incomplete = AmnsVodProvider.NeedsCatalogMapping(site);
         if (_repoPack?.CanResolvePlayNatively(site) == true &&
@@ -89,20 +93,46 @@ public sealed class VodClientRouter : IDisposable
 
     // Resolve the same route as the UI, without making a network request.
     // Never turn a runtime error or an unfinished protocol into a permanent exclusion.
-    public string DescribeCatalog(SourceSite site)
+    internal Func<bool>? ExternalCatalogsEnabled { get; init; }
+
+    public string DescribeCatalog(SourceSite site) => DescribeCatalog(site, out _);
+
+    // Browsing, picker badges and every search entry must see the same
+    // capability. Resolve without invoking an adapter or fetching a page.
+    public SiteUnavailableException? CatalogNotice(SourceSite site)
     {
+        try
+        {
+            DescribeCatalog(site, out var notice);
+            return notice;
+        }
+        catch (SiteUnavailableException ex) { return ex; }
+    }
+
+    private string DescribeCatalog(SourceSite site, out SiteUnavailableException? notice)
+    {
+        notice = null;
         if (site.Tool != SourceTool.None) return "Tool";
         try
         {
             if (TryResolveProvider(site, out var provider))
             {
-                if (ReferenceEquals(provider, _repoPack) && _repoPack!.IsInfoOnly(site)) return "InfoOnly";
-                if (provider is AmnsVodProvider && AmnsVodProvider.NeedsCatalogMapping(site)) return "AmnsPending";
+                if (ReferenceEquals(provider, _repoPack) && _repoPack!.Notice(site) is { } info)
+                {
+                    notice = info;
+                    return "InfoOnly";
+                }
+                if (provider is AmnsVodProvider && AmnsVodProvider.NeedsCatalogMapping(site))
+                {
+                    notice = AmnsVodProvider.Boundary(site);
+                    return "AmnsPending";
+                }
                 return provider.GetType().Name;
             }
         }
-        catch (SiteUnavailableException)
+        catch (SiteUnavailableException ex)
         {
+            notice = ex;
             // A confirmed desktop boundary is a route label for the UI, not a transient error.
             // Re-check the deterministic signals so a pack-supplied custom reason still maps
             // here, while an ordinary "no desktop adaptation yet" notice keeps propagating.
@@ -110,8 +140,29 @@ public sealed class VodClientRouter : IDisposable
             throw;
         }
         if (_js is not null && JsSpiderClient.Supports(site)) return nameof(JsSpiderClient);
-        if (_py is not null && PySpiderClient.Supports(site)) return nameof(PySpiderClient);
+        var python = _py is not null && PySpiderClient.Supports(site);
+        if ((python || site.Type == 3 && !SpiderCatalog.IsBuiltIn(site.Api, site.Ext)) &&
+            ExternalCatalogsEnabled?.Invoke() == false)
+            notice = new SiteUnavailableException("可在「设置 → 片源」查看外部适配器选项。", "external-code-disabled");
+        if (python) return nameof(PySpiderClient);
         return site.Type == 3 ? "Java CatVod" : "CMS";
+    }
+
+    public bool CanBrowse(SourceSite site) => PickerAccess(site) == CatalogAccess.Ready;
+
+    internal CatalogAccess PickerAccess(SourceSite site)
+    {
+        try
+        {
+            var route = DescribeCatalog(site, out var notice);
+            return route switch
+            {
+                "InfoOnly" => CatalogAccess.Information,
+                "AmnsPending" => CatalogAccess.Pending,
+                _ => notice == null ? CatalogAccess.Ready : CatalogAccess.Restricted
+            };
+        }
+        catch (SiteUnavailableException) { return CatalogAccess.Restricted; }
     }
 
     public bool CanSearch(SourceSite site)
@@ -122,9 +173,16 @@ public sealed class VodClientRouter : IDisposable
         // ordinary info+JAR sites still resolve as "Java CatVod" and remain searchable.
         try
         {
-            var route = DescribeCatalog(site);
+            var route = DescribeCatalog(site, out var notice);
+            if (notice != null) return false;
             // A public structured index does not imply a working search or a playable stream.
-            return route is not ("InfoOnly" or "Unadaptable" or nameof(XifanCatalogProvider) or nameof(MusicChartCatalogProvider));
+            if (route == nameof(DiyVodProvider))
+                return _native.TryGet(site, out var configured) && configured is DiyVodProvider diy && diy.Endpoint(site) != null;
+            if (route == nameof(PanSooVodProvider)) return _native.TryGet(site, out var provider) && provider is PanSooVodProvider { Configured: true };
+            if (route == nameof(PublicIndexProvider)) return PublicIndexProvider.CanSearch(site);
+            if (route == nameof(PublishedMacCmsProvider)) return PublishedMacCmsProvider.CanSearch(site);
+            return route is not (nameof(RenderedFeedProvider) or nameof(GuaziScheduleProvider) or nameof(SportsRoomProvider) or nameof(KanqiuVodProvider)
+                or nameof(DjMusicProvider) or nameof(ShortDramaCatalogProvider) or "InfoOnly" or "Unadaptable" or "AmnsPending" or nameof(XifanCatalogProvider) or nameof(MusicChartCatalogProvider));
         }
         catch (SiteUnavailableException) { return false; }
     }
@@ -140,10 +198,10 @@ public sealed class VodClientRouter : IDisposable
         }
         if (_repoPack is not null && _repoPack.IsConfirmedUnadaptable(site, out unavailable)) return true;
         unavailable = null!;
-        if (FishGuardArmApis.Contains(site.Api) && IsEncryptedFishGuardExtension(site.Ext))
+        if (IsFishGuardSite(site))
         {
             unavailable = new SiteUnavailableException(
-                $"{site.Name} 的配置符合 FishGuard 加密格式，当前没有匹配的 Windows 规则。请更新适配包或提供公开接口。",
+                "请更新仓库或适配包，或选择同仓内提供公开接口的站点。",
                 "encrypted-native-ext");
             return true;
         }
@@ -259,7 +317,7 @@ public sealed class VodClientRouter : IDisposable
         // Priority 1: Native C# & Universal Protocol Providers (except when a RepoPack explicitly overrides a dead endpoint)
         if (_native.TryGet(site, out var native))
         {
-            if (native is AmnsVodProvider && AmnsAlternative(site) is { } alternative)
+            if (AmnsAlternative(site, native) is { } alternative)
             {
                 provider = alternative;
                 return true;
@@ -305,6 +363,8 @@ public sealed class VodClientRouter : IDisposable
             provider = _repoPack;
             return true;
         }
+        if (site.Type is 0 or 1 or 4 && !CmsClient.HasEndpoint(site))
+            throw new SiteUnavailableException("请检查仓库中的站点地址，或更新对应适配包。", "invalid-cms-api");
         if (!site.IsSupported || site.Type == 3 && !SpiderCatalog.IsAvailable(site.Api, site.Ext, site.EffectiveJar, includePacks: false))
             throw new SiteUnavailableException("此站点尚无可用的桌面适配。请更新仓库与对应适配包，或切换其他站点。");
         provider = null!;
@@ -362,6 +422,7 @@ public sealed class VodClientRouter : IDisposable
         Categories = response.Categories.Select(category => new VodCategory { Id = category.Id, Name = category.Name }).ToList(),
         List = response.List.Select(item => item.Copy()).ToList(),
         HomeCategoryName = response.HomeCategoryName,
+        HomeCategoryId = response.HomeCategoryId,
         Page = response.Page,
         PageCount = response.PageCount,
         Total = response.Total,
@@ -372,7 +433,7 @@ public sealed class VodClientRouter : IDisposable
     private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (site.Tool != SourceTool.None) return await read(token).ConfigureAwait(false);
+        if (site.Tool != SourceTool.None || NativeVodProviderRouter.DynamicCatalog(site)) return await read(token).ConfigureAwait(false);
         var entries = _catalogs.GetOrCreateValue(site);
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return CloneResponse(cached.Result);
@@ -416,12 +477,25 @@ public sealed class VodClientRouter : IDisposable
     private async Task<CmsResponse> ReadSearchAsync(SourceSite site, string keyword, int page, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        // Recheck on dequeue and before looking in the result cache. Site
+        // settings and available rules can change while a search is queued.
+        if (!CanSearch(site))
+        {
+            if (CatalogNotice(site) is { } notice) throw notice;
+            return new CmsResponse { Page = page, PageCount = 0 };
+        }
+        if (DiyVodProvider.Supports(site) || PanSooVodProvider.Supports(site)) return await read(token).ConfigureAwait(false);
         var key = $"{page}|{keyword}";
         var entries = _searches.GetOrCreateValue(site);
         if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return CloneResponse(cached.Result);
         var pendingReads = _searchReads.GetOrCreateValue(site);
         var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
+        if (!CanSearch(site))
+        {
+            if (CatalogNotice(site) is { } notice) throw notice;
+            return new CmsResponse { Page = page, PageCount = 0 };
+        }
         if (result.List.Count > 0 && !SpiderVodClient.IsLoadingPlaceholderOnly(result))
         {
             if (entries.Count >= 32)
@@ -449,7 +523,8 @@ public sealed class VodClientRouter : IDisposable
 
     public void SeedDetailCache(SourceSite site, VodItem detail)
     {
-        if (site is null || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl)) return;
+        if (site is null || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl) ||
+            NativeVodProviderRouter.DynamicCatalog(site)) return;
         var entries = _details.GetOrCreateValue(site);
         if (entries.Count >= 64)
             foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(16)) entries.TryRemove(item.Key, out _);
@@ -519,7 +594,7 @@ public sealed class VodClientRouter : IDisposable
         var hasPack = _repoPack?.CanResolvePlayNatively(site) == true;
         if (_native.TryGet(site, out var native) && native is INativePlaybackProvider playback)
         {
-            if (native is AmnsVodProvider && AmnsAlternative(site) is { } alternative)
+            if (AmnsAlternative(site, native) is { } alternative)
             {
                 provider = alternative;
                 return true;

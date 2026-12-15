@@ -54,6 +54,10 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     public bool CanHandle(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: false, out _, out _);
     public bool IsInfoOnly(SourceSite site) => _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase);
 
+    internal SiteUnavailableException? Notice(SourceSite site) =>
+        _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase)
+            ? CreateInfoException(rule) : null;
+
     /// <summary>True only when the matched rule explicitly marks an info boundary as unadaptable.</summary>
     public bool IsConfirmedUnadaptable(SourceSite site, out SiteUnavailableException unavailable)
     {
@@ -346,7 +350,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
             : (categories.Count > 0 ? categories[0].Id : site.Name);
         var resp = await _bilibili.GetCategoryAsync(site, seedTopic, 1, null, token).ConfigureAwait(false);
         resp.Categories = categories;
-        resp.HomeCategoryName = categories.Count > 0 ? categories[0].Name : "精选推荐";
+        resp.HomeCategoryId = seedTopic;
+        resp.HomeCategoryName = categories.FirstOrDefault(c => c.Id == seedTopic)?.Name ?? "精选推荐";
         return resp;
     }
 

@@ -124,12 +124,12 @@
             <SolidColorBrush x:Key="ToggleButtonBackgroundCheckedPressed" Color="#1843AD" />
             <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#316DE5" />
             <SolidColorBrush x:Key="ToggleButtonBackgroundCheckedPointerOver" Color="#316DE5" />
-            <SolidColorBrush x:Key="ListViewItemForegroundPointerOver" Color="#316DE5" />
-            <SolidColorBrush x:Key="ToggleButtonForegroundPointerOver" Color="#316DE5" />
-            <SolidColorBrush x:Key="ActionRedBrush" Color="#DF3047" />
-            <SolidColorBrush x:Key="VermilionBrush" Color="#DF3047" />
-            <SolidColorBrush x:Key="AccentBrush" Color="#DF3047" />
-            <SolidColorBrush x:Key="AccentFillBrush" Color="#DF3047" />
+            <SolidColorBrush x:Key="ListViewItemForegroundPointerOver" Color="#2A61D1" />
+            <SolidColorBrush x:Key="ToggleButtonForegroundPointerOver" Color="#2A61D1" />
+            <SolidColorBrush x:Key="ActionRedBrush" Color="#CF243E" />
+            <SolidColorBrush x:Key="VermilionBrush" Color="#CF243E" />
+            <SolidColorBrush x:Key="AccentBrush" Color="#CF243E" />
+            <SolidColorBrush x:Key="AccentFillBrush" Color="#D32641" />
             <SolidColorBrush x:Key="ActionRedHoverBrush" Color="#C7223F" />
             <SolidColorBrush x:Key="AccentFillHoverBrush" Color="#C7223F" />
             <SolidColorBrush x:Key="DangerBrush" Color="#C7223F" />
@@ -169,7 +169,7 @@
             <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#4A255BD8" />
             <SolidColorBrush x:Key="ToggleButtonBorderBrushPointerOver" Color="#4A255BD8" />
             <SolidColorBrush x:Key="ToggleButtonBorderBrushPressed" Color="#4A255BD8" />
-            <SolidColorBrush x:Key="AccentBorderBrush" Color="#40DF3047" />
+            <SolidColorBrush x:Key="AccentBorderBrush" Color="#40CF243E" />
             <SolidColorBrush x:Key="VermilionSoftBrush" Color="#FFFFEAEF" />
             <SolidColorBrush x:Key="AccentSoftBrush" Color="#FFFFEAEF" />
             <SolidColorBrush x:Key="DangerSoftBrush" Color="#FFFFEAEF" />
@@ -361,11 +361,11 @@
             <SolidColorBrush x:Key="ToggleButtonBackgroundCheckedPointerOver" Color="#A7C9FF" />
             <SolidColorBrush x:Key="ListViewItemForegroundPointerOver" Color="#A7C9FF" />
             <SolidColorBrush x:Key="ToggleButtonForegroundPointerOver" Color="#A7C9FF" />
-            <SolidColorBrush x:Key="ActionRedBrush" Color="#FF5971" />
+            <SolidColorBrush x:Key="ActionRedBrush" Color="#FF798D" />
             <SolidColorBrush x:Key="VermilionBrush" Color="#FF8190" />
             <SolidColorBrush x:Key="AccentBrush" Color="#FF8190" />
             <SolidColorBrush x:Key="AccentFillBrush" Color="#FF5971" />
-            <SolidColorBrush x:Key="ActionRedHoverBrush" Color="#FF7485" />
+            <SolidColorBrush x:Key="ActionRedHoverBrush" Color="#FF96AB" />
             <SolidColorBrush x:Key="AccentFillHoverBrush" Color="#FF7485" />
             <SolidColorBrush x:Key="DangerBrush" Color="#FF8190" />
             <SolidColorBrush x:Key="AccentFillPressedBrush" Color="#F84B65" />
