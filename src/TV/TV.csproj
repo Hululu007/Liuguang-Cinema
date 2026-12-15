@@ -43,6 +43,7 @@
   <ItemGroup>
     <Content Include="Assets\Fonts\MiSansVF.ttf;Assets\Fonts\MiSans-license.pdf;Assets\Fonts\NOTICE.txt"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Assets\Cinema\*.jpg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\Scenes\*.svg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\App.ico" CopyToOutputDirectory="PreserveNewest" />
     <!-- Keep a previously bundled runtime from shadowing the freshly built engine. -->

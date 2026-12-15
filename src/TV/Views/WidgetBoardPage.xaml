@@ -12,16 +12,17 @@
                     <Grid>
                         <Border controls:PosterImage.SceneTitle="{Binding Title}"/>
                         <Image Stretch="UniformToFill" Loaded="OnArt" Unloaded="OffArt" DataContextChanged="OnArtChanged"/>
-                        <Border Visibility="{Binding Overlay}" VerticalAlignment="Bottom" Padding="14,46,14,14">
+                        <Border Visibility="{Binding Overlay}" VerticalAlignment="Bottom" Padding="{Binding Inset}">
                             <Border.Background>
                                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                                     <GradientStop Color="#00071626"/>
-                                    <GradientStop Color="#E9071626" Offset="1"/>
+                                    <GradientStop Color="#64041324" Offset=".40"/>
+                                    <GradientStop Color="#F0071626" Offset="1"/>
                                 </LinearGradientBrush>
                             </Border.Background>
                             <StackPanel Spacing="4">
-                                <TextBlock Text="{Binding Title}" FontWeight="Bold" Foreground="White" FontSize="{Binding TextSize}" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Text="{Binding Subtitle}" Foreground="#E0FFFFFF" Visibility="{Binding CaptionVisibility}" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding Title}" FontWeight="Bold" Foreground="White" FontSize="{Binding TextSize}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Text="{Binding Subtitle}" Foreground="#F1FFFFFF" FontSize="{Binding MetaSize}" Visibility="{Binding CaptionVisibility}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </Border>
                         <Border Background="#E20E192D" CornerRadius="9" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="9"
@@ -32,9 +33,14 @@
                 </Border>
                 <StackPanel Visibility="{Binding Footer}" Grid.Row="{Binding Row}" Grid.Column="{Binding Column}" Spacing="4"
                             Margin="0,7,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding Title}" Style="{StaticResource CardTitleText}" TextTrimming="CharacterEllipsis"
-                               ToolTipService.ToolTip="{Binding Title}"/>
-                    <TextBlock Text="{Binding Subtitle}" Visibility="{Binding CaptionVisibility}" Style="{StaticResource SecondaryText}"
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <TextBlock MaxWidth="{Binding LabelWidth}" Text="{Binding Title}" Style="{StaticResource CardTitleText}" TextTrimming="CharacterEllipsis"
+                                   ToolTipService.ToolTip="{Binding Title}"/>
+                        <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{Binding Subtitle}"
+                                   Visibility="{Binding ShortCaption}" Style="{StaticResource SecondaryText}"/>
+                    </Grid>
+                    <TextBlock Text="{Binding Subtitle}" Visibility="{Binding LongCaption}" Style="{StaticResource SecondaryText}"
                                MaxLines="1" TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding Description}" Visibility="{Binding DetailVisibility}" Style="{StaticResource SecondaryText}"
                                TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
@@ -52,19 +58,31 @@
     </Page.Resources>
     <Grid x:Name="Body" RowSpacing="12">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <controls:WrapPanel x:Name="Toolbar" HorizontalSpacing="9" VerticalSpacing="8">
-            <TextBlock x:Name="Heading" Text="我的频道" Style="{StaticResource PageTitleText}" Margin="0,0,10,0" VerticalAlignment="Center"/>
-            <controls:AnchoredChoice x:Name="Pages" Width="196" DisplayMemberPath="Name" SelectionChanged="OnPick" AutomationProperties.Name="切换频道"/>
-            <Button x:Name="Add" Content="添加栏目" Click="OnAdd" Style="{StaticResource PrimaryButtonStyle}"/>
-            <Button x:Name="Create" Content="新建频道" Click="OnNew" Style="{StaticResource SecondaryButtonStyle}"/>
-            <Button x:Name="Edit" Content="编辑频道" Click="OnEdit" Style="{StaticResource SecondaryButtonStyle}"/>
-            <Button x:Name="ArrangeButton" Content="调整布局" Style="{StaticResource SecondaryButtonStyle}" Click="OnArrange"/>
-            <Button x:Name="Apply" Content="完成" Click="OnApply" Style="{StaticResource PrimaryButtonStyle}" Visibility="Collapsed"/>
-            <Button x:Name="Cancel" Content="取消" Click="OnCancelEdit" Style="{StaticResource SecondaryButtonStyle}" Visibility="Collapsed"/>
-            <Button Content="组件库" Click="OnStore" Style="{StaticResource GhostButtonStyle}"/>
-        </controls:WrapPanel>
+        <Grid ColumnSpacing="12" Padding="0,0,14,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="16">
+                <TextBlock x:Name="Heading" Text="我的频道" Style="{StaticResource PageTitleText}" VerticalAlignment="Center"/>
+                <controls:AnchoredChoice x:Name="Pages" Width="180" DisplayMemberPath="Name" SelectionChanged="OnPick" AutomationProperties.Name="切换频道"/>
+            </StackPanel>
+            <controls:WrapPanel Grid.Column="1" x:Name="Toolbar" HorizontalAlignment="Right" HorizontalSpacing="10" VerticalSpacing="8">
+                <Button x:Name="Add" Content="添加小部件" Click="OnAdd" Style="{StaticResource PrimaryButtonStyle}"/>
+                <Button x:Name="ArrangeButton" Content="调整布局" Style="{StaticResource SecondaryButtonStyle}" Click="OnArrange"/>
+                <Button Content="组件库" Click="OnStore" Style="{StaticResource GhostButtonStyle}"/>
+                <Button Content="管理频道" Style="{StaticResource GhostButtonStyle}">
+                    <Button.Flyout>
+                        <MenuFlyout>
+                            <MenuFlyoutItem Text="新建空白频道" Click="OnNew"/>
+                            <MenuFlyoutItem Text="添加默认放映室" Click="OnTemplate"/>
+                            <MenuFlyoutItem x:Name="EditChannel" Text="编辑频道" Click="OnEdit"/>
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+                <Button x:Name="Apply" Content="完成" Click="OnApply" Style="{StaticResource PrimaryButtonStyle}" Visibility="Collapsed"/>
+                <Button x:Name="Cancel" Content="取消" Click="OnCancelEdit" Style="{StaticResource SecondaryButtonStyle}" Visibility="Collapsed"/>
+            </controls:WrapPanel>
+        </Grid>
         <ScrollViewer Grid.Row="1" x:Name="Scroll" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
-            <controls:WrapPanel x:Name="Rows" HorizontalSpacing="16" VerticalSpacing="22" Margin="0,0,12,16"/>
+            <controls:WrapPanel x:Name="Rows" HorizontalSpacing="4" VerticalSpacing="18" Margin="0,0,2,16"/>
         </ScrollViewer>
     </Grid>
 </Page>

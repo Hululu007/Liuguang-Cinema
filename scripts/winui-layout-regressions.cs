@@ -208,6 +208,28 @@ public sealed partial class MainWindow
             }
             Navigate("widgets");
             await Task.Delay(380);
+            var template = Services.Widgets.CinemaCollection.Create();
+            await new Services.Widgets.WidgetBoards([template],0).SaveAsync(default);
+            Navigate("boards");
+            await WaitUntil(() => ContentFrame.Content is WidgetBoardPage b &&
+                LayoutElements(b).OfType<ListView>().Count(v => v.Items.Count > 0) == 3,"channel rebind");
+            ((WidgetBoardPage)ContentFrame.Content).Configure(1);
+            ComboBox? selector = null;
+            await WaitUntil(() => (selector = PopupTree().OfType<ComboBox>().FirstOrDefault(c => c.Header as string == "数据源")) != null,"data picker");
+            selector!.SelectedIndex = selector.Items.Cast<string>().ToList().FindIndex(x => x.Contains("双片联映") && x.Contains("·  双片联映"));
+            ComboBox? moduleFilter = null;
+            await WaitUntil(() => (moduleFilter = PopupTree().OfType<ComboBox>().FirstOrDefault(c => c.Header as string == "联映主题")) != null,"rebind filters");
+            moduleFilter!.SelectedIndex = 1;
+            await Confirm("保存");
+            await WaitUntil(() => LayoutElements(ContentFrame).OfType<TextBlock>().Any(t => t.Text == "步履不停"),"rebind results");
+            await Capture("channel-rebound",620);
+            var saved = (await Services.Widgets.WidgetBoards.ReadAsync(default)).Pages[0].Sections;
+            if (saved[0] != template.Sections[0] || saved[2] != template.Sections[2] ||
+                saved[1].Package != pack.Info.Id || saved[1].Module != "program" || saved[1].Filters?["theme"] != "父辈的背影" ||
+                saved[1].Layout != 7 || saved[1].Span != 420)
+                throw new InvalidOperationException("per-widget source");
+            Navigate("widgets");
+            await Task.Delay(380);
             await Services.Widgets.WidgetStore.RemoveAsync(pack,default);
             Navigate("boards");
             await WaitUntil(() => ContentFrame.Content is WidgetBoardPage b &&
@@ -418,6 +440,23 @@ public sealed partial class MainWindow
                 await AppTypography.SaveAsync(ShellRoot, new TypePreferences { Scale = scale });
                 await Task.Delay(350);
             }
+            await Frame(1268, 758, 3, 100);
+            await new Services.Widgets.WidgetBoards([Services.Widgets.CinemaCollection.Create()],0).SaveAsync(default);
+            await NavigateAsync("boards",false);
+            await WaitUntil(() => ContentFrame.Content is WidgetBoardPage b &&
+                LayoutElements(b).OfType<ListView>().Count(v => v.Items.Count > 0) == 3, "default channel");
+            await WaitUntil(() => LayoutElements(ContentFrame).OfType<Image>().Count(i =>
+                i.DataContext is WidgetBoardPage.Card && i.Source is BitmapSource { PixelWidth: > 0 }) >= 7,"channel artwork on first load");
+            await Capture("premiere",640);
+            var manage = LayoutElements(ContentFrame).OfType<Button>().Single(b => b.Content as string == "管理频道");
+            var addWidget = LayoutElements(ContentFrame).OfType<Button>().Single(b => b.Content as string == "添加小部件");
+            var dy = manage.TransformToVisual(addWidget).TransformPoint(default).Y;
+            if (Math.Abs(dy) > 5 || manage.ActualWidth < 48)
+                throw new InvalidOperationException("channel actions alignment " + dy);
+            await Frame(972,680,4,125);
+            await Capture("premiere-night",560);
+            await Frame(1600,920,3,100);
+            await Capture("premiere-wide",540);
             await Frame(1268, 758, 3, 100);
             await NavigateAsync("vod", false);
             await Capture("summer-vod", 1500);

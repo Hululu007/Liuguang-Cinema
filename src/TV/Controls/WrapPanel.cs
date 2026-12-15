@@ -55,7 +55,7 @@ public sealed class WrapPanel : Panel
             var desired = child.DesiredSize;
             var nextWidth = lineWidth > 0 ? lineWidth + hGap + desired.Width : desired.Width;
 
-            if (lineWidth > 0 && nextWidth > maxWidth)
+            if (lineWidth > 0 && nextWidth > maxWidth + .5)
             {
                 totalWidth = Math.Max(totalWidth, lineWidth);
                 totalHeight += lineHeight + vGap;
@@ -90,7 +90,9 @@ public sealed class WrapPanel : Panel
         {
             if (child.Visibility == Visibility.Collapsed) continue;
             var desired = child.DesiredSize;
-            if (x > 0 && x + desired.Width > maxWidth)
+            // WinUI can round the panel's desired width down to a physical pixel.
+            // Do not create an extra, unmeasured row for a fraction of a DIP.
+            if (x > 0 && x + desired.Width > maxWidth + .5)
             {
                 x = 0;
                 y += lineHeight + vGap;

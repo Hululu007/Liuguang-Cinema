@@ -51,7 +51,7 @@ public sealed partial class WidgetBoardPage
         HorizontalAlignment = HorizontalAlignment.Stretch, SelectedIndex = index };
 
     internal readonly record struct Metrics(int Group, double Stride, double ImageWidth, double ImageHeight, double TileHeight);
-    internal static Metrics MeasureCards(WidgetShelf s, double width, int total, double scale)
+    internal static Metrics MeasureCards(WidgetShelf s, double width, int total, double scale, double available = 0)
     {
         var layout = s.Layout;
         var size = s.Size;
@@ -59,6 +59,7 @@ public sealed partial class WidgetBoardPage
         var factor = .78+.22*size;
         var basis = layout switch { 1=>174, 2=>438, 3=>206, 4=>310, 7=>231, _=>270 };
         var count = layout is 5 or 6 ? 1 : Math.Clamp((int)Math.Round(width/(basis*factor*scale)),1,total);
+        if (layout == 7 && width >= 290 && total == 2) count = 2;
         var peek = total > count && layout < 5 ? Math.Clamp(width*.065,36,82) : 0;
         var stride = (width-peek)/count;
         var w = layout switch
@@ -79,6 +80,9 @@ public sealed partial class WidgetBoardPage
             6 => 246*factor,
             _ => Math.Min(w*1.55,326*factor)
         };
+        // Align adjacent carousel images to one baseline even after rebinding either source.
+        if (available > 0 && s.Span < 1000 && layout is 5 or 7)
+            h = Math.Clamp(available*.25,214,428) * (1 + .16 * (size - (layout == 5 ? 2 : 1)));
         h = s.ArtHeight > 0 ? s.ArtHeight : Math.Max(82,Math.Round(h));
         var tile = h + (layout is 0 or 1 or 3 ? (s.Caption ? 70 : 44)*scale : 0);
         return new(count,stride,w,h,tile);

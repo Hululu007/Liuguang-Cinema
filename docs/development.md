@@ -27,7 +27,7 @@ Windows 可能把是否使用代理的决定推迟到 `GetProxy`。即使 `IsByp
 | 账户、存储与网络 | DatabaseService、SecretStore、SourceHttpClient、PublicHttpRoute、CloudMediaProxy | 会话隔离，备份和诊断脱敏，跳转后重新检查目标与请求头 |
 | 桌面布局 | MainWindow.Placement、AppTypography、CoverLayout、ViewportPaging | 首次按工作区宽高的 75% 居中，之后恢复窗口。分数缩放用可用宽度下取整，重复页停止预取 |
 | 媒体库与哔哩哔哩 | LibraryPage、BilibiliLibraryPage、BilibiliLibraryViewModel、BilibiliAccountService | 媒体库入口导航到独立子页，顶栏保持选中媒体库，返回保留原分区。设置与子页共享登录状态、收藏排序和追番偏好。CloudDriveViewModel 只持有网盘目录。个人列表不自动触发跨站片名检索。切换收藏夹、筛选、失效与退出均检查迟到回包，缓存的设置页再次加载要刷新身份 |
-| 组件 | WidgetsPage、WidgetBoardPage、WidgetBoards、WidgetStore、WidgetWorker、WidgetNetwork、WidgetProxy | 先预览再确认安装。按[开发约定](项目经验/专题/组件开发.md)检查离线数据、分类到片单、联网列表、权限和更新。使用 `-WidgetPath` 预览单个脚本 |
+| 组件 | WidgetsPage、WidgetBoardPage、WidgetBoards、CinemaCollection、WidgetStore、WidgetWorker、WidgetNetwork、WidgetProxy | 先预览再确认安装。按[开发约定](项目经验/专题/组件开发.md)检查离线数据、分类到片单、联网列表、权限和更新。使用 `-WidgetPath` 预览单个脚本 |
 | 播放控制 | PlayerPage、PointerFeedback、PlayerSeekBar、SeekThumbnailService | 拖动、预览与正片时钟分离，验证换源后旧代理和旧缩略图不会继续生效 |
 
 使用 `ConnectPublicAsync` 的传输层设置 `UseProxy = false`，交由 `PublicHttpRoute` 根据操作系统的选择建立连接。否则回调可能收到代理自身地址，无法核验实际目标。禁止把回环地址加入公网许可表，也不要把应用请求头复制到代理握手。对照 [.NET 的 CONNECT 处理](https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Net.Http/src/System/Net/Http/SocketsHttpHandler/HttpConnection.cs#L704-L709) 和[系统代理的默认来源](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy?view=net-10.0)。用户主动导入或更新组件的 HTTPS 下载走该受限传输层。沙箱数据源与封面使用独立连接池。宿主只为 HTTPS 选择系统网络路径，仅向代理选择器传递协议和主机，不传路径或检索参数。组件不能配置或读取代理、账号或宿主请求头。

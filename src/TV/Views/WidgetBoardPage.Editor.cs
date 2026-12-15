@@ -10,10 +10,10 @@ namespace TV.Views;
 
 public sealed partial class WidgetBoardPage
 {
-    private static readonly int[] SnapPoints = [250,333,500,667,750,1000];
+    private static readonly int[] SnapPoints = [250,333,420,500,580,667,750,1000];
     private WidgetBoard? _draft;
     private readonly Dictionary<FrameworkElement, WidgetShelf> _slots = [];
-    private double Available => Math.Max(240, ActualWidth - (DesktopSpacing.Edge(ActualWidth)*2) - 14);
+    private double Available => Math.Max(240, ActualWidth - (DesktopSpacing.Edge(ActualWidth)*2) - 3);
 
     private void UpdateEditor()
     {
@@ -53,7 +53,7 @@ public sealed partial class WidgetBoardPage
 
     private static double SlotWidth(double available, int span)
     {
-        var target = (available + 16) * Math.Clamp(span, 200, 1000) / 1000 - 16;
+        var target = (available + 4) * Math.Clamp(span, 200, 1000) / 1000 - 4;
         return Math.Floor(Math.Clamp(target, Math.Min(available, 324), available));
     }
 
@@ -73,7 +73,7 @@ public sealed partial class WidgetBoardPage
         if (_draft == null)
         {
             Entry("进入编辑模式", BeginEdit);
-            Entry("编辑栏目", () => Configure(index));
+            Entry("编辑小部件", () => Configure(index));
         }
         else
         {
@@ -164,7 +164,7 @@ public sealed partial class WidgetBoardPage
             void ResizeAt(Point p)
             {
                 if (Math.Abs(p.X-start.X) + Math.Abs(p.Y-start.Y) < 3) return;
-                var span = Math.Clamp((int)Math.Round((width+p.X-start.X+16)/(Available+16)*1000),200,1000);
+                var span = Math.Clamp((int)Math.Round((width+p.X-start.X+4)/(Available+4)*1000),200,1000);
                 foreach (var snap in SnapPoints) if (Math.Abs(span-snap)<14) span = snap;
                 ResizeSlot(host,index,span,Math.Clamp((int)(art+p.Y-start.Y),88,560));
                 area.Height = _slots[host].ArtHeight + 54;

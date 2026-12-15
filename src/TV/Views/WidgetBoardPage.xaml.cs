@@ -123,8 +123,8 @@ public sealed partial class WidgetBoardPage : Page
         Pages.ItemsSource = data.Pages;
         Pages.SelectedIndex = data.Pages.Length > 0 ? data.Selected : -1;
         _changing = false;
-        ArrangeButton.Visibility = Pages.Visibility = Add.Visibility = Edit.Visibility = Current != null && _draft == null ? Visibility.Visible : Visibility.Collapsed;
-        Create.Visibility = _draft != null ? Visibility.Collapsed : Visibility.Visible;
+        ArrangeButton.Visibility = Pages.Visibility = Add.Visibility = Current != null && _draft == null ? Visibility.Visible : Visibility.Collapsed;
+        EditChannel.IsEnabled = Current != null;
         if (Current is not { Sections.Length: > 0 }) ArrangeButton.Visibility = Visibility.Collapsed;
         if (Current is not { } page)
         {
@@ -135,7 +135,7 @@ public sealed partial class WidgetBoardPage : Page
             content.Children.Add(ActionButton("新建频道", () => OnNew(this, null!), "PrimaryButtonStyle"));
             hero.Children.Add(content);
             Rows.Children.Add(hero);
-            Create.Visibility = Visibility.Collapsed;
+            content.Children.Add(ActionButton("添加默认放映室", () => OnTemplate(this,null!), "SecondaryButtonStyle"));
             return;
         }
         if (page.Sections.Length == 0)
@@ -187,6 +187,7 @@ public sealed partial class WidgetBoardPage : Page
             options.Add(check);
             panel.Children.Add(check);
         }
+        foreach (var item in CinemaCollection.Create().Sections) Option(item);
         Option(new("", "history", "", "继续观看"));
         Option(new("", "favorites", "", "我的收藏"));
         foreach (var p in _packages)
@@ -196,7 +197,7 @@ public sealed partial class WidgetBoardPage : Page
             panel.Children.Add(Title(p.Info.Title));
             foreach (var m in modules) Option(new(p.Info.Id, m.Id, p.Digest, m.Title));
         }
-        var prompt = DialogKit.CreatePrompt(XamlRoot, "添加栏目", new ScrollViewer { Content = panel,
+        var prompt = DialogKit.CreatePrompt(XamlRoot, "添加小部件", new ScrollViewer { Content = panel,
             MaxHeight = Math.Clamp(ActualHeight - 240, 150, 540) }, null, "添加", primaryEnabled: false);
         foreach (var option in options)
             option.Click += (_, _) => prompt.IsPrimaryButtonEnabled = options.Any(c => c.IsChecked == true);
@@ -209,45 +210,82 @@ public sealed partial class WidgetBoardPage : Page
         ItemsSource = StyleNames, SelectedIndex = index };
 
     private WidgetPackage? Package(WidgetShelf shelf) => _packages.FirstOrDefault(p => p.Info.Id == shelf.Package);
-    private async void Configure(int index)
+    internal async void Configure(int index)
     {
         if (Current is not { } page) return;
         var s = page.Sections[index];
-        var p = Package(s);
-        var m = p?.Info.Modules.FirstOrDefault(m => m.Id == s.Module);
-        var title = new TextBox { Header = "栏目标题", Text = s.Title, MaxLength = 120 };
+        var sources = new List<(string Label,WidgetShelf Source)>();
+        foreach (var package in _packages)
+            foreach (var module in package.Info.Modules.Where(m => m.Kind != "search"))
+                sources.Add((package.Info.Title + "  ·  " + module.Title,
+                    new(package.Info.Id,module.Id,package.Digest,module.Title)));
+        foreach (var builtin in CinemaCollection.Create().Sections) sources.Add(("流光精选  ·  " + builtin.Title,builtin));
+        sources.Add(("本机  ·  继续观看",new("", "history", "", "继续观看")));
+        sources.Add(("本机  ·  我的收藏",new("", "favorites", "", "我的收藏")));
+        int current = sources.FindIndex(x => x.Source.Package == s.Package && x.Source.Module == s.Module);
+        if (current < 0) { current = sources.Count; sources.Add(("来源已移除  ·  " + s.Title,s)); }
+        var source = new ComboBox { Header = "数据源", HorizontalAlignment = HorizontalAlignment.Stretch,
+            ItemsSource = sources.Select(x => x.Label).ToArray(), SelectedIndex = current };
+        var title = new TextBox { Header = "小部件标题", Text = s.Title, MaxLength = 120 };
         var layout = LayoutChoice(s.Layout);
         var size = SizeChoice(s.Size);
         var number = new CheckBox { Content = "显示序号", IsChecked = s.Numbered };
         var caption = new CheckBox { Content = "显示副标题", IsChecked = s.Caption };
-        var panel = new StackPanel { Spacing = 10, Children = { title, layout, size, number, caption } };
-        if (_loaded.TryGetValue(index, out var samples) && samples.Length > 0)
-            panel.Children.Insert(0,Preview(layout,size,number,caption,s,samples));
-        var values = m != null ? s.Arguments(m) : [];
-        if (p != null && m != null)
+        var fields = new StackPanel { Spacing = 8 };
+        var styleRow = new Grid { ColumnSpacing = 12, ColumnDefinitions = { new(), new() { Width = new GridLength(106) } } };
+        Grid.SetColumn(size,1);
+        styleRow.Children.Add(layout);
+        styleRow.Children.Add(size);
+        var toggles = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { number,caption } };
+        var panel = new StackPanel { Spacing = 12, Children = { source,fields,title,styleRow,toggles } };
+        Viewbox? preview = null;
+        if (_loaded.TryGetValue(index,out var samples) && samples.Length > 0)
         {
-            panel.Children.Add(Title(p.Info.Title + " · " + m.Title));
-            if (!s.Matches(p)) panel.Children.Add(Message("组件版本已变更，保存后将使用当前版本。"));
+            preview = Preview(layout,size,number,caption,s,samples);
+            panel.Children.Insert(0,preview);
+        }
+        var choices = new Dictionary<int,Dictionary<string,string>>();
+        void UpdateSource()
+        {
+            int at = source.SelectedIndex;
+            if ((uint)at >= sources.Count) return;
+            fields.Children.Clear();
+            if (preview != null) preview.Visibility = at == current ? Visibility.Visible : Visibility.Collapsed;
+            var selected = sources[at].Source;
+            var p = Package(selected);
+            var m = p?.Info.Modules.FirstOrDefault(module => module.Id == selected.Module);
+            if (p == null || m == null) return;
+            if (!choices.TryGetValue(at,out var values)) choices[at] = values = at == current ? s.Arguments(m) : [];
+            if (at == current && !s.Matches(p)) fields.Children.Add(Message("组件版本已变更，保存后将使用当前版本。"));
             foreach (var field in m.Fields.Where(f => f.IsVisible && f.Options.Length > 0))
             {
                 var combo = new ComboBox { Header = field.Label, HorizontalAlignment = HorizontalAlignment.Stretch,
                     ItemsSource = field.Options, DisplayMemberPath = "Name", SelectedIndex = Math.Max(0,
                         Array.FindIndex(field.Options, o => o.Value == values.GetValueOrDefault(field.Name, field.Initial))) };
+                if (combo.SelectedItem is WidgetOption initial) values[field.Name] = initial.Value;
                 combo.SelectionChanged += (_, _) => { if (combo.SelectedItem is WidgetOption o) values[field.Name] = o.Value; };
-                panel.Children.Add(combo);
+                fields.Children.Add(combo);
             }
         }
-        var dialog = DialogKit.CreatePrompt(XamlRoot, "编辑栏目", new ScrollViewer { Content = panel, MaxHeight = Math.Clamp(ActualHeight - 246, 164, 540) }, null, "保存");
-        dialog.SecondaryButtonText = "移除栏目";
+        source.SelectionChanged += (_,_) => UpdateSource();
+        UpdateSource();
+        var dialog = DialogKit.CreatePrompt(XamlRoot, "编辑小部件", new ScrollViewer { Content = panel, MaxHeight = Math.Clamp(ActualHeight - 246, 164, 540) }, null, "保存");
+        dialog.SecondaryButtonText = "移除小部件";
         title.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = title.Text.Trim().Length != 0;
         var action = await DialogKit.ShowAsync(dialog);
         if (!IsLoaded || page != Current || action == ContentDialogResult.None) return;
         var list = page.Sections.ToList();
         if (action == ContentDialogResult.Secondary) list.RemoveAt(index);
-        else list[index] = s with { Title = title.Text.Trim(), Layout = layout.SelectedIndex, Size = size.SelectedIndex,
-            Span = size.SelectedIndex == s.Size ? s.Span : DefaultSpan(size.SelectedIndex),
-            ArtHeight = size.SelectedIndex == s.Size && layout.SelectedIndex == s.Layout ? s.ArtHeight : 0,
-            Numbered = number.IsChecked == true, Caption = caption.IsChecked == true, Filters = values, Digest = p?.Digest ?? s.Digest };
+        else if ((uint)source.SelectedIndex < sources.Count)
+        {
+            var binding = sources[source.SelectedIndex].Source;
+            list[index] = s with { Title = title.Text.Trim(), Layout = layout.SelectedIndex, Size = size.SelectedIndex,
+                Span = size.SelectedIndex == s.Size ? s.Span : DefaultSpan(size.SelectedIndex),
+                ArtHeight = size.SelectedIndex == s.Size && layout.SelectedIndex == s.Layout ? s.ArtHeight : 0,
+                Numbered = number.IsChecked == true, Caption = caption.IsChecked == true,
+                Package = binding.Package, Module = binding.Module, Digest = binding.Digest,
+                Filters = choices.GetValueOrDefault(source.SelectedIndex) };
+        }
         await ReplaceAsync(page with { Sections = list.ToArray() });
     }
 
@@ -262,7 +300,7 @@ public sealed partial class WidgetBoardPage : Page
     private void ShowSection(int index, WidgetShelf section, CancellationToken token)
     {
         var host = new StackPanel { Spacing = 10 };
-        var bar = new Grid { ColumnSpacing = 8 };
+        var bar = new Grid { ColumnSpacing = 8, Margin = new Thickness(0,0,12,0) };
         bar.ColumnDefinitions.Add(new());
         bar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         var title = Title(section.Title);
@@ -290,36 +328,29 @@ public sealed partial class WidgetBoardPage : Page
         tools.Children.Add(indicator);
         WidgetModule? activeTarget = null;
         WidgetMedia? activeBranch = null;
-        var refresh = ActionButton("刷新", () => { });
-        refresh.Click += (_,_) => _ = Load(activeTarget,activeBranch);
-        tools.Children.Add(refresh);
+        var menu = new MenuFlyout();
+        MenuFlyoutItem Entry(string text, Action action)
         {
-            var edit = ActionButton("编辑", () => Configure(index));
-            void CompactEdit() => edit.Visibility = host.Width < 410*AppTypography.Scale || back.Visibility == Visibility.Visible
-                ? Visibility.Collapsed : Visibility.Visible;
-            CompactEdit();
-            _resize.Add(CompactEdit);
-            back.RegisterPropertyChangedCallback(VisibilityProperty, (_,_) => CompactEdit());
-            var menu = new MenuFlyout();
-            void Entry(string text, Action action)
-            {
-                var item = new MenuFlyoutItem { Text = text };
-                item.Click += (_, _) => action();
-                menu.Items.Add(item);
-            }
-            if (index > 0) Entry("上移", () => Move(index,-1));
-            if (index < Current!.Sections.Length-1) Entry("下移", () => Move(index,1));
-            if (menu.Items.Count > 0)
-            {
-                var move = ActionButton("排序", () => { });
-                move.Flyout = menu;
-                void Compact() => move.Visibility = host.Width < 500*AppTypography.Scale ? Visibility.Collapsed : Visibility.Visible;
-                Compact();
-                _resize.Add(Compact);
-                tools.Children.Add(move);
-            }
-            tools.Children.Add(edit);
+            var item = new MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
+            return item;
         }
+        Entry("编辑小部件", () => Configure(index));
+        var refresh = Entry("刷新片单", () => { });
+        refresh.Click += (_,_) => _ = Load(activeTarget,activeBranch);
+        Entry("调整布局", BeginEdit);
+        if (index > 0) Entry("上移", () => Move(index,-1));
+        if (index < Current!.Sections.Length-1) Entry("下移", () => Move(index,1));
+        var more = ActionButton("更多", () => { });
+        more.Content = new FontIcon { Glyph = "\uE712", FontSize = 17 };
+        more.Padding = new Thickness(6,0,6,0);
+        more.MinWidth = more.Width = 32;
+        more.MinHeight = more.Height = 32;
+        more.Flyout = menu;
+        AutomationProperties.SetName(more,section.Title+" 的选项");
+        ToolTipService.SetToolTip(more,"编辑小部件和数据源");
+        tools.Children.Add(more);
 
         _resize.Add(() => measure?.Invoke());
         void Draw(WidgetMedia[] items)
@@ -341,9 +372,14 @@ public sealed partial class WidgetBoardPage : Page
             measure = () =>
             {
                 var width = Math.Max(200, host.Width - (_draft == null ? 0 : 20));
-                if (previous == width) return;
+                if (previous == width && section.Module != "cities") return;
                 previous = width;
-                var metrics = MeasureCards(section,width,items.Length,AppTypography.Scale);
+                var metrics = MeasureCards(section,width,items.Length,AppTypography.Scale,Available);
+                if (section is { Layout: 0, ArtHeight: 0, Module: "cities", Package.Length: 0 } && ActualHeight < 650)
+                {
+                    double h = Math.Min(metrics.ImageHeight, Math.Max(102, ActualHeight*.19));
+                    metrics = metrics with { ImageHeight = h, TileHeight = h + 44 * AppTypography.Scale };
+                }
                 var stride = metrics.Stride;
                 group = metrics.Group;
                 view.Width = width;
@@ -454,7 +490,7 @@ public sealed partial class WidgetBoardPage : Page
                             var item = new WidgetMedia(row.Title,"",row.Subtitle,"");
                             local.Add(item); _local[item] = row;
                         }
-                    results = [.. local];
+                    results = CinemaCollection.List(section.Module) ?? [.. local];
                 }
                 else
                 {
@@ -491,7 +527,13 @@ public sealed partial class WidgetBoardPage : Page
         public bool Side => Layout is 2 or 4 or 6;
         public Visibility Footer => Layout is 5 or 7 ? Visibility.Collapsed : Visibility.Visible;
         public Visibility Overlay => Layout is 5 or 7 ? Visibility.Visible : Visibility.Collapsed;
-        public double TextSize => Layout == 5 ? 25 : 17;
+        public double TextSize => Layout == 5 ? Math.Clamp(Width/18,24,40) : Math.Clamp(Width/11,18,22);
+        public double LabelWidth => Side ? double.PositiveInfinity : Inline ? Math.Max(80, Width - 76) : Width;
+        public double MetaSize => Layout == 5 ? 16 : 14;
+        private bool Inline => Layout == 0 && Width > 176 && Subtitle.Length <= 4;
+        public Visibility ShortCaption => Inline ? CaptionVisibility : Visibility.Collapsed;
+        public Visibility LongCaption => Inline ? Visibility.Collapsed : CaptionVisibility;
+        public Thickness Inset => Layout == 5 && Width > 420 ? new Thickness(28,60,26,24) : new Thickness(15,38,14,15);
         public int Column => Side ? 1 : 0;
         public int Row => Side ? 0 : 1;
         public Visibility BadgeVisibility => Badge.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -502,8 +544,5 @@ public sealed partial class WidgetBoardPage : Page
     private void OnArt(object sender, RoutedEventArgs e) => LoadArt((Image)sender);
     private void OnArtChanged(FrameworkElement sender, DataContextChangedEventArgs e) { if (IsLoaded && sender.IsLoaded) LoadArt((Image)sender); }
     private void OffArt(object sender, RoutedEventArgs e) => WidgetsPage.ClearPoster((Image)sender);
-    private static void LoadArt(Image image)
-    {
-        if (image.DataContext is Card card) WidgetsPage.FetchPoster(image, card.Item);
-    }
+
 }

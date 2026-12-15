@@ -59,7 +59,7 @@ if ($scenes.Count -lt 6) { throw 'Missing poster illustrations.' }
 $fontDirectory = Join-Path $app 'Assets/Fonts'
 $fonts = @(Get-ChildItem -LiteralPath $fontDirectory -File | Where-Object { $_.Extension -in '.ttf', '.otf', '.ttc', '.woff', '.woff2' })
 if ($fonts.Count -ne 1 -or $fonts[0].Name -ne 'MiSansVF.ttf') { throw 'Only MiSans VF should be bundled.' }
-$files = @('Fonts/MiSansVF.ttf', 'Fonts/MiSans-license.pdf', 'Fonts/NOTICE.txt')
+$files = @('Cinema/Collection.jpg', 'Cinema/Spotlight.jpg', 'Fonts/MiSansVF.ttf', 'Fonts/MiSans-license.pdf', 'Fonts/NOTICE.txt')
 $files += @($scenes | ForEach-Object { "Scenes/$($_.Name)" })
 foreach ($relative in $files) {
     $file = Join-Path $app "Assets/$relative"

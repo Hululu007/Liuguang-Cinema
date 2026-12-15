@@ -33,7 +33,7 @@ internal sealed record WidgetBoards(WidgetBoard[] Pages, int Selected)
         await Gate.WaitAsync(token);
         try
         {
-            if (!File.Exists(FileName)) return new([], 0);
+            if (!File.Exists(FileName)) return new([CinemaCollection.Create()], 0);
             await using var input = File.OpenRead(FileName);
             if (input.Length > 2097152) throw new InvalidDataException("自定义页文件过大");
             var data = await JsonSerializer.DeserializeAsync<WidgetBoards>(input, cancellationToken: token);
