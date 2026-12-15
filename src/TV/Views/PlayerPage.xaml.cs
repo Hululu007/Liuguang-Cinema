@@ -1056,7 +1056,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             var tools = line is { Episodes.Count: >= 6 };
             if (!tools) PlaylistQuery.Text = "";
             _playlistRows = EpisodeCollection.Visible(line, PlaylistQuery.Text, _playlistReversed);
-            PlayerPlaylistPanel.Width = Math.Clamp(ActualWidth - 90, 236, 352);
+            PlayerPlaylistPanel.Width = Math.Min(Math.Max(236, ActualWidth - 48), Math.Clamp(ActualWidth * .29, 320, 460));
             PlaylistLineChoice.Visibility = ViewModel.Lines.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             PlaylistTools.Visibility = tools ? Visibility.Visible : Visibility.Collapsed;
             var rangeCount = (_playlistRows.Count + PlaylistBlockSize - 1) / PlaylistBlockSize;
@@ -2770,14 +2770,17 @@ public sealed partial class PlayerPage : Page, IDisposable
         RestartHideTimerIfEligible();
     }
 
+    private bool _resizeQueued;
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!IsLoaded) return;
         RefreshFullscreenAction();
-        if (PlaylistFlyout.IsOpen) UpdatePlaylist(followCurrent: true);
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        if (_resizeQueued) return;
+        _resizeQueued = DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
+            _resizeQueued = false;
             if (!IsLoaded) return;
+            if (PlaylistFlyout.IsOpen) UpdatePlaylist(followCurrent: false);
             if (_controlsVisible) RestartHideTimerIfEligible();
         });
     }
@@ -2867,7 +2870,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         var wide = width >= 976 + labelSpace;
         var stacked = width < 754 + labelSpace;
         InlineSound.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
-        InlineVolume.Width = Math.Clamp((width - labelSpace - 794) * .42, 80, 132);
+        InlineVolume.Width = Math.Clamp((width - labelSpace - 794) * .36, 80, 166);
         VolumeButton.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
         BottomChromeExtraRow.Height = stacked ? GridLength.Auto : new GridLength(0);
         Grid.SetColumn(TransportControls, stacked ? 0 : 1);

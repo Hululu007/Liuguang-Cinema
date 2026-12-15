@@ -17,12 +17,17 @@ internal static class WidgetNetwork
     private static readonly HttpClient Client = CreateClient(install: false);
     private static readonly HttpClient Downloads = CreateClient(install: true);
 
+    // Only assigned in the disposable worker process, before executing the one job.
+    internal static WidgetProxy? WorkerProxy { private get; set; }
+
     private static HttpClient CreateClient(bool install) => new(new SocketsHttpHandler
     {
         UseProxy = false, UseCookies = false, AllowAutoRedirect = false,
         ConnectCallback = install
             ? SourceHttpClient.ConnectPublicAsync
-            : SourceHttpClient.ConnectWidgetAsync,
+            : (context,token) => WorkerProxy is { } proxy
+                ? SourceHttpClient.ConnectWidgetTunnelAsync(context,token,proxy.OpenAsync)
+                : SourceHttpClient.ConnectWidgetAsync(context,token),
         AutomaticDecompression = DecompressionMethods.All, MaxResponseHeadersLength = 32,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2), ConnectTimeout = TimeSpan.FromSeconds(install ? 6 : 4)
     });

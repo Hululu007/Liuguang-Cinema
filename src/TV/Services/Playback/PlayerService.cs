@@ -161,6 +161,7 @@ public sealed class PlayerService : IDisposable
     private Task<AudioEndpoint.Readiness> _outputWarmup = NoWarmup;
     private bool _audioOutputUnavailable;
     private long _outputWarmupStartedMs;
+    private int _warmupMode;
     private long _audioDeviceDisconnectCount;
     private long _pauseResumeCount;
     private long _postPauseAudioAnomalyCount;
@@ -832,8 +833,8 @@ public sealed class PlayerService : IDisposable
             owner.Token.ThrowIfCancellationRequested();
             var warmup = tracks?.Paused == true && !_audioOutputUnavailable ? NoWarmup : PrepareAudioOutputAsync(request);
             using var prepared = await PlaybackInputPreparation.PrepareAsync(request, owner.Token).ConfigureAwait(false);
-            var readiness = await AudioEndpoint.WaitAsync(warmup, TimeSpan.FromMilliseconds(2400), owner.Token).ConfigureAwait(false);
-            var noOutput = readiness is AudioEndpoint.Readiness.Unavailable or AudioEndpoint.Readiness.Timeout;
+            var readiness = await WaitForOutputAsync(warmup, owner.Token).ConfigureAwait(false);
+            var noOutput = AudioEndpoint.RequiresFallback(readiness, AudioOutputMode);
             if (noOutput)
             {
                 Diagnostics.Log($"音频端点不可用: {readiness}，{(request.IsMusic ? "取消打开" : "仅播放画面")}");
@@ -847,9 +848,13 @@ public sealed class PlayerService : IDisposable
         }
     }
 
+    // Both outputs activate the shared device. A failed probe must never veto DirectSound.
+    internal Task<AudioEndpoint.Readiness> WaitForOutputAsync(Task<AudioEndpoint.Readiness> warmup, CancellationToken token) =>
+        AudioEndpoint.WaitAsync(warmup, TimeSpan.FromMilliseconds(AudioOutputMode == 0 ? 4000 : 2400), token);
+
     internal Task<AudioEndpoint.Readiness> PrepareAudioOutputAsync(PlaybackRequest request)
     {
-        if (_pcmOutput is not null || AudioOutputMode != 0 ||
+        if (_pcmOutput is not null ||
             !Uri.TryCreate(request.Url, UriKind.Absolute, out var source) ||
             !(source.Scheme is "http" or "https" || source.IsFile && !request.IsDiscImage))
             return NoWarmup;
@@ -857,7 +862,14 @@ public sealed class PlayerService : IDisposable
         {
             var now = Environment.TickCount64;
             if (_disposed) return NoWarmup;
-            if (!_outputWarmup.IsCompleted) return _outputWarmup;
+            var mode = AudioOutputMode;
+            if (!_outputWarmup.IsCompleted) return mode == _warmupMode ? _outputWarmup : NoWarmup;
+            if (mode != _warmupMode)
+            {
+                _outputWarmup = NoWarmup;
+                _warmupMode = mode;
+                _outputWarmupStartedMs = 0;
+            }
             var elapsed = now - _outputWarmupStartedMs;
             // Cache a healthy render session briefly across episode changes. Failures must
             // be short-lived so the user can retry as soon as an output device reappears.
@@ -869,7 +881,7 @@ public sealed class PlayerService : IDisposable
                 _outputWarmup.IsCompletedSuccessfully && _outputWarmup.Result == AudioEndpoint.Readiness.Ready)
                 return NoWarmup;
             _outputWarmupStartedMs = now;
-            return _outputWarmup = Task.Run(AudioEndpoint.Prepare);
+            return _outputWarmup = mode == 1 ? AudioEndpoint.PrepareForDirectSound() : Task.Run(() => AudioEndpoint.Prepare());
         }
     }
 

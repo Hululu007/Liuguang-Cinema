@@ -47,7 +47,8 @@ for ($i = 1; $i -le $Repeat; $i++) {
     if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
     $process = [Diagnostics.Process]::Start($start)
     try {
-        if (!$process.WaitForExit(115000)) { throw "Window did not close, PID $($process.Id)." }
+        $timeout = if ($Scenario -eq 'DesktopLayout' -and $env:TV_QA_BOARD_EDIT -eq '1') { 220000 } else { 115000 }
+        if (!$process.WaitForExit($timeout)) { throw "Window did not close, PID $($process.Id)." }
         if ($process.ExitCode -ne 0) { throw "TV.exe exited with code $($process.ExitCode)." }
     } finally { Close-WinUIFixtureProcess -Process $process -Root $root }
     $log = Get-Content -LiteralPath "$root/diagnostic.log" -Raw

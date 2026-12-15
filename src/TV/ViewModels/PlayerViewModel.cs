@@ -563,7 +563,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 #endif
             if (!await FollowCastAsync(media, token))
             {
-                _ = _services.Player.PrepareAudioOutputAsync(media);
+                // DirectSound needs a freshly activated shared device after the video host is ready.
+                if (_services.Player.AudioOutputMode == 0) _ = _services.Player.PrepareAudioOutputAsync(media);
 #if WINUI_PLAYBACK_QA
                 Diagnostics.Log("QA open plan");
 #endif
@@ -2662,9 +2663,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         try
         {
             var player = _services.Player;
-            var state = await AudioEndpoint.WaitAsync(player.PrepareAudioOutputAsync(media), TimeSpan.FromMilliseconds(2400), token);
+            var state = await player.WaitForOutputAsync(player.PrepareAudioOutputAsync(media), token);
             if (!IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, media)) return;
-            if (state is AudioEndpoint.Readiness.Unavailable or AudioEndpoint.Readiness.Timeout)
+            if (AudioEndpoint.RequiresFallback(state, player.AudioOutputMode))
             {
                 QualityMessage = "音频设备仍不可用";
                 return;

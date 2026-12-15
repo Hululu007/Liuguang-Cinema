@@ -155,6 +155,13 @@ internal static class DebugRegressions
         }
     }
 
+    private sealed class DeferredProxy(Uri? route) : IWebProxy
+    {
+        public ICredentials? Credentials { get; set; }
+        public bool IsBypassed(Uri host) => false;
+        public Uri? GetProxy(Uri destination) => route;
+    }
+
     private static async Task CheckProxyRouteAsync(Action<bool, string> check)
     {
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
@@ -166,6 +173,18 @@ internal static class DebugRegressions
         var validated = IPAddress.Parse("8.8.8.8"); // only a header value, never contacted
         Task<Stream> Open(params IPAddress[] addresses) =>
             PublicHttpRoute.OpenAsync(origin, addresses, proxy, token).AsTask();
+
+        var direct = new DeferredProxy(null);
+        check(PublicHttpRoute.SelectProxy(origin, direct) is null &&
+            PublicHttpRoute.SelectProxy(origin, proxy) == proxy.Address,
+            "Windows proxy selection honors a deferred DIRECT result and a configured HTTP proxy");
+        check(await ThrowsAsync<HttpRequestException>(() =>
+            PublicHttpRoute.OpenAsync(origin, [IPAddress.Loopback], direct, token).AsTask()),
+            "A deferred DIRECT result never permits private targets");
+        foreach (var invalid in new[] { origin, new Uri("socks5://localhost:1080"), new Uri("https://user@localhost") })
+            check(await ThrowsAsync<HttpRequestException>(() => Task.FromResult(
+                    PublicHttpRoute.SelectProxy(origin, new DeferredProxy(invalid)))),
+                "An unsupported explicit proxy never falls back to DIRECT: " + invalid.Scheme);
 
         check(await ThrowsAsync<HttpRequestException>(() => Open(IPAddress.Loopback)) &&
             await ThrowsAsync<HttpRequestException>(() => Open(validated, IPAddress.IPv6Loopback)) &&

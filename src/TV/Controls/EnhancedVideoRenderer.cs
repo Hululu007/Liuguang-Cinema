@@ -224,10 +224,15 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         _display = DisplayFrame;
         _format = ConfigureFormat;
         _cleanup = CleanupFormat;
-        Loaded += (_, _) => Initialize();
-        Unloaded += (_, _) => UnbindSwapChain();
-        SizeChanged += (_, _) => Resize();
-        _panel.CompositionScaleChanged += (_, _) => Resize();
+        _resizeTimer.Tick += (_, _) =>
+        {
+            _resizeTimer.Stop();
+            if (IsLoaded) Resize();
+        };
+        Loaded += (_, _) => { Initialize(); ScheduleResize(); };
+        Unloaded += (_, _) => { _resizeTimer.Stop(); UnbindSwapChain(); };
+        SizeChanged += (_, _) => ScheduleResize();
+        _panel.CompositionScaleChanged += (_, _) => ScheduleResize();
     }
 
     internal void Attach(
@@ -1496,6 +1501,15 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         Volatile.Write(ref _outputHeight, Math.Max(1, (int)Math.Ceiling(ActualHeight * scaleY)));
     }
 
+    // Coalesce DPI and layout notifications. Never queue stale dimensions or block layout
+    // behind an in-flight Present. The final tick reads the current panel size on the UI thread.
+    private readonly DispatcherTimer _resizeTimer = new() { Interval = TimeSpan.FromMilliseconds(32) };
+
+    private void ScheduleResize()
+    {
+        if (!_disposed && IsLoaded && !_resizeTimer.IsEnabled) _resizeTimer.Start();
+    }
+
     private void Resize()
     {
         if (_disposed) return;
@@ -1507,7 +1521,12 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         try
         {
             var resized = false;
-            lock (_renderSync)
+            if (!Monitor.TryEnter(_renderSync))
+            {
+                ScheduleResize();
+                return;
+            }
+            try
             {
                 if (_swapChain is null) return;
                 UpdateOutputSize();
@@ -1524,6 +1543,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     resized = true;
                 }
             }
+            finally { Monitor.Exit(_renderSync); }
             if (resized || Volatile.Read(ref _seamlessTransition) == 0) RequestRedraw();
         }
         catch (SharpDXException ex) when (IsDeviceLost(ex.HResult))

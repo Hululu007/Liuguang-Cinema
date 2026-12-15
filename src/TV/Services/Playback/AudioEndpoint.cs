@@ -66,6 +66,9 @@ internal static class AudioEndpoint
 
     internal enum Readiness { Ready, Unavailable, Unknown, Timeout }
 
+    internal static bool RequiresFallback(Readiness result, int mode) =>
+        mode == 0 && result is Readiness.Unavailable or Readiness.Timeout;
+
     internal static async Task<Readiness> WaitAsync(Task<Readiness> pending, TimeSpan timeout, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -73,7 +76,14 @@ internal static class AudioEndpoint
         catch (TimeoutException) { return Readiness.Timeout; }
     }
 
-    internal static Readiness Prepare()
+    internal static Task<Readiness> PrepareForDirectSound()
+    {
+        var ready = new TaskCompletionSource<Readiness>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() => ready.TrySetResult(Prepare(ready)));
+        return ready.Task;
+    }
+
+    internal static Readiness Prepare(TaskCompletionSource<Readiness>? handoff = null)
     {
         const uint noPersist = 0x00080000, silent = 2;
         var start = Environment.TickCount64;
@@ -112,6 +122,9 @@ internal static class AudioEndpoint
                     Marshal.ThrowExceptionForHR(renderer.ReleaseBuffer(frames, silent));
                     Marshal.ThrowExceptionForHR(client.Start());
                     Thread.Sleep(65);
+                    // Keep the silent session alive through DirectSound's first buffer.
+                    // A bounded handoff avoids a second cold activation of the device.
+                    if (handoff?.TrySetResult(Readiness.Ready) == true) Thread.Sleep(950);
                     Marshal.ThrowExceptionForHR(client.Stop());
                 }
                 finally { Marshal.ReleaseComObject(renderer); }

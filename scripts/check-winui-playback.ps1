@@ -70,6 +70,9 @@ foreach ($root in $Profile) {
     $steady = $phases | Where-Object phase -eq steady
     if ($LongForm -and (!$DecodeToMemory -or @($events | Where-Object genre).Count -ne 1 -or
         $phases[0].LengthMs -le 1800000 -or $steady.LengthMs -le 1800000)) { $problems += 'long-form duration or sampling' }
+    if (!$DecodeToMemory -and $info.key -eq 'CloudFixture' -and !($steady.signalFrames -gt 0)) {
+        $problems += 'no process loopback signal during steady playback'
+    }
     if ($steady.LostPictures -gt 0) { $problems += 'initial video drops' }
     if ($Hover -and $phases[-1].LostPictures -gt $steady.LostPictures) { $problems += 'video drops during previews' }
     $transitions = @($events | Where-Object transition)

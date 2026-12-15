@@ -25,20 +25,32 @@
             </Button>
         </DataTemplate>
         <DataTemplate x:Key="MediaTile">
-            <Grid ColumnSpacing="14" Margin="0,0,14,12" Padding="10" CornerRadius="{StaticResource RadiusControl}" Background="{ThemeResource GlassChipBrush}">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                <Border Width="88" CornerRadius="10" Background="{ThemeResource PosterPlaceholderBrush}">
-                    <Grid>
-                        <Border controls:PosterImage.SceneTitle="{Binding Title}" IsHitTestVisible="False"
-                                Visibility="{Binding Source, ElementName=WidgetImage, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
-                        <Image x:Name="WidgetImage" Loaded="OnPoster" DataContextChanged="OnPosterChanged" Unloaded="OnPosterUnloaded" Stretch="UniformToFill" />
-                    </Grid>
-                </Border>
-                <StackPanel Grid.Column="1" Spacing="5" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding Title}" Style="{StaticResource CardTitleText}" TextTrimming="CharacterEllipsis" MaxLines="2" ToolTipService.ToolTip="{Binding Title}" />
-                    <TextBlock Text="{Binding Subtitle}" Style="{StaticResource MetaText}" TextTrimming="CharacterEllipsis" Visibility="{Binding Subtitle, Converter={StaticResource StringToVisibility}}" />
-                    <TextBlock Text="{Binding Summary}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="{Binding Summary, Converter={StaticResource StringToVisibility}}" />
-                </StackPanel>
+            <Grid Margin="0,0,12,12" CornerRadius="{StaticResource RadiusPanel}" Background="{ThemeResource SettingsCardBackgroundBrush}">
+                <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                <Grid>
+                    <Border controls:PosterImage.SceneTitle="{Binding Title}" IsHitTestVisible="False" />
+                    <Image Loaded="OnPoster" DataContextChanged="OnPosterChanged" Unloaded="OnPosterUnloaded" Stretch="UniformToFill" />
+                    <Border VerticalAlignment="Bottom" Padding="16,42,14,13">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#00081526" /><GradientStop Color="#D2081526" Offset=".72" /><GradientStop Color="#EF081526" Offset="1" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <StackPanel Spacing="3">
+                                <TextBlock Text="{Binding Title}" FontFamily="{ThemeResource DisplayFontFamily}" FontSize="{ThemeResource TypeSize20}" FontWeight="Bold" Foreground="White" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Title}" />
+                                <TextBlock Text="{Binding Subtitle}" FontSize="{ThemeResource TypeSize15}" Foreground="#FFE0EAFC" TextTrimming="CharacterEllipsis" Visibility="{Binding Subtitle, Converter={StaticResource StringToVisibility}}" />
+                            </StackPanel>
+                            <Border Grid.Column="1" Height="34" Width="34" CornerRadius="17" Background="#33FFFFFF" VerticalAlignment="Center" ToolTipService.ToolTip="搜索片名">
+                                <controls:LineIcon PathData="{StaticResource IconSearch}" IconSize="18" Foreground="White" />
+                            </Border>
+                        </Grid>
+                    </Border>
+                </Grid>
+                <TextBlock Grid.Row="1" Text="{Binding Summary}" Margin="16,10,16,12" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                           ToolTipService.ToolTip="{Binding Summary}" Style="{StaticResource BodyText}" Visibility="{Binding Summary, Converter={StaticResource StringToVisibility}}" />
+                <Border Grid.RowSpan="2" CornerRadius="{StaticResource RadiusPanel}" BorderBrush="{ThemeResource SubtleBorderBrush}" BorderThickness="1" IsHitTestVisible="False" />
             </Grid>
         </DataTemplate>
     </Page.Resources>
@@ -49,26 +61,33 @@
             <TextBlock Text="组件" Style="{StaticResource PageTitleText}" VerticalAlignment="Center" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                 <Button x:Name="Mine" Content="已安装" Click="OnMine" Style="{StaticResource SecondaryButtonStyle}" />
-                <Button x:Name="Market" Content="组件商店" Click="OnMarket" Style="{StaticResource SecondaryButtonStyle}" />
+                <Button Content="我的频道" VerticalAlignment="Center" Click="OnChannels" Style="{StaticResource SecondaryButtonStyle}" />
+                    <Button x:Name="Market" Content="组件商店" Click="OnMarket" Style="{StaticResource SecondaryButtonStyle}" />
             </StackPanel>
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <Button Content="本地导入" MinWidth="100" Click="OnLocal" Style="{StaticResource SecondaryButtonStyle}" />
-                <Button Content="导入链接" MinWidth="100" Click="OnUrl" Style="{StaticResource SecondaryButtonStyle}" />
+                <Button Content="本地导入" Click="OnLocal" Style="{StaticResource SecondaryButtonStyle}" />
+                <Button Content="导入链接" Click="OnUrl" Style="{StaticResource SecondaryButtonStyle}" />
             </StackPanel>
         </Grid>
         <Grid Grid.Row="1" MinHeight="44" ColumnSpacing="14">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button x:Name="BackToFeatured" Content="返回精选" Visibility="Collapsed" Click="OnMarket" Style="{StaticResource GhostButtonStyle}" />
                 <Button x:Name="CategoryBack" Style="{StaticResource IconButtonStyle}" Click="OnCategoryBack" Visibility="Collapsed"
                         AutomationProperties.Name="返回分类" ToolTipService.ToolTip="返回分类">
                     <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="19" />
                 </Button>
                 <TextBlock x:Name="StoreHeading" Style="{StaticResource SectionTitleText}" Text="流光精选" VerticalAlignment="Center"
-                           MaxWidth="300" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                           MaxWidth="240" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
             </StackPanel>
             <TextBlock x:Name="Status" Grid.Column="1" Style="{StaticResource SecondaryText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                        ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.LiveSetting="Polite" />
-            <Button Grid.Column="2" x:Name="Cancel" Content="取消" Visibility="Collapsed" Click="OnCancel" Style="{StaticResource GhostButtonStyle}" />
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                <Button x:Name="Cancel" Content="取消" Visibility="Collapsed" Click="OnCancel" Style="{StaticResource GhostButtonStyle}" />
+                <Button x:Name="Retry" Content="重试" Visibility="Collapsed" Click="OnRetry" Style="{StaticResource SecondaryButtonStyle}" />
+                <TextBox x:Name="FilterBox" Width="236" VerticalAlignment="Center" PlaceholderText="查找组件" AutomationProperties.Name="筛选组件或当前片单"
+                         IsSpellCheckEnabled="False" TextChanged="OnFilter" KeyDown="OnFilterKey" MaxLength="100" />
+            </StackPanel>
             <ProgressBar Grid.ColumnSpan="3" x:Name="Progress" Height="2" Visibility="Collapsed" VerticalAlignment="Bottom" Margin="0,0,0,-5" />
         </Grid>
         <ScrollViewer x:Name="StoreScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,2,12,10">
@@ -89,52 +108,46 @@
                                                           Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
                                     </ControlTemplate>
                                 </Button.Template>
-                                <Grid>
-                                    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                                    <Border Grid.RowSpan="2" CornerRadius="{StaticResource RadiusPanel}" Background="{ThemeResource SettingsCardBackgroundBrush}" />
-                                    <Grid>
-                                        <Border Background="{Binding Art}" CornerRadius="20,20,0,0" />
-                                        <Border IsHitTestVisible="False" CornerRadius="20,20,0,0">
-                                            <Border.Background>
-                                                <LinearGradientBrush StartPoint="0,.5" EndPoint="1,.5">
-                                                    <GradientStop Color="#F010192E" Offset="0" />
-                                                    <GradientStop Color="#BB142039" Offset=".37" />
-                                                    <GradientStop Color="#14101A30" Offset=".9" />
-                                                </LinearGradientBrush>
-                                            </Border.Background>
-                                        </Border>
-                                        <StackPanel VerticalAlignment="Center" Margin="22,10" Spacing="10">
-                                            <Grid ColumnSpacing="10">
-                                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                                <Border Width="36" Height="36" CornerRadius="11" Background="{Binding Tint}"
-                                                        BorderBrush="#4CFFFFFF" BorderThickness="1">
-                                                    <controls:LineIcon PathData="{Binding Icon}" IconSize="23" Foreground="White" />
-                                                </Border>
-                                                <TextBlock Grid.Column="1" Text="{Binding Origin}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                                                           Foreground="#FFF0F5FF" FontSize="{ThemeResource TypeSize15}" FontWeight="Medium" />
-                                            </Grid>
-                                            <TextBlock Text="{Binding Title}" FontFamily="{ThemeResource DisplayFontFamily}" Foreground="White"
-                                                       FontSize="{ThemeResource TypeSize25}" FontWeight="Bold" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                <Grid CornerRadius="{StaticResource RadiusPanel}" Background="{Binding Art}" Padding="20,16">
+                                    <Border Margin="-20,-16" IsHitTestVisible="False">
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0.8,0" EndPoint="0.4,1">
+                                                <GradientStop Color="#06081523" />
+                                                <GradientStop Color="#54081523" Offset=".39" />
+                                                <GradientStop Color="#E7091426" Offset=".86" />
+                                                <GradientStop Color="#FA091426" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                    </Border>
+                                    <Grid RowSpacing="10">
+                                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Border Width="38" Height="38" CornerRadius="12" Background="{Binding Tint}" BorderBrush="#65FFFFFF" BorderThickness="1">
+                                                <controls:LineIcon PathData="{Binding Icon}" IconSize="23" Foreground="White" />
+                                            </Border>
+                                            <Border VerticalAlignment="Center" Background="#C5091426" Padding="10,5" CornerRadius="10" MaxWidth="200">
+                                                <TextBlock Text="{Binding Origin}" Foreground="White" FontSize="{ThemeResource TypeSize15}" TextTrimming="CharacterEllipsis" />
+                                            </Border>
                                         </StackPanel>
+                                        <Grid Grid.Row="2" ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                            <StackPanel Spacing="5" VerticalAlignment="Bottom">
+                                                <TextBlock Text="{Binding Title}" FontFamily="{ThemeResource DisplayFontFamily}" Foreground="White"
+                                                           FontSize="{ThemeResource TypeSize25}" FontWeight="Bold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Description}" FontSize="{ThemeResource TypeSize15}" Foreground="#FFE0EAFC" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                            <Border Grid.Column="1" Background="#F2FFFFFF" Padding="13,8" CornerRadius="18" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Action}" FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold" Foreground="#FF112542" />
+                                            </Border>
+                                        </Grid>
                                     </Grid>
-                                    <Grid Grid.Row="1" MinHeight="68" Padding="20,10,16,10" ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                        <TextBlock Text="{Binding Description}" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                                   VerticalAlignment="Center" Style="{StaticResource BodyText}" />
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Action}" FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold"
-                                                       VerticalAlignment="Center" Foreground="{ThemeResource SelectionIndicatorBrush}" />
-                                            <controls:LineIcon PathData="{StaticResource IconChevronRight}" IconSize="18" Foreground="{ThemeResource SelectionIndicatorBrush}" />
-                                        </StackPanel>
-                                    </Grid>
-                                    <Border Grid.RowSpan="2" CornerRadius="{StaticResource RadiusPanel}" BorderBrush="{ThemeResource SubtleBorderBrush}"
-                                            BorderThickness="1" IsHitTestVisible="False" />
+                                    <Border Margin="-20,-16" CornerRadius="{StaticResource RadiusPanel}" BorderBrush="#40FFFFFF" BorderThickness="1" IsHitTestVisible="False" />
                                 </Grid>
                             </Button>
                         </DataTemplate>
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
-                <TextBlock Text="组件可联网。安装前请核对作者、来源和权限。" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" />
+                <Button x:Name="ResetStoreFilter" Content="没有匹配的组件 · 清除筛选" HorizontalAlignment="Center" Click="OnClearFilter" Style="{StaticResource SecondaryButtonStyle}" Visibility="Collapsed" />
             </StackPanel>
         </ScrollViewer>
         <Grid x:Name="Desk" Grid.Row="2" Visibility="Collapsed" ColumnSpacing="20">
@@ -147,11 +160,12 @@
                             <controls:AnchoredChoice x:Name="Installed" Header="组件" SelectionChanged="OnPackage" DisplayMemberPath="Title" HorizontalAlignment="Stretch" AutomationProperties.Name="已安装组件" />
                             <controls:AnchoredChoice x:Name="Modules" Header="数据源" SelectionChanged="OnModule" DisplayMemberPath="Title" HorizontalAlignment="Stretch" AutomationProperties.Name="数据源" />
                             <TextBlock x:Name="Notes" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" MaxLines="4" TextTrimming="CharacterEllipsis" />
+                            <Button x:Name="Info" Content="详情与网络" Click="OnInfo" HorizontalAlignment="Stretch" Style="{StaticResource SecondaryButtonStyle}"/>
                             <StackPanel x:Name="Fields" Spacing="12" />
-                            <Button x:Name="Run" Style="{StaticResource PrimaryButtonStyle}" Content="加载片单" Click="OnRun" HorizontalAlignment="Stretch" />
+
                         </StackPanel>
                     </ScrollViewer>
-                    <Border Grid.Row="1" Height="1" Background="{ThemeResource DividerBrush}" Margin="0,0,6,0" />
+                    <Button Grid.Row="1" x:Name="Run" Style="{StaticResource PrimaryButtonStyle}" Content="加载片单" Click="OnRun" HorizontalAlignment="Stretch" Margin="0,0,6,0" />
                     <controls:WrapPanel Grid.Row="2" HorizontalSpacing="4">
                         <Button x:Name="Pin" Content="固定" Style="{StaticResource GhostButtonStyle}" Click="OnPin" />
                         <Button x:Name="Update" Content="检查更新" Style="{StaticResource GhostButtonStyle}" Click="OnUpdate" />
@@ -161,9 +175,14 @@
                     </controls:WrapPanel>
                 </Grid>
             </controls:GlassSurface>
-            <StackPanel x:Name="DeskEmpty" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440" Spacing="14">
-                <controls:LineIcon x:Name="ModuleIcon" PathData="{StaticResource IconWidgets}" IconSize="54" HorizontalAlignment="Center" Foreground="{ThemeResource SelectionIndicatorBrush}" />
+            <StackPanel x:Name="DeskEmpty" Grid.Column="1" Canvas.ZIndex="1" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440" Spacing="14">
+                <Border x:Name="DeskArt" Width="196" Height="120" CornerRadius="22">
+                    <Border Background="#6007182C" CornerRadius="22">
+                        <controls:LineIcon x:Name="ModuleIcon" PathData="{StaticResource IconWidgets}" IconSize="48" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White" />
+                    </Border>
+                </Border>
                 <TextBlock x:Name="ModuleName" Style="{StaticResource SectionTitleText}" TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                <Button x:Name="ClearResults" Click="OnClearFilter" Content="清除筛选" HorizontalAlignment="Center" Style="{StaticResource SecondaryButtonStyle}" Visibility="Collapsed" />
             </StackPanel>
             <GridView x:Name="Results" Grid.Column="1" ItemTemplate="{StaticResource MediaTile}" IsItemClickEnabled="True" SelectionMode="None" ItemClick="OnResult"
                       SizeChanged="OnResultsSize" Loaded="OnResultsLoaded" AutomationProperties.Name="组件片单" Background="Transparent" Padding="0">

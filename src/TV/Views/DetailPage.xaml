@@ -319,24 +319,16 @@
                     </Grid>
                 </Border>
             </Grid>
-            <StackPanel x:Name="RelatedSection" Spacing="12">
+            <StackPanel x:Name="RelatedSection" Spacing="8" Visibility="Collapsed">
                 <Grid>
-                    <TextBlock Text="同站推荐" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                        <Button x:Name="PrevBatch" Click="OnRelatedScroll" Style="{StaticResource IconButtonStyle}" AutomationProperties.Name="向左翻页">
-                            <controls:LineIcon PathData="{StaticResource IconBack}" IconSize="18" />
-                        </Button>
-                        <Button x:Name="NextBatch" Click="OnRelatedScroll" Style="{StaticResource IconButtonStyle}" AutomationProperties.Name="向右翻页">
-                            <controls:LineIcon PathData="{StaticResource IconForward}" IconSize="18" />
-                        </Button>
-                    </StackPanel>
+                    <TextBlock Text="相关推荐" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center" />
+                    <controls:ShelfIndicator x:Name="RelatedHint" HorizontalAlignment="Right" />
                 </Grid>
-                <ListView x:Name="RelatedList"
-
+                <ListView x:Name="RelatedList" Loaded="OnRelatedLayout" SizeChanged="OnRelatedResize" AutomationProperties.Name="相关推荐"
                           SelectionMode="None"
                           Background="Transparent"
                           BorderThickness="0"
-                          controls:ScrollWheelBehavior.HorizontalWheelMode="ShiftOnly"
+                          controls:ScrollWheelBehavior.HorizontalWheelMode="Direct"
                           ContainerContentChanging="OnRelatedContainerChanging"
                           ScrollViewer.HorizontalScrollMode="Enabled"
                           ScrollViewer.HorizontalScrollBarVisibility="Hidden"
@@ -345,30 +337,32 @@
                           ScrollViewer.IsVerticalScrollChainingEnabled="True">
                     <ListView.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <ItemsStackPanel Orientation="Horizontal" />
+                            <ItemsWrapGrid Orientation="Vertical" MaximumRowsOrColumns="1" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem">
                             <Setter Property="Padding" Value="0" />
-                            <Setter Property="Margin" Value="0,0,18,0" />
-                            <Setter Property="HorizontalContentAlignment" Value="Left" />
-                            <Setter Property="VerticalContentAlignment" Value="Top" />
+                            <Setter Property="Margin" Value="0,0,14,0" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
                         </Style>
                     </ListView.ItemContainerStyle>
                     <ListView.ItemTemplate>
                         <DataTemplate>
-                            <Button Style="{StaticResource MediaTileStyle}" Width="{StaticResource PosterWidthCompact}"
+                            <Button Style="{StaticResource MediaTileStyle}" HorizontalAlignment="Stretch"
                                     Padding="0" Margin="0,4,0,4"
                                     BorderThickness="0"
                                     Background="Transparent"
                                     HorizontalContentAlignment="Stretch"
                                     AutomationProperties.Name="{Binding Item.Name}"
                                     Click="OnRelatedClick"
+                                    VerticalAlignment="Stretch" VerticalContentAlignment="Stretch"
                                     PointerEntered="OnRelatedIn" PointerExited="OnRelatedOut"
                                     PointerPressed="OnRelatedPressed" PointerReleased="OnRelatedReleased" PointerCanceled="OnRelatedReleased">
-                                <StackPanel Spacing="{StaticResource SpaceMini}">
-                                    <Border Height="{StaticResource PosterHeightCompact}"
+                                <Grid RowSpacing="{StaticResource SpaceMini}">
+                                    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                    <Border
                                             CornerRadius="{StaticResource RadiusCard}"
                                             BorderThickness="1"
                                             BorderBrush="{ThemeResource GlassEdgeBrush}"
@@ -390,8 +384,8 @@
                                             </Border>
                                         </Grid>
                                     </Border>
-                                    <TextBlock Text="{Binding Item.Name}" Style="{StaticResource CardTitleText}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
+                                    <TextBlock Grid.Row="1" Text="{Binding Item.Name}" ToolTipService.ToolTip="{Binding Item.Name}" Style="{StaticResource CardTitleText}" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                                </Grid>
                             </Button>
                         </DataTemplate>
                     </ListView.ItemTemplate>

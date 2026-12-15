@@ -63,7 +63,7 @@ public sealed partial class DetailPage : Page
             _observed?.SelectedCard?.SourceSite is { } site && MusicChartCatalogProvider.Supports(site) &&
             _observed.SelectedLine is null;
         var scale = Math.Max(0, AppTypography.Scale - 1);
-        var edge = width < 760 ? 16 : 30;
+        var edge = DesktopSpacing.Edge(width);
         var gap = width < 1080 ? 16 : 20;
         var column = Math.Clamp(width * .345, 352 + scale * 88, 540);
         // Retain a useful first row of episodes beside the artwork on small laptop screens.
@@ -81,10 +81,15 @@ public sealed partial class DetailPage : Page
         // Use whole rows, including the outer border and toolbars. Keep this independent
         // of the filtered count so typing in the search field cannot move the controls.
         var chrome = !stacked && column < 400 ? 190 : 198;
-        var heightBudget = Math.Min(ActualHeight - 40, (width - column - gap - edge * 2) * 1.08);
-        var rows = Math.Clamp((int)((heightBudget - chrome) / 52), 4, 9);
+        var showRow = !stacked && RelatedSection.Visibility == Visibility.Visible;
+        var shelf = MeasureShelf(width - 2 * edge);
+        var room = ActualHeight - (showRow ? shelf.Height + 90 : 40);
+        var heightBudget = Math.Min(room, (width - column - gap - edge * 2) * 1.08);
+        var rows = Math.Clamp((int)((heightBudget - chrome) / 52), 4, 15);
+        PageBody.Spacing = ActualHeight < 735 ? 12 : 20;
         HeroBanner.MinHeight = longSeries ? chrome + rows * 52 :
-            Math.Clamp(ActualHeight * (stacked || solo ? .45 : .57), 316, 492);
+            Math.Clamp(showRow ? room : ActualHeight * (stacked ? .46 : .76), 316, Math.Clamp(width * .45, 380, 840));
+        SizeRelated();
         var maxList = stacked ? 258 : longSeries ? rows * 52 : Math.Clamp(HeroBanner.MinHeight - 186, 146, 302);
         EpisodeGrid.MaxHeight = maxList;
         SourceList.MaxHeight = maxList + 42;
@@ -161,14 +166,19 @@ public sealed partial class DetailPage : Page
         }
     }
 
+    private BilibiliLibraryViewModel? _relatedLibrary;
     private void Attach(VodViewModel? model)
     {
+        if (_relatedLibrary is not null) _relatedLibrary.Videos.CollectionChanged -= OnRelatedChanged;
+        _relatedLibrary = model is null ? null : App.Window.ViewModel.LoadedBilibili;
+        if (_relatedLibrary is not null) _relatedLibrary.Videos.CollectionChanged += OnRelatedChanged;
         if (_observed is not null)
         {
             _observed.Items.CollectionChanged -= OnRelatedChanged;
             _observed.Episodes.CollectionChanged -= OnEpisodesChanged;
             _observed.PropertyChanged -= OnObservedPropertyChanged;
         }
+        CancelRelated();
         _observed = model;
         if (_observed is not null)
         {
@@ -176,7 +186,7 @@ public sealed partial class DetailPage : Page
             _observed.Episodes.CollectionChanged += OnEpisodesChanged;
             _observed.PropertyChanged += OnObservedPropertyChanged;
         }
-        if (model is null) return;
+        if (model is null) { RelatedList.ItemsSource = null; return; }
         ArrangeStage();
         UpdatePlayback();
         UpdateRelated();
@@ -204,7 +214,7 @@ public sealed partial class DetailPage : Page
     {
         if (e.PropertyName is nameof(VodViewModel.Detail) or nameof(VodViewModel.SelectedCard) or nameof(VodViewModel.SelectedLine))
             ArrangeStage();
-        if (e.PropertyName is nameof(VodViewModel.Detail) or nameof(VodViewModel.SelectedCard))
+        if (e.PropertyName is nameof(VodViewModel.Detail) or nameof(VodViewModel.SelectedCard) or nameof(VodViewModel.IsDetailLoading))
         {
             UpdateRelated();
         }
@@ -294,17 +304,118 @@ public sealed partial class DetailPage : Page
         ResizeChapters();
     }
 
+    private CancellationTokenSource? _suggestions;
+    private VodCardViewModel? _subject;
+    private VodCardViewModel[] _home = [];
+    private bool _attempted;
+    private void CancelRelated()
+    {
+        _suggestions?.Cancel();
+        _suggestions = null;
+        _subject = null;
+        _home = [];
+        _attempted = false;
+    }
+
+    private (double Width, double Height, int Columns) MeasureShelf(double width)
+    {
+        var scale = Math.Max(1, AppTypography.Scale);
+        var columns = Math.Clamp((int)Math.Round((width + 14) / (Math.Clamp(ActualHeight * .26, 176, 234) * scale)), 2, 12);
+        var dpi = XamlRoot?.RasterizationScale ?? 1;
+        var peek = RelatedList.Items.Count > columns ? Math.Clamp(width*.05,36,78) : 0;
+        var stride = Math.Max(110, Math.Floor((width + 14 - peek) / columns * dpi) / dpi);
+        var art = Math.Clamp(Math.Min((stride - 14) * .78, (ActualHeight - 610) * 2.3), 84, 254);
+        return (stride, Math.Ceiling(art + 14 + 26 * scale), columns);
+    }
+
+    private void OnRelatedLayout(object sender, RoutedEventArgs args) => SizeRelated();
+    private void OnRelatedResize(object sender, SizeChangedEventArgs args) => SizeRelated();
+    private void SizeRelated()
+    {
+        if (RelatedSection.Visibility != Visibility.Visible || RelatedList.ActualWidth <= 0) return;
+        var (w, h, count) = MeasureShelf(Math.Max(1, RelatedSection.ActualWidth));
+        RelatedList.Height = h;
+        RelatedList.Margin = new Thickness(0, 0, RelatedList.Items.Count > count ? 0 : RelatedSection.ActualWidth - count * w, 0);
+        if (RelatedList.ItemsPanelRoot is ItemsWrapGrid panel)
+        {
+            panel.ItemWidth = Math.Max(110, w);
+            panel.ItemHeight = h;
+        }
+        RelatedHint.Bind(RelatedList);
+        RelatedHint.Refresh(RelatedList.Items.Count > count);
+    }
+
     private void UpdateRelated()
     {
         if (_observed is not { } vm) return;
-        var item = vm.SelectedCard?.Item;
-        // Don't re-suggest the current title or mix a stale home shelf into local-file details.
-        var cards = vm.Items.Where(card => item != null && !vm.IsLocalDetail &&
-            card.Item.SiteKey == item.SiteKey && card.Item.Id != item.Id &&
-            !string.Equals(card.Item.Name, item.Name, StringComparison.OrdinalIgnoreCase)).Take(48).ToArray();
-        RelatedSection.Visibility = cards.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (!ReferenceEquals(_subject, vm.SelectedCard))
+        {
+            CancelRelated();
+            _subject = vm.SelectedCard;
+            VisualTreeHelpers.FindDescendant<ScrollViewer>(RelatedList)?.ChangeView(0, null, null, true);
+        }
+        var cards = Array.Empty<VodCardViewModel>();
+        if (_subject is { } card && card.Item.SiteKey is not ("" or "local"))
+        {
+            var shell = App.Window.ViewModel;
+            IEnumerable<VodCardViewModel> pool = vm.Items;
+            if (shell.HasSearch) pool = pool.Concat(shell.Search.Rows);
+            if (card.Item.SiteKey == BilibiliVodProvider.LibraryKey && shell.LoadedBilibili is { HasCurrentAccount: true } bili)
+                pool = pool.Concat(bili.Videos);
+            var focus = vm.Detail is { } loaded && loaded.SiteKey == card.Item.SiteKey && loaded.Id == card.Item.Id ? loaded : card.Item;
+            cards = pool.Concat(_home)
+                .Where(c => ReferenceEquals(c.SourceSite, card.SourceSite) && c.Item.SiteKey == card.Item.SiteKey &&
+                    !string.IsNullOrWhiteSpace(c.Item.Id) && c.Item.Id != card.Item.Id && !string.IsNullOrWhiteSpace(c.Item.Name) &&
+                    !string.Equals(c.Item.Name.Trim(), card.Item.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                .DistinctBy(c => c.Item.Id).DistinctBy(c => c.Item.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(c => Affinity(focus, c.Item)).Take(48).ToArray();
+            if (!_attempted && !vm.IsDetailLoading && vm.Detail != null && cards.Length < 8 &&
+                card.SourceSite is { PickerAvailable: true, Tool: SourceTool.None } site &&
+                !MusicChartCatalogProvider.Supports(site) && !NativeVodProviderRouter.IsLiveRoom(site) &&
+                ReferenceEquals(App.Services.Config.FindSite(site.Key), site))
+            {
+                _attempted = true;
+                _ = SupplementAsync(site, card);
+            }
+        }
+        var visible = cards.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var changed = RelatedSection.Visibility != visible;
+        RelatedSection.Visibility = visible;
         if (RelatedList.ItemsSource is not VodCardViewModel[] prior || !prior.SequenceEqual(cards))
             RelatedList.ItemsSource = cards;
+        if (changed) ArrangeStage();
+        else SizeRelated();
+    }
+
+    private static int Affinity(VodItem a, VodItem b)
+    {
+        static bool Same(string? x, string? y) => !string.IsNullOrWhiteSpace(x) && x.Equals(y, StringComparison.OrdinalIgnoreCase);
+        return (Same(a.TypeName, b.TypeName) ? 8 : 0) + (Same(a.Director, b.Director) ? 4 : 0)
+             + (Same(a.Area, b.Area) ? 2 : 0) + (Same(a.Year, b.Year) ? 1 : 0);
+    }
+
+    private async Task SupplementAsync(SourceSite site, VodCardViewModel subject)
+    {
+        using var request = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        _suggestions = request;
+        try
+        {
+            await Task.Delay(200, request.Token);
+            var home = await App.Services.Vod.GetHomeAsync(site, request.Token);
+            if (!IsLoaded || request.IsCancellationRequested || !ReferenceEquals(_subject, subject) ||
+                !ReferenceEquals(App.Services.Config.FindSite(site.Key), site)) return;
+            _home = home.List.Where(item => string.IsNullOrEmpty(item.SiteKey) || item.SiteKey == site.Key).Take(80).Select(item =>
+            {
+                var copy = item.Copy();
+                copy.SiteKey = site.Key;
+                copy.SiteName = site.Name;
+                return new VodCardViewModel(copy, App.Services);
+            }).ToArray();
+            UpdateRelated();
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception ex) { Diagnostics.Log($"相关推荐不可用 {ex.GetType().Name}"); }
+        finally { if (ReferenceEquals(request, _suggestions)) _suggestions = null; }
     }
 
     private void OnSourcePicked(object sender, ItemClickEventArgs e)
@@ -402,13 +513,6 @@ public sealed partial class DetailPage : Page
     {
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _relatedCards.Reset(card);
-    }
-
-    private void OnRelatedScroll(object sender, RoutedEventArgs e)
-    {
-        if (VisualTreeHelpers.FindDescendant<ScrollViewer>(RelatedList) is not { } scroll) return;
-        var distance = Math.Max(152, scroll.ViewportWidth - 128) * (ReferenceEquals(sender, PrevBatch) ? -1 : 1);
-        scroll.ChangeView(Math.Clamp(scroll.HorizontalOffset + distance, 0, Math.Max(0, scroll.ScrollableWidth)), null, null, !MotionService.CanAnimate);
     }
 
     private void OnSearchTitleClick(object sender, RoutedEventArgs e)

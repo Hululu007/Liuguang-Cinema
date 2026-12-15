@@ -7,6 +7,20 @@ namespace TV.Services.Widgets;
 internal static class WidgetStore
 {
     private const string BaseUrl = "https://raw.githubusercontent.com/binchen6/Liuguang-Cinema/main/src/TV/Assets/Widgets/";
+    private static readonly Dictionary<string,Queue<string>> Runs = new(StringComparer.Ordinal);
+    internal static string[] Recent(WidgetPackage p)
+    {
+        lock (Runs) return Runs.TryGetValue(p.Digest, out var log) ? log.Reverse().ToArray() : [];
+    }
+    private static void Record(WidgetPackage p, WidgetModule module, string result)
+    {
+        lock (Runs)
+        {
+            if (!Runs.TryGetValue(p.Digest, out var log)) Runs[p.Digest] = log = new();
+            while (log.Count >= 24) log.Dequeue();
+            log.Enqueue($"{DateTime.Now:HH:mm:ss}  {module.Title}  ·  {result}");
+        }
+    }
     private static readonly string Root = Path.Combine(AppPaths.Root, "widgets");
     private static readonly SemaphoreSlim Gate = new(1, 1);
     // Session-only values are scoped to one installation. Never persist input or share it across updates.
@@ -27,7 +41,7 @@ internal static class WidgetStore
 
     internal static readonly WidgetListing[] Featured =
     [
-        new("liuguang.calendar", "番剧日历", "一周新番与评分", BaseUrl + "calendar.js", "", "calendar"),
+        new("liuguang.calendar", "番剧日历", "每日放送、口碑与新番检索", BaseUrl + "calendar.js", "", "calendar"),
         new("liuguang.series", "环球剧集", "各地节目表与剧名搜索", BaseUrl + "series.js", "", "series"),
         new("liuguang.film", "光影年表", "从默片到数字电影", BaseUrl + "film.js", "", "film"),
         new("liuguang.double", "双片联映", "一个主题，两部电影", BaseUrl + "double.js", "", "double"),
@@ -168,6 +182,11 @@ internal static class WidgetStore
                 token.ThrowIfCancellationRequested();
                 File.Move(temp, path, previous is not null);
                 Discard(next.Info.Id);
+                if (previous != null)
+                {
+                    try { WidgetProxy.Clear(previous); }
+                    catch (Exception ex) { Diagnostics.Log("旧组件网络配置清理失败 " + ex.GetType().Name); }
+                }
             }
             finally { File.Delete(temp); }
         }
@@ -183,7 +202,9 @@ internal static class WidgetStore
             if ((await ReadFileAsync(file, token).ConfigureAwait(false)).Digest != current.Digest)
                 throw new InvalidDataException("组件已经变更，请刷新。");
             token.ThrowIfCancellationRequested();
+            WidgetProxy.Clear(current);
             File.Delete(file);
+            lock (Runs) Runs.Remove(current.Digest);
             Discard(current.Info.Id);
         }
         finally { Gate.Release(); }
@@ -214,11 +235,18 @@ internal static class WidgetStore
             await CheckSessionAsync().ConfigureAwait(false);
             string? pending = null;
             var data = await WidgetWorker.EvaluateAsync(package.Source, module.Function, args, token, session.State,
-                state => pending = state, module.TimeoutSeconds).ConfigureAwait(false);
+                state => pending = state, module.TimeoutSeconds, WidgetProxy.Read(package)).ConfigureAwait(false);
             var rows = WidgetFormat.Media(data, module.IsCategory);
             await CheckSessionAsync().ConfigureAwait(false);
             if (pending is not null) session.State = pending;
+            Record(package,module,$"{rows.Length} 条");
             return rows;
+        }
+        catch (Exception ex)
+        {
+            Record(package,module,token.IsCancellationRequested ? "已取消" :
+                ex is InvalidDataException ? ex.Message : ex is TimeoutException ? "响应超时" : "运行失败");
+            throw;
         }
         finally
         {

@@ -435,8 +435,12 @@ public sealed class SourceHttpClient : IDisposable
         ConnectPublicCoreAsync(context, DnsResolverService.WidgetPublicDns,
             context.InitialRequestMessage.RequestUri?.Scheme == "https" ? HttpClient.DefaultProxy : null, token);
 
+    internal static ValueTask<Stream> ConnectWidgetTunnelAsync(SocketsHttpConnectionContext context, CancellationToken token,
+        Func<IPEndPoint,CancellationToken,ValueTask<Stream>> tunnel) =>
+        ConnectPublicCoreAsync(context, DnsResolverService.WidgetPublicDns, null, token, tunnel);
+
     private static async ValueTask<Stream> ConnectPublicCoreAsync(SocketsHttpConnectionContext context, int fallbackResolver,
-        IWebProxy? systemProxy, CancellationToken token)
+        IWebProxy? systemProxy, CancellationToken token, Func<IPEndPoint,CancellationToken,ValueTask<Stream>>? tunnel = null)
     {
         var host = context.DnsEndPoint.Host;
         var origin = context.InitialRequestMessage.RequestUri;
@@ -454,7 +458,7 @@ public sealed class SourceHttpClient : IDisposable
             addresses = await ResolvePublicDnsAsync(host, fallbackResolver, token).ConfigureAwait(false);
         var routeOrigin = fallbackResolver == DnsResolverService.WidgetPublicDns
             ? new Uri(origin.GetLeftPart(UriPartial.Authority)) : origin;
-        return await PublicHttpRoute.OpenAsync(routeOrigin, addresses, systemProxy, token).ConfigureAwait(false);
+        return await PublicHttpRoute.OpenAsync(routeOrigin, addresses, systemProxy, token, tunnel).ConfigureAwait(false);
     }
 
     private static readonly HttpClient PublicDnsHttp = new(new SocketsHttpHandler

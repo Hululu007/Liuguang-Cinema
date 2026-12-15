@@ -327,6 +327,23 @@ internal static class WidgetRegressions
         {
             var featured = await WidgetStore.FromListingAsync(listing, ct);
             check(featured.Info.Id == listing.Id, $"built-in {listing.Id} preview offline");
+            if (listing.Resource == "double")
+            {
+                var proxy = new WidgetProxy("socks5://127.0.0.1:7890","qa-user","qa-value");
+                proxy.Save(featured);
+                try
+                {
+                    var protectedText = WidgetProxy.Read(featured)!;
+                    var restored = WidgetProxy.Decode(protectedText);
+                    check(!protectedText.Contains("qa-value") && restored.Username == "qa-user" &&
+                        restored.Password == "qa-value" && restored.Endpoint().Port == 7890 &&
+                        WidgetProxy.Read(featured with { Digest = "next" }) == null,
+                        "Widget proxy settings are encrypted and isolated by installation digest");
+                }
+                finally { WidgetProxy.Clear(featured); }
+                await Reject(() => Task.FromResult(new WidgetProxy("http://example.com:80","user","test").Endpoint()),
+                    "Remote proxy authentication requires transport encryption");
+            }
             if (verifyPublished)
             {
                 // Only valid on the release commit after main has been pushed. Exercise
@@ -365,6 +382,13 @@ internal static class WidgetRegressions
                 check(page.Length > 0, $"widget {listing.Id} returned {page.Length} real items");
                 if (listing.Resource is "calendar" or "series")
                 {
+                    if (listing.Resource == "calendar")
+                    {
+                        var ranked = await WidgetStore.RunAsync(featured, featured.Info.Modules.Single(m=>m.Id=="popular"),blank,1,ct);
+                        var days = await WidgetStore.RunAsync(featured,featured.Info.Modules.Single(m=>m.Id=="days"),blank,1,ct);
+                        check(ranked.Length > 0 && days.Length == 7 && days[0].Category!.Targets(featured.Info).Single().Id == "week",
+                            "Bangumi ranked calendar and weekday drill-down");
+                    }
                     var posters = page.Where(item => item.Poster.Length > 0).Select(item => item.Poster).ToArray();
                     check(posters.Length > 0, $"widget {listing.Id} exposes {posters.Length} public HTTPS posters");
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));

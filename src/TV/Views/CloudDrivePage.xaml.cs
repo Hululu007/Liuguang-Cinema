@@ -119,11 +119,10 @@ public sealed partial class CloudDrivePage : Page
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
         var width = e.NewSize.Width;
-        var edge = width < 800 ? 15 : width < 1080 ? 22 : 30;
-        CloudRoot.Padding = new Thickness(edge, 12, edge, 22);
+        CloudRoot.Padding = DesktopSpacing.Body(width, e.NewSize.Height);
         CloudRoot.ColumnSpacing = width < 900 ? 12 : 20;
-        AccountColumn.Width = new GridLength(width < 860 ? 170 : width < 1100 ? 196 : 224);
-        SearchBox.Width = width < 760 ? 150 : width < 1000 ? 192 : 236;
+        AccountColumn.Width = new GridLength(Math.Clamp(width * .184, 164, 288));
+        SearchBox.Width = Math.Clamp(width * .2, 146, 320);
     }
 
     private static int DestinationIndex(CloudDriveViewModel vm)

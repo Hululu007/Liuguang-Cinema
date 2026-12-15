@@ -62,7 +62,7 @@ public sealed partial class SettingsPage : Page
         // across the rail instead of leaving a large blank block underneath the last section.
         var scale = Math.Max(1, AppTypography.Scale);
         var compact = width < 720 * scale;
-        var edge = width < 520 ? 16 : compact ? 22 : 30;
+        var edge = DesktopSpacing.Edge(width);
         var top = Math.Round(Math.Clamp((height - 475) * .14, 8, 46));
         var gap = height < 525 ? 12 : 22;
         var header = Math.Max(44, Math.Ceiling(40 * scale));
@@ -70,7 +70,7 @@ public sealed partial class SettingsPage : Page
         SettingsRootGrid.Padding = new Thickness(edge, top, edge, 12);
         SettingsRootGrid.RowSpacing = gap;
         SettingsHeader.MinHeight = header;
-        SettingFinder.Width = Math.Clamp(width * .32, 150, 312);
+        SettingFinder.Width = Math.Clamp(width * .29, 150, 392);
         SettingsBody.ColumnSpacing = compact ? 12 : 24;
         SettingFinder.Margin = new Thickness(0, 0, end, 0);
         SettingsScroller.Padding = new Thickness(0, 0, end, 0);

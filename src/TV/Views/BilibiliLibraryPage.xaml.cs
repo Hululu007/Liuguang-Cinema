@@ -68,8 +68,7 @@ public sealed partial class BilibiliLibraryPage : Page
         var width = args.NewSize.Width;
         var compact = width < 890 * AppTypography.Scale;
         var small = width < 680 * AppTypography.Scale;
-        var edge = width < 800 ? 15 : width < 1080 ? 22 : 30;
-        RootLayout.Padding = new Thickness(edge, 12, edge, 22);
+        RootLayout.Padding = DesktopSpacing.Body(width, args.NewSize.Height);
         Header.RowSpacing = compact ? 12 : 0;
         Header.ColumnSpacing = small ? 8 : 16;
         AccountLabel.MaxWidth = small ? 106 : 188;

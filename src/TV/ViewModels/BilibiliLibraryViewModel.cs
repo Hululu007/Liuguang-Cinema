@@ -206,6 +206,8 @@ public sealed partial class BilibiliLibraryViewModel : ObservableObject, IDispos
     [RelayCommand]
     private Task MoreAsync() => _active && HasMore && !Busy ? LoadAsync(append: true) : Task.CompletedTask;
 
+    internal bool HasCurrentAccount => _identity?.Revision == _account.AccountRevision;
+
     internal void Open(VodCardViewModel card)
     {
         if (_active && _identity?.Revision == _account.AccountRevision && Videos.Contains(card))

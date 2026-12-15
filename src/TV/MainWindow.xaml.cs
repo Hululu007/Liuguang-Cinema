@@ -158,7 +158,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 page.DataContext = _currentTag switch
                 {
                     "live" => ViewModel.Live, "library" => ViewModel.Library, "bilibili" => ViewModel.Bilibili, "settings" => ViewModel.Settings,
-                    "widgets" => null, "player" => ViewModel.Player, "search" => ViewModel.Search, "cloud" => ViewModel.CloudDrive, _ => ViewModel.Vod
+                    "boards" or "widgets" => null, "player" => ViewModel.Player, "search" => ViewModel.Search, "cloud" => ViewModel.CloudDrive, _ => ViewModel.Vod
                 };
                 if (page is Page { NavigationCacheMode: not Microsoft.UI.Xaml.Navigation.NavigationCacheMode.Disabled } cached &&
                     _detachedPages.Remove(page.GetType(), out var previousAppearance) && previousAppearance != Appearance)
@@ -488,6 +488,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             "live" => typeof(LivePage),
             "cast" => typeof(CastPage),
+            "boards" => typeof(WidgetBoardPage),
             "widgets" => typeof(WidgetsPage),
             "library" => typeof(LibraryPage),
             "bilibili" => typeof(BilibiliLibraryPage),
@@ -541,6 +542,7 @@ public sealed partial class MainWindow : Window, IDisposable
         MotionService.FadeOpacity(SettingsSelectionPlate, isSettings ? 1f : 0f, 160);
         UpdateSettingsButtonForeground(isSettings);
         if (tag == "detail") return;
+        if (tag == "boards") tag = "widgets";
         if (!isSettings && tag != "search" && !PrimaryTags.Contains(tag)) return;
         _syncingNav = true;
         try

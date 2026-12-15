@@ -17,6 +17,9 @@ internal static class DesktopRegressions
               .All(error => AudioEndpoint.ClassifyError(unchecked((int)error)) == AudioEndpoint.Readiness.Unavailable) &&
               AudioEndpoint.ClassifyError(unchecked((int)0x88890008)) == AudioEndpoint.Readiness.Unknown,
             "Only missing/blocked endpoints trigger video-only fallback, not a warm-up format mismatch");
+        check(Enum.GetValues<AudioEndpoint.Readiness>().All(state => !AudioEndpoint.RequiresFallback(state, 1) &&
+              AudioEndpoint.RequiresFallback(state, 0) == (state is AudioEndpoint.Readiness.Timeout or AudioEndpoint.Readiness.Unavailable)),
+            "DirectSound still attempts playback on an unavailable WASAPI probe");
         var warming = new TaskCompletionSource<AudioEndpoint.Readiness>(TaskCreationOptions.RunContinuationsAsynchronously);
         check(AudioEndpoint.WaitAsync(warming.Task, TimeSpan.FromMilliseconds(15), CancellationToken.None)
                   .GetAwaiter().GetResult() == AudioEndpoint.Readiness.Timeout && !warming.Task.IsCompleted,

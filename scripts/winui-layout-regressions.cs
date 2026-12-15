@@ -109,7 +109,13 @@ public sealed partial class MainWindow
                 throw new InvalidOperationException("stale settings or search focus");
             Write(new { offers = cards.Length, first, store.ActualWidth });
             if (cards.Length != 6 || first != 3) throw new InvalidOperationException("featured store layout");
-            var tile = cards.Single(c => c.Tag is WidgetsPage.Offer { Title: "双片联映", Action: "预览" });
+            var filter = Find<TextBox>("FilterBox");
+            filter.Text = "不存在的组件";
+            await WaitUntil(() => Find<Button>("ResetStoreFilter").Visibility == Visibility.Visible, "empty market filter");
+            filter.Text = "双片";
+            await WaitUntil(() => LayoutElements(store).OfType<Button>().Any(b => b.Tag is WidgetsPage.Offer { Title: "双片联映" } && b.ActualWidth > 0), "filter offers");
+            await Task.Delay(180);
+            var tile = LayoutElements(store).OfType<Button>().Single(c => c.Tag is WidgetsPage.Offer { Title: "双片联映", Action: "预览" } && c.ActualWidth > 0);
             Activate(tile);
             await Confirm("安装");
             var desk = Find<Grid>("Desk");
@@ -118,7 +124,15 @@ public sealed partial class MainWindow
             await WaitUntil(() => desk.Visibility == Visibility.Visible && run.IsEnabled, "installed widget");
             Activate(run);
             await WaitUntil(() => results.Items.Count == 2 && run.IsEnabled, "double feature items");
+            if (filter.Text.Length != 0) throw new InvalidOperationException("Filter leaked to results");
             await Capture("fixture-widget-results");
+            var firstTitle = ((Services.Widgets.WidgetMedia)results.Items[0]).Title;
+            filter.Text = firstTitle;
+            await WaitUntil(() => results.Items.Count == 1, "filter results");
+            filter.Text = "没有这条数据";
+            await WaitUntil(() => results.Items.Count == 0 && Find<Button>("ClearResults").Visibility == Visibility.Visible, "empty media filter");
+            Activate(Find<Button>("ClearResults"));
+            await WaitUntil(() => results.Items.Count == 2, "reset results filter");
             var theme = Find<StackPanel>("Fields").Children.OfType<AnchoredChoice>().Single();
             theme.SelectedIndex = 1;
             await WaitUntil(() => results.Items.Count == 0, "reset widget selection");
@@ -137,6 +151,9 @@ public sealed partial class MainWindow
             Write(new { category = true, categoryGrid.ItemWidth, categoryGrid.ItemHeight, bottom, viewport = results.ActualHeight });
             if (end.ActualHeight is < 48 or > 92 || bottom > results.ActualHeight)
                 throw new InvalidOperationException("category rows retained poster dimensions");
+            filter.Text = "音乐";
+            await WaitUntil(() => results.Items.Count == 1, "filter category");
+            await Task.Delay(160);
             var music = LayoutElements(results).OfType<Button>().First(b =>
                 b.DataContext is Services.Widgets.WidgetMedia { Title: "音乐", Category: not null });
             Activate(music);
@@ -147,9 +164,11 @@ public sealed partial class MainWindow
             if (results.ContainerFromIndex(1) is not GridViewItem { ActualHeight: >= 140 })
                 throw new InvalidOperationException("media rows retained category dimensions");
             GoBack();
-            await WaitUntil(() => modules.SelectedIndex == 1 && results.Items.Count == 8 &&
+            await WaitUntil(() => modules.SelectedIndex == 1 && results.Items.Count == 1 && filter.Text == "音乐" &&
                 back.Visibility == Visibility.Collapsed && _currentTag == "widgets", "category back");
-            Write(new { widgetCategory = true });
+            filter.Text = "";
+            await WaitUntil(() => results.Items.Count == 8, "restore category list");
+            Write(new { widgetCategory = true, widgetFilter = true });
             var pin = Find<Button>("Pin");
             Activate(pin);
             await WaitUntil(() => pin.Content as string == "取消固定", "pin widget");
@@ -160,6 +179,41 @@ public sealed partial class MainWindow
                 !string.IsNullOrEmpty(await App.Services.Database.GetSettingAsync("widgets.pinned-module")))
                 throw new InvalidOperationException("widget uninstall retained state");
             Write(new { widgetUi = true });
+            var pack = await Services.Widgets.WidgetStore.FromListingAsync(
+                Services.Widgets.WidgetStore.Featured.Single(x => x.Resource == "double"), default);
+            await Services.Widgets.WidgetStore.SaveAsync(pack,null,default);
+            var shelf = new Services.Widgets.WidgetShelf(pack.Info.Id, "program", pack.Digest, "双片联映", 0, 1, true,
+                Filters: new() { ["theme"] = "父辈的背影" });
+            var types = new Services.Widgets.WidgetShelf(pack.Info.Id,"moods",pack.Digest,"从类型挑选",1);
+            var boards = new Services.Widgets.WidgetBoards([new("周末放映室", [shelf with { Span = 500 },types with { Span = 500 },
+                shelf with { Layout = 2, Title = "图文片单" }])],0);
+            await boards.SaveAsync(default);
+            Navigate("boards");
+            await WaitUntil(() => ContentFrame.Content is WidgetBoardPage b && LayoutElements(b).OfType<ListView>()
+                .Count(v => v.Items.Count > 0) == 3, "widget channels");
+            await Capture("channels",630);
+            if (ContentFrame.Content is not WidgetBoardPage channels ||
+                !LayoutElements(channels).OfType<TextBlock>().Any(t => t.Text == "大鱼" && t.ActualWidth > 15))
+                throw new InvalidOperationException("channel filter rendering");
+            channels.CheckDraft();
+            if (Environment.GetEnvironmentVariable("TV_QA_BOARD_EDIT") == "1")
+            {
+                Write(new { manualLayout = true });
+                for (var tick = 0; tick < 340 && !File.Exists(Path.Combine(root,"resume.qa")); tick++) await Task.Delay(250);
+            }
+            for (var size = 0; size < 3; size++)
+            {
+                var examples = Enumerable.Range(0,8).Select(n => types with { Layout = n, Size = size, Span = 500, Title = "样式 " + (n+1) }).ToArray();
+                await channels.CheckVariantsAsync(new Services.Widgets.WidgetBoard("样式测试",examples),Capture);
+            }
+            Navigate("widgets");
+            await Task.Delay(380);
+            await Services.Widgets.WidgetStore.RemoveAsync(pack,default);
+            Navigate("boards");
+            await WaitUntil(() => ContentFrame.Content is WidgetBoardPage b &&
+                LayoutElements(b).OfType<TextBlock>().Any(t => t.Text.Contains("请安装对应组件")), "missing module");
+            await new Services.Widgets.WidgetBoards([],0).SaveAsync(default);
+            Write(new { widgetBoard = true });
         }
 
         async Task CheckMusicCatalog()
@@ -200,8 +254,17 @@ public sealed partial class MainWindow
         async Task DetailCheck(string name)
         {
             var vod = ViewModel.Vod;
+            await WaitUntil(() => !vod.IsLoading, "initial home request");
             var episodes = string.Join('#', Enumerable.Range(1, 122)
                 .Select(i => $"第{i:D3}集$https://example.invalid/{i}.mp4"));
+            var related = new List<string> { "追光日记", "冰原之上", "海风与山脊", "远方的岛", "冬日来信", "松林夜航", "蓝色海湾", "四季之歌", "城市微光", "海平面", "极地生活", "不眠之城", "追光日记" }
+                .Select((title, index) => new ViewModels.VodCardViewModel(new VodItem
+                {
+                    Name = title, Id = "qa-related-" + index,
+                    SiteKey = Services.Vod.Native.BilibiliVodProvider.LibraryKey,
+                    TypeName = index % 2 == 0 ? "纪录片" : "剧情", Year = "2026"
+                }, App.Services)).ToArray();
+            foreach (var suggestion in related) vod.Items.Add(suggestion);
             vod.SelectedCard = new ViewModels.VodCardViewModel(new VodItem
             {
                 Id = "ss39110", SiteKey = Services.Vod.Native.BilibiliVodProvider.LibraryKey, SiteName = "哔哩哔哩",
@@ -224,6 +287,24 @@ public sealed partial class MainWindow
             if (search.ActualWidth < 80 || reverse.ActualWidth < 50 || section.ActualWidth < 45 ||
                 picker.ActualHeight < 20 || download.ActualHeight < 20)
                 throw new InvalidOperationException($"episode tools {search.ActualWidth}/{reverse.ActualWidth}/{section.ActualWidth}/{picker.ActualHeight}/{download.ActualHeight}");
+            var row = (ListView)page.FindName("RelatedList");
+            var sectionRow = (StackPanel)page.FindName("RelatedSection");
+            if (row.Items.Count != 12 || row.ItemsPanelRoot is not ItemsWrapGrid { MaximumRowsOrColumns: 1 } strip ||
+                row.Items[1] is not ViewModels.VodCardViewModel { Item.TypeName: "纪录片" } ||
+                strip.ItemWidth < 110 || sectionRow.Visibility != Visibility.Visible)
+                throw new InvalidOperationException("detail suggestions, deduplication or priority");
+            Write(new { shelf = name, row.ActualHeight, strip.ItemWidth, top = sectionRow.TransformToVisual(ShellRoot).TransformPoint(default).Y });
+            if (name == "summer" && AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { IsMaximizable: true } window)
+            {
+                window.Maximize();
+                await Capture("wide-detail", 680);
+                var bottom = sectionRow.TransformToVisual(ShellRoot).TransformPoint(default).Y + sectionRow.ActualHeight;
+                Write(new { shelf = "maximized", bottom, ShellRoot.ActualHeight, strip.ItemWidth });
+                if (strip.MaximumRowsOrColumns != 1 || row.Items.Count != 12 || strip.ItemWidth < 110)
+                    throw new InvalidOperationException("maximized shelf");
+                window.Restore();
+                await Task.Delay(520);
+            }
             var grid = (GridView)page.FindName("EpisodeGrid");
             var firstRow = grid.TransformToVisual(ShellRoot).TransformPoint(default).Y + 52;
             Write(new { name, firstRow, grid.ActualHeight, grid.ActualWidth, view = ShellRoot.ActualHeight });
@@ -252,6 +333,7 @@ public sealed partial class MainWindow
             Write(new { detail = name, groups, current = vod.CurrentEpisode.Name });
             GoBack();
             await Task.Delay(350);
+            foreach (var suggestion in related) vod.Items.Remove(suggestion);
             if (_currentTag != "vod") throw new InvalidOperationException("lost detail origin");
         }
 

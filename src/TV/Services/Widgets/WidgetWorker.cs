@@ -28,11 +28,11 @@ internal static class WidgetWorker
     internal const int MaxSource = 512 * 1024;
     private const int MaxResult = 2 * 1024 * 1024;
     private static readonly SemaphoreSlim Slots = new(2, 2);
-    private sealed record Job(string Source, string? Function, string Parameters, string Storage, int TimeoutSeconds);
+    private sealed record Job(string Source, string? Function, string Parameters, string Storage, int TimeoutSeconds, string? Proxy);
 
     // A fresh child per request. Do not send any script until the OS limit is in force.
     internal static async Task<JsonElement> EvaluateAsync(string source, string? function, string parameters, CancellationToken token,
-        string storage = "[]", Action<string>? onStorage = null, int timeoutSeconds = 22)
+        string storage = "[]", Action<string>? onStorage = null, int timeoutSeconds = 22, string? proxy = null)
     {
         if (Encoding.UTF8.GetByteCount(source) is 0 or > MaxSource || parameters.Length > 32768 || storage.Length > 32768)
             throw new InvalidDataException("组件脚本或参数大小超出限制。");
@@ -61,7 +61,7 @@ internal static class WidgetWorker
                 throw new Win32Exception(error, "无法设置组件资源上限。");
             }
             using var abort = ct.Register(static value => ((IDisposable)value!).Dispose(), job);
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(new Job(source, function, parameters, storage, timeoutSeconds));
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new Job(source, function, parameters, storage, timeoutSeconds, proxy));
             await process.StandardInput.BaseStream.WriteAsync(bytes, ct).ConfigureAwait(false);
             process.StandardInput.Close();
             var output = process.StandardOutput.BaseStream;
@@ -77,7 +77,11 @@ internal static class WidgetWorker
             if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("__failure", out var code))
                 throw new InvalidDataException(code.GetString() switch
                 {
-                    "network" => "组件网络请求失败，请检查网络和数据源。仅支持公网 HTTP 与 HTTPS。",
+                    "network" => "无法连接数据源，请检查网络或组件代理后重试。",
+                    "policy" => "地址、重定向或响应大小超出组件网络限制。",
+                    "proxy" => "无法使用代理，请检查组件网络设置或系统代理。",
+                    "tls" => "无法建立安全连接，请检查证书或代理。",
+                    "dns" => "数据源域名解析失败，请检查 DNS。",
                     "tmdb-auth" => "TMDB 未接受请求（401）。此数据源需要有效的 TMDB 授权。",
                     "auth" => "数据源要求授权（401），组件不会共享客户端登录状态。",
                     "forbidden" => "数据源拒绝了请求（403）。",
@@ -124,6 +128,11 @@ internal static class WidgetWorker
             }
             var job = JsonSerializer.Deserialize<Job>(buffer.ToArray())!;
             if (Encoding.UTF8.GetByteCount(job.Source) > MaxSource) return 2;
+            if (job.Function != null && job.Proxy != null)
+            {
+                failure = "proxy";
+                WidgetNetwork.WorkerProxy = WidgetProxy.Decode(job.Proxy);
+            }
             using var engine = new Engine(o =>
             {
                 o.DisableStringCompilation().LimitMemory(64 * 1024 * 1024).MaxStatements(400000)
@@ -157,7 +166,19 @@ internal static class WidgetWorker
                     return JsonSerializer.Serialize(new { statusCode = response.Code, text,
                         headers = response.Headers.ToDictionary(x => x.Key, x => string.Join(", ", x.Value)) });
                 }
-                catch (Exception) { requestIssue = "network"; return "null"; }
+                catch (Exception ex)
+                {
+                    requestIssue = ex switch
+                    {
+                        OperationCanceledException => "timeout",
+                        InvalidDataException => "policy",
+                        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "tls",
+                        HttpRequestException { HttpRequestError: HttpRequestError.ProxyTunnelError } => "proxy",
+                        HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError } => "dns",
+                        _ => job.Proxy != null ? "proxy" : "network"
+                    };
+                    return "null";
+                }
             }
             var nodes = new List<INode?>();
             string Dom(string json)

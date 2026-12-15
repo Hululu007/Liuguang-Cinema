@@ -138,7 +138,7 @@ public sealed partial class CastPage : Page, IDisposable
 
     private void UpdateLayoutForSize(double width)
     {
-        var narrow = width < 860 && !_fullScreen;
+        var narrow = width < 860 * Math.Max(1, AppTypography.Scale) && !_fullScreen;
         BodyLeftColumn.Width = new GridLength(1, GridUnitType.Star);
         BodyStageColumn.Width = narrow || _fullScreen ? new GridLength(0) :
             new GridLength(Math.Clamp(width * .27, 304, 420));
@@ -148,7 +148,7 @@ public sealed partial class CastPage : Page, IDisposable
         BodyGrid.RowSpacing = narrow ? 12 : 0;
         Grid.SetRow(CastScroll, narrow ? 1 : 0);
         Grid.SetColumn(CastScroll, narrow ? 0 : 1);
-        if (!_fullScreen) PageLayout.Padding = narrow ? new Thickness(16, 8, 16, 12) : _pagePadding;
+        if (!_fullScreen) PageLayout.Padding = DesktopSpacing.Body(width, ActualHeight);
         Radar.Visibility = narrow && ActualHeight < 480 ? Visibility.Collapsed : Visibility.Visible;
     }
 

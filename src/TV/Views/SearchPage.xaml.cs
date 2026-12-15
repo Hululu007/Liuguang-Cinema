@@ -324,7 +324,13 @@ public sealed partial class SearchPage : Page
     private void OnLayoutSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (e.NewSize.Width < 1) return;
-        var width = Math.Round(Math.Clamp(e.NewSize.Width * .195, 208, 308));
+        if (sender is Grid layout)
+        {
+            layout.Padding = DesktopSpacing.Body(e.NewSize.Width, e.NewSize.Height);
+            layout.ColumnSpacing = e.NewSize.Width < 990 ? 12 : 20;
+            layout.RowSpacing = e.NewSize.Height < 570 ? 8 : 14;
+        }
+        var width = Math.Round(Math.Clamp(e.NewSize.Width * .2, 176, 352));
         if (Math.Abs(ScopeColumn.Width.Value - width) > .5) ScopeColumn.Width = new GridLength(width);
     }
 

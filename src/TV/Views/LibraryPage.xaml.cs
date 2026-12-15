@@ -324,7 +324,7 @@ public sealed partial class LibraryPage : Page
         BiliEntryLabel.Visibility = width < 560 * AppTypography.Scale ? Visibility.Collapsed : Visibility.Visible;
         var mediaToolbarNarrow = width < 1100 * AppTypography.Scale;
         var veryNarrow = width < 540;
-        RootLayout.Padding = veryNarrow ? new Thickness(16, 8, 16, 20) : new Thickness(30, 12, 30, 22);
+        RootLayout.Padding = DesktopSpacing.Body(width, e.NewSize.Height);
         var stacked = width < 990 * AppTypography.Scale;
         Grid.SetColumnSpan(SegmentTrack, stacked ? 2 : 1);
         Grid.SetColumn(TabTools, stacked ? 0 : 1);

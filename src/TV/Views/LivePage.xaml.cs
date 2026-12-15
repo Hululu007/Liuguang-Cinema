@@ -131,7 +131,7 @@ public sealed partial class LivePage : Page
     private void ApplyLayout(double width)
     {
         if (DataContext is not LiveViewModel model) return;
-        LiveRoot.Padding = new Thickness(width < 980 ? 18 : 30, 12, width < 980 ? 18 : 30, 22);
+        LiveRoot.Padding = DesktopSpacing.Body(width, ActualHeight);
         StreamLabel.Visibility = width < 800 ? Visibility.Collapsed : Visibility.Visible;
         if (!model.IsLoading && model.HasChannels) DispatcherQueue.TryEnqueue(ResizeChannels);
         BodyGrid.Visibility = model.NeedsSources ? Visibility.Collapsed : Visibility.Visible;
@@ -149,7 +149,7 @@ public sealed partial class LivePage : Page
             _stage = 0;
             return;
         }
-        _narrow = width > 0 && width < 800;
+        _narrow = width > 0 && width < 828 * Math.Max(1, Controls.AppTypography.Scale);
         if (_narrow && (model.HasError || model.Groups.Count <= 1 && model.AvailableSources.Count <= 1)) _stage = 1;
         if (_narrow)
         {
@@ -167,7 +167,7 @@ public sealed partial class LivePage : Page
 
         SourcesColumn.Width = new GridLength(Math.Clamp(width * 0.18, 182, 246));
         ChannelsColumn.Width = new GridLength(1, GridUnitType.Star);
-        DetailColumn.Width = new GridLength(Math.Clamp(width * 0.29, 264, 392));
+        DetailColumn.Width = new GridLength(Math.Clamp(width * 0.29, 264, 486));
         BodyGrid.ColumnSpacing = width < 1000 ? 14 : 20;
         Grid.SetColumn(LeftPanel, 0);
         Grid.SetColumn(ChannelsPanel, 1);

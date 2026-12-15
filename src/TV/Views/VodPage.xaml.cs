@@ -72,10 +72,11 @@ public sealed partial class VodPage : Page
     private void OnVodResize(object sender, SizeChangedEventArgs e)
     {
         var narrow = e.NewSize.Width < 760;
-        VodRoot.Padding = narrow ? new Thickness(16, 4, 6, 6) : new Thickness(30, 4, 16, 6);
+        var edge = DesktopSpacing.Edge(e.NewSize.Width);
+        VodRoot.Padding = new Thickness(edge, 4, Math.Max(4, edge - 14), 6);
         WelcomeCopy.Padding = new Thickness(narrow ? 22 : 36);
         WelcomeCopy.MaxWidth = Math.Max(250, Math.Min(520, e.NewSize.Width - 58));
-        WelcomeFrame.Height = Math.Clamp(e.NewSize.Width * 0.295, 288, 390);
+        WelcomeFrame.Height = Math.Clamp(Math.Min(e.NewSize.Width * .32, e.NewSize.Height * .56), 270, 480);
         for (var i = 0; i < WelcomeLinks.Children.Count; i++)
         {
             var item = (Button)WelcomeLinks.Children[i];

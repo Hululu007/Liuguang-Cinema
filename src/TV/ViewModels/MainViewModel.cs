@@ -69,6 +69,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public SettingsViewModel? TryGetSettings() => _settings?.IsValueCreated == true ? _settings.Value : null;
 
     internal bool HasVod => _vod is { IsValueCreated: true };
+    internal BilibiliLibraryViewModel? LoadedBilibili => _bilibili is { IsValueCreated: true } ? _bilibili.Value : null;
     internal bool HasSearch => _search is { IsValueCreated: true };
     internal bool HasSettings => _settings is { IsValueCreated: true };
 
