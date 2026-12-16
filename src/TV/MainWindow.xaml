@@ -68,6 +68,12 @@
                                     <TextBlock x:Name="NavLabelLive" Text="直播" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
                                 </StackPanel>
                             </ListViewItem>
+                            <ListViewItem Tag="boards" AutomationProperties.Name="我的频道" ToolTipService.ToolTip="我的频道">
+                                <StackPanel x:Name="NavContentBoards" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <controls:LineIcon PathData="{StaticResource IconBoards}" IconSize="20" Width="20" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="NavLabelBoards" Text="我的频道" Style="{StaticResource NavItemTextStyle}" FontWeight="Medium" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </ListViewItem>
                             <ListViewItem Tag="library" AutomationProperties.Name="媒体库" ToolTipService.ToolTip="媒体库">
                                 <StackPanel x:Name="NavContentLibrary" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <controls:LineIcon PathData="{StaticResource IconLibrary}" IconSize="20" Width="20" VerticalAlignment="Center" />

@@ -13,6 +13,10 @@ public sealed partial class VodCategory : CommunityToolkit.Mvvm.ComponentModel.O
 
 public sealed class VodItem
 {
+    // Persist the restricted origin when an episode is saved to history or favorites.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FromLinkedDevice { get; set; }
+    [JsonIgnore] internal object? LinkedCatalogSession { get; set; }
     [JsonPropertyName("vod_id"), JsonConverter(typeof(FlexibleStringConverter))] public string Id { get; set; } = string.Empty;
     [JsonPropertyName("vod_name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("vod_pic")] public string Picture { get; set; } = string.Empty;
@@ -60,6 +64,7 @@ public sealed record SourceShareEntry(string Name, Uri Address, string Status);
 
 public sealed class CmsResponse
 {
+    [JsonIgnore] internal bool FromLinkedDevice { get; init; }
     private List<VodCategory> _categories = [];
     private List<VodItem> _list = [];
     [JsonPropertyName("class")] public List<VodCategory> Categories { get => _categories; set => _categories = value ?? []; }
@@ -95,6 +100,9 @@ public enum PlaybackKind
     Live
 }
 
+// In-memory only. A search result may contain temporary addresses and must not be serialized into history.
+internal sealed record PlaybackSource(SourceSite Site, VodItem Item, int Revision, long SearchedAt, long DetailedAt);
+
 public sealed class PlaybackRequest
 {
     public PlaybackKind Kind { get; init; }
@@ -116,6 +124,7 @@ public sealed class PlaybackRequest
     public string? MusicAlbum { get; set; }
     public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public VodItem? Item { get; set; }
+    [JsonIgnore] internal IReadOnlyList<PlaybackSource> Sources { get; set; } = [];
     public List<PlaybackLine> Lines { get; set; } = [];
     public int LineIndex { get; set; }
     public int EpisodeIndex { get; set; }
@@ -156,6 +165,8 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal TV.Services.Playback.MagnetPlayback? Magnet { get; set; }
     public Uri? Danmaku { get; set; }
     public bool RecoverMissingSource { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LinkedSiteDigest { get; set; }
 
     public PlaybackRequest Copy() => new()
     {
@@ -164,10 +175,10 @@ public sealed class PlaybackRequest
         PreserveRequestedPosition = PreserveRequestedPosition, KnownDurationMs = KnownDurationMs,
         IsMusic = IsMusic, MusicCover = MusicCover, MusicLyrics = MusicLyrics,
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
-        Item = Item, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
+        Item = Item, Sources = Sources, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
         LiveLines = LiveLines, LiveReplayFrom = LiveReplayFrom, IsIncomingCast = IsIncomingCast,
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
-        RecoverMissingSource = RecoverMissingSource,
+        RecoverMissingSource = RecoverMissingSource, LinkedSiteDigest = LinkedSiteDigest,
         AvailableVideoHeights = AvailableVideoHeights, AvailableQualities = AvailableQualities, ResolvedQuality = ResolvedQuality,
         TargetMaxBandwidthBps = TargetMaxBandwidthBps, SameResolutionBitratesBps = SameResolutionBitratesBps,
         CurrentStreamBandwidthBps = CurrentStreamBandwidthBps,

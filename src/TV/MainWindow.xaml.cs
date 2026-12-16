@@ -135,6 +135,7 @@ public sealed partial class MainWindow : Window, IDisposable
             App.Services.AttachSnifferHost(BackgroundBrowserHost);
         }
         ViewModel = new MainViewModel(App.Services, DispatcherQueue);
+        if (!App.PlayerOnly) App.Services.SiteLink.Synced += LinkedDataChanged;
         if (App.PlayerOnly)
         {
             ViewModel.Player.PropertyChanged += (_, args) =>
@@ -346,6 +347,25 @@ public sealed partial class MainWindow : Window, IDisposable
         catch (Exception ex) { Diagnostics.Log($"窗口图标设置跳过: {ex.GetType().Name}"); }
     }
 
+    private void LinkedDataChanged(bool preferences)
+    {
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (_closing) return;
+            try
+            {
+                if (preferences)
+                {
+                    ViewModel.TryGetSettings()?.ApplyLinkedPreferences();
+                    await LoadPreferencesAsync();
+                }
+                if (!_closing && ViewModel.LoadedLibrary is { } library && !library.LoadCommand.IsRunning)
+                    await library.LoadCommand.ExecuteAsync(null);
+            }
+            catch (Exception ex) { Diagnostics.Log($"联动后刷新失败: {ex.GetType().Name}"); }
+        });
+    }
+
     private async Task LoadPreferencesAsync()
     {
         try
@@ -531,7 +551,7 @@ public sealed partial class MainWindow : Window, IDisposable
     }
 
     private bool _syncingNav;
-    private static readonly string[] PrimaryTags = { "vod", "live", "library", "cloud", "cast", "widgets" };
+    private static readonly string[] PrimaryTags = { "vod", "live", "boards", "library", "cloud", "cast", "widgets" };
     private int _railLayout = -1;
 
     private void SyncNavSelection(string tag)
@@ -542,7 +562,6 @@ public sealed partial class MainWindow : Window, IDisposable
         MotionService.FadeOpacity(SettingsSelectionPlate, isSettings ? 1f : 0f, 160);
         UpdateSettingsButtonForeground(isSettings);
         if (tag == "detail") return;
-        if (tag == "boards") tag = "widgets";
         if (!isSettings && tag != "search" && !PrimaryTags.Contains(tag)) return;
         _syncingNav = true;
         try
@@ -630,24 +649,26 @@ public sealed partial class MainWindow : Window, IDisposable
         TitleBarRow.Height = new GridLength(wrap ? 110 : 66);
         var mode = available switch
         {
-            >= 1270 => 0, >= 1050 => 1, >= 810 => 2, >= 690 => 3, >= 588 => 4,
-            >= 430 => 5, >= 344 => 6, >= 285 => 7, _ => 8
+            >= 1270 => 0, >= 1090 => 1, >= 950 => 2, >= 810 => 3, >= 700 => 4, >= 588 => 5,
+            >= 450 => 6, >= 365 => 7, >= 300 => 8, _ => 9
         };
         ScheduleTitleBarInput();
         if (mode == _railLayout) return;
         _railLayout = mode;
-        var tabIcons = mode <= 1 || mode == 2 && available >= 884 || mode == 8;
-        var tabText = mode != 8;
-        var label = mode <= 2 || mode == 5;
+        // Keep the channel tab visible along with the other six destinations at every breakpoint.
+        NavLabelBoards.Text = mode <= 1 || mode == 6 ? "我的频道" : "频道";
+        var tabIcons = mode <= 2 || mode == 9;
+        var tabText = mode != 9;
+        var label = mode <= 3 || mode == 6;
         var keys = mode <= 1;
-        var edge = mode is 4 or >= 6 ? 12 : 28;
+        var edge = mode is 5 or >= 7 ? 12 : 28;
         NavPane.Margin = new Thickness(edge, 0, 0, 0);
         Grid.SetRow(TopNavigation, wrap ? 1 : 0);
         Grid.SetColumn(TopNavigation, wrap ? 0 : 1);
         Grid.SetColumnSpan(TopNavigation, wrap ? 5 : 1);
         TopNavigation.HorizontalAlignment = wrap ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         TopNavigation.Margin = new Thickness(0, 0, wrap ? edge : 0, 0);
-        var pad = mode switch { 0 => 17, 1 => 12, 2 => 13, 3 => 10, 4 => 10, 5 => 16, 6 => 12, 7 => 10, _ => 12 };
+        var pad = mode switch { 0 => 16, 1 => 10, 2 => 8, 3 => 12, 4 => 9, 5 => 8, 6 => 11, 7 => 9, 8 => 6, _ => 8 };
         foreach (var item in NavList.Items.OfType<ListViewItem>())
         {
             item.Padding = new Thickness(pad, 0, pad, 0);
@@ -657,11 +678,11 @@ public sealed partial class MainWindow : Window, IDisposable
                 panel.Children[1].Visibility = tabText ? Visibility.Visible : Visibility.Collapsed;
             }
         }
-        BrandText.Visibility = mode is 4 or 8 ? Visibility.Collapsed : Visibility.Visible;
-        BrandBlock.Margin = new Thickness(0, 0, mode is 4 or 8 ? 9 : 22, 0);
+        BrandText.Visibility = mode is 5 or 9 ? Visibility.Collapsed : Visibility.Visible;
+        BrandBlock.Margin = new Thickness(0, 0, mode is 5 or 9 ? 9 : 22, 0);
         NavSearchLabel.Visibility = label ? Visibility.Visible : Visibility.Collapsed;
         SearchKeys.Visibility = keys ? Visibility.Visible : Visibility.Collapsed;
-        NavSearchButton.Width = mode switch { 0 => 264, 1 => 184, 2 => 138, 5 => 108, _ => 40 };
+        NavSearchButton.Width = mode switch { 0 => 264, 1 => 176, 2 => 112, 3 => 132, 6 => 108, _ => 40 };
         NavSearchButton.Padding = label ? new Thickness(14, 0, 14, 0) : new Thickness(0);
         NavSearchContent.ColumnSpacing = label ? 9 : 0;
         NavSearchButton.HorizontalContentAlignment = label ? HorizontalAlignment.Stretch : HorizontalAlignment.Center;
@@ -1195,6 +1216,7 @@ public sealed partial class MainWindow : Window, IDisposable
         SavePlacement();
         _closing = true;
         AppTypography.Changed -= OnTypographyChanged;
+        if (!App.PlayerOnly) App.Services.SiteLink.Synced -= LinkedDataChanged;
         _closeFlyout?.Hide();
         _updateDialog?.Hide();
         Diagnostics.Log("Shutdown requested");

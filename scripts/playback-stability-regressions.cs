@@ -31,10 +31,56 @@ internal static class PlaybackStabilityRegressions
         private int _signal;
         public long Frames => Interlocked.Read(ref _frames);
         public bool HasSignal => Volatile.Read(ref _signal) != 0;
+        internal volatile ToneMeter? Tone;
+
+        // The generated clock fixture is a 375 Hz sine at 48 kHz, exactly 128 samples per cycle.
+        // With a hysteresis gate, count periods rather than zero-crossing noise from the AAC codec.
+        // No allocations, file writes, or callbacks into player control on the decoding thread.
+        internal sealed class ToneMeter
+        {
+            private long _frame, _previousCrossing, _expected;
+            private int _last;
+            private bool _negative;
+            internal long Periods, Irregular, SilenceFrames, MaxSilence, Steps, TimestampJumps, LargestJumpUs;
+            internal void Observe(IntPtr samples, uint count, long pts)
+            {
+                if (pts > 0 && _expected > 0) {
+                    var delta = pts - _expected;
+                    var gap = delta < 0 ? -delta : delta;
+                    if (gap > 4000) TimestampJumps++;
+                    if (gap > LargestJumpUs) LargestJumpUs = gap;
+                }
+                _expected = pts > 0 ? pts + (count * 1000000L + 24000L) / 48000 : 0;
+                for (var i = 0; i < count && i < 480000; i++)
+                {
+                    var s = (int)System.Runtime.InteropServices.Marshal.ReadInt16(samples, i * 4);
+                    if (_frame > 0 && Math.Abs(s - _last) > 1200) Steps++;
+                    _last = s;
+                    if (s is > -8 and < 8) {
+                        SilenceFrames++;
+                        if (SilenceFrames > MaxSilence) MaxSilence = SilenceFrames;
+                    } else SilenceFrames = 0;
+                    if (s < -96) _negative = true;
+                    else if (s > 96 && _negative)
+                    {
+                        if (_previousCrossing > 0)
+                        {
+                            var period = _frame - _previousCrossing;
+                            Periods++;
+                            if (period is < 124 or > 132) Irregular++;
+                        }
+                        _previousCrossing = _frame;
+                        _negative = false;
+                    }
+                    _frame++;
+                }
+            }
+        }
 
         private void Accept(IntPtr data, IntPtr samples, uint count, long pts)
         {
             if (samples == IntPtr.Zero || count == 0) return;
+            Tone?.Observe(samples,count,pts);
             if (!HasSignal)
             {
                 for (int i = 0; i < Math.Min(count, 128u); i++)
@@ -58,6 +104,17 @@ internal static class PlaybackStabilityRegressions
             player.SetVolume(0);
             return player;
         }
+    }
+
+    internal static void ConfigureHeadlessVideo(PlayerService player)
+    {
+        // Dummy vout cannot provide the D3D11 device/output lifetime used by the real WinUI surface.
+        // Software is the deterministic headless gate; hardware is an explicit driver diagnostic.
+        var core = ((LibVLC Vlc, MediaPlayer Player))typeof(PlayerService)
+            .GetMethod("CreateCore", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
+        typeof(PlayerService).GetField("_libVLC", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Vlc);
+        typeof(PlayerService).GetField("_mediaPlayer", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Player);
     }
 
     internal static async Task CheckResamplingAsync(string directory, Action<bool, string> check)
@@ -157,13 +214,7 @@ internal static class PlaybackStabilityRegressions
             using var player = pcm.CreatePlayer(decodeToMemory);
             player.HardwareDecoding = hardwareDecoding;
             Console.WriteLine("Decoder: " + (hardwareDecoding ? "hardware-preferred" : "software"));
-            // Dummy vout cannot provide the D3D11 device/output lifetime used by the real WinUI surface.
-            // Software is the deterministic headless gate; hardware is an explicit driver diagnostic.
-            var core = ((LibVLC Vlc, MediaPlayer Player))typeof(PlayerService)
-                .GetMethod("CreateCore", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
-            typeof(PlayerService).GetField("_libVLC", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Vlc);
-            typeof(PlayerService).GetField("_mediaPlayer", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Player);
+            ConfigureHeadlessVideo(player);
             var faults = new ConcurrentQueue<string>();
             var timestampErrors = 0;
             var monitoring = false;

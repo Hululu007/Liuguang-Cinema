@@ -168,8 +168,13 @@ public sealed class CloudDriveService : IDisposable
 
     internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh,
         bool isLive = false, bool preserveTimeline = false) =>
-        _mediaProxy.Value.Register(media, null, media.UseBoundedRanges ? 3 : 1, media.UseBoundedRanges ? 2 : 4,
+        _mediaProxy.Value.Register(media, null, ProxyRangeLimit(media), media.UseBoundedRanges ? 2 : 4,
             manifest, refresh, preserveTimeline: preserveTimeline, isLive: isLive);
+
+    // Provider accounts have their own limits. Only independently addressable video
+    // ranges may borrow one more slot from the shared gate while rebuilding reserve.
+    internal static int ProxyRangeLimit(CloudPlayResult media) =>
+        !media.UseBoundedRanges ? 1 : media.ContentType?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true ? 4 : 3;
 
     internal int GetOpeningFailure(string address) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetOpeningFailure(address) : 0;
@@ -180,7 +185,8 @@ public sealed class CloudDriveService : IDisposable
     internal HlsVodTimeline? GetHlsVodTimeline(string address) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetVodTimeline(address) : null;
 
-    internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
+    internal ProxyPlaybackTelemetry GetPlaybackTelemetry(string? address = null, long durationMs = 0) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry(address, durationMs) : default;
 
     internal bool CanShareMedia(Uri root, Uri address) =>
         _mediaProxy.IsValueCreated && _mediaProxy.Value.CanShareMedia(root, address);
@@ -194,9 +200,9 @@ public sealed class CloudDriveService : IDisposable
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetTargetBufferSeconds(seconds);
     }
 
-    internal void SetAdaptiveProfile(double targetBufferSeconds, int recommendedConcurrency, double streamBitrateBytesPerSec = 0)
+    internal void SetAdaptiveProfile(double targetBufferSeconds, int recommendedConcurrency, double streamBitrateBytesPerSec = 0, string? address = null)
     {
-        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetAdaptiveProfile(targetBufferSeconds, recommendedConcurrency, streamBitrateBytesPerSec);
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetAdaptiveProfile(targetBufferSeconds, recommendedConcurrency, streamBitrateBytesPerSec, address);
     }
 
     internal void ApplyMemoryBudget(long globalMaxBytes, long ownerMaxBytes)
@@ -220,6 +226,9 @@ public sealed class CloudDriveService : IDisposable
 
     internal Task? NotifyVodSeek(string address, long beforeMs, long targetMs, VodSeekPhase phase) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.NotifyVodSeek(address, beforeMs, targetMs, phase) : null;
+
+    internal Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrimeSplitStartAsync(video, audio, token) : Task.CompletedTask;
 
     internal Task PrewarmMediaAsync(string? address, long startPositionMs, long durationMs, CancellationToken token) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrewarmAddressAsync(address, startPositionMs, durationMs, token) : Task.CompletedTask;

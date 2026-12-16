@@ -39,6 +39,7 @@ public sealed partial class SettingsPage : Page
         Unloaded += (_, _) =>
         {
             FlushTypeScale();
+            App.Services.SiteLink.Changed -= RefreshSiteLink;
             StopBiliWatch();
             _loginFlyout?.Hide();
             if (_storageSegmentsWired && DataContext is SettingsViewModel vm)
@@ -111,6 +112,9 @@ public sealed partial class SettingsPage : Page
         try
         {
             ArrangeSettings(ActualWidth, ActualHeight);
+            App.Services.SiteLink.Changed -= RefreshSiteLink;
+            App.Services.SiteLink.Changed += RefreshSiteLink;
+            SyncSiteLink();
             var version = typeof(SettingsPage).Assembly.GetName().Version;
             var displayVersion = System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(SettingsPage).Assembly)?.InformationalVersion?.Split('+')[0];
             AppVersionText.Text = !string.IsNullOrWhiteSpace(displayVersion) ? "版本 " + displayVersion : version is null ? "版本未知" : $"版本 {version.Major}.{version.Minor}.{version.Build}";
@@ -138,9 +142,10 @@ public sealed partial class SettingsPage : Page
         _settingIndex ??=
         [
             (0, FindSources, "仓库 站点 导入"),
-            (0, FindPacks, "七仓 适配 下载"),
+            (0, FindPacks, "七仓 适配 资源包 下载"),
             (0, FindReload, "订阅 刷新"),
             (0, FindRuntime, "脚本"),
+            (0, FindSiteLink, "Android 安卓 手机 站点解析 深度联动 扫码 绑定 局域网 USB 数据线"),
             (1, FindDecode, "硬解 软解 GPU"),
             (1, FindAudio, "声音 耳机"),
             (1, FindSleep, "电源 防休眠"),
@@ -435,7 +440,23 @@ public sealed partial class SettingsPage : Page
     private async void OnDownloadRepoPackClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: RepoPackItemViewModel item }) return;
-        await ViewModel.InstallRepoPackAsync(item);
+        await ShowRepositoryReminderAsync(await ViewModel.InstallRepoPackAsync(item));
+    }
+
+    private async Task ShowRepositoryReminderAsync(string? message)
+    {
+        if (message is null || !IsLoaded || XamlRoot is null || !ReferenceEquals(SettingsSections.SelectedItem, SourceSection)) return;
+        var dialog = DialogKit.CreateConfirm(XamlRoot, "尚未导入对应仓库", message, "去导入仓库", "稍后",
+            eyebrow: "SOURCE · 仓库适配包", theme: ActualTheme, defaultPrimary: true);
+        if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary || !IsLoaded ||
+            !ReferenceEquals(SettingsSections.SelectedItem, SourceSection)) return;
+        // Keep both the link and local file options visible. Do not populate a
+        // repository URL from an untrusted archive or replace a pending user edit.
+        SettingsScroller.UpdateLayout();
+        var offset = FindSources.TransformToVisual((UIElement)SettingsScroller.Content).TransformPoint(default).Y;
+        SettingsScroller.ChangeView(null, Math.Max(0, offset - 34), null, true);
+        ImportRepositoryLink.Focus(FocusState.Keyboard);
+        MotionService.PulseElement(FindSources, 0.97f);
     }
 
     private async void OnImportLocalRepositoryClick(object sender, RoutedEventArgs e)
@@ -456,16 +477,16 @@ public sealed partial class SettingsPage : Page
         try
         {
             if (await picker.PickSingleFileAsync() is { } file &&
-                await ConfirmAsync("导入资源包", $"启用「{System.IO.Path.GetFileName(file.Path)}」中的规则。仅导入来源可信的文件。", "导入"))
-                await ViewModel.ImportRepoPackAsync(file.Path);
+                await ConfirmAsync("导入适配包", $"使用「{System.IO.Path.GetFileName(file.Path)}」中的规则。适配包不含视频资源，请只导入可信文件。", "导入"))
+                await ShowRepositoryReminderAsync(await ViewModel.ImportRepoPackAsync(file.Path));
         }
-        catch (Exception ex) { ViewModel.RepoPackStatus = "无法选择资源包。 " + ex.Message; }
+        catch (Exception ex) { ViewModel.RepoPackStatus = "无法选择适配包。 " + ex.Message; }
     }
 
     private async void OnRemoveRepoPackClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: RepoPackItemViewModel item }) return;
-        if (await ConfirmAsync("卸载资源包", $"将删除本地安装的「{item.Name}」，不会影响已导入的片源仓库。", "卸载"))
+        if (await ConfirmAsync("卸载适配包", $"将删除本地安装的「{item.Name}」，不会影响已导入的片源仓库。", "卸载"))
             await ViewModel.RemoveRepoPackAsync(item);
     }
 

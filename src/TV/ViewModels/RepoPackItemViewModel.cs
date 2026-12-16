@@ -22,7 +22,7 @@ public sealed record RepoPackItemViewModel(
             (!installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
              !RepoPackService.IsNewerVersion(installed.Definition.Version, entry.Version)));
         var versionBadge = isInstalled
-            ? (hasUpdate ? $"已安装 v{installed!.Definition.Version} → 可更新 v{entry.Version}" : $"已启用 v{installed!.Definition.Version}")
+            ? (hasUpdate ? $"已安装 v{installed!.Definition.Version} → 可更新 v{entry.Version}" : $"已安装 v{installed!.Definition.Version}")
             : $"v{entry.Version}";
         var hosts = entry.MatchHosts.Count > 0 ? $"适配：{string.Join(" / ", entry.MatchHosts)}" : "通用扩展包";
         var sizeText = entry.SizeBytes > 0 ? $" · {FormatKb(entry.SizeBytes)}" : string.Empty;
@@ -44,7 +44,7 @@ public sealed record RepoPackItemViewModel(
         local.Definition.Id,
         string.IsNullOrWhiteSpace(local.Definition.Name) ? local.Definition.Id : local.Definition.Name,
         local.Definition.Description,
-        $"已启用 v{local.Definition.Version}",
+        $"已安装 v{local.Definition.Version}",
         $"{(local.Origin == RepoPackInstallOrigin.Local ? "本地导入 · 不检查升级" : "在线安装")} · {local.Definition.Sites.Count} 项规则/说明",
         "已安装",
         IsInstalled: true,

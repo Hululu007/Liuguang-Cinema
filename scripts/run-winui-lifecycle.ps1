@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$AppDirectory,
     [Parameter(Mandatory)][string]$FixtureDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
+    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'AndroidCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
     [ValidateSet('software','hardware')][string]$Mode = 'software',
     [ValidateRange(1,15)][int]$Repeat = 1,
     [string]$Media
@@ -21,7 +21,8 @@ if (![Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$app/TV.dll")).Con
 $loss = $Scenario -eq 'OutputLoss'
 $recovery = $Scenario -eq 'LineRecovery'
 $timing = $Scenario -eq 'PresenterTiming'
-$pairedCast = $Scenario -eq 'PairedCast'
+$androidCast = $Scenario -eq 'AndroidCast'
+$pairedCast = $androidCast -or $Scenario -eq 'PairedCast'
 $reception = $Scenario -eq 'CastReception'
 $playerLayout = $timing -or $Scenario -eq 'PlayerLayout'
 if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) {
@@ -42,6 +43,7 @@ for ($i = 1; $i -le $Repeat; $i++) {
     $start.Environment['TV_QA_LINE_RECOVERY'] = if ($recovery) { '1' } else { '0' }
     $start.Environment['TV_QA_PRESENTER_TIMING'] = if ($timing) { '1' } else { '0' }
     $start.Environment['TV_QA_RECEPTION'] = if ($reception) { '1' } else { '0' }
+    $start.Environment['TV_QA_ANDROID_CAST'] = if ($androidCast) { '1' } else { '0' }
     $start.Environment['TV_QA_PAIRED_CAST'] = if ($pairedCast) { '1' } else { '0' }
     $start.Environment['TV_QA_PLAYER_LAYOUT'] = if ($playerLayout) { '1' } else { '0' }
     if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
@@ -87,6 +89,12 @@ for ($i = 1; $i -le $Repeat; $i++) {
             throw "Incomplete cast page check. Inspect $root"
         }
         "PASS $Scenario $Mode $i (receiver page, QR, decline, accept, pause, seek, resume, stop, 4 items, clean shutdown)"
+    } elseif ($androidCast) {
+        if (!$events[0].memory -or !$events[-1].pairedCast -or (Test-Path -LiteralPath "$root/pair.cast") -or
+            (($events | Where-Object { $_.androidCast }).androidCast -join ',') -ne 'joined,remote-seek,changed,returned') {
+            throw 'Expected Android handoff, seek, episode change and a paused desktop return'
+        }
+        "PASS $Scenario $Mode $i (native Android, pause, resume, seek, change, takeback)"
     } elseif ($pairedCast) {
         $pair = @($events | Where-Object { $_.pairing })
         $routes = @($events | Where-Object { $_.switchOutput })
@@ -107,6 +115,19 @@ for ($i = 1; $i -le $Repeat; $i++) {
         $frames = @($events | Where-Object PixelWidth)
         $expected = if ($timing) { 0 } else { 4 }
         if (!$timing) {
+            $decoder = @($events | Where-Object decoderCheck)
+            $menus = @($events | Where-Object RendererName)
+            $hardware = $Mode -eq 'hardware'
+            if (($decoder.decoderCheck -join ',') -ne 'before,paused,playing' -or $menus.Count -ne 2 -or
+                $menus[0].IsChecked -ne $hardware -or $menus[1].IsChecked -eq $hardware -or
+                $decoder[1].IsPlaying -or !$decoder[2].IsPlaying -or
+                $decoder[1].HardwareDecoding -eq $hardware -or $decoder[2].HardwareDecoding -ne $hardware -or
+                $decoder[1].MediaGeneration -ne ($decoder[0].MediaGeneration + 1) -or
+                $decoder[2].MediaGeneration -ne ($decoder[1].MediaGeneration + 1) -or
+                [Math]::Abs($decoder[1].TimeMs - $decoder[0].TimeMs) -gt 1300 -or
+                $decoder[2].TimeMs -le ($decoder[1].TimeMs + 1000) -or
+                @($decoder | Where-Object { [Math]::Abs($_.Rate - 1.5) -gt .01 -or $_.AudioTrack -ne $decoder[0].AudioTrack -or
+                    $_.SubtitleTrack -ne $decoder[0].SubtitleTrack }).Count) { throw 'Decoder menu did not preserve the playback session.' }
             $levels = @($events | Where-Object { $null -ne $_.volumeLevel })
             if ($levels.Count -ne 18 -or @($levels | Where-Object { $_.Text -ne "$($_.volumeLevel)%" -or
                 $_.count -lt 7 -or [Math]::Abs($_.shift) -gt 1 }).Count -ne 0) { throw 'Missing hover or volume readbacks.' }
@@ -170,11 +191,11 @@ for ($i = 1; $i -le $Repeat; $i++) {
         "PASS $Scenario $i ($($frames.Count) XAML renders, aligned actions and shared filters, exit 0)"
     } else {
         $visits = @($events | Where-Object tag)
-        if (($visits.tag -join ',') -ne 'live,library,cloud,cast,widgets,search,settings,vod,library,cloud,widgets,vod') {
+        if (($visits.tag -join ',') -ne 'live,boards,library,cloud,cast,widgets,search,settings,vod,library,cloud,widgets,boards,vod') {
             throw 'Navigation sequence failed'
         }
         foreach ($visit in $visits) {
-            if ($visit.page -ne $(if ($visit.tag -eq 'cloud') { 'CloudDrivePage' } else { "$($visit.tag)Page" })) {
+            if ($visit.page -ne $(if ($visit.tag -eq 'cloud') { 'CloudDrivePage' } elseif ($visit.tag -eq 'boards') { 'WidgetBoardPage' } else { "$($visit.tag)Page" })) {
                 throw "Unexpected page $($visit.page)"
             }
         }

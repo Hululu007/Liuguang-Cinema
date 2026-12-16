@@ -29,6 +29,8 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<DnsResolverService> _dns;
     private readonly Lazy<SiteSessionStore> _siteSessions;
     private readonly Lazy<SourceHttpClient> _http;
+    private readonly Lazy<SourceHttpClient> _linkedHttp;
+    internal SourceHttpClient LinkedHttp => _linkedHttp.Value;
     private readonly Lazy<BilibiliAccountService> _bilibiliAccount;
     private readonly Lazy<BilibiliVodProvider> _bilibili;
     private readonly Lazy<DanmakuService> _danmaku;
@@ -62,6 +64,8 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<LocalMediaService> _localMedia;
     private readonly Lazy<MediaServerService> _mediaServers;
     private readonly Lazy<CleanupService> _cleanup;
+    private readonly Lazy<Link.SiteLink> _siteLink;
+    internal Link.SiteLink SiteLink => _siteLink.Value;
 
     private PlayerService CreatePlayer()
     {
@@ -90,6 +94,7 @@ public sealed class AppServices : IDisposable
         _dns = new Lazy<DnsResolverService>(() => new DnsResolverService(Database));
         _siteSessions = new Lazy<SiteSessionStore>(() => new SiteSessionStore(Database));
         _http = new Lazy<SourceHttpClient>(() => new SourceHttpClient(_dns.Value, _siteSessions.Value));
+        _linkedHttp = new(() => new SourceHttpClient(_dns.Value, null, useSystemDns: false, publicOnly: true));
         _thumbnails = new Lazy<SeekThumbnailService>(() => new SeekThumbnailService(_http.Value));
         _bilibiliAccount = new Lazy<BilibiliAccountService>(() => new BilibiliAccountService(Database, _dns.Value));
         _danmaku = new Lazy<DanmakuService>(() => new DanmakuService(_http.Value));
@@ -102,6 +107,7 @@ public sealed class AppServices : IDisposable
 
         _repoPacks = new Lazy<RepoPackService>(() => new RepoPackService(_http.Value, _dns.Value, new SourceHttpClient(_dns.Value, null, useSystemDns: true)));
         _config = new Lazy<SourceConfigService>(() => new SourceConfigService(_http.Value, Database, (repoUrl, token) => _repoPacks.Value.InstallMigratedFantaitangPackAsync(repoUrl, token)));
+        _siteLink = new Lazy<Link.SiteLink>(() => new Link.SiteLink(Database, () => _config.Value));
         _cms = new Lazy<CmsClient>(() => new CmsClient(_http.Value));
         _spiderRuntime = new Lazy<SpiderRuntime>(() => new SpiderRuntime(Database));
         _cloud = new Lazy<CloudDriveService>(() => new CloudDriveService(Database, _dns.Value));
@@ -127,7 +133,9 @@ public sealed class AppServices : IDisposable
             return new VodClientRouter(_cms.Value, new SpiderVodClient(_spiderRuntime.Value, _http.Value), _nativeVod.Value, jsSpider, pySpider, autoHtml, repoPackVod)
             {
                 ExternalCatalogsEnabled = () => string.Equals(Database.TryGetCachedSetting(ExternalSpiderPolicy.SettingKey),
-                    "true", StringComparison.OrdinalIgnoreCase)
+                    "true", StringComparison.OrdinalIgnoreCase),
+                Phone = playerOnly ? null : SiteLink,
+                LinkedHttp = () => LinkedHttp
             };
         });
         _live = new Lazy<LiveService>(() => new LiveService(_http.Value));
@@ -272,6 +280,7 @@ public sealed class AppServices : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         DisposeStep("KeepAwake", KeepAwake.Dispose);
+        if (_siteLink.IsValueCreated) DisposeStep("站点联动", SiteLink.Dispose);
         if (_realtimeSubtitle.IsValueCreated) DisposeStep("realtimeSubtitle", _realtimeSubtitle.Value.Dispose);
         if (_bailianSubtitle.IsValueCreated) DisposeStep("bailianSubtitle", _bailianSubtitle.Value.Dispose);
         if (_player.IsValueCreated) DisposeStep("player", _player.Value.Dispose);
@@ -293,6 +302,7 @@ public sealed class AppServices : IDisposable
         if (_douban.IsValueCreated) DisposeStep("douban", _douban.Value.Dispose);
         if (_sniffer.IsValueCreated) DisposeStep("sniffer", _sniffer.Value.Dispose);
         if (_bilibiliAccount.IsValueCreated) DisposeStep("bilibiliAccount", _bilibiliAccount.Value.Dispose);
+        if (_linkedHttp.IsValueCreated) DisposeStep("linked-http", _linkedHttp.Value.Dispose);
         if (_http.IsValueCreated) DisposeStep("http", _http.Value.Dispose);
         if (_dns.IsValueCreated) DisposeStep("dns", _dns.Value.Dispose);
         DisposeStep("Database", Database.Dispose);

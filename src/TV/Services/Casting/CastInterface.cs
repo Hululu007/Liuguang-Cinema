@@ -7,10 +7,21 @@ namespace TV.Services.Casting;
 
 internal sealed record CastInterface(IPAddress Address, int Index, int PrefixLength, string Name)
 {
+    // Tethering adapters are Ethernet to Windows. Use the driver name only to suggest
+    // a candidate in the picker, never to broaden interface or address permissions.
+    private static readonly string[] TetherDrivers = ["Remote NDIS", "RNDIS", "UsbNcm", "USB NCM", "USB Tethering"];
+    public bool UsbTether { get; init; }
+#if WINUI_PLAYBACK_QA
+    internal bool SameMachineOnly { get; init; }
+#endif
+
     public bool Contains(IPAddress? remote)
     {
         // Loopback can only be selected by an isolated test listener. Production
         // enumeration only returns physical LAN addresses, never loopback.
+#if WINUI_PLAYBACK_QA
+        if (SameMachineOnly) return Address.Equals(remote);
+#endif
         if (Address.Equals(IPAddress.Loopback)) return Address.Equals(remote);
         if (remote is null || !IsPrivateAddress(remote)) return false;
         var local = BinaryPrimitives.ReadUInt32BigEndian(Address.GetAddressBytes());
@@ -47,7 +58,11 @@ internal sealed record CastInterface(IPAddress Address, int Index, int PrefixLen
             .SelectMany(item => item.Properties.UnicastAddresses
                 .Where(address => IsPrivateAddress(address.Address) && address.PrefixLength is > 0 and < 32)
                 .Select(address => new CastInterface(address.Address, item.Ipv4Index,
-                    address.PrefixLength, item.Adapter.Name)))
+                    address.PrefixLength, item.Adapter.Name)
+                {
+                    UsbTether = TetherDrivers
+                        .Any(tag => item.Adapter.Description.Contains(tag, StringComparison.OrdinalIgnoreCase))
+                }))
             .DistinctBy(network => network.Address)
             .ToArray();
     }

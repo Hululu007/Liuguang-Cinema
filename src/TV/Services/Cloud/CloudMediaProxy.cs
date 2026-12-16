@@ -114,6 +114,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         public Uri? ResolvedUri { get; set; }
         public IReadOnlyDictionary<string, string>? ResolvedHeaders { get; set; }
         public CloudBlockCache? BlockCache { get; set; }
+        public CancellationTokenSource? SplitPrime { get; set; }
         public List<CloudBlockCache>? RetiredCaches { get; set; }
         public HlsSegmentLink[]? NextSegments { get; set; }
         public HlsSegmentLink[]? AllSegments { get; set; }
@@ -258,10 +259,23 @@ public sealed partial class CloudMediaProxy : IDisposable
         Volatile.Write(ref _streamBitrateHintBytesPerSec, 0);
     }
 
-    internal ProxyPlaybackTelemetry GetPlaybackTelemetry()
+    private CloudBlockCache? MediaCache(string? address)
+    {
+        if (address == null) return Volatile.Read(ref _activeBlockCache);
+        if (!address.StartsWith(BaseUrl, StringComparison.Ordinal) ||
+            !Uri.TryCreate(address, UriKind.Absolute, out var uri) || !OwnsAddress(uri) ||
+            uri.AbsolutePath.AsSpan(7).Contains('/')) return null;
+        var id = uri.AbsolutePath[7..].Split('.', 2)[0];
+        return _sessions.TryGetValue(id, out var session) &&
+            !session.Released && !session.IsLive && !session.IsDashBase && session.PlaylistOwnerId == null
+            ? session.BlockCache : null;
+    }
+
+    internal ProxyPlaybackTelemetry GetPlaybackTelemetry(string? address = null, long durationMs = 0)
     {
         var throughput = _throughput.Snapshot();
-        var owner = Volatile.Read(ref _activeHlsOwner);
+        var primary = MediaCache(address);
+        var owner = primary is { IsDisposed: false } && address != null ? null : Volatile.Read(ref _activeHlsOwner);
         double buffered = 0;
         double streamRate = Volatile.Read(ref _streamBitrateHintBytesPerSec);
 
@@ -307,8 +321,11 @@ public sealed partial class CloudMediaProxy : IDisposable
             if (hlsRate > 0) streamRate = hlsRate;
         }
 
-        if (buffered <= 0.01 && Volatile.Read(ref _activeBlockCache) is { IsDisposed: false } blockCache)
+        if (buffered <= 0.01 && primary is { IsDisposed: false } blockCache)
         {
+            if (address != null) blockCache.SetMediaDuration(durationMs);
+            if (blockCache.VideoThroughput is { BytesPerSecond: > 0 } video)
+                throughput = video with { AverageRttMs = throughput.AverageRttMs };
             buffered = blockCache.GetBufferedSeconds(streamRate);
             var blockRate = blockCache.EstimatedBitrateBytesPerSec;
             if (blockRate > 0) streamRate = blockRate;
@@ -320,12 +337,19 @@ public sealed partial class CloudMediaProxy : IDisposable
     internal void SetTargetBufferSeconds(double seconds) =>
         SetAdaptiveProfile(seconds, Volatile.Read(ref _recommendedConcurrency), Volatile.Read(ref _streamBitrateHintBytesPerSec));
 
-    internal void SetAdaptiveProfile(double targetBufferSeconds, int recommendedConcurrency, double streamBitrateBytesPerSec = 0)
+    internal void SetAdaptiveProfile(double targetBufferSeconds, int recommendedConcurrency, double streamBitrateBytesPerSec = 0, string? address = null)
     {
         var clampedBuffer = double.IsFinite(targetBufferSeconds) ? Math.Clamp(targetBufferSeconds, 6, 36) : 12;
         var clampedConc = Math.Clamp(recommendedConcurrency, 1, 4);
         Volatile.Write(ref _targetBufferSeconds, clampedBuffer);
         Volatile.Write(ref _recommendedConcurrency, clampedConc);
+        if (address != null)
+        {
+            // A secondary audio track, cast, new quality prewarm or old title must
+            // never inherit this file's bandwidth hint.
+            MediaCache(address)?.SetAdaptiveProfile(clampedBuffer, clampedConc, streamBitrateBytesPerSec);
+            return;
+        }
         if (double.IsFinite(streamBitrateBytesPerSec) && streamBitrateBytesPerSec > 0)
             Volatile.Write(ref _streamBitrateHintBytesPerSec, streamBitrateBytesPerSec);
         foreach (var session in _sessions.Values)
@@ -410,6 +434,63 @@ public sealed partial class CloudMediaProxy : IDisposable
         return (freed, cleared);
     }
 
+    // Only prime the two selected local range sessions. Never walk a manifest,
+    // refresh a drive login or use an address owned by a different listener.
+    internal async Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token)
+    {
+        Session? Candidate(Uri value)
+        {
+            if (!value.IsAbsoluteUri || !OwnsAddress(value) || value.Query.Length != 0 || value.Fragment.Length != 0 ||
+                value.AbsolutePath.AsSpan(7).Contains('/')) return null;
+            var id = value.AbsolutePath[7..].Split('.', 2)[0];
+            return _sessions.TryGetValue(id, out var item) &&
+                item is { Released: false, IsLive: false, IsDashBase: false, PlaylistOwnerId: null,
+                    Manifest: null, Provider: null, Refresh: null, Result.UseBoundedRanges: true } &&
+                PlanBlockFetch(item, null) is not null ? item : null;
+        }
+        token.ThrowIfCancellationRequested();
+        if (!_smartPrefetch() || !Uri.TryCreate(video, UriKind.Absolute, out var uri) || Candidate(uri) is not { } primary ||
+            Candidate(audio) is not { } companion || primary == companion) return;
+        await Task.WhenAll(Prime(primary, video, true), Prime(companion, audio.AbsoluteUri, false)).ConfigureAwait(false);
+
+        async Task Prime(Session item, string address, bool lookAhead)
+        {
+            CancellationTokenSource owner;
+            CancellationToken current;
+            lock (item.Sync)
+            {
+                if (item.Released || item.SplitPrime != null || item.BlockCache != null || token.IsCancellationRequested) return;
+                owner = CancellationTokenSource.CreateLinkedTokenSource(token, _cts.Token);
+                current = owner.Token;
+                item.SplitPrime = owner;
+            }
+            try
+            {
+                await PrewarmAddressAsync(address, 0, 0, current).ConfigureAwait(false);
+                // Reuse the streaming first block and fetch at most its immediate
+                // neighbour. Do not start the steady-state lookahead until demand.
+                if (lookAhead && !current.IsCancellationRequested && _smartPrefetch())
+                    item.BlockCache?.PrewarmOffset(0);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or
+                HttpRequestException or IOException or InvalidDataException or FormatException)
+            {
+                Diagnostics.Log($"首段预读跳过 ({ex.GetType().Name})");
+            }
+            finally
+            {
+                lock (item.Sync)
+                {
+                    // ReleaseSession takes ownership when the user changes title.
+                    if (item.SplitPrime == owner)
+                    {
+                        item.SplitPrime = null;
+                        owner.Dispose();
+                    }
+                }
+            }
+        }
+    }
     internal async Task PrewarmAddressAsync(string? address, long startPositionMs, long durationMs, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(address) || !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Authority != _authority)
@@ -557,7 +638,7 @@ public sealed partial class CloudMediaProxy : IDisposable
     private static async Task FinishCancelAsync(CancellationTokenSource owner)
     {
         try { using (owner) await owner.CancelAsync().ConfigureAwait(false); }
-        catch (Exception ex) { Diagnostics.Log($"HLS 取消失败 ({ex.GetType().Name})"); }
+        catch (Exception ex) { Diagnostics.Log($"预读取消失败 ({ex.GetType().Name})"); }
     }
 
     // A native HLS demux can wait for the end of its current GET before
@@ -833,10 +914,13 @@ public sealed partial class CloudMediaProxy : IDisposable
         CloudBlockCache? blockCache;
         List<CloudBlockCache>? retiredCaches;
         CancellationTokenSource? hlsCts;
+        CancellationTokenSource? splitPrime;
         SeekPrefetch? planned;
         lock (session.Sync)
         {
             session.Released = true;
+            splitPrime = session.SplitPrime;
+            session.SplitPrime = null;
             blockCache = session.BlockCache;
             session.BlockCache = null;
             retiredCaches = session.RetiredCaches;
@@ -850,6 +934,7 @@ public sealed partial class CloudMediaProxy : IDisposable
             Volatile.Write(ref _activeBlockCache, null);
         if (string.Equals(Volatile.Read(ref _activeHlsOwner), id, StringComparison.Ordinal))
             Volatile.Write(ref _activeHlsOwner, null);
+        if (splitPrime != null) _ = FinishCancelAsync(splitPrime);
         blockCache?.Dispose();
         if (retiredCaches is not null)
             foreach (var retired in retiredCaches) retired.Dispose();
@@ -1526,7 +1611,8 @@ public sealed partial class CloudMediaProxy : IDisposable
                         session.ResolvedUri = nextUri;
                         session.ResolvedHeaders = nextHeaders;
                     }
-                }, _cts.Token, _throughput, maxCacheBytes);
+                }, _cts.Token, _throughput, maxCacheBytes, boundedVideo: !isAudioTrack && session.Result.UseBoundedRanges,
+                reserveProbe: session.Provider is null && session.Threads == 4);
             session.BlockCache.SetAdaptiveProfile(
                 Volatile.Read(ref _targetBufferSeconds),
                 Volatile.Read(ref _recommendedConcurrency),

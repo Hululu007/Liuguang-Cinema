@@ -16,6 +16,7 @@ public sealed class SiteUnavailableException(string message, string reason = "de
         "catalog-init-failed" => "目录适配器初始化时拒绝了当前站点参数，无法加载片单。请核对仓库与适配包版本。",
         "catalog-read-failed" => "适配器读取目录资源时发生 I/O 错误，尚不能确认是网络故障还是仓库资源缺失。",
         "android-native-library" => "站点依赖当前 Windows 运行时无法加载的 Android/JNI 原生组件。",
+        "android-link-unavailable" => "手机暂时无法提供当前站点目录。",
         "native-crypto-unverified" => NativeOperation is { } operation
             ? $"原生函数 {operation} 尚未通过当前库版本的桌面验证，当前 Windows 运行时无法直接加载 Android ARM 库。"
             : "站点调用的原生解密函数尚无经过验证的桌面实现。",

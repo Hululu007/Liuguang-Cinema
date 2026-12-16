@@ -16,19 +16,35 @@ namespace TV;
 
 public sealed partial class MainWindow
 {
-    private async Task CaptureRootAsync(string root, string name, int delay, Action<object> Write)
+    // RenderTargetBitmap cannot render an open Popup. The real window coordinates are
+    // asserted first. For visual review only, host the very same controls in the test XAML root.
+    private async Task RenderTestPanelAsync(string root, string name, FrameworkElement target, Action<object> write)
+    {
+        if (!File.Exists(Path.Combine(root,"winui-qa.fixture")) || !WindowPlaybackAudio.ToMemory)
+            throw new InvalidOperationException("Requires an isolated test fixture");
+        var panel = new Border { Child = target, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetRowSpan(panel, Math.Max(ShellRoot.RowDefinitions.Count,1));
+        Grid.SetColumnSpan(panel, Math.Max(ShellRoot.ColumnDefinitions.Count,1));
+        ShellRoot.Children.Add(panel);
+        try { await CaptureRootAsync(root,name,340,write,panel); }
+        finally { ShellRoot.Children.Remove(panel); panel.Child = null; }
+    }
+
+    private async Task CaptureRootAsync(string root, string name, int delay, Action<object> Write, FrameworkElement? element = null)
     {
         await Task.Delay(delay);
         if (_closing || ContentFrame.Content is not FrameworkElement { IsLoaded: true } view ||
             view.ActualWidth < 160 || view.ActualHeight < 90)
             throw new InvalidOperationException("page unavailable " + name);
-        ShellRoot.UpdateLayout();
-        var width = (int)Math.Round(ShellRoot.ActualWidth);
-        var height = (int)Math.Round(ShellRoot.ActualHeight);
+        var target = element ?? ShellRoot;
+        target.UpdateLayout();
+        var width = (int)Math.Round(target.ActualWidth);
+        var height = (int)Math.Round(target.ActualHeight);
         var bitmap = new RenderTargetBitmap();
         var renderWidth = Math.Min(width, 1240);
-        var factor = renderWidth / ShellRoot.XamlRoot.RasterizationScale / width;
-        await bitmap.RenderAsync(ShellRoot, (int)Math.Round(width * factor), (int)Math.Round(height * factor)).AsTask().WaitAsync(TimeSpan.FromSeconds(6));
+        var factor = element == null ? renderWidth / ShellRoot.XamlRoot.RasterizationScale / width : 1;
+        await bitmap.RenderAsync(target, (int)Math.Round(width * factor), (int)Math.Round(height * factor)).AsTask().WaitAsync(TimeSpan.FromSeconds(6));
         var pixels = await bitmap.GetPixelsAsync();
         using var reader = DataReader.FromBuffer(pixels);
         var bgra = new byte[pixels.Length];
@@ -41,6 +57,11 @@ public sealed partial class MainWindow
         encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth,
             (uint)bitmap.PixelHeight, 96, 96, bgra);
         await encoder.FlushAsync();
+        if (element != null)
+        {
+            Write(new { panel = name, width, height, pixels = new[] { bitmap.PixelWidth, bitmap.PixelHeight } });
+            return;
+        }
         Write(new { name, page = view.GetType().Name, width, height, bitmap.PixelWidth, bitmap.PixelHeight,
             scale = AppTypography.Scale, theme = ShellRoot.ActualTheme.ToString() });
     }
@@ -71,6 +92,43 @@ public sealed partial class MainWindow
         IEnumerable<DependencyObject> PopupTree() => VisualTreeHelper.GetOpenPopupsForXamlRoot(ShellRoot.XamlRoot)
             .Where(p => p.IsOpen && p.Child != null)
             .SelectMany(p => LayoutElements(p.Child).Prepend(p.Child));
+
+        async Task InspectFlyouts(string pageName)
+        {
+            if (ContentFrame.Content is not FrameworkElement page) return;
+            foreach (var button in LayoutElements(page).OfType<Button>().Where(b =>
+                         b is { IsLoaded: true, IsEnabled: true, ActualWidth: > 1, ActualHeight: > 1,
+                                Visibility: Visibility.Visible, Flyout: Flyout }).ToArray())
+            {
+                var point = button.TransformToVisual(page).TransformPoint(default);
+                if (point.X < 0 || point.Y < 0 || point.Y + button.ActualHeight > page.ActualHeight ||
+                    point.X + button.ActualWidth > page.ActualWidth) continue;
+                var flyout = (Flyout)button.Flyout;
+                if (flyout.Content is not FrameworkElement panel) continue;
+                try
+                {
+                    flyout.ShowAt(button);
+                    await WaitUntil(() => flyout.IsOpen && panel.ActualWidth > 0, "show " + pageName);
+                    await Task.Delay(220);
+                    DependencyObject? parent = panel;
+                    while (parent != null && parent is not FlyoutPresenter)
+                        parent = VisualTreeHelper.GetParent(parent);
+                    if (parent is not FlyoutPresenter presenter) throw new InvalidOperationException("no presenter " + pageName);
+                    var start = panel.TransformToVisual(presenter).TransformPoint(default).X;
+                    var end = start + panel.ActualWidth;
+                    var available = presenter.ActualWidth - presenter.Padding.Right - presenter.BorderThickness.Right;
+                    Write(new { flyout = pageName, button.Name, start, end, available, presenter.ActualWidth });
+                    if (start < presenter.Padding.Left - 1 || end > available + 1)
+                        throw new InvalidOperationException("clipped flyout " + pageName + "/" + button.Name);
+
+                }
+                finally
+                {
+                    flyout.Hide();
+                    await Task.Delay(215);
+                }
+            }
+        }
 
         async Task Confirm(string label)
         {
@@ -287,15 +345,19 @@ public sealed partial class MainWindow
                     TypeName = index % 2 == 0 ? "纪录片" : "剧情", Year = "2026"
                 }, App.Services)).ToArray();
             foreach (var suggestion in related) vod.Items.Add(suggestion);
-            vod.SelectedCard = new ViewModels.VodCardViewModel(new VodItem
+            var detailCard = new ViewModels.VodCardViewModel(new VodItem
             {
-                Id = "ss39110", SiteKey = Services.Vod.Native.BilibiliVodProvider.LibraryKey, SiteName = "哔哩哔哩",
+                Id = "qa-episode-layout", SiteKey = Services.Vod.Native.BilibiliVodProvider.LibraryKey, SiteName = "哔哩哔哩",
                 Name = "追逐极光的人们：穿越北极圈的漫长冬夜", Year = "2026", TypeName = "纪录片",
                 Remarks = "全 122 集", Actor = "海岸观测队,罗南,安琪,江河,何明远,艾莉森,苏菲,沈舟",
                 Director = "周海,张白", Area = "中国大陆", SiteRating = "9.2",
                 Content = string.Concat(Enumerable.Repeat("一支小队沿着海岸向北，在冬日记录每一场极光。", 12)),
                 PlayFrom = "高清$$$备用", PlayUrl = episodes + "$$$片花$https://example.invalid/teaser.mp4"
-            }, App.Services) { HasPreloadedDetail = true };
+            }, App.Services) { HasPreloadedDetail = true, DetailLoadedAt = Environment.TickCount64 };
+            // Use the same revision and freshness metadata as an already-resolved alternate.
+            detailCard.SourceRevision = App.Services.Vod.CatalogRevision(detailCard.SourceSite ??
+                throw new InvalidOperationException("No local library fixture"));
+            vod.SelectedCard = detailCard;
             for (var i = 0; i < 60 && (_currentTag != "detail" || vod.Episodes.Count != 122); i++)
                 await Task.Delay(90);
             if (ContentFrame.Content is not DetailPage page || vod.Lines.Count != 2 || vod.Episodes.Count != 122)
@@ -327,6 +389,7 @@ public sealed partial class MainWindow
                 window.Restore();
                 await Task.Delay(520);
             }
+            await InspectFlyouts(name + "-detail");
             var grid = (GridView)page.FindName("EpisodeGrid");
             var firstRow = grid.TransformToVisual(ShellRoot).TransformPoint(default).Y + 52;
             Write(new { name, firstRow, grid.ActualHeight, grid.ActualWidth, view = ShellRoot.ActualHeight });
@@ -365,6 +428,7 @@ public sealed partial class MainWindow
             if (ContentFrame.Content is not SettingsPage settings) throw new InvalidOperationException("settings");
             settings.SelectSourceSection();
             await Capture(name + "-sources");
+            await InspectFlyouts(name + "-sources");
             var title = (TextBlock)settings.FindName("SettingsTitle");
             var ink = (title.Foreground as SolidColorBrush)?.Color;
             var expectedInk = (ThemeResources.ResolveThemeBrush(ShellRoot, "PrimaryTextBrush") as SolidColorBrush)?.Color;
@@ -439,6 +503,12 @@ public sealed partial class MainWindow
                 SetTheme(theme);
                 await AppTypography.SaveAsync(ShellRoot, new TypePreferences { Scale = scale });
                 await Task.Delay(350);
+                ShellRoot.UpdateLayout();
+                var tabs = NavList.Items.OfType<ListViewItem>().Select(i => i.Tag as string).ToArray();
+                Write(new { navWidth = ShellRoot.ActualWidth, scale, tabs, TopNavigation.ScrollableWidth, _railLayout });
+                if (!tabs.SequenceEqual(PrimaryTags) || TopNavigation.ScrollableWidth > 1 ||
+                    NavContentBoards.ActualWidth <= 0 || NavLabelBoards.Visibility == Visibility.Visible && NavLabelBoards.IsTextTrimmed)
+                    throw new InvalidOperationException($"Primary tabs clipped at {width} {scale}% ({TopNavigation.ScrollableWidth})");
             }
             await Frame(1268, 758, 3, 100);
             await new Services.Widgets.WidgetBoards([Services.Widgets.CinemaCollection.Create()],0).SaveAsync(default);
@@ -447,6 +517,8 @@ public sealed partial class MainWindow
                 LayoutElements(b).OfType<ListView>().Count(v => v.Items.Count > 0) == 3, "default channel");
             await WaitUntil(() => LayoutElements(ContentFrame).OfType<Image>().Count(i =>
                 i.DataContext is WidgetBoardPage.Card && i.Source is BitmapSource { PixelWidth: > 0 }) >= 7,"channel artwork on first load");
+            if (NavList.SelectedItem is not ListViewItem { Tag: "boards" } || BackButton.Visibility == Visibility.Visible)
+                throw new InvalidOperationException("Channel should be a primary tab");
             await Capture("premiere",640);
             var manage = LayoutElements(ContentFrame).OfType<Button>().Single(b => b.Content as string == "管理频道");
             var addWidget = LayoutElements(ContentFrame).OfType<Button>().Single(b => b.Content as string == "添加小部件");
@@ -455,11 +527,14 @@ public sealed partial class MainWindow
                 throw new InvalidOperationException("channel actions alignment " + dy);
             await Frame(972,680,4,125);
             await Capture("premiere-night",560);
+            foreach (var width in new[] { 1010, 1090, 1150, 1280, 1430, 1480 })
+                await Frame(width, 748, 4, 100);
             await Frame(1600,920,3,100);
             await Capture("premiere-wide",540);
             await Frame(1268, 758, 3, 100);
             await NavigateAsync("vod", false);
             await Capture("summer-vod", 1500);
+            await InspectFlyouts("summer-vod");
             await DetailCheck("summer");
             await CheckMusicCatalog();
             await SettingsCheck("summer", true);
@@ -493,6 +568,7 @@ public sealed partial class MainWindow
             {
                 await NavigateAsync(tag, false);
                 await Capture("summer-" + tag, tag == "library" ? 1200 : 390);
+                if (tag is "live" or "search" or "cast") await InspectFlyouts("summer-" + tag);
                 if (tag == "widgets") await CheckStore();
                 if (ContentFrame.Content is CastPage cast) await cast.VerifyDockExitAsync(Write);
                 if (ContentFrame.Content is SearchPage search) search.VerifySuggestionExit();
@@ -500,12 +576,14 @@ public sealed partial class MainWindow
             await Frame(970, 680, 4, 125);
             await NavigateAsync("vod", false);
             await Capture("night-vod", 800);
+            await InspectFlyouts("night-vod");
             await DetailCheck("night");
             await SettingsCheck("night", false);
             foreach (var tag in new[] { "cloud", "widgets", "live", "cast", "library", "search" })
             {
                 await NavigateAsync(tag, false);
                 await Capture("night-" + tag);
+                if (tag is "live" or "search" or "cast") await InspectFlyouts("night-" + tag);
                 if (ContentFrame.Content is CastPage cast) await cast.VerifyDockExitAsync(Write);
                 if (ContentFrame.Content is SearchPage search) search.VerifySuggestionExit();
             }

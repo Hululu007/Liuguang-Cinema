@@ -16,9 +16,9 @@ namespace TV.Controls
 {
     public sealed partial class CastPickerPanel
     {
-        internal async Task<Uri> PairWithTestBrowserAsync(CancellationToken token)
+        internal async Task<Uri> PairWithTestBrowserAsync(CancellationToken token, CastInterface? emulator = null)
         {
-            ReadNetworks = static () => [new CastInterface(IPAddress.Loopback, 0, 8, "Loopback")];
+            ReadNetworks = () => [emulator ?? new CastInterface(IPAddress.Loopback, 0, 8, "Loopback")];
             MainWindow.InvokeCastAction(ScanButton);
             for (var i = 0; i < 140; i++)
             {
@@ -28,7 +28,7 @@ namespace TV.Controls
                     CodeImage.ActualWidth >= 176 && CopyLinkButton.IsEnabled)
                 {
                     var uri = new Uri(_link);
-                    if (!uri.IsLoopback || uri.Fragment.Length != 49) throw new InvalidOperationException("QR route");
+                    if ((emulator == null ? !uri.IsLoopback : uri.Host != emulator.Address.ToString()) || uri.Fragment.Length != 49) throw new InvalidOperationException("QR route");
                     return uri;
                 }
             }
@@ -61,16 +61,14 @@ namespace TV
                 Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
         }
 
-        // Only compiled by WinUIPlaybackQA. Both hosts bind loopback exclusively.
-        // No CastPage notifications, physical audio endpoints or LAN receivers.
+        // Only compiled by WinUIPlaybackQA. WebView hosts use loopback. The emulator
+        // scenario admits the same host address only, with an ephemeral media grant.
         private async Task CheckPairedMediaAsync(PlayerPage surface, string root, Action<object> write, CancellationToken token)
         {
             if (!WindowPlaybackAudio.ToMemory) throw new InvalidOperationException("Memory audio required");
             var player = App.Services.Player;
             var vm = ViewModel.Player;
-            var view = new WebView2 { Width = 390, Height = 810, IsHitTestVisible = false };
-            Canvas.SetLeft(view, -4096);
-            BackgroundBrowserHost.Children.Add(view);
+
 
             async Task WaitForAsync(Func<bool> test, string name, int timeout = 8500)
             {
@@ -102,6 +100,53 @@ namespace TV
                 return found!;
             }
 
+            if (Environment.GetEnvironmentVariable("TV_QA_ANDROID_CAST") == "1")
+            {
+                var home = CastInterface.ReadAvailable().First() with { SameMachineOnly = true };
+                vm.Volume = 0;
+                var panel = await OpenPanelAsync();
+                var uri = await panel.PairWithTestBrowserAsync(token,home);
+                var grant = Path.Combine(root,"pair.cast");
+                var staging = grant + ".tmp";
+                try
+                {
+                    await File.WriteAllTextAsync(staging,uri.AbsoluteUri,token);
+                    File.Move(staging,grant);
+                    await WaitForAsync(() => vm.IsCasting && !vm.IsCastPanelOpen && vm.IsPlaying,
+                        "android-join",45000);
+                }
+                finally
+                {
+                    File.Delete(staging);
+                    File.Delete(grant);
+                }
+                if (!vm.CastingDeviceName.Contains("Android", StringComparison.Ordinal)) throw new InvalidOperationException("Wrong receiver");
+                write(new { androidCast = "joined", vm.PositionMs });
+                vm.BeginSeek();
+                vm.EndSeek(31000);
+                await WaitForAsync(() => vm.IsCasting && !vm.IsPlaying && Math.Abs(vm.PositionMs-18000) < 600,
+                    "android-pause-seek",18000);
+                write(new { androidCast = "remote-seek", vm.PositionMs });
+                vm.TogglePauseCommand.Execute(null);
+                await WaitForAsync(() => vm.IsCasting && vm.IsPlaying && vm.PositionMs > 19800, "android-resume",10000);
+                await vm.LoadAsync(new PlaybackRequest
+                {
+                    Kind = PlaybackKind.Vod, SiteKey = "local", Title = "换片测试", StartPositionMs = 43000,
+                    PreserveRequestedPosition = true, Url = new Uri(Environment.GetEnvironmentVariable("TV_QA_MEDIA")!).AbsoluteUri
+                });
+                await WaitForAsync(() => vm.IsCasting && !vm.IsPlaying && Math.Abs(vm.PositionMs-48000) < 600,
+                    "android-change",18000);
+                write(new { androidCast = "changed", vm.PositionMs });
+                var takeback = await OpenPanelAsync();
+                InvokeCastAction(LayoutElements(takeback).OfType<Button>().Single(b => b.Name == "EndButton"));
+                await WaitForAsync(() => !vm.IsCasting && !vm.IsCastPanelOpen && player.LastSnapshot.State == VLCState.Paused &&
+                    Math.Abs(player.LastSnapshot.TimeMs-48000) < 1500,"android-return",12500);
+                write(new { androidCast = "returned", player.LastSnapshot.TimeMs });
+                return;
+            }
+            var view = new WebView2 { Width = 390, Height = 810, IsHitTestVisible = false };
+            Canvas.SetLeft(view, -4096);
+            BackgroundBrowserHost.Children.Add(view);
             try
             {
                 var environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(root, "cast-qa-browser"),

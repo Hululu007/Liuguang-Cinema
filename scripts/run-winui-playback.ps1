@@ -13,6 +13,10 @@ param(
     [string]$Media,
     [Parameter(Mandatory)][ValidateRange(1, 63)][int]$Processors,
     [ValidateRange(0,1800)][int]$SteadySeconds = 0,
+    [ValidateSet('steady','short','early','long','audio','jitter')][string]$SplitClock,
+    [ValidateSet('steady','early','outage','jitter','audio')][string]$NativeClock,
+    [switch]$UseDirectSound,
+    [switch]$AudibleProbe,
     [switch]$Hover,
     [switch]$LongPause,
     [switch]$DecodeToMemory,
@@ -39,6 +43,19 @@ if ($Genre -or $Site -eq 'JPian') {
 if ($InspectPreviewBuffer -and !$Hover) { throw 'Preview buffer comparison requires -Hover.' }
 if ($TraceNative -and $Site -ne 'CloudFixture' -and !($Genre -and $ExpectedSampleId -and $DecodeToMemory)) {
     throw 'Native event categories require a local fixture or a pinned long-form sample with in-memory audio.'
+}
+if ($UseDirectSound -and !$NativeClock) {
+    throw 'UseDirectSound requires a standalone NativeClock run.'
+}
+if ($AudibleProbe -and (!$NativeClock -or @($Modes).Count -ne 1)) {
+    throw 'AudibleProbe requires a single local NativeClock run and explicit opt-in.'
+}
+if ($NativeClock -and ($Site -ne 'CloudFixture' -or $DecodeToMemory -or $SplitClock -or $Hover -or $LongPause -or
+    $SteadySeconds -notin (40..90) -or $SeekDuringStall -or $StopDuringStall -or $InspectPreviewBuffer -or $Genre)) {
+    throw 'NativeClock requires its own isolated CloudFixture run and 40 to 90 steady seconds.'
+}
+if ($SplitClock -and ($Site -ne 'CloudFixture' -or !$DecodeToMemory -or !$Hover -or $SteadySeconds -notin (20..80) -or $LongPause)) {
+    throw 'SplitClock requires CloudFixture, DecodeToMemory, Hover and 20 to 80 steady seconds.'
 }
 if ($SteadySeconds -and ($SteadySeconds -lt 12 -or ($Site -ne 'CloudFixture' -and !$DecodeToMemory))) {
     throw 'Extended observation requires a fixture or in-memory audio and 12 to 1800 seconds.'
@@ -89,6 +106,10 @@ foreach ($mode in $Modes) {
     $start.Environment['TV_QA_NO_LOOKAHEAD'] = if ($DisableSmartPrefetch) { '1' } else { '0' }
     $start.Environment['TV_QA_STOP_STALLED'] = if ($StopDuringStall) { '1' } else { '0' }
     $start.Environment['TV_QA_STEADY'] = [string]$SteadySeconds
+    $start.Environment['TV_QA_SPLIT_CLOCK'] = if ($NativeClock) { $NativeClock } else { [string]$SplitClock }
+    $start.Environment['TV_QA_SYSTEM_AUDIO'] = if ($NativeClock) { '1' } else { '0' }
+    $start.Environment['TV_QA_DIRECTSOUND'] = if ($UseDirectSound) { '1' } else { '0' }
+    $start.Environment['TV_QA_AUDIBLE_PROBE'] = if ($AudibleProbe) { '1' } else { '0' }
     $start.Environment['TV_QA_EXPECT_UNAVAILABLE'] = '0'
     $start.Environment['TV_QA_PCM'] = if ($DecodeToMemory) { '1' } else { '0' }
     $start.Environment['TV_QA_INSPECT_BUFFER'] = if ($InspectPreviewBuffer) { '1' } else { '0' }
@@ -123,5 +144,33 @@ foreach ($mode in $Modes) {
         if ($process.ExitCode -ne 0) { throw "TV.exe exited with code $($process.ExitCode)." }
     } finally { Close-WinUIFixtureProcess -Process $process -Root $root }
     $profiles += $root
+}
+if ($NativeClock) {
+    foreach ($root in $profiles) {
+        $events = @(Get-Content (Join-Path $root 'window.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+        $last = $events[-1]
+        $log = Get-Content -LiteralPath (Join-Path $root 'diagnostic.log') -Raw
+        $hardware = $log -match 'using hw decoder module|Using D3D11VA .*for hardware decoding'
+        if ($AudibleProbe) {
+            $probe = @($events | Where-Object { $_.processTone })
+            $probe | ConvertTo-Json -Compress
+            if ($probe.Count -ne 1 -or $probe.onsetMs -lt 1 -or $probe.onsetMs -gt 1200 -or $probe.frames -lt 38000 -or $probe.hz -notin (370..380) -or
+                $probe.longestQuietMs -gt 50 -or $probe.peak -lt 2 -or $probe.volume -ne 8) {
+                throw "Process-only low-volume tone was missing or interrupted in $root"
+            }
+        }
+        if ($events[0].PlayerOnly -or $hardware -eq $events[0].software -or $log -notmatch 'Shutdown completed' -or
+            !$last.completed -or !$last.systemOutput -or $last.volume -ne 0 -or $last.tailMs -lt 17000 -or
+            ($UseDirectSound -and $last.backend -notmatch 'DirectSound') -or
+            $last.tailLate -notin (0..4) -or $last.tailFlush -notin (0..2) -or $last.tailSilence -notin (0..2) -or
+            $last.tailPlayed -lt 550 -or $last.tailDisplay -lt 400 -or $last.tailLost -notin (0..4) -or
+            $last.advanceMs -lt ($SteadySeconds - 15) * 1000 -or $events[0].memory -ne $false -or
+            @($events | Where-Object { $_.splitClock -eq $NativeClock -and $_.audioTracks -eq 3 }).Count -ne 1 -or
+            @($events | Where-Object { $_.phase -eq 'native-playing' -and $_.winui }).Count -ne 1) {
+            throw "Native output regression failed in $root"
+        }
+        $last | ConvertTo-Json -Compress
+    }
+    return
 }
 & "$PSScriptRoot/check-winui-playback.ps1" -Profile $profiles -SeekDuringStall:$SeekDuringStall -StopDuringStall:$StopDuringStall -LongForm:([bool]$Genre) -SteadySeconds $SteadySeconds -Hover:$Hover -LongPause:$LongPause -DecodeToMemory:$DecodeToMemory -InspectPreviewBuffer:$InspectPreviewBuffer

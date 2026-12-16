@@ -4,6 +4,7 @@ namespace TV.Services.Playback;
 
 internal static class PlaybackFeatures
 {
+    internal const string HardwareKey = "playback.hardware";
     internal const string NativeAdvancedColorKey = "playback.nativeAdvancedColor";
     internal const string ColorRestorationKey = "playback.colorRestoration";
     internal const string ClarityEnhancementKey = "playback.clarityEnhancement";

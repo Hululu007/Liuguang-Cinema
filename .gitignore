@@ -3,6 +3,7 @@ obj/
 .dotnet/
 artifacts/
 .tools/
+/Android/
 session_history/
 .agents/
 .codex/

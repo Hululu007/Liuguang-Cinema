@@ -16,6 +16,8 @@ param(
     [switch]$VerifyPython,
     [switch]$VerifyBundledRuntimes,
     [switch]$DecodeToMemory,
+    [ValidateSet('separate','unified','single','proxy','proxy-hinted','proxy-dash','proxy-compatible','proxy-recovery','proxy-reserve','proxy-pause','proxy-wake')][string]$ClockMode,
+    [ValidateSet('steady','short','long','audio','early','jitter','outage')][string]$ClockNetwork = 'steady',
     [string]$PlaybackStressMedia,
     [switch]$PlaybackStressAutoQuality,
     [ValidateRange(20, 600)][int]$PlaybackStressSeconds = 90
@@ -65,7 +67,9 @@ $regressionExitCode = 1
     ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app)) +
     $references + $torrentReferences + $shaderReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/av-clock-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/site-link-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/widget-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/casting-regressions.cs"' -f $PSScriptRoot) +
@@ -90,6 +94,7 @@ try {
     if ($ShaderOnly) { $launchArgs += '--shader-only' }
     if ($VerifyPython) { $launchArgs += '--verify-python' }
     if ($DecodeToMemory) { $launchArgs += '--decode-to-memory' }
+    if ($ClockMode) { $launchArgs += @('--split-clock',$ClockMode,$ClockNetwork,[string]$PlaybackStressSeconds) }
     if ($VerifyBundledRuntimes) { $launchArgs += '--verify-bundled-runtimes' }
     if ($PlaybackStressMedia) {
         $stressUri = $null

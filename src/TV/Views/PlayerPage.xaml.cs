@@ -35,7 +35,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         try { _danmakuLoad?.Cancel(); _danmakuLoad?.Dispose(); } catch (ObjectDisposedException) { }
         try { _danmakuFiltering?.Cancel(); _danmakuFiltering?.Dispose(); } catch (ObjectDisposedException) { }
     }
-    private static readonly double[] Rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+    private static readonly double[] Rates = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
     private static readonly double[] DanmakuSpeeds = [0.6, 0.8, 1.0, 1.25, 1.5];
     private static readonly double[] DanmakuAreas = [0.25, 0.50, 0.75, 1.0];
 
@@ -995,6 +995,18 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void OnPlaylistOpening(object? sender, object args)
     {
         OnMenuFlyoutOpening(sender, args);
+        PlaylistSourceMenu.Items.Clear();
+        foreach (var source in ViewModel.KnownSources)
+        {
+            var choice = new MenuFlyoutItem { Text = source.Site.Name };
+            choice.Click += async (_, _) =>
+            {
+                PlaylistFlyout.Hide();
+                await ViewModel.SwitchKnownSourceAsync(source);
+            };
+            PlaylistSourceMenu.Items.Add(choice);
+        }
+        PlaylistSource.Visibility = PlaylistSourceMenu.Items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         _updatingPlaylist = true;
         PlaylistQuery.Text = "";
         _updatingPlaylist = false;
@@ -1003,7 +1015,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnPlaylistOpened(object? sender, object args)
     {
-        // Flyout content isn't measured yet in Opening, so defer the native scroll to Opened.
+        // Opening can run before WinUI attaches the presenter.
+        SizePlaylist(ActualWidth);
         if (PlaylistEpisodes.SelectedItem is Episode playing)
             PlaylistEpisodes.ScrollIntoView(playing, ScrollIntoViewAlignment.Leading);
     }
@@ -1046,6 +1059,24 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.SelectedEpisode = episode;
     }
 
+    private void SizePlaylist(double viewportWidth)
+    {
+        // Only the outer presenter requests a width. A constrained popup (or a resize
+        // during filtering) must be able to reflow all star columns and its list together.
+        var rootWidth = Math.Min(ActualWidth, XamlRoot?.Size.Width ?? ActualWidth);
+        var rootHeight = Math.Min(ActualHeight, XamlRoot?.Size.Height ?? ActualHeight);
+        PlayerPlaylistPanel.MaxHeight = Math.Max(0, rootHeight - 48);
+        for (var parent = VisualTreeHelper.GetParent(PlayerPlaylistPanel); parent != null;
+             parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is not FlyoutPresenter host) continue;
+            var frame = host.Padding.Left + host.Padding.Right + host.BorderThickness.Left + host.BorderThickness.Right;
+            var contentWidth = Math.Clamp(viewportWidth * .29, 320, PlayerPlaylistPanel.MaxWidth);
+            host.Width = Math.Max(0, Math.Min(contentWidth + frame, rootWidth - 18));
+            break;
+        }
+    }
+
     private void UpdatePlaylist(bool followCurrent)
     {
         if (_updatingPlaylist || !IsLoaded) return;
@@ -1056,8 +1087,10 @@ public sealed partial class PlayerPage : Page, IDisposable
             var tools = line is { Episodes.Count: >= 6 };
             if (!tools) PlaylistQuery.Text = "";
             _playlistRows = EpisodeCollection.Visible(line, PlaylistQuery.Text, _playlistReversed);
-            PlayerPlaylistPanel.Width = Math.Min(Math.Max(236, ActualWidth - 48), Math.Clamp(ActualWidth * .29, 320, 460));
+            SizePlaylist(ActualWidth);
             PlaylistLineChoice.Visibility = ViewModel.Lines.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            var showSources = ViewModel.Lines.Count > 1 || PlaylistSource.Visibility == Visibility.Visible;
+            PlaylistSourceRow.Visibility = showSources ? Visibility.Visible : Visibility.Collapsed;
             PlaylistTools.Visibility = tools ? Visibility.Visible : Visibility.Collapsed;
             var rangeCount = (_playlistRows.Count + PlaylistBlockSize - 1) / PlaylistBlockSize;
             var longLine = line is { Episodes.Count: > PlaylistBlockSize };
@@ -1066,7 +1099,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             PlaylistMatches.Text = rangeCount <= 1 ? $"匹配 {_playlistRows.Count} 集" : "";
             PlaylistEmpty.Visibility = rangeCount == 0 ? Visibility.Visible : Visibility.Collapsed;
             var listHeight = Math.Clamp(ActualHeight - 210 - (tools ? 56 : 0)
-                - (longLine ? 54 : 0) - (ViewModel.Lines.Count > 1 ? 54 : 0), 86, 446);
+                - (longLine ? 54 : 0) - (showSources ? 54 : 0), 86, 446);
             PlaylistListSlot.Height = tools ? Math.Min(listHeight, line!.Episodes.Count * 46 * Math.Max(1, AppTypography.Scale)) : double.NaN;
             PlaylistEpisodes.MaxHeight = listHeight;
             var current = 0;
@@ -1308,8 +1341,23 @@ public sealed partial class PlayerPage : Page, IDisposable
             AspectRatioMenu.Items.Add(modeItem);
         }
 
-        // Color & clarity enhancement menu (restored in-player controls)
+        // Keep the menu compact even at the minimum window width and large text sizes.
         ColorEnhancementMenu.Items.Clear();
+        var hardwareItem = new ToggleMenuFlyoutItem
+        {
+            Text = "优先硬件解码",
+            IsChecked = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.HardwareKey),
+            IsEnabled = ViewModel.CanChooseDecoder
+        };
+        ToolTipService.SetToolTip(hardwareItem, "关闭后使用软件解码。遇到不支持的格式时会自动回退。");
+        hardwareItem.Click += async (_, _) =>
+        {
+            if (await ViewModel.SetHardwareDecodingAsync(hardwareItem.IsChecked) is { } message && IsLoaded)
+                ShowOsd(message);
+        };
+        ColorEnhancementMenu.Items.Add(hardwareItem);
+        ColorEnhancementMenu.Items.Add(new MenuFlyoutSeparator());
+        ColorEnhancementMenu.Items.Add(new MenuFlyoutItem { Text = $"当前渲染 · {ViewModel.RendererName}", IsEnabled = false });
         var colorRestoreOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.ColorRestorationKey);
         var colorRestoreItem = new ToggleMenuFlyoutItem { Text = "智能色彩还原", IsChecked = colorRestoreOn };
         colorRestoreItem.Click += async (_, _) =>
@@ -3182,6 +3230,8 @@ public sealed partial class PlayerPage : Page, IDisposable
     private async void OnSourceRecoveryOffered(object? sender, IReadOnlyList<VodItem> sources)
     {
         if (!IsLoaded || XamlRoot is null || _sourceDialog is not null || sources.Count == 0) return;
+        var owner = ViewModel;
+        var generation = owner.SourceDialogGeneration;
         _hideTimer.Stop();
         var choices = new ComboBox
         {
@@ -3196,7 +3246,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 Spacing = 12,
                 Children =
                 {
-                    new TextBlock { Text = "已找到同名、同年份且包含播放线路的其他来源。是否保留当前集数和进度并切换？", Style = (Style)Application.Current.Resources["BodyText"], TextWrapping = TextWrapping.Wrap, MaxWidth = 420 },
+                    new TextBlock { Text = "请选择已匹配的来源。确认是同一集后，会从当前进度继续播放。", Style = (Style)Application.Current.Resources["BodyText"], TextWrapping = TextWrapping.Wrap, MaxWidth = 420 },
                     choices
                 }
             },
@@ -3205,8 +3255,9 @@ public sealed partial class PlayerPage : Page, IDisposable
         _sourceDialog = dialog;
         try
         {
-            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && choices.SelectedItem is VodItem source)
-                await ViewModel.SwitchSourceAsync(source);
+            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && choices.SelectedItem is VodItem source &&
+                IsLoaded && ReferenceEquals(owner, ViewModel) && generation == owner.SourceDialogGeneration)
+                await owner.SwitchSourceAsync(source);
         }
         catch (Exception ex) { ViewModel.StatusMessage = "来源切换失败：" + ex.Message; }
         finally

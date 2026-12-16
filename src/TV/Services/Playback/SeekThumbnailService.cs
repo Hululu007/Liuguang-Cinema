@@ -837,9 +837,14 @@ internal sealed class SeekThumbnailService : IDisposable
             IsHeavySingleRendition(request);
         // Let indexed MP4 inputs open at the target instead of decoding the
         // beginning first. Keep the seek-after-open path for the retry.
-        var startAtTarget = heavyCloudFile && allowWarmRetry && targetMs > 0 &&
+        // Split-track MP4 is indexed but its independent, paused preview demuxer can
+        // spend several seconds draining the previous GOP without a usable timestamp.
+        // Reopen the cached video input on the same core. Seek once the index is ready.
+        var splitPreview = heavyCloudFile && request.AudioTracks.Count != 0 &&
             uri!.AbsolutePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
-        var reuseWarm = allowWarmRetry && segment is null &&
+        var startAtTarget = heavyCloudFile && !splitPreview && allowWarmRetry && targetMs > 0 &&
+            uri!.AbsolutePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
+        var reuseWarm = !splitPreview && allowWarmRetry && segment is null &&
             !(heavyCloudFile && ReopenForRemoteRewind(Volatile.Read(ref core.TimeMs), targetMs)) &&
             string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
             core.ActiveMedia is not null &&
@@ -918,7 +923,7 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(":no-osd");
             media.AddOption(":no-video-title-show");
             var isHlsPlaylist = HlsManifest.IsPlaylist(captureUrl, null) || (segment is null && request.HlsVodTimelineProvider is not null);
-            var useHardware = posterDemux is null && Math.Max(request.MainVideoHeight, ActiveMainVideoHeight) >= 1440 && segment is null &&
+            var useHardware = !splitPreview && posterDemux is null && Math.Max(request.MainVideoHeight, ActiveMainVideoHeight) >= 1440 && segment is null &&
                 !isHlsPlaylist && !VideoColorCompatibility.IsTenBitColor(request.ColorKind) &&
                 (Path.GetExtension(uri?.AbsolutePath) ?? string.Empty).ToLowerInvariant() is not ".ts" and not ".m2ts";
             player.EnableHardwareDecoding = useHardware;
@@ -928,7 +933,7 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(":adaptive-logic=lowest");
             media.AddOption(":adaptive-maxwidth=480");
             media.AddOption(":adaptive-maxheight=360");
-            media.AddOption(MainPlaybackActive && (LimitBackgroundDecoding || Environment.ProcessorCount <= 4)
+            media.AddOption(MainPlaybackActive && (splitPreview || LimitBackgroundDecoding || Environment.ProcessorCount <= 4)
                 ? ":avcodec-threads=1" : ":avcodec-threads=2");
             media.AddOption(":avcodec-fast");
             media.AddOption(":avcodec-skiploopfilter=all");
@@ -944,7 +949,7 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(segment is not null ? ":network-caching=60" :
                 playlist || uri is { IsLoopback: true } ? ":network-caching=160" : ":network-caching=350");
             media.AddOption(":file-caching=250");
-            var deferSeek = !isLocal && segment is null && localTargetMs > 0 && !isHlsPlaylist && !startAtTarget;
+            var deferSeek = !isLocal && segment is null && (splitPreview || localTargetMs > 0) && !isHlsPlaylist && !startAtTarget;
             if (localTargetMs > 0 && !deferSeek && !scanSegment)
                 media.AddOption(":start-time=" + (localTargetMs / 1000d).ToString("F3", CultureInfo.InvariantCulture));
             var isLoopback = Uri.TryCreate(captureUrl, UriKind.Absolute, out var playbackUri) && playbackUri.IsLoopback;

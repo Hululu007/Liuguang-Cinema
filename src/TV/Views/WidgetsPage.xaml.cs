@@ -739,7 +739,6 @@ public sealed partial class WidgetsPage : Page
         catch (Exception ex) { Status.Text = "无法读取组件设置"; Services.Diagnostics.Log("组件设置 " + ex.GetType().Name); }
     }
 
-    private void OnChannels(object sender, RoutedEventArgs args) => App.Window.Navigate("boards");
 
     internal static async void FetchPoster(Image image, WidgetMedia? source = null)
     {

@@ -140,6 +140,14 @@ internal static class DesktopRegressions
         feature.Episodes[0].Name = "S01E02";
         alternate.Episodes[0].Name = "S02E02";
         check(WatchedEpisode.EquivalentEpisode(film, alternate) == -1, "Two single-entry lines cannot bypass season matching");
+        check(TV.Services.Vod.SourceRecoveryService.FindEpisode(film, [alternate]) == null,
+            "Source recovery cannot carry progress across seasons");
+        var wrong = new PlaybackLine { Name = previous.Name, Episodes =
+            [new Episode { Name = "第8集" }, new Episode { Name = "第9集" }] };
+        check(TV.Services.Vod.SourceRecoveryService.FindEpisode(episodeRequest, [wrong]) == null,
+            "Known sources never reuse a numeric offset when episode labels disagree");
+        check(TV.Services.Vod.SourceRecoveryService.FindEpisode(episodeRequest, [wrong, expanded]) == (1, 2),
+            "Recovery checks every line for the same occurrence even when the former line name exists");
 
         static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);
         var folders = BilibiliAccountService.ParseFolders(Parse("""

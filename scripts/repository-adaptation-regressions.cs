@@ -97,6 +97,7 @@ internal static class RepositoryAdaptationRegressions
 
     internal static async Task RunAsync(string directory, Action<bool, string> check)
     {
+        await SiteLinkRegressions.RunAsync(check);
         CheckAnimeTransport(check);
         await CheckRepeatedInsertAsync(check);
         using (var abandoned = new ProgressiveSegmentBuffer())
@@ -243,6 +244,20 @@ internal static class RepositoryAdaptationRegressions
         check(UniversalAutoHtmlVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_Duopan", Ext = JsonSerializer.SerializeToElement(new { site_urls = new[] { "https://example.invalid/" } }) }),
             "Generic address discovery recognizes Android site_urls arrays");
         var firstFingerprint = RepoPackService.ComputeRepositoryFingerprint(config.Current);
+        var childImport = new ImportedRepository("https://child.example.invalid/one", "子仓", config.Current,
+            "https://group.example.invalid/all", "https://unused.example.invalid/no")
+        { ResolvedUrl = "https://mirror.example.invalid/current" };
+        static RepoPackManifestEntry Scoped(string host) => new() { MatchHosts = [host] };
+        check(!RepoPackService.HasCorrespondingRepository(Scoped("child.example.invalid"), []) &&
+            !RepoPackService.HasCorrespondingRepository(Scoped("unused.example.invalid"), [childImport]) &&
+            !RepoPackService.HasCorrespondingRepository(Scoped("other.example.invalid"), [childImport]),
+            "Missing repository reminder covers an empty profile, an unrelated warehouse and an unused backup");
+        check(RepoPackService.HasCorrespondingRepository(Scoped("child.example.invalid"), [childImport]) &&
+            RepoPackService.HasCorrespondingRepository(Scoped("group.example.invalid"), [childImport]) &&
+            RepoPackService.HasCorrespondingRepository(Scoped("mirror.example.invalid"), [childImport]) &&
+            RepoPackService.HasCorrespondingRepository(new() { RepositoryFingerprints = [firstFingerprint] }, [childImport]) &&
+            RepoPackService.HasCorrespondingRepository(new(), []),
+            "Grouped child URL, parent, used mirror, local fingerprint and generic extensions do not trigger a false warning");
         check(RepoPackService.MatchManifestEntries(new RepoPackManifest { Packs = [new() { Id = "a", RepositoryFingerprints = [firstFingerprint] }, new() { Id = "b", RepositoryFingerprints = [firstFingerprint] }] }, config.ActiveUrl, config.Current).Count == 2,
             "Local repository fingerprints match every applicable package");
         await config.ImportAsync("https://original.example.invalid/repository", "测试镜像仓库");
@@ -253,6 +268,8 @@ internal static class RepositoryAdaptationRegressions
         await config.LoadAsync(force: true);
         check(config.Current!.Sites.Count == 4 && config.Current.Sites.All(s => s.RepositoryFingerprint == warehouseIdentity) && config.LastRefreshNotice is not null,
             "A changing backup URL and updated site list retain the original warehouse adaptation identity");
+        check(RepoPackService.HasCorrespondingRepository(new() { RepositoryFingerprints = [warehouseIdentity] }, await config.GetImportsAsync()),
+            "Package reminder recognizes the original identity on a refreshed mirror");
         using (var restartedMirror = new SourceConfigService(http, database))
         {
             var warehouses = await restartedMirror.GetRepositoriesAsync();

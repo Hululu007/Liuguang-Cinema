@@ -151,7 +151,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
     [ObservableProperty] private string _repoPackSearch = string.Empty;
     partial void OnRepoPackSearchChanged(string value) => ApplyRepoPackPaging();
-    [ObservableProperty] private string _repoPackStatus = "点击刷新或导入仓库时自动匹配专属资源包";
+    [ObservableProperty] private string _repoPackStatus = "导入仓库时自动匹配适配包";
     [ObservableProperty] private bool _isLoadingRepoPacks;
     [ObservableProperty] private bool _isDownloadingRepoPack;
     [ObservableProperty] private double _repoPackDownloadProgress;
@@ -212,7 +212,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _defaultVolume = 85;
     [ObservableProperty] private int _defaultQualityIndex;
     [ObservableProperty] private bool _autoSwitchLine = true;
-    [ObservableProperty] private int _searchConcurrency = 3;
+    [ObservableProperty] private int _searchConcurrency = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
     [ObservableProperty] private bool _cloudAcceleration = true;
     [ObservableProperty] private int _cloudThreads = 3;
     [ObservableProperty] private int _cloudChunkMb = 2;
@@ -293,6 +293,23 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (AvailableUpdate is not null) await App.Window.ShowUpdateAsync(AvailableUpdate);
     }
 
+    internal void ApplyLinkedPreferences()
+    {
+        if (!_loaded) return;
+        string? Read(string name) => _pendingWrites.GetValueOrDefault(name) ?? _services.Database.TryGetCachedSetting(name);
+        _loaded = false;
+        try
+        {
+            if (int.TryParse(Read("ui.theme"), out var index)) ThemeIndex = Math.Clamp(index, 0, 4);
+            AnimationsEnabled = Read("ui.animations") != "false";
+            AutoNext = Read("playback.autoNext") != "false";
+            ResumePlayback = Read("playback.resume") != "false";
+            PreventSleep = Read(PlaybackKeepAwakeService.SettingKey) != "false";
+            AdaptiveQuality = Read(PlaybackFeatures.AdaptiveQualityKey) != "false";
+        }
+        finally { _loaded = true; }
+    }
+
     public async Task LoadAsync()
     {
         if (_hasLoaded)
@@ -356,7 +373,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DefaultVolume = await Int("playback.volume", 85);
             DefaultQualityIndex = Math.Clamp(await Int("playback.defaultQuality", 0), 0, 4);
             AutoSwitchLine = await Bool("playback.autoSwitchLine", true);
-            SearchConcurrency = await Int("search.concurrency", 3);
+            SearchConcurrency = await Int("search.concurrency", Services.Vod.SourceRecoveryService.DefaultSearchConcurrency);
             CloudAcceleration = await Bool("playback.cloudAcceleration", true);
             CloudThreads = await Int("playback.cloudThreads", 3);
             CloudChunkMb = await Int("playback.cloudChunkMb", 2);
@@ -697,7 +714,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                     IsDownloadingRepoPack = p.Percent < 100;
                     RepoPackDownloadProgress = p.Percent;
                     var route = string.IsNullOrWhiteSpace(p.RouteLabel) ? "国内加速" : p.RouteLabel;
-                    RepoPackStatus = $"正在下载仓库资源包（{route} · {p.Percent:0}%）…";
+                    RepoPackStatus = $"正在下载仓库适配包（{route} · {p.Percent:0}%）…";
                 });
             });
             var auto = await _services.RepoPacks.AutoInstallForRepositoryAsync(rawUrl, _services.Config.Current, progress);
@@ -827,7 +844,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         if (IsLoadingRepoPacks || forceRefresh && IsDownloadingRepoPack) return;
         IsLoadingRepoPacks = true;
-        RepoPackStatus = selected is null ? "正在检查仓库资源包更新…" : $"正在检查「{selected.Name}」…";
+        RepoPackStatus = selected is null ? "正在检查仓库适配包更新…" : $"正在检查「{selected.Name}」…";
         try
         {
             if (await _services.RepoPacks.GetLocalCatalogAsync() is { } local)
@@ -847,7 +864,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var updates = available.Count;
             HasRepoPackUpdates = updates > 0;
             UpdateAllRepoPacksLabel = updates > 0 ? $"更新全部 ({updates})" : "更新全部";
-            RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用资源包 · 本机已启用 {installedCount} 个" +
+            RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用适配包 · 本机已安装 {installedCount} 个" +
                 (updates > 0 ? $" · {updates} 个在线包可更新" : string.Empty);
             if (selected is not null)
             {
@@ -867,56 +884,39 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally { IsLoadingRepoPacks = false; }
     }
 
-    private static bool RequiresRepository(RepoPackManifestEntry entry) =>
-        entry.MatchHosts.Count + entry.MatchRepositoryUrls.Count + entry.RepositoryFingerprints.Count +
-        entry.RepositorySignature.Count + entry.MatchSiteApis.Count + entry.MatchUrlKeywords.Count > 0;
-
-    private async Task<bool> HasCorrespondingRepositoryAsync(RepoPackManifestEntry entry)
+    private string ReportMissingRepository(string name, bool installed)
     {
-        if (!RequiresRepository(entry)) return true;
-        var manifest = new RepoPackManifest { Packs = [entry] };
-        var imports = await _services.Config.GetImportsAsync();
-        return imports.Any(repository => RepoPackService.MatchManifestEntry(manifest,
-            repository.GroupUrl ?? repository.Url, repository.Document) is not null);
+        var state = installed ? $"已安装「{name}」，尚未导入对应仓库。" : $"请先导入「{name}」对应的仓库。";
+        RepoPackStatus = state + "适配包只提供站点兼容规则，不含视频资源。请使用自己的仓库链接或本地文件。";
+        StatusMessage = RepoPackStatus;
+        return RepoPackStatus;
     }
 
-    private static string MissingRepositoryMessage(RepoPackManifestEntry entry)
+    public async Task<string?> InstallRepoPackAsync(RepoPackItemViewModel? item)
     {
-        var address = entry.MatchRepositoryUrls.FirstOrDefault() ?? entry.MatchHosts.FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(address) && !address.Contains("://", StringComparison.Ordinal)) address = "https://" + address;
-        return string.IsNullOrWhiteSpace(address)
-            ? $"「{entry.Name}」需要先导入对应仓库，再启用适配包。"
-            : $"「{entry.Name}」需要先导入对应仓库：{address}。请先在“片源 → 仓库地址”导入，再下载适配包。";
-    }
-
-    public async Task InstallRepoPackAsync(RepoPackItemViewModel? item)
-    {
-        if (item?.Entry is null || IsDownloadingRepoPack) return;
-        if (!item.IsInstalled && !await HasCorrespondingRepositoryAsync(item.Entry))
-        {
-            RepoPackStatus = MissingRepositoryMessage(item.Entry);
-            StatusMessage = RepoPackStatus;
-            return;
-        }
+        if (item?.Entry is null || !item.CanDownload || IsDownloadingRepoPack) return null;
         IsDownloadingRepoPack = true;
         RepoPackDownloadProgress = 0;
-        RepoPackStatus = $"正在下载「{item.Name}」…";
         try
         {
-            var progress = new Progress<GitHubDownloadProgress>(p =>
+            if (!item.IsInstalled && !RepoPackService.HasCorrespondingRepository(item.Entry, await _services.Config.GetImportsAsync()))
+                return ReportMissingRepository(item.Name, installed: false);
+
+            RepoPackStatus = $"正在下载「{item.Name}」…";
+            var progress = new Progress<GitHubDownloadProgress>(p => _dispatcher.TryEnqueue(() =>
             {
-                _dispatcher.TryEnqueue(() =>
-                {
-                    RepoPackDownloadProgress = p.Percent;
-                    var speedText = p.BytesPerSecond > 1024 ? $" · {p.BytesPerSecond / 1024:0} KB/s" : string.Empty;
-                    RepoPackStatus = $"正在下载「{item.Name}」（{p.RouteLabel ?? "国内加速"} · {p.Percent:0}%{speedText}）";
-                });
-            });
+                if (!IsDownloadingRepoPack || RepoPackDownloadProgress >= 100) return;
+                RepoPackDownloadProgress = p.Percent;
+                var speedText = p.BytesPerSecond > 1024 ? $" · {p.BytesPerSecond / 1024:0} KB/s" : string.Empty;
+                RepoPackStatus = $"正在下载「{item.Name}」（{p.RouteLabel ?? "国内加速"} · {p.Percent:0}%{speedText}）";
+            }));
             var route = await _services.RepoPacks.InstallPackAsync(item.Entry, progress);
             RepoPackDownloadProgress = 100;
+            await RefreshRepoPacksSafeAsync(forceRefresh: false);
+            if (!RepoPackService.HasCorrespondingRepository(item.Entry, await _services.Config.GetImportsAsync()))
+                return ReportMissingRepository(item.Name, installed: true);
             RepoPackStatus = $"已安装并启用「{item.Name}」v{item.Entry.Version}（经 {route}，SHA-256 校验通过）";
             StatusMessage = RepoPackStatus;
-            await RefreshRepoPacksSafeAsync(forceRefresh: false);
         }
         catch (Exception ex)
         {
@@ -924,29 +924,35 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             StatusMessage = RepoPackStatus;
         }
         finally { IsDownloadingRepoPack = false; }
+        return null;
     }
 
-    public async Task ImportRepoPackAsync(string path)
+    public async Task<string?> ImportRepoPackAsync(string path)
     {
-        if (IsDownloadingRepoPack) return;
+        if (IsDownloadingRepoPack) return null;
         IsDownloadingRepoPack = true;
         RepoPackDownloadProgress = 0;
         try
         {
             var pack = await _services.RepoPacks.ImportPackAsync(path);
-            await RefreshRepoPacksSafeAsync(forceRefresh: false);
+            // A local import and its reminder must not wait for a catalog request.
+            if (await _services.RepoPacks.GetLocalCatalogAsync() is { } local)
+                SyncRepoPacksCollection(_services.RepoPacks.MergeWithBundledNewer(local.Manifest));
+            else SyncInstalledPacksOnly();
             var entry = new RepoPackManifestEntry
             {
                 Id = pack.Id, Name = pack.Name, MatchHosts = pack.MatchHosts, MatchRepositoryUrls = pack.MatchRepositoryUrls,
-                RepositoryFingerprints = pack.RepositoryFingerprints, RepositorySignature = pack.RepositorySignature
+                RepositoryFingerprints = pack.RepositoryFingerprints, RepositorySignature = pack.RepositorySignature,
+                MatchSiteApis = pack.MatchSiteApis
             };
-            RepoPackStatus = await HasCorrespondingRepositoryAsync(entry)
-                ? $"已从本地导入并启用「{pack.Name}」v{pack.Version}"
-                : MissingRepositoryMessage(entry);
+            if (!RepoPackService.HasCorrespondingRepository(entry, await _services.Config.GetImportsAsync()))
+                return ReportMissingRepository(pack.Name, installed: true);
+            RepoPackStatus = $"已从本地导入并启用「{pack.Name}」v{pack.Version}";
             StatusMessage = RepoPackStatus;
         }
-        catch (Exception ex) { RepoPackStatus = "导入资源包失败。 " + ex.Message; }
+        catch (Exception ex) { RepoPackStatus = "导入适配包失败。 " + ex.Message; }
         finally { IsDownloadingRepoPack = false; }
+        return null;
     }
 
     public async Task RemoveRepoPackAsync(RepoPackItemViewModel? item)
@@ -955,7 +961,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         try
         {
             await _services.RepoPacks.RemovePackAsync(item.Id);
-            RepoPackStatus = $"已卸载资源包「{item.Name}」";
+            RepoPackStatus = $"已卸载适配包「{item.Name}」";
             StatusMessage = RepoPackStatus;
             await RefreshRepoPacksSafeAsync(forceRefresh: false);
         }

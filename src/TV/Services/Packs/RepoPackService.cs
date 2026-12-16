@@ -510,6 +510,24 @@ public sealed class RepoPackService : IDisposable
         return MatchManifestEntry(manifest, repoUrl, document);
     }
 
+    internal static bool HasCorrespondingRepository(RepoPackManifestEntry entry, IEnumerable<ImportedRepository> imports)
+    {
+        // Generic extensions have no repository prerequisite. A saved but unused backup
+        // address is not evidence of a match. Only consider URLs the user actually loaded.
+        if (entry.MatchHosts.Count + entry.MatchRepositoryUrls.Count + entry.RepositoryFingerprints.Count +
+            entry.RepositorySignature.Count + entry.MatchSiteApis.Count + entry.MatchUrlKeywords.Count == 0) return true;
+        var manifest = new RepoPackManifest { Packs = [entry] };
+        foreach (var repository in imports)
+        {
+            if (repository.AdapterIdentity.Length > 0 && entry.RepositoryFingerprints.Contains(repository.AdapterIdentity, StringComparer.OrdinalIgnoreCase) ||
+                MatchManifestEntry(manifest, repository.Url, repository.Document) is not null ||
+                repository.GroupUrl is { Length: > 0 } group && MatchManifestEntry(manifest, group, null) is not null ||
+                repository.ResolvedUrl is { Length: > 0 } resolved && MatchManifestEntry(manifest, resolved, null) is not null)
+                return true;
+        }
+        return false;
+    }
+
     public static RepoPackManifestEntry? MatchManifestEntry(RepoPackManifest manifest, string? repoUrl, ConfigDocument? document)
     {
         var matches = MatchManifestEntries(manifest, repoUrl, document);
@@ -586,7 +604,7 @@ public sealed class RepoPackService : IDisposable
                 catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(match.Name); Diagnostics.Log($"[RepoPack] {match.Id}: {ex.Message}"); }
             }
             return new(true, installedCount > 0, null, null, routes.Count == 1 ? routes.Single() : null,
-                $"匹配 {entries.Length} 个适配包，本次安装 {installedCount} 个" + (failures.Count > 0 ? $"；{failures.Count} 个下载失败，可在资源包列表重试。" : "，已启用。"));
+                $"匹配 {entries.Length} 个适配包，本次安装 {installedCount} 个" + (failures.Count > 0 ? $"；{failures.Count} 个下载失败，可在适配包列表重试。" : "，已启用。"));
         }
         var entry = entries.Length > 0 ? entries[0] : null;
         if (entry is null)
@@ -596,7 +614,7 @@ public sealed class RepoPackService : IDisposable
             !IsNewerVersion(entry.Version, existing.Definition.Version))
         {
             return new RepoPackAutoInstallResult(true, false, entry.Name, existing.Definition.Version, "已安装",
-                $"已启用匹配的仓库资源包「{entry.Name}」v{existing.Definition.Version}。");
+                $"已启用匹配的仓库适配包「{entry.Name}」v{existing.Definition.Version}。");
         }
 
         try
@@ -609,7 +627,7 @@ public sealed class RepoPackService : IDisposable
         {
             Diagnostics.Log($"[RepoPack] Auto-install for {entry.Id} failed: {ex.Message}");
             return new RepoPackAutoInstallResult(true, false, entry.Name, entry.Version, null,
-                $"检测到专属资源包「{entry.Name}」，但自动下载失败（{ex.Message}），可在设置 → 片源 → 仓库资源包中手动下载。");
+                $"检测到专属适配包「{entry.Name}」，但自动下载失败（{ex.Message}），可在设置 → 片源 → 仓库适配包中手动下载。");
         }
     }
 
@@ -1012,6 +1030,7 @@ public sealed class RepoPackService : IDisposable
         def.Sites.RemoveAll(static rule => rule is null);
         def.Lives ??= [];
         def.MatchHosts ??= [];
+        def.MatchSiteApis ??= [];
         def.RepositoryFingerprints ??= [];
         def.MatchRepositoryUrls ??= [];
         def.RepositorySignature ??= [];

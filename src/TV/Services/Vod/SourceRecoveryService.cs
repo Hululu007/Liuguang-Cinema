@@ -10,6 +10,7 @@ public sealed class SourceRecoveryService(AppServices services)
     private readonly ConcurrentDictionary<string, DateTimeOffset> _unsupportedNativeSites = new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan UnsupportedRetryDelay = TimeSpan.FromMinutes(10);
     private const int UnsupportedSiteLimit = 512;
+    internal const int DefaultSearchConcurrency = 8;
 
     private static string SiteHealthKey(SourceSite site) =>
         $"{site.RepositoryFingerprint}|{site.Key}|{site.Api}";
@@ -29,6 +30,7 @@ public sealed class SourceRecoveryService(AppServices services)
     {
         var key = SiteHealthKey(site);
         if (!_unsupportedNativeSites.TryGetValue(key, out var retryAt)) return false;
+        if (services.Vod.UsePhone(site, search: true)) return false;
         if (retryAt > DateTimeOffset.UtcNow) return true;
         // Remove only the observed expired entry, preserving a simultaneous new failure.
         ((ICollection<KeyValuePair<string, DateTimeOffset>>)_unsupportedNativeSites).Remove(new(key, retryAt));
@@ -107,11 +109,16 @@ public sealed class SourceRecoveryService(AppServices services)
                     {
                         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout > 0 ? site.Timeout : 8, 5, 12)));
+                        var revision = services.Vod.CatalogRevision(site);
                         var result = await services.Vod.SearchAsync(site, wanted, 1, deadline.Token).ConfigureAwait(false);
+                        if (revision != services.Vod.CatalogRevision(site)) return;
                         foreach (var item in result.List.Take(8))
                         {
                             if (!Matches(source, item, wanted)) continue;
-                            var detail = await services.Vod.GetDetailAsync(site, item.Id, deadline.Token).ConfigureAwait(false);
+                            var detail = services.Vod.HasSearchPlayback(site, item, revision)
+                                ? item.Copy() : await services.Vod.GetDetailAsync(site, item.Id, deadline.Token).ConfigureAwait(false);
+                            deadline.Token.ThrowIfCancellationRequested();
+                            if (revision != services.Vod.CatalogRevision(site)) return;
                             if (string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
                             detail.SiteKey = site.Key;
                             detail.SiteName = site.Name;
@@ -177,28 +184,74 @@ public sealed class SourceRecoveryService(AppServices services)
             if (int.TryParse(saved, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
                 return Math.Clamp(parsed, 1, 36);
         }
-        catch (Exception) { }
-        return 6;
+        catch (Exception) when (!token.IsCancellationRequested) { }
+        return DefaultSearchConcurrency;
+    }
+
+    internal bool IsCurrent(PlaybackSource source) =>
+        ReferenceEquals(services.Config.FindSite(source.Item.SiteKey), source.Site) &&
+        services.Vod.CatalogRevision(source.Site) == source.Revision;
+
+    internal async Task<VodItem> ReadKnownSourceAsync(PlaybackSource source, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var site = source.Site;
+        if (!IsCurrent(source)) throw new InvalidOperationException("片源已更新，请回到详情刷新");
+        var now = Environment.TickCount64;
+        var full = source.DetailedAt > 0 && now - source.DetailedAt < 240_000 &&
+            !Native.NativeVodProviderRouter.DynamicCatalog(site) && !services.Vod.UsePhone(site);
+        var fresh = source.SearchedAt > 0 && now - source.SearchedAt < 45_000 &&
+            services.Vod.HasSearchPlayback(site, source.Item, source.Revision);
+        var detail = full || fresh ? source.Item.Copy()
+            : VodClientRouter.CompleteDetail(site, source.Item.Id,
+                await services.Vod.GetDetailAsync(site, source.Item.Id, token).ConfigureAwait(false), source.Item);
+        if (Cloud.CloudDriveService.ContainsUnexpandedShareUrl(detail.PlayUrl))
+            detail = await services.Cloud.ExpandAsync(detail, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (!IsCurrent(source)) throw new InvalidOperationException("片源已更新，请回到详情刷新");
+        if (string.IsNullOrWhiteSpace(detail.PlayUrl)) throw new InvalidDataException("这个片源暂时没有可播放的剧集");
+        return detail;
+    }
+
+    internal static (int Line, int Episode)? FindEpisode(PlaybackRequest current, IReadOnlyList<PlaybackLine> lines)
+    {
+        var previous = current.Lines.ElementAtOrDefault(current.LineIndex);
+        if (previous?.Episodes.ElementAtOrDefault(current.EpisodeIndex) is null)
+        {
+            // Old single-film bookmarks can lack a playlist. An unknown index must never
+            // carry a series position into a trailer or an arbitrary first episode.
+            if (current.Lines.Count == 0 && current.EpisodeIndex == 0 && lines.Count == 1 &&
+                lines[0].Episodes.Count == 1 && !MediaMatching.IsSpecialEpisodeTitle(lines[0].Name) &&
+                !MediaMatching.IsSpecialEpisodeTitle(lines[0].Episodes[0].Name)) return (0, 0);
+            return null;
+        }
+        for (var pass = 0; pass < 2; ++pass)
+        {
+            for (var i = 0; i < lines.Count; ++i)
+            {
+                if ((lines[i].Name == previous.Name) != (pass == 0)) continue;
+                var episode = WatchedEpisode.EquivalentEpisode(current, lines[i]);
+                if (episode >= 0) return (i, episode);
+            }
+        }
+        return null;
     }
 
     public PlaybackRequest Switch(PlaybackRequest current, VodItem source)
     {
         var lines = PlaybackParsing.ParseLines(source);
-        if (lines.Count == 0) throw new InvalidDataException("新来源没有可播放线路。");
-        var oldLine = current.Lines.ElementAtOrDefault(current.LineIndex);
-        var oldEpisode = oldLine?.Episodes.ElementAtOrDefault(current.EpisodeIndex);
-        var lineIndex = oldLine is null ? 0 : lines.FindIndex(line => line.Name == oldLine.Name);
-        if (lineIndex < 0) lineIndex = 0;
+        var (lineIndex, episodeIndex) = FindEpisode(current, lines)
+            ?? throw new InvalidDataException("未找到可确认的同一集，请回到详情手动选集。");
         var line = lines[lineIndex];
-        if (line.Episodes.Count == 0) throw new InvalidDataException("新来源没有可播放集数。");
-        var episodeIndex = oldEpisode is null ? Math.Min(current.EpisodeIndex, line.Episodes.Count - 1)
-            : line.Episodes.FindIndex(episode => episode.Name == oldEpisode.Name);
-        if (episodeIndex < 0) episodeIndex = Math.Clamp(current.EpisodeIndex, 0, line.Episodes.Count - 1);
         var episode = line.Episodes[episodeIndex];
         var site = services.Config?.FindSite(source.SiteKey);
         var copy = current.Copy();
         copy.Item = source;
+        copy.Sources = current.Sources.Select(candidate =>
+            ReferenceEquals(candidate.Site, site) && candidate.Item.Id == source.Id
+                ? candidate with { Item = source.Copy(), DetailedAt = Environment.TickCount64 } : candidate).ToArray();
         copy.SiteKey = source.SiteKey;
+        copy.LinkedSiteDigest = null;
         copy.VodId = source.Id;
         copy.Url = episode.Url;
         copy.Lines = lines;
@@ -206,8 +259,7 @@ public sealed class SourceRecoveryService(AppServices services)
         copy.EpisodeIndex = episodeIndex;
         copy.Subtitle = $"{source.SiteName} · {line.Name} · {episode.Name}";
         copy.Picture = source.BestPicture;
-        copy.Headers = site?.GetHeaders().ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
-            ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        copy.Headers = Link.LinkCatalog.MediaHeaders(site, source.FromLinkedDevice);
         copy.Subtitles = [];
         copy.AudioTracks = [];
         copy.CloudSubtitles = [];

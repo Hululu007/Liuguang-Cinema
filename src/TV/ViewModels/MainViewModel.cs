@@ -63,6 +63,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public LiveViewModel Live => _live!.Value;
     public PlayerViewModel Player { get; }
     public LibraryViewModel Library => _library!.Value;
+    internal LibraryViewModel? LoadedLibrary => _library?.IsValueCreated == true ? _library.Value : null;
     public CloudDriveViewModel CloudDrive => _cloudDrive!.Value;
     public BilibiliLibraryViewModel Bilibili => _bilibili!.Value;
     public SettingsViewModel Settings => _settings!.Value;

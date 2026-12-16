@@ -213,6 +213,20 @@ internal sealed class CloudBlockCache : IDisposable
     private long _consumptionWindowStartTick;
     private long _consumptionWindowBytes;
     private int _fastBlocks;
+    private readonly VideoRangeBudget? _videoBudget;
+    private readonly VideoRangeThroughput? _videoTransfers;
+    private double _fileBitrateBytesPerSec;
+
+    internal ThroughputSample? VideoThroughput => _videoTransfers?.Snapshot(Environment.TickCount64);
+
+    internal void SetMediaDuration(long durationMs)
+    {
+        // A proxy cursor can advance in read-ahead bursts or stop while the CDN
+        // stalls. Neither is a reliable estimate of the encoded rate.
+        if (_videoBudget is null || durationMs <= 0 || _totalLength <= 0) return;
+        var rate = 1000d * _totalLength / durationMs;
+        if (rate is >= 32_000 and <= 125_000_000) Volatile.Write(ref _fileBitrateBytesPerSec, rate);
+    }
     private int _disposed;
 
     public CloudBlockCache(
@@ -230,7 +244,8 @@ internal sealed class CloudBlockCache : IDisposable
         Action<Uri, IReadOnlyDictionary<string, string>, CloudPlayResult?>? onUpstreamUpdated,
         CancellationToken parentToken,
         NetworkThroughputMeter? throughput = null,
-        int maxCacheBytes = DefaultMaxCacheBytes)
+        int maxCacheBytes = DefaultMaxCacheBytes,
+        bool boundedVideo = false, bool reserveProbe = false)
     {
         _http = http;
         _upstream = new UpstreamState(originUri, resolvedUri, headers, entityTag);
@@ -241,6 +256,11 @@ internal sealed class CloudBlockCache : IDisposable
         _maxThreads = Math.Clamp(maxThreads, 1, 6);
         _throughput = throughput;
         _activeThreads = _maxThreads;
+        if (boundedVideo)
+        {
+            _videoBudget = new(_maxThreads, reserveProbe);
+            _videoTransfers = new();
+        }
         _preferredConcurrency = _maxThreads;
         _providerGate = providerGate;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
@@ -354,6 +374,8 @@ internal sealed class CloudBlockCache : IDisposable
         {
             var hinted = Volatile.Read(ref _hintedBitrateBytesPerSec);
             if (hinted > 0) return hinted;
+            var fileRate = Volatile.Read(ref _fileBitrateBytesPerSec);
+            if (fileRate > 0) return fileRate;
             var observed = Volatile.Read(ref _observedConsumptionBytesPerSec);
             return observed > 0 ? observed : 0;
         }
@@ -576,6 +598,13 @@ internal sealed class CloudBlockCache : IDisposable
 
         // On weak/jittery links preferredConcurrency=1 ensures sequential N+1 priority without TCP self-contention.
         var prefetchLimit = Math.Clamp(Math.Min(Volatile.Read(ref _activeThreads), Volatile.Read(ref _preferredConcurrency)), 1, _maxThreads);
+        if (_videoBudget is { } budget)
+        {
+            var buffered = GetBufferedSeconds(effectiveBitrate);
+            lock (_adaptSync)
+                prefetchLimit = budget.Limit(Environment.TickCount64, prefetchLimit, bitrate, buffered,
+                    knownRate: Volatile.Read(ref _hintedBitrateBytesPerSec) > 0 || Volatile.Read(ref _fileBitrateBytesPerSec) > 0);
+        }
         var inflight = Volatile.Read(ref _inflightPrefetches);
 
         for (var i = 1; i <= lookahead; i++)
@@ -704,7 +733,7 @@ internal sealed class CloudBlockCache : IDisposable
 
                     await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                     await PumpStreamIntoBlockAsync(stream, block, _throughput, token).ConfigureAwait(false);
-                    AdjustSpeed(sw.Elapsed);
+                    AdjustSpeed(sw.Elapsed, expectedSlice);
                     block.Complete();
                     return;
                 }
@@ -745,11 +774,12 @@ internal sealed class CloudBlockCache : IDisposable
         }
     }
 
-    private static async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, NetworkThroughputMeter? throughput, CancellationToken token)
+    private async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, NetworkThroughputMeter? throughput, CancellationToken token)
     {
         var temp = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
         long windowBytes = 0;
         var windowStarted = Stopwatch.GetTimestamp();
+        _videoTransfers?.Start(Environment.TickCount64);
         try
         {
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -765,6 +795,7 @@ internal sealed class CloudBlockCache : IDisposable
                     break;
                 }
                 block.Append(temp.AsSpan(0, read));
+                _videoTransfers?.Record(read, Environment.TickCount64);
 
                 if (throughput is not null)
                 {
@@ -787,6 +818,7 @@ internal sealed class CloudBlockCache : IDisposable
         }
         finally
         {
+            _videoTransfers?.Finish(Environment.TickCount64);
             System.Buffers.ArrayPool<byte>.Shared.Return(temp);
         }
     }
@@ -822,15 +854,25 @@ internal sealed class CloudBlockCache : IDisposable
     {
         lock (_adaptSync)
         {
+            if (_videoBudget is { } budget)
+            {
+                budget.Backoff(Environment.TickCount64, rejected: true);
+                return;
+            }
             _fastBlocks = 0;
             if (_activeThreads > 1) _activeThreads--;
         }
     }
 
-    private void AdjustSpeed(TimeSpan elapsed)
+    private void AdjustSpeed(TimeSpan elapsed, int bytes)
     {
         lock (_adaptSync)
         {
+            if (_videoBudget is { } budget)
+            {
+                budget.Completed(Environment.TickCount64, bytes, elapsed.TotalSeconds);
+                return;
+            }
             if (elapsed > TimeSpan.FromSeconds(5))
             {
                 _fastBlocks = 0;

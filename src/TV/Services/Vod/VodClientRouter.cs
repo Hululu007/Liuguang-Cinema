@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using TV.Models;
 using TV.Services.Http;
+using TV.Services.Link;
 using TV.Services.Packs;
 using TV.Services.Playback;
 using TV.Services.Spider;
@@ -94,6 +95,20 @@ public sealed class VodClientRouter : IDisposable
     // Resolve the same route as the UI, without making a network request.
     // Never turn a runtime error or an unfinished protocol into a permanent exclusion.
     internal Func<bool>? ExternalCatalogsEnabled { get; init; }
+    internal SiteLink? Phone { get; init; }
+    internal Func<SourceHttpClient>? LinkedHttp { get; init; }
+    private readonly ConditionalWeakTable<SourceSite, SiteUnavailableException> _runtimeLimits = new();
+
+    internal bool UsePhone(SourceSite site, bool search = false)
+    {
+        if (Phone?.Supports(site, search) != true) return false;
+        try
+        {
+            var route = DesktopCatalog(site, out var notice);
+            return LinkIdentity.Eligible(notice) || notice is null && route == "Java CatVod" && _runtimeLimits.TryGetValue(site, out _);
+        }
+        catch (SiteUnavailableException ex) { return LinkIdentity.Eligible(ex); }
+    }
 
     public string DescribeCatalog(SourceSite site) => DescribeCatalog(site, out _);
 
@@ -110,6 +125,12 @@ public sealed class VodClientRouter : IDisposable
     }
 
     private string DescribeCatalog(SourceSite site, out SiteUnavailableException? notice)
+    {
+        if (UsePhone(site)) { notice = null; return "AndroidLink"; }
+        return DesktopCatalog(site, out notice);
+    }
+
+    private string DesktopCatalog(SourceSite site, out SiteUnavailableException? notice)
     {
         notice = null;
         if (site.Tool != SourceTool.None) return "Tool";
@@ -175,6 +196,7 @@ public sealed class VodClientRouter : IDisposable
         {
             var route = DescribeCatalog(site, out var notice);
             if (notice != null) return false;
+            if (route == "AndroidLink") return Phone?.Supports(site, search: true) == true;
             // A public structured index does not imply a working search or a playable stream.
             if (route == nameof(DiyVodProvider))
                 return _native.TryGet(site, out var configured) && configured is DiyVodProvider diy && diy.Endpoint(site) != null;
@@ -390,13 +412,26 @@ public sealed class VodClientRouter : IDisposable
         }
     }
 
-    public Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default) =>
-        ReadCatalogAsync(site, "home", token => TryResolveProvider(site, out var native)
+    public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
+    {
+        if (UsePhone(site))
+            return await Phone!.ReadAsync(site, "home", "", 1, null, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ReadCatalogAsync(site, "home", token => TryResolveProvider(site, out var native)
             ? DispatchAsync(site, native, p => p.GetHomeAsync(site, token), token)
             : _js is not null && JsSpiderClient.Supports(site) ? _js.GetHomeAsync(site, token)
             : _py is not null && PySpiderClient.Supports(site) ? _py.GetHomeAsync(site, token)
             : site.Type == 3 ? _spider.GetHomeAsync(site, token)
-            : _cms.GetHomeAsync(site, token), cancellationToken);
+            : _cms.GetHomeAsync(site, token), cancellationToken).ConfigureAwait(false);
+        }
+        catch (SiteUnavailableException ex) when (LinkIdentity.Eligible(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            _runtimeLimits.AddOrUpdate(site, ex);
+            if (!UsePhone(site)) throw;
+            return await Phone!.ReadAsync(site, "home", "", 1, null, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) =>
         GetCategoryAsync(site, categoryId, page, null, cancellationToken);
@@ -404,6 +439,7 @@ public sealed class VodClientRouter : IDisposable
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page,
         IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
+        if (UsePhone(site)) return Phone!.ReadAsync(site, "category", categoryId, page, filters, cancellationToken);
         Task<CmsResponse> ReadAsync(CancellationToken token) => TryResolveProvider(site, out var native)
             ? DispatchAsync(site, native, p => p is ICategoryFilterVodProvider filtered
                 ? filtered.GetCategoryAsync(site, categoryId, page, filters, token)
@@ -451,6 +487,7 @@ public sealed class VodClientRouter : IDisposable
 
     internal bool CanFilterCategory(SourceSite site)
     {
+        if (UsePhone(site)) return site.Filterable != 0;
         try
         {
             return TryResolveProvider(site, out var native)
@@ -484,6 +521,8 @@ public sealed class VodClientRouter : IDisposable
             if (CatalogNotice(site) is { } notice) throw notice;
             return new CmsResponse { Page = page, PageCount = 0 };
         }
+        if (UsePhone(site, search: true))
+            return await Phone!.ReadAsync(site, "search", keyword, page, null, token).ConfigureAwait(false);
         if (DiyVodProvider.Supports(site) || PanSooVodProvider.Supports(site)) return await read(token).ConfigureAwait(false);
         var key = $"{page}|{keyword}";
         var entries = _searches.GetOrCreateValue(site);
@@ -518,12 +557,26 @@ public sealed class VodClientRouter : IDisposable
         _searchReads.Remove(site);
         _detailReads.Remove(site);
         _packFallbacks.Remove(site);
+        _runtimeLimits.Remove(site);
         _spider.InvalidateSiteCache(site);
     }
 
+    internal int CatalogRevision(SourceSite site) => Volatile.Read(ref _cacheGenerations.GetOrCreateValue(site).Value);
+
+    // Reuse a complete, delimited CMS episode list only from this site revision.
+    // Linked search entries belong to one authenticated connection, never to a saved bookmark.
+    internal bool HasSearchPlayback(SourceSite site, VodItem item, int revision) =>
+        item.SiteKey == site.Key && revision == CatalogRevision(site) &&
+        (item.FromLinkedDevice
+            ? Phone?.CurrentSearch(site,item) == true && UsePhone(site,search: true)
+            : site.Type is 0 or 1 && !UsePhone(site) && !NativeVodProviderRouter.DynamicCatalog(site)) &&
+        !string.IsNullOrWhiteSpace(item.PlayFrom) && !string.IsNullOrWhiteSpace(item.PlayUrl) &&
+        item.PlayUrl.Contains('#') && item.PlayUrl.Contains('$') &&
+        !item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase);
+
     public void SeedDetailCache(SourceSite site, VodItem detail)
     {
-        if (site is null || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl) ||
+        if (site is null || UsePhone(site) || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl) ||
             NativeVodProviderRouter.DynamicCatalog(site)) return;
         var entries = _details.GetOrCreateValue(site);
         if (entries.Count >= 64)
@@ -534,6 +587,8 @@ public sealed class VodClientRouter : IDisposable
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (UsePhone(site))
+            return (await Phone!.ReadAsync(site, "detail", id, 1, null, cancellationToken).ConfigureAwait(false)).List.Single();
         var generation = _cacheGenerations.GetOrCreateValue(site);
         var startedGeneration = Volatile.Read(ref generation.Value);
         var entries = _details.GetOrCreateValue(site);
@@ -622,6 +677,8 @@ public sealed class VodClientRouter : IDisposable
     public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, string? cloudProvider = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (UsePhone(site))
+            return await LinkEpisode.ResolveCurrentAsync(Phone?.CurrentSession, site, flag, id, LinkedHttp?.Invoke(), cancellationToken).ConfigureAwait(false);
         if (!TryResolvePlaybackProvider(site, out var native)) return NativeDirectPlay(site, id);
         try { return await native.ResolvePlayAsync(site, flag, id, cancellationToken).ConfigureAwait(false); }
         catch (SiteAdapterMismatchException) when (!cancellationToken.IsCancellationRequested)

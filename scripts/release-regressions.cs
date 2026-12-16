@@ -74,6 +74,14 @@ if (args.Length == 5 && args[1] == "--widget-probe")
     return;
 }
 var decodeToMemory = args.Contains("--decode-to-memory", StringComparer.Ordinal);
+var clockIndex = Array.IndexOf(args, "--split-clock");
+if (clockIndex >= 0)
+{
+    await SplitClockRegressions.RunAsync(args[clockIndex+1], args[clockIndex+2],
+        int.Parse(args[clockIndex+3], CultureInfo.InvariantCulture), decodeToMemory, Check);
+    Console.WriteLine($"{checks} split-clock checks passed");
+    return;
+}
 var stressIndex = Array.IndexOf(args, "--playback-stress");
 if (stressIndex >= 0)
 {
@@ -1107,6 +1115,11 @@ var localFrozen = stallCoord.EvaluateTick(Snap(VLCState.Playing, true, 5_000, 12
 Check(stillFrozen.ShowBuffering && sustainedFreeze.StallEventsInWindow == 1 && !localFrozen.ShowBuffering,
     "PlaybackSeekCoordinator detects silent HTTP playback freezes while LibVLC reports Playing, without flagging local files");
 
+Check(!stallCoord.TogglePause(true, 12_100), "Pause issued while input reads are blocked");
+var lateNativePause = stallCoord.EvaluateTick(Snap(VLCState.Playing, true, 5_000, 120_000, 0), 5_000, 22_100, false);
+Check(!lateNativePause.EffectivePlaying && !lateNativePause.ShowBuffering &&
+      stallCoord.TogglePause(lateNativePause.EffectivePlaying, 22_200) && !stallCoord.ManualPaused,
+    "Even after ten seconds without a native acknowledgement the next tap resumes, not a second pause");
 var stableAudio = new PlaybackTrack(7, "Fixture audio");
 Check(PlayerService.SelectAudioTrackForTransfer(-1, null, false, stableAudio) == stableAudio,
     "A transient missing audio track restores the last stable track during automatic quality changes");
@@ -3580,6 +3593,61 @@ using (var liveHttp = new HttpClient())
 }
 
 // --- v2.1.2 Stage 2 Proxy Weak-Network Resilience: Mid-Segment Range Resume, Cold-Start Seg 0 Prewarm, Mid-Video Prewarm & BlockCache Telemetry ---
+// A cold, split VOD may use the window creation interval for exactly two
+// video blocks and one audio block. No lookahead while disabled or released.
+using (var origin = new WeakNetworkFixture())
+{
+    var enabled = false;
+    using var proxy = new CloudMediaProxy(smartPrefetch: () => enabled);
+    using var decoder = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
+    string Register(string path, string type = "video/mp4", bool live = false, bool bounded = true) =>
+        proxy.Register(new CloudPlayResult(origin.BaseUrl + path, new Dictionary<string, string>(), type,
+            Path.GetExtension(path)) { UseBoundedRanges = bounded }, null, 2, 1, isLive: live);
+    var video = Register("split-video.mp4");
+    var audio = new Uri(Register("split-audio.m4a", "audio/mp4"));
+    await proxy.PrimeSplitStartAsync(video, audio, default);
+    Check(origin.SplitCount() == 0, "Split prefetch honours the smart prefetch switch");
+    enabled = true;
+    foreach (var excluded in new[] { Register("split-video.mp4", live: true),
+        Register("split-video.mp4", bounded: false), Register("index.m3u8", "application/vnd.apple.mpegurl"),
+        Register("index.mpd", "application/dash+xml"), video + "?args", video + "/segment", origin.BaseUrl + "split-video.mp4",
+        audio.AbsoluteUri })
+        await proxy.PrimeSplitStartAsync(excluded, audio, default);
+    await proxy.PrimeSplitStartAsync(video, new Uri(origin.BaseUrl + "split-audio.m4a"), default);
+    Check(origin.SplitCount() == 0, "Both split tracks must be distinct local bounded VOD sessions");
+    var cancelled = false;
+    try { await proxy.PrimeSplitStartAsync(video, audio, new CancellationToken(true)); }
+    catch (OperationCanceledException) { cancelled = true; }
+    Check(cancelled && origin.SplitCount() == 0, "Cancelled split opens issue no requests");
+
+    await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => proxy.PrimeSplitStartAsync(video, audio, default)));
+    using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        while (origin.SplitCount() < 3) await Task.Delay(20, deadline.Token);
+    await proxy.PrimeSplitStartAsync(video, audio, default);
+    Check(origin.SplitCount() == 3 && origin.SplitCount("/split-video.mp4", 0) == 1 &&
+        origin.SplitCount("/split-video.mp4", 1 << 20) == 1 && origin.SplitCount("/split-audio.m4a", 0) == 1,
+        "Concurrent split opens deduplicate both headers, prime one video neighbour and stop");
+    foreach (var address in new[] { video, audio.AbsoluteUri })
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, address);
+        request.Headers.Range = new RangeHeaderValue(0, 127);
+        using var reply = await decoder.SendAsync(request);
+        var bytes = await reply.Content.ReadAsByteArrayAsync();
+        Check(reply.StatusCode == HttpStatusCode.PartialContent && bytes.Length == 128 && bytes.All(v => v == 0x5A),
+            "The decoder consumes the primed bytes on the same proxy session");
+    }
+    Check(origin.SplitCount("/split-video.mp4", 0) == 1 && origin.SplitCount("/split-audio.m4a", 0) == 1,
+        "The first decoder GET reuses both in-flight blocks");
+    var slow = Register("split-slow.mp4");
+    var pending = proxy.PrimeSplitStartAsync(slow, audio, default);
+    using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        while (origin.SplitCount("/split-slow.mp4", 0) == 0) await Task.Delay(20, deadline.Token);
+    proxy.ReleaseAddress(slow);
+    await pending.WaitAsync(TimeSpan.FromSeconds(2));
+    await proxy.PrimeSplitStartAsync(slow, audio, default);
+    Check(origin.SplitCount("/split-slow.mp4", 0) == 1, "A released split prefetch stops waiting for the network and cannot reopen");
+}
+
 using (var weakServer = new WeakNetworkFixture())
 using (var weakProxy = new CloudMediaProxy())
 using (var weakHttp = new HttpClient())
@@ -3635,6 +3703,9 @@ using (var weakHttp = new HttpClient())
     var blockTelemetry = weakProxy.GetPlaybackTelemetry();
     Check(blockTelemetry.BufferedSeconds >= 0.5 && blockTelemetry.BytesPerSecond > 0,
         "CloudMediaProxy exposes real CloudBlockCache forward buffer telemetry for DASH and cloud streams");
+    weakProxy.SetAdaptiveProfile(14, 2, 900_000, rangeAddr + ".invalid/segment");
+    Check(weakProxy.GetPlaybackTelemetry(rangeAddr, 60000).StreamBitrateBytesPerSec == 1_000_000,
+        "An unrelated path cannot override the selected video's declared rate");
     weakProxy.ReleaseAddress(rangeAddr);
 
     // A preview GET reads the manifest without starting a cold lookahead. Each probe then
@@ -3956,14 +4027,166 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           PlayerService.IsAudioStarvationLog("main", "buffer too late (-69500 us): dropped"),
         "PlayerService classifies starvation bursts for its periodic audio pipeline summary");
 
+    var transfers = new VideoRangeThroughput();
+    transfers.Start(1000);
+    transfers.Start(1050);
+    transfers.Start(1100);
+    transfers.Record(600000, 1450);
+    transfers.Record(600000, 1460);
+    transfers.Record(600000, 1500);
+    transfers.Finish(1501);
+    transfers.Finish(1502);
+    transfers.Finish(1503);
+    Check(Math.Abs(transfers.Snapshot(1550).BytesPerSecond - 3_600_000) < 1,
+        "Range bandwidth sums concurrent payload over one wall clock interval");
+    transfers.Start(12000);
+    transfers.Record(1_800_000, 12500);
+    transfers.Finish(12501);
+    Check(Math.Abs(transfers.Snapshot(12502).BytesPerSecond - 3_600_000) < 1,
+        "Idle time between video requests is not a network transfer");
+
+    var boundedMedia = new CloudPlayResult("https://example.invalid/a", new Dictionary<string, string>(), "video/mp4", ".mp4");
+    Check(CloudDriveService.ProxyRangeLimit(boundedMedia) == 1 &&
+        CloudDriveService.ProxyRangeLimit(boundedMedia with { UseBoundedRanges = true }) == 4 &&
+        CloudDriveService.ProxyRangeLimit(boundedMedia with { UseBoundedRanges = true, ContentType = "audio/mp4" }) == 3,
+        "A fourth measurement slot is for bounded video, not audio or single streams");
+    var reserveTest = new VideoRangeBudget(4, reserveProbe: true);
+    Check(reserveTest.Limit(10, 4, 3_250_000, 0) == 3, "No extra slot before measuring useful transfers");
+    reserveTest.Completed(1450, 2_097_152, 1.45);
+    reserveTest.Completed(1540, 2_097_152, 1.45);
+    Check(reserveTest.Limit(1550, 3, 1_500_000, .5) == 3 &&
+        reserveTest.Limit(1560, 3, 3_250_000, .5, knownRate: false) == 3 &&
+        reserveTest.Limit(1570, 3, 3_250_000, 5) == 3,
+        "Ordinary bitrates, a consumption burst or a sufficient reserve cannot borrow the slot");
+    Check(reserveTest.Limit(1580, 3, 3_250_000, .5) == 4, "Measure a fourth lane on a high bitrate video below three seconds");
+    for (int i = 0; i < 8; ++i) reserveTest.Completed(3060 + i*360, 2_097_152, 1.48);
+    Check(reserveTest.Limit(5650, 2, 3_250_000, 5) == 4 && reserveTest.Limit(5670, 2, 3_250_000, 8) == 2,
+        "Keep proven aggregate capacity only until the continuous reserve is replenished");
+    reserveTest.Backoff(5700, true);
+    Check(reserveTest.Limit(5800, 4, 3_250_000, .5) == 2, "Explicit limits retire borrowed capacity first");
+    var ranges = new VideoRangeBudget(3);
+    ranges.Completed(1000, 2_097_152, 1.46);
+    ranges.Completed(1050, 2_097_152, 1.46);
+    Check(ranges.Limit(1050, 2, 3_250_000, 1) == 3, "A high-rate split stream can probe a third bounded video range");
+    var slower = new VideoRangeBudget(3);
+    slower.Completed(1000, 2_000_000, 1);
+    slower.Completed(1050, 2_000_000, 1);
+    Check(slower.Limit(1050, 1, 3_250_000, 1) == 2, "Start by testing a second range at the observed speed");
+    for (var i = 0; i < 4; i++) slower.Completed(2550 + i / 2 * 1500 + i % 2 * 10, 2_000_000, 1.5);
+    Check(slower.Limit(4200, 1, 3_250_000, .5) == 3,
+        "Useful second lane still below media rate can step up to three");
+    for (var i = 0; i < 9; i++) slower.Completed(6600 + i / 3 * 2400 + i % 3 * 10, 2_000_000, 2.4);
+    Check(slower.Limit(11500, 1, 3_250_000, 1) == 2 && slower.Limit(11600, 1, 3_250_000, 9) == 1,
+        "If the next probe adds no capacity, keep the proven lanes only until the reserve is replenished");
+    ranges.Completed(9000, 2_097_152, 8);
+    ranges.Completed(9070, 2_097_152, 8);
+    Check(ranges.Limit(9100, 3, 3_250_000, 0) == 2, "Concurrent responses delayed by one outage cause one backoff");
+    ranges.Completed(10600, 2_097_152, 1.46);
+    ranges.Completed(10630, 2_097_152, 1.46);
+    Check(ranges.Limit(10630, 3, 3_250_000, 1) == 3, "Healthy ranges recover from temporary throttling even above 1400 ms");
+    ranges.Backoff(20000, true);
+    for (var i = 0; i < 10; ++i) ranges.Completed(22000 + i * 1000, 2_097_152, 1.1);
+    Check(ranges.Limit(32000, 3, 3_250_000, 0) == 2, "Explicit server throttling overrides clean samples during cooldown");
+    ranges = new VideoRangeBudget(3);
+    ranges.Completed(1000, 2_097_152, 1.4);
+    ranges.Completed(1100, 2_097_152, 1.4);
+    Check(ranges.Limit(1100, 2, 3_250_000, 10) == 2 && ranges.Limit(1200, 2, 3_250_000, 1) == 3,
+        "Probe only when the contiguous buffer needs it");
+    for (var i = 0; i < 7; ++i) ranges.Completed(3000 + i * 800, 2_097_152, 2.3);
+    Check(ranges.Limit(9600, 2, 3_250_000, 1) == 2, "A probe that fails to raise aggregate bandwidth is retired");
+
+    ranges = new VideoRangeBudget(3);
+    ranges.Completed(1000, 2_097_152, 1.4);
+    ranges.Completed(1100, 2_097_152, 1.4);
+    Check(ranges.Limit(1200, 2, 3_250_000, 0) == 3, "Low reserve starts a bounded measurement");
+    for (var i = 0; i < 3; ++i) ranges.Completed(2600 + i * 12, 2_097_152, 1.4);
+    for (var i = 0; i < 3; ++i) ranges.Completed(5800 + i * 12, 2_097_152, 3.2);
+    Check(ranges.Limit(5840, 2, 3_250_000, .1) == 3, "Three delayed completions in one burst cannot retire a lane");
+    for (var i = 0; i < 3; ++i) ranges.Completed(7200 + i * 12, 2_097_152, 1.4);
+    Check(ranges.Limit(7800, 2, 3_250_000, 1) == 3 && ranges.Limit(8200, 2, 3_250_000, 9) == 2,
+        "Additional bandwidth helps only until the contiguous reserve recovers");
+    ranges = new VideoRangeBudget(3);
+    ranges.Completed(1350, 2_097_152, 1.40);
+    ranges.Completed(1440, 2_097_152, 1.40);
+    Check(ranges.Limit(2100, 2, 6_000_000, 0) == 3,
+        "A high startup read burst does not disqualify video from testing the next lane");
+    foreach (var completed in new long[] { 2490, 2492, 4262, 4264, 4264 })
+        ranges.Completed(completed, 2_097_152, completed < 3000 ? 1.02 : 1.77);
+    for (var i = 0; i < 3; ++i) ranges.Completed(7499 + i, 2_097_152, 3.23);
+    Check(ranges.Limit(7505, 2, 3_250_000, 0) == 3,
+        "A slow batch following two fast ranges is only the first indication of congestion");
+
+    var storm = new AudioClockRecovery();
+    AudioRepair SplitStorm(long tick, int drops, int resets, int drift, bool split = true,
+        long controls = 0, bool ready = true) =>
+        storm.Observe(tick, new(1, controls, drops, resets, 0, drift), ready, split);
+    AudioRepair ReplayStorm(bool split)
+    {
+        storm.Reset();
+        Check(SplitStorm(100, 0, 0, 0, split) == AudioRepair.None &&
+            SplitStorm(200, 5, 3, 3, split) == AudioRepair.None &&
+            SplitStorm(500, 14, 7, 7, split) == AudioRepair.None &&
+            SplitStorm(850, 22, 11, 12, split) == AudioRepair.None,
+            "An isolated or subsecond flush sequence cannot reload the media");
+        return SplitStorm(1250, 33, 18, 20, split);
+    }
+    Check(ReplayStorm(false) == AudioRepair.Realign && ReplayStorm(true) == AudioRepair.Reopen,
+        "Only a split stream showing persistent paired drops, flushes and drift skips the ineffective seek");
+    storm.Complete(1250, AudioRepair.Reopen, applied: true);
+    Check(Enumerable.Range(1, 120).All(i => SplitStorm(1250+i*200,33+i*7,18+i*4,20+i*4) == AudioRepair.None),
+        "A direct reopen consumes the same per-load budget as an escalated reopen");
+    storm.Reset();
+    Check(SplitStorm(100,0,0,0) == AudioRepair.None && SplitStorm(200,50,20,20) == AudioRepair.None &&
+        SplitStorm(550,51,20,20) == AudioRepair.None && SplitStorm(850,52,20,20) == AudioRepair.None &&
+        SplitStorm(1300,53,21,21) == AudioRepair.Realign, "One large initial burst never skips the lighter repair");
+    storm.Reset();
+    Check(Enumerable.Range(1, 24).All(i => SplitStorm(i*240, i*12, i*6, i*6,
+        controls: i/5, ready: i%7 != 0) == AudioRepair.None),
+        "Control changes, unready input and seeks split a burst into unrelated samples");
+
     var audioClock = new AudioClockRecovery();
-    Check(!audioClock.Observe(1000, 50, true) && !audioClock.Observe(2200, 50, true) &&
-          !audioClock.Observe(2300, 150, false) && !audioClock.Observe(2400, 150, true),
+    AudioRepair SampleLoss(long ms, long late, bool ready = true, long flush = 0, long media = 3, long controls = 1) =>
+        audioClock.Observe(ms, new(media, controls, late, flush, 0, flush), ready);
+    Check(SampleLoss(1000, 50) == AudioRepair.None && SampleLoss(2200, 50) == AudioRepair.None &&
+          SampleLoss(2300, 150, false) == AudioRepair.None && SampleLoss(2400, 150) == AudioRepair.None,
         "Startup bursts and losses while seeking or buffering cannot force an audio clock reset");
-    Check(!audioClock.Observe(3000, 155, true) && !audioClock.Observe(3400, 161, true) &&
-          !audioClock.Observe(3800, 168, true) && audioClock.Observe(4200, 173, true) &&
-          !audioClock.Observe(4600, 190, true) && !audioClock.Observe(5000, 210, true),
-        "Continued audio loss can realign a stable input once without starting a seek loop");
+    Check(SampleLoss(3000, 155) == AudioRepair.None && SampleLoss(3400, 161) == AudioRepair.None &&
+          SampleLoss(3800, 168) == AudioRepair.None && SampleLoss(4200, 173) == AudioRepair.Realign,
+        "Continued audio loss calls for a same-position repair first");
+    audioClock.Complete(4200, AudioRepair.Realign, false);
+    Check(Enumerable.Range(1, 9).Select(i => SampleLoss(4200 + i * 300, 173 + i * 5)).ToArray()[^1] == AudioRepair.Realign,
+        "A user command that wins the native queue does not spend the repair attempt");
+    audioClock.Complete(6900, AudioRepair.Realign, true);
+    Check(Enumerable.Range(1, 25).All(i => SampleLoss(6900 + i * 300, 218 + i * 5) == AudioRepair.None),
+        "A settling realignment cannot immediately trigger a reload");
+    Check(SampleLoss(14700, 360, controls: 2) == AudioRepair.None &&
+          SampleLoss(15000, 380, ready: false, controls: 2) == AudioRepair.None &&
+          SampleLoss(15300, 390, controls: 3) == AudioRepair.None &&
+          Enumerable.Range(1, 11).Select(i => SampleLoss(15300 + i * 200, 390 + i * 6, flush: i * 3, controls: 3)).ToArray()[^1] == AudioRepair.Reopen,
+        "Repeated loss and flush after a fresh window permits one resolved-input restart");
+    audioClock.Complete(17500, AudioRepair.Reopen, true);
+    Check(Enumerable.Range(1, 200).All(i => SampleLoss(17500 + i * 300, i * 9, flush: i * 3, media: 4) == AudioRepair.None),
+        "Media generation changes caused by recovery cannot create a repair loop");
+    audioClock.Reset();
+    Check(Enumerable.Range(1, 100).All(i => SampleLoss(i * 300, i % 4 == 0 ? 90 : 0, flush: i, controls: i / 3) == AudioRepair.None),
+        "Counter resets and frequent user changes discard stale loss windows");
+    audioClock.Reset();
+    audioClock.Complete(3000, AudioRepair.Realign, applied: true);
+    audioClock.Complete(12700, AudioRepair.Reopen, applied: false, failed: true);
+    Check(Enumerable.Range(1, 100).All(i => SampleLoss(12700 + i * 300, i * 12, flush: i * 9) == AudioRepair.None),
+        "A throwing reopen also spends the restart budget and cannot form a repair loop");
+    Check(PlayerService.EligibleForAudioRepair(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "http://127.0.0.1/session/movie.mp4" }) &&
+          !PlayerService.EligibleForAudioRepair(new PlaybackRequest { Kind = PlaybackKind.Live, Url = "https://example.org/movie.mp4" }) &&
+          !PlayerService.EligibleForAudioRepair(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://example.org/list.m3u8?key=1" }) &&
+          !PlayerService.EligibleForAudioRepair(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://example.org/list.mpd" }) &&
+          !PlayerService.EligibleForAudioRepair(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://example.org/file", UsesNativeAdaptiveBitrate = true }),
+        "Clock repair does not compete with live, HLS or adaptive clocks");
+    var splitInput = new PlaybackRequest { Kind = PlaybackKind.Vod, MainVideoHeight = 1440, AudioTracks = [new Uri("https://example.org/audio.m4a")] };
+    Check(PlayerService.NetworkCacheFor(splitInput, true, 2500, false) == 4800 &&
+          PlayerService.NetworkCacheFor(splitInput, true, 8000, true) == 8000 &&
+          PlayerService.NetworkCacheFor(splitInput, false, 2500, false) == 2500 &&
+          PlayerService.NetworkCacheFor(new() { Kind = PlaybackKind.Live }, true, 900, false) == 900,
+        "Split high-rate inputs get a packet reserve without shrinking explicit buffers or changing live latency");
 
     var diagLogPath = Path.Combine(AppPaths.Root, "diagnostic.log");
     Diagnostics.Log("reset-writer-before");
@@ -5041,7 +5264,20 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "DanmakuClock rebases symmetrically when clock drifts ahead of media and validates reverse lanes");
 
     // 6. Tencent & iQIYI parsers
+    var covers = TencentDanmakuSource.ParseSearch(Encoding.UTF8.GetBytes("""
+        {"data":{"areaBoxList":[{"itemList":[{"doc":{"id":"coverA"},"videoInfo":{"title":"<em>夜航</em>","year":"2023","episodeSites":[
+         {"episodeInfoList":[{"id":"v1","title":"1"},{"id":"v2","title":"第2集"},{"id":"promo","title":"3","isTrailer":1},{"id":"../bad","title":"4"}]}]}}]}],
+         "normalList":{"itemList":[{"doc":{"id":"MainNeed"}},{"doc":{"id":"clip"},"videoInfo":{"title":"夜航","videoDoc":{},"typeName":"电视剧"}},
+          {"doc":{"id":"coverA"},"videoInfo":{"title":"夜航","typeName":"电视剧"}},
+          {"doc":{"id":"coverB"},"videoInfo":{"title":"夜航 纪念版","typeName":"电视剧"}}]}}}
+        """));
+    Check(covers.Count == 2 && covers[0].Title == "夜航" && covers[0].EmbeddedEpisodes.Count == 2 &&
+          covers[0].EmbeddedEpisodes[1].Title == "第2集" && covers[1].Cid == "coverB",
+        "Tencent prefers areaBoxList over same-title short clips, preserves older series cards and filters trailers");
     var qqJson = """{"barrage_list":[{"time_offset":"12500","content":"高能预警","content_style":"{\"color\":\"#ffaa00\",\"position\":1}"}]}""";
+    Check(TencentDanmakuSource.ValidSegmentPath("t/v1/0/30000") && TencentDanmakuSource.ValidSegmentPath("part_23.json") &&
+          new[] { "..", "//host", "t/v1/../secret", "t//v1", "x%2Fy", "a?b", "f#x", "https://example.org/1" }.All(s => !TencentDanmakuSource.ValidSegmentPath(s)),
+        "Tencent segment identifiers can use a bounded series of safe path components");
     var qqParsed = TencentDanmakuSource.ParseSegment(Encoding.UTF8.GetBytes(qqJson));
     Check(qqParsed.Count == 1 && Math.Abs(qqParsed[0].Seconds - 12.5) < 0.01 && qqParsed[0].Rgb == 0xFFAA00 && qqParsed[0].Mode == DanmakuMode.Top,
         "TencentDanmakuSource parses barrage JSON time_offset, color, and position cleanly");
@@ -6776,6 +7012,13 @@ sealed class WeakNetworkFixture : IDisposable
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _cts = new();
     private readonly Dictionary<int, int> _segmentRequests = [];
+    private readonly Dictionary<(string, long), int> _splitRequests = [];
+
+    public int SplitCount(string? path = null, long start = 0)
+    {
+        lock (_splitRequests)
+            return path == null ? _splitRequests.Values.Sum() : _splitRequests.GetValueOrDefault((path, start));
+    }
     private readonly Task _acceptLoop;
     private long _firstInterrupted;
     private int _droppedSegment1Once;
@@ -6836,16 +7079,24 @@ sealed class WeakNetworkFixture : IDisposable
                 if (parts.Length < 2) return;
                 var path = parts[1];
 
-                if (path.Equals("/range-video.mp4", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/range-video.mp4", StringComparison.OrdinalIgnoreCase) ||
+                    path is "/split-video.mp4" or "/split-audio.m4a" or "/split-slow.mp4")
                 {
                     long from = 0, to = RangeVideoSize - 1;
                     var isPartial = TryParseRange(rangeHeader, RangeVideoSize, out var rf, out var rt);
                     if (isPartial) { from = rf; to = rt; }
+                    if (path.StartsWith("/split-", StringComparison.Ordinal))
+                    {
+                        lock (_splitRequests)
+                            _splitRequests[(path, from)] = _splitRequests.GetValueOrDefault((path, from)) + 1;
+                        if (path == "/split-slow.mp4") await Task.Delay(5_000, _cts.Token);
+                    }
+                    var mediaType = path == "/split-audio.m4a" ? "audio/mp4" : "video/mp4";
                     var len = (int)(to - from + 1);
                     var status = isPartial ? "206 Partial Content" : "200 OK";
                     var contentRange = isPartial ? $"Content-Range: bytes {from}-{to}/{RangeVideoSize}\r\n" : string.Empty;
                     var header = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n{contentRange}Content-Length: {len}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 {status}\r\nContent-Type: {mediaType}\r\nAccept-Ranges: bytes\r\n{contentRange}Content-Length: {len}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(header, _cts.Token);
                     if (parts[0] != "HEAD")
                     {

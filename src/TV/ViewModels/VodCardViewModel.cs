@@ -23,7 +23,7 @@ public sealed partial class VodCardViewModel : ObservableObject
     }
 
     public VodItem Item { get; private set; }
-    internal SourceSite? SourceSite { get; }
+    internal SourceSite? SourceSite { get; private set; }
     [ObservableProperty, NotifyPropertyChangedFor(nameof(FeatureArt))]
     private BitmapImage? _poster;
     public BitmapImage? FeatureArt => _widePoster ?? Poster;
@@ -31,6 +31,11 @@ public sealed partial class VodCardViewModel : ObservableObject
     [ObservableProperty] private bool _isMetadataLoading;
     internal double SearchScore { get; init; }
     internal bool HasPreloadedDetail { get; set; }
+    internal bool FromSearchSet { get; set; }
+    internal int SourceRevision { get; set; }
+    internal long SearchLoadedAt { get; set; }
+    internal long DetailLoadedAt { get; set; }
+    internal (string From, string Urls, List<PlaybackLine> Lines)? ParsedEpisodes { get; set; }
     internal IReadOnlyList<VodCardViewModel> MatchedSources { get; set; } = [];
     public string SourceName => Item.SiteName;
     public string SearchSourceLabel => SearchSourceCount > 1 ? $"{SearchSourceCount} 个片源" : SourceName;
@@ -181,6 +186,12 @@ public sealed partial class VodCardViewModel : ObservableObject
         _largeArtwork = false;
         IsMetadataLoading = false;
         if (changed) Poster = null;
+        if (Item.SiteKey != item.SiteKey)
+        {
+            SourceSite = _services.Config.FindSite(item.SiteKey);
+            SourceRevision = SourceSite is null ? 0 : _services.Vod.CatalogRevision(SourceSite);
+            SearchLoadedAt = 0;
+        }
         Item = item;
         OnPropertyChanged(nameof(FeatureArt));
         if (featured) _ = LoadFeatureAsync();

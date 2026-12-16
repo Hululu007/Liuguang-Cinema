@@ -36,6 +36,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _services = services;
         _play = play;
         _services.Config.Changed += OnConfigChanged;
+        _services.SiteLink.Changed += OnSiteLinkChanged;
     }
 
     public void Dispose()
@@ -43,6 +44,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         if (_disposed) return;
         _disposed = true;
         _services.Config.Changed -= OnConfigChanged;
+        _services.SiteLink.Changed -= OnSiteLinkChanged;
         try { _cts.Cancel(); _cts.Dispose(); } catch (ObjectDisposedException) { }
         try { _detailCts.Cancel(); _detailCts.Dispose(); } catch (ObjectDisposedException) { }
         try { _sourceAggCts.Cancel(); _sourceAggCts.Dispose(); } catch (ObjectDisposedException) { }
@@ -124,8 +126,25 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     private SiteVerificationRequiredException? _pendingVerification;
     public bool HasPendingVerification => PendingVerification is not null;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ShowSiteUnavailablePage)), NotifyPropertyChangedFor(nameof(SiteUnavailableMessage)),
-        NotifyPropertyChangedFor(nameof(SiteUnavailableTitle)), NotifyPropertyChangedFor(nameof(SiteUnavailableCause))]
+        NotifyPropertyChangedFor(nameof(SiteUnavailableTitle)), NotifyPropertyChangedFor(nameof(SiteUnavailableCause)),
+        NotifyPropertyChangedFor(nameof(ShowSiteLinkGuide))]
     private Services.Vod.SiteUnavailableException? _siteUnavailable;
+    public bool ShowSiteLinkGuide => _services.SiteLink.Enabled && Services.Link.LinkIdentity.Eligible(SiteUnavailable);
+
+    private void OnSiteLinkChanged()
+    {
+        _dispatcher?.TryEnqueue(() =>
+        {
+            if (_disposed) return;
+            OnPropertyChanged(nameof(ShowSiteLinkGuide));
+            _sourceAggregationCache.Clear();
+            if (SelectedSite is { } site && !IsLoading && ShowSiteLinkGuide && _services.Vod.UsePhone(site))
+            {
+                site.PickerAccess = CatalogAccess.Ready;
+                _ = LoadHomeAsync();
+            }
+        });
+    }
     public bool ShowSiteUnavailablePage => SiteUnavailable is not null && !IsLoading;
     public string SiteUnavailableTitle => SiteUnavailable?.Reason switch
     {
@@ -136,6 +155,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         "pack-info-only" => "当前仓库未提供可用接口",
         "pack-unadaptable" => "该站点暂缺可用的桌面接口",
         "arm-so-protected" => "站点依赖 Android 原生库",
+        "android-link-unavailable" => "需要检查手机连接",
         "encrypted-native-ext" => "站点配置已加密",
         "remote-dex-loader" => "站点依赖远端代码加载",
         "amns-bddj-session" => "需要百度账号会话",
@@ -230,6 +250,13 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private void TriggerAutoAggregateSources(VodCardViewModel card, VodItem detail)
     {
+        if (card.FromSearchSet)
+        {
+            _activeAggregationKey = BuildAggregationCacheKey(detail);
+            HasAggregatedSources = true;
+            AutoSourceStatus = DetailSources.Count > 1 ? $"已整合 {DetailSources.Count} 个片源" : string.Empty;
+            return;
+        }
         if (!Services.Vod.Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(detail.SiteKey, card.SourceSite) ||
             string.IsNullOrWhiteSpace(detail.Name)) return;
         var workKey = BuildAggregationCacheKey(detail);
@@ -336,10 +363,12 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         {
             if (existingBySite.TryGetValue(item.SiteKey, out var existing))
             {
-                if (!existing.HasPreloadedDetail && !string.IsNullOrWhiteSpace(item.PlayUrl))
+                if (!existing.HasPreloadedDetail && existing.Item.Id == item.Id && !string.IsNullOrWhiteSpace(item.PlayUrl))
                 {
                     existing.ReplaceItem(item);
                     existing.HasPreloadedDetail = true;
+                    existing.DetailLoadedAt = Environment.TickCount64;
+                    existing.ParsedEpisodes = null;
                 }
                 continue;
             }
@@ -347,7 +376,10 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             {
                 Poster = activeCard.Poster,
                 Rating = activeCard.Rating,
-                HasPreloadedDetail = !string.IsNullOrWhiteSpace(item.PlayUrl)
+                FromSearchSet = true,
+                HasPreloadedDetail = !string.IsNullOrWhiteSpace(item.PlayUrl),
+                DetailLoadedAt = Environment.TickCount64,
+                SourceRevision = _services.Config.FindSite(item.SiteKey) is { } site ? _services.Vod.CatalogRevision(site) : 0
             };
             existingBySite[item.SiteKey] = vm;
             updated.Add(vm);
@@ -580,7 +612,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 StatusMessage = custom ? "点击「设置接口」添加 CMS 地址。" : "请在设置的网盘页填写九七盘搜 API Key。";
                 return;
             }
-            var useSiteOnly = Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site);
+            var useSiteOnly = Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site) || _services.Vod.UsePhone(site);
             allowFallback &= !useSiteOnly;
             var siteTask = ReadHomeResultAsync(site, allowFallback, token);
             var preferDouban = !useSiteOnly && (_preferDouban ?? await _services.Database.GetSettingAsync("vod.recommendations", token) == "1");
@@ -815,6 +847,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         if (items.Count == 0 && response.Categories.Count == 0) return null;
         return new CmsResponse
         {
+            FromLinkedDevice = response.FromLinkedDevice,
             Categories = response.Categories,
             List = items,
             Page = response.Page,
@@ -892,7 +925,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     private async Task SaveHomeCacheAsync(SourceSite site, CmsResponse response, CancellationToken token)
     {
         // A live schedule can change within minutes. Do not restore yesterday's room assignments.
-        if (Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site) ||
+        if (response.FromLinkedDevice || Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site) ||
             NormalizeHomeResponse(response) is not { List.Count: > 0 } normalized) return;
         response = normalized;
         try
@@ -1007,7 +1040,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
 
         var nextKey = BuildAggregationCacheKey(card.Item);
-        if (!string.Equals(nextKey, _activeAggregationKey, StringComparison.OrdinalIgnoreCase))
+        if (card.FromSearchSet || !string.Equals(nextKey, _activeAggregationKey, StringComparison.OrdinalIgnoreCase))
         {
             try { _sourceAggCts.Cancel(); } catch (ObjectDisposedException) { }
             IsFindingSources = false;
@@ -1016,7 +1049,17 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
 
         var site = _services.Config.FindSite(card.Item.SiteKey);
-        IsDetailLoading = !card.HasPreloadedDetail;
+        var sameSite = site is not null && ReferenceEquals(site, card.SourceSite);
+        var startedRevision = site is null ? 0 : _services.Vod.CatalogRevision(site);
+        var freshSearch = sameSite && card.SearchLoadedAt != 0 &&
+            Environment.TickCount64 - card.SearchLoadedAt < 45_000 &&
+            _services.Vod.HasSearchPlayback(site!, card.Item, card.SourceRevision);
+        var canReuse = freshSearch || card.HasPreloadedDetail && !string.IsNullOrWhiteSpace(card.Item.PlayUrl) &&
+            (site is null && card.Item.SiteKey == "local" ||
+            sameSite && card.SourceRevision == _services.Vod.CatalogRevision(site!) &&
+            !_services.Vod.UsePhone(site!) && !Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site!) &&
+            card.DetailLoadedAt > 0 && Environment.TickCount64 - card.DetailLoadedAt < 240_000);
+        IsDetailLoading = !canReuse;
         DetailStatus = string.Empty;
         if (!IsDownloading) DownloadStatus = string.Empty;
         Detail = card.Item.Copy();
@@ -1043,7 +1086,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 : Task.FromResult<HistoryEntry?>(null);
 
             VodItem detail;
-            if (card.HasPreloadedDetail && !string.IsNullOrWhiteSpace(card.Item.PlayUrl))
+            Task<IReadOnlyList<VodItem>>? related = null;
+            if (canReuse)
             {
                 // 0ms switch when selecting an already-aggregated or cached alternate source.
                 detail = card.Item.Copy();
@@ -1054,7 +1098,21 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             }
             else if (card.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase))
             {
-                detail = await ResolveMetaDetailAsync(card.Item, token);
+                // A standalone recommendation has no playable id. One search supplies both
+                // the first usable detail and its alternatives. Do not wait on the slowest site.
+                var first = new TaskCompletionSource<VodItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+                related = _services.SourceRecovery.FindAsync(card.Item, 8, hit => first.TrySetResult(hit), token);
+                await Task.WhenAny(first.Task, related);
+                token.ThrowIfCancellationRequested();
+                if (first.Task.IsCompletedSuccessfully) detail = await first.Task;
+                else
+                {
+                    var available = await related;
+                    detail = available.Count > 0 ? available[0] : throw new InvalidDataException("当前没有匹配的可播放线路。");
+                }
+                if (!ReferenceEquals(SelectedCard, card)) return;
+                card.FromSearchSet = true;
+                card.MatchedSources = [card];
             }
             else if (site is null)
             {
@@ -1067,8 +1125,10 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
             var hasUnexpandedCloud = detail.SiteKey != "local" && Services.Cloud.CloudDriveService.ContainsUnexpandedShareUrl(detail.PlayUrl);
             token.ThrowIfCancellationRequested();
-            var initialLines = await ParseDetailLinesAsync(detail, token);
-            var hasDirectLines = initialLines.Any(line => line.Episodes.Any(ep => !Services.Cloud.CloudDriveService.ContainsUnexpandedShareUrl(ep.Url)));
+            var initialLines = canReuse && card.ParsedEpisodes is { } cached && cached.From == detail.PlayFrom && cached.Urls == detail.PlayUrl
+                ? cached.Lines : await ParseDetailLinesAsync(detail, token);
+            var hasDirectLines = hasUnexpandedCloud &&
+                initialLines.Any(line => line.Episodes.Any(ep => !Services.Cloud.CloudDriveService.ContainsUnexpandedShareUrl(ep.Url)));
 
             // If ONLY cloud share links exist, expand synchronously before painting lines;
             // if direct playable lines already exist, paint them immediately and expand cloud shares progressively!
@@ -1082,8 +1142,19 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             }
 
             if (token.IsCancellationRequested || !ReferenceEquals(SelectedCard, card)) return;
+            if (site is not null && (startedRevision != _services.Vod.CatalogRevision(site) ||
+                !ReferenceEquals(site, _services.Config.FindSite(site.Key))))
+            {
+                DetailStatus = "片源已更新，请重新打开";
+                return;
+            }
             card.ReplaceItem(detail);
             card.HasPreloadedDetail = !string.IsNullOrWhiteSpace(detail.PlayUrl) && !hasUnexpandedCloud;
+            if (!canReuse || card.DetailLoadedAt == 0)
+                card.DetailLoadedAt = freshSearch ? 0 : Environment.TickCount64;
+            if (card.SourceSite is { } loadedSite)
+                card.SourceRevision = _services.Vod.CatalogRevision(loadedSite);
+            card.ParsedEpisodes = card.HasPreloadedDetail ? (detail.PlayFrom, detail.PlayUrl, initialLines) : null;
             if (detail.SiteKey == "local") _ = card.LoadVisualAsync(true);
             Detail = detail;
             ApplyParsedLines(initialLines);
@@ -1106,6 +1177,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 _ = ExpandCloudSharesProgressivelyAsync(card, detail, token);
 
             TriggerAutoAggregateSources(card, detail);
+            if (related is not null) _ = FinishMetaSourcesAsync(card, related, _sourceAggCts, token);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (!token.IsCancellationRequested) DetailStatus = ex.Message; }
@@ -1153,6 +1225,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             if (token.IsCancellationRequested || !ReferenceEquals(SelectedCard, card)) return;
             card.ReplaceItem(expanded);
             card.HasPreloadedDetail = !string.IsNullOrWhiteSpace(expanded.PlayUrl);
+            card.DetailLoadedAt = Environment.TickCount64;
+            card.ParsedEpisodes = card.HasPreloadedDetail ? (expanded.PlayFrom, expanded.PlayUrl, expandedLines) : null;
             Detail = expanded;
             ApplyParsedLines(expandedLines);
         }
@@ -1218,43 +1292,27 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             return ReferenceEquals(card.SourceSite, site)
                 ? Services.Vod.VodClientRouter.CompleteDetail(site, card.Item.Id, detail, card.Item) : detail;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && card.Item.PlayUrl.Length > 0)
+        catch (Exception ex) when (ex is not OperationCanceledException && card.Item.PlayUrl.Length > 0 &&
+            ReferenceEquals(card.SourceSite, site) && card.SourceRevision == _services.Vod.CatalogRevision(site) &&
+            !_services.Vod.UsePhone(site) && !card.Item.FromLinkedDevice && card.SearchLoadedAt == 0)
         {
             return card.Item.Copy();
         }
     }
 
-    private async Task<VodItem> ResolveMetaDetailAsync(VodItem source, CancellationToken token)
+    private async Task FinishMetaSourcesAsync(VodCardViewModel card, Task<IReadOnlyList<VodItem>> results,
+        CancellationTokenSource owner, CancellationToken token)
     {
-        var sites = Sites.Where(site => _services.Vod.CanSearch(site) && !_services.SourceRecovery.IsUnsupportedNativeSite(site) &&
-            !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) && !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(site => site.Key == source.SiteKey).Take(8).ToList();
-        var collected = new System.Collections.Concurrent.ConcurrentBag<(VodItem Item, SourceSite Site, double Score)>();
-        await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = token }, async (site, cancellationToken) =>
+        try
         {
-            try
-            {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(TimeSpan.FromSeconds(7));
-                var response = await _services.Vod.SearchAsync(site, source.Name, 1, deadline.Token);
-                foreach (var item in response.List.Take(8)) collected.Add((item, site, Services.Vod.SearchScoring.Score(source.Name, item)));
-            }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested) { Diagnostics.Log($"片单搜索 {site.Name}: {ex.Message}"); }
-        });
-        var candidates = collected.Where(candidate => candidate.Score >= 400).OrderByDescending(candidate => candidate.Score).Take(4);
-        foreach (var candidate in candidates)
-        {
-            try
-            {
-                var detail = await _services.Vod.GetDetailAsync(candidate.Site, candidate.Item.Id, token);
-                if (string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
-                if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
-                if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
-                return detail;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException) { Diagnostics.Log($"片单详情 {candidate.Site.Name}: {ex.Message}"); }
+            var sources = await results;
+            if (_disposed || token.IsCancellationRequested || !ReferenceEquals(SelectedCard, card) ||
+                !ReferenceEquals(owner, _sourceAggCts)) return;
+            MergeAggregatedCandidates(card, sources);
+            AutoSourceStatus = DetailSources.Count > 1 ? $"已整合 {DetailSources.Count} 个片源" : string.Empty;
         }
-        throw new InvalidDataException("片库已找到条目，但当前站点没有匹配的可播放线路。");
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Diagnostics.Log($"片单其他来源加载失败: {ex.GetType().Name}"); }
     }
 
     partial void OnTypeFilterChanged(string value) => ApplyBrowseFilters();
@@ -1471,8 +1529,11 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             Url = episode.Url, SiteKey = Detail.SiteKey, VodId = Detail.Id, Picture = Detail.BestPicture,
             StartPositionMs = ReferenceEquals(episode, CurrentEpisode) ? _resumePositionMs : 0,
             Item = Detail, Lines = Lines.ToList(), LineIndex = lineIndex, EpisodeIndex = episodeIndex,
-            Headers = site?.GetHeaders().ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
-                ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            Sources = DetailSources.Count <= 1 ? [] : DetailSources
+                .Where(card => card.SourceSite is not null && !card.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase))
+                .Select(card => new PlaybackSource(card.SourceSite!, card.Item.Copy(), card.SourceRevision, card.SearchLoadedAt,
+                    card.HasPreloadedDetail ? card.DetailLoadedAt : 0)).ToArray(),
+            Headers = Services.Link.LinkCatalog.MediaHeaders(site, Detail.FromLinkedDevice)
         };
     }
 

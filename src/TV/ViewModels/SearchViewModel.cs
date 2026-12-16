@@ -90,7 +90,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private ConfigDocument? _scopeConfig;
     private int _scopeRevision;
     internal event EventHandler? ScopesChanged;
-    private int _maximumRequests = 3;
+    private int _maximumRequests = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
 
     public ObservableCollection<VodCardViewModel> Rows { get; } = [];
     public ObservableCollection<string> RecentSearches { get; } = [];
@@ -117,6 +117,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             _configSubscribed = true;
             services.Config.Changed += OnConfigChanged;
+            services.SiteLink.Changed += OnSiteLinkChanged;
         }
         if (services.Config.Current is { } config) SetScopes(config);
         await (_readHistory ??= ReadHistoryAsync());
@@ -127,6 +128,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         }
         catch (Exception ex) { Diagnostics.Log($"读取搜索并发设置失败: {ex.GetType().Name}"); }
     }
+
+    private void OnSiteLinkChanged() => OnConfigChanged(null, EventArgs.Empty);
 
     private void OnConfigChanged(object? sender, EventArgs e)
     {
@@ -222,6 +225,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             _configSubscribed = false;
             services.Config.Changed -= OnConfigChanged;
+            services.SiteLink.Changed -= OnSiteLinkChanged;
         }
         CancelPending();
     }
@@ -256,18 +260,32 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     IsSearching = true;
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                     deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
+                    var revision = services.Vod.CatalogRevision(group.Site);
                     var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
                     token.ThrowIfCancellationRequested();
-                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
+                    // Keep title folding, scoring and duplicate checks away from WinUI.
+                    // Only create the cards and publish the sorted rows on this dispatcher.
+                    var items = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
                             !string.IsNullOrWhiteSpace(item.Name) &&
                             !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
-                        .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80);
-                    foreach (var previous in group.Hits) _workKeys.Remove(previous);
-                    group.Hits = items.Select(item => new VodCardViewModel(item, services)
+                        .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80)
+                        .Select(item => (Item: item, Score: SearchScoring.Score(query, item), Key: GetWorkKey(item)))
+                        .ToArray(), token);
+                    token.ThrowIfCancellationRequested();
+                    if (!ReferenceEquals(run, _run) || revision != services.Vod.CatalogRevision(group.Site))
                     {
-                        SearchScore = SearchScoring.Score(query, item)
+                        group.State = SiteSearchState.Paused;
+                        group.Status = "站点已更新，请重试";
+                        group.CanRetry = true;
+                        return;
+                    }
+                    foreach (var previous in group.Hits) _workKeys.Remove(previous);
+                    var loaded = Environment.TickCount64;
+                    group.Hits = items.Select(hit => new VodCardViewModel(hit.Item, services)
+                    {
+                        SearchScore = hit.Score, SourceRevision = revision, SearchLoadedAt = loaded
                     }).ToArray();
-                    foreach (var hit in group.Hits) _workKeys[hit] = GetWorkKey(hit.Item);
+                    for (var i = 0; i < items.Length; i++) _workKeys[group.Hits[i]] = items[i].Key;
                     _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
                     HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
                     group.State = SiteSearchState.Finished;
@@ -375,12 +393,23 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             if (selectedKey is not { } key || !_byTitle.TryGetValue(group, out var index)) continue;
             var matches = index[key.Name].Where(hit => SameWork(card.Item, hit.Item, key, KeyFor(hit))).Take(2).ToArray();
-            if (matches.Length == 1) sources.Add(matches[0]);
+            if (matches.Length == 1 && ReferenceEquals(services.Config.FindSite(group.Site.Key), group.Site) &&
+                matches[0].SourceRevision == services.Vod.CatalogRevision(group.Site) &&
+                sources.All(other => SameWork(other.Item, matches[0].Item, KeyFor(other), KeyFor(matches[0]))))
+                sources.Add(matches[0]);
         }
+        // Directory-only hits are useful when there is no regular result. Once the work
+        // already has real providers, do not send a metadata id back through title search.
+        if (sources.Any(source => !source.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase)))
+            sources.RemoveAll(source => source.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase));
+        var reuse = sources.Count > 1 || !IsSearching && Scope?.Site is null;
         var details = sources.Select(source => new VodCardViewModel(source.Item.Copy(), services)
         {
             Poster = source.Poster,
-            Rating = source.Rating
+            Rating = source.Rating,
+            FromSearchSet = reuse,
+            SourceRevision = source.SourceRevision,
+            SearchLoadedAt = source.SearchLoadedAt
         }).ToArray();
         foreach (var detail in details) detail.MatchedSources = details;
         open(details[0]);
@@ -657,7 +686,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     .ToArray();
 
             foreach (var site in candidates)
-                remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, token));
+                if (!services.Vod.UsePhone(site)) remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, token));
         }
 
         if (remoteTasks.Count == 0) return;

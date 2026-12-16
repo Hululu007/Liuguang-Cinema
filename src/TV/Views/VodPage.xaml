@@ -410,6 +410,11 @@
                                 <TextBlock Text="{Binding SiteUnavailableCause}" Style="{StaticResource BodyText}" TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding SiteUnavailableMessage}" Style="{StaticResource BodyText}"
                                            Foreground="{ThemeResource SecondaryTextBrush}" TextWrapping="Wrap" />
+                                <StackPanel Spacing="8" Visibility="{Binding ShowSiteLinkGuide, Converter={StaticResource BoolToVisibility}}">
+                                    <TextBlock Text="用局域网、数据线或蓝牙连接安卓手机。手机读取站点，电脑负责选集和播放。"
+                                               TextWrapping="Wrap" Style="{StaticResource BodyText}" />
+                                    <Button Content="用手机辅助读取" Click="OnSiteLinkClick" Style="{StaticResource SecondaryButtonStyle}" />
+                                </StackPanel>
                                 <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
                                     <Button Content="重新检查" Command="{Binding ReloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
                                             AutomationProperties.Name="重新检查站点适配" />

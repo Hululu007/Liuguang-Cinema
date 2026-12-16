@@ -2,39 +2,6 @@ namespace TV.Services.Playback;
 
 internal readonly record struct PlaybackSeek(long TargetMs, long Generation, long ExpiresAtMs = 0);
 
-// Sample under the player gate, never from a VLC log callback. A single late batch at
-// startup or after a seek is normal. Only continued loss can request one resync per input.
-internal sealed class AudioClockRecovery
-{
-    private long _lastCount, _firstDropMs, _lastDropMs, _baseline;
-    private bool _used;
-
-    internal void Reset()
-    {
-        _lastCount = _firstDropMs = _lastDropMs = _baseline = 0;
-        _used = false;
-    }
-
-    internal bool Observe(long now, long dropped, bool ready)
-    {
-        if (_used) return false;
-        var previous = _lastCount;
-        _lastCount = dropped;
-        if (!ready || dropped < previous || now - _lastDropMs > 500)
-            _firstDropMs = 0;
-        if (!ready || dropped <= previous) return false;
-        if (_firstDropMs == 0)
-        {
-            _firstDropMs = now;
-            _baseline = previous;
-        }
-        _lastDropMs = now;
-        if (now - _firstDropMs < 1000 || dropped - _baseline < 12) return false;
-        _used = true;
-        return true;
-    }
-}
-
 /// <summary>Waits for a real clock sample from the new position after libvlc_media_player_set_time.</summary>
 internal sealed class PlaybackPositionSync
 {

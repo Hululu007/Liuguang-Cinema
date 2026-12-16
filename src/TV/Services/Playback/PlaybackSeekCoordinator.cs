@@ -131,22 +131,25 @@ internal sealed class PlaybackSeekCoordinator
 
         // 1. Resolve logical playing state — NEVER flicker Paused during transient Buffering/Opening when user did not pause!
         var effectivePlaying = snapshot.IsPlaying;
-        if (_pauseOverrideActive)
+        // A blocked HTTP read can keep reporting Playing well after SetPause.
+        // Keep the next tap a resume until the user (or cast controller) changes intent.
+        if (_manualPaused)
+        {
+            _pauseOverrideActive = false;
+            effectivePlaying = false;
+        }
+        else if (_pauseOverrideActive)
         {
             if (snapshot.IsPlaying == _pauseDesiredPlaying || nowMs >= _pauseOverrideUntilMs)
                 _pauseOverrideActive = false;
             else
                 effectivePlaying = _pauseDesiredPlaying;
         }
-        else if (!_manualPaused && _hasPlayedMedia &&
+        else if (_hasPlayedMedia &&
             (snapshot.State is VLCState.Buffering or VLCState.Opening ||
              _seekLockActive && snapshot.PositionPending && snapshot.State == VLCState.Paused))
         {
             effectivePlaying = true;
-        }
-        else if (_manualPaused && snapshot.State == VLCState.Paused)
-        {
-            effectivePlaying = false;
         }
 
         // 2. Resolve display position without snap-back during drag or seek commit settle window

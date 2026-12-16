@@ -42,6 +42,7 @@ public sealed partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Services = new AppServices(PlayerOnly);
+        if (!PlayerOnly) _ = Task.Run(Services.SiteLink.Resume);
         Diagnostics.Log("Application launch" + (PlayerOnly ? " (direct local player)" : string.Empty));
         _ = Task.Run(async () =>
         {

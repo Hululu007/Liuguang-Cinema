@@ -83,6 +83,7 @@ public sealed class SourceSite
     /// </summary>
     [JsonIgnore] public string RepositorySpider { get; set; } = string.Empty;
     [JsonIgnore] internal string RepositoryUrl { get; set; } = string.Empty;
+    [JsonIgnore] internal string LocalLinkIdentity { get; set; } = string.Empty;
     [JsonIgnore] internal string? RepositoryGroupUrl { get; set; }
     [JsonIgnore] internal string RepositoryFingerprint { get; set; } = string.Empty;
     [JsonIgnore] internal IReadOnlyList<string> RepositorySignature { get; set; } = [];

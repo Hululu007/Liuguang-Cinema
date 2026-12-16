@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$AppDirectory,
     [string]$OutputDirectory = 'artifacts/qa-page-smoke'
@@ -116,6 +116,7 @@ try {
 
     foreach ($nav in @(
         @{ Name = '直播'; Tag = 'live' },
+        @{ Name = '我的频道'; Tag = 'boards' },
         @{ Name = '媒体库'; Tag = 'library' },
         @{ Name = '云盘'; Tag = 'cloud' },
         @{ Name = '投屏'; Tag = 'cast' },
@@ -133,9 +134,31 @@ try {
     $null = Find-UiaByName $root '设置分区'
     $sourceSec = Find-UiaByName $root '片源'
     Activate-UiaElement $sourceSec '设置-片源'
-    $null = Find-UiaByName $root '导入本地资源包'
+    $null = Find-UiaByName $root '导入本地适配包'
     $null = Find-UiaByName $root '检查适配包更新'
-    Write-Output 'PASS Settings section 片源 exposes pack import and independent update checks'
+    $null = Find-UiaByName $root '适配包只提供站点兼容规则，不含视频资源。请先导入对应的片源仓库。'
+    $downloadPack = Find-UiaByName $root '下载仓库适配包'
+    Activate-UiaElement $downloadPack '空仓下载'
+    $goImport = Find-UiaByName $root '去导入仓库'
+    $null = Find-UiaByName $root '稍后'
+    Activate-UiaElement $goImport '前往仓库'
+    $null = Find-UiaByName $root '导入链接'
+    $null = Find-UiaByName $root '本地导入'
+    Write-Output 'PASS Empty profile warns before a scoped pack download and points to both import methods'
+    $linkGuide = Find-UiaByName $root '连接手机与使用指南'
+    Activate-UiaElement $linkGuide '联动指南'
+    foreach ($method in @(
+        @{ Name = '数据线'; Hint = '连接数据线，打开手机的「USB 网络共享」，再选新出现的网络。仅传输文件无法连接。' },
+        @{ Name = '蓝牙'; Hint = '在两端的系统蓝牙设置中配对，再在手机上选择这台电脑。无需连接同一网络。' },
+        @{ Name = '局域网'; Hint = '手机和电脑连到同一路由器。电脑可以插网线，请避开访客网络。' }
+    )) {
+        $option = Find-UiaByName $root $method.Name
+        Activate-UiaElement $option $method.Name
+        $null = Find-UiaByName $root $method.Hint
+        $null = Find-UiaByName $root '开启并配对'
+    }
+    Activate-UiaElement (Find-UiaByName $root '完成') '关闭联动指南'
+    Write-Output 'PASS USB, Bluetooth and LAN guidance can be reviewed without starting a pairing listener'
     $playbackSec = Find-UiaByName $root '播放'
     $storageSec = Find-UiaByName $root '存储'
     $aboutSec = Find-UiaByName $root '关于'

@@ -355,6 +355,8 @@ public sealed partial class MainWindow
             await config.LoadAsync(true);
             await Check("unknown", "恢复", 1);
             if (vod.ShowSiteUnavailablePage) throw new InvalidDataException("Obsolete reason");
+            stage = "matched-sources";
+            await CheckMatchedSourcesAsync(root, output);
             File.AppendAllText(output, JsonSerializer.Serialize(new { completed = true, revised = true, removed = true,
                 excluded = 3, visibleNotices = 3, restored = true }) + Environment.NewLine);
         }
@@ -373,8 +375,8 @@ public sealed partial class MainWindow
         try
         {
             await Task.Delay(1200);
-            foreach (var tag in new[] { "live", "library", "cloud", "cast", "widgets", "search", "settings",
-                                       "vod", "library", "cloud", "widgets", "vod" })
+            foreach (var tag in new[] { "live", "boards", "library", "cloud", "cast", "widgets", "search", "settings",
+                                       "vod", "library", "cloud", "widgets", "boards", "vod" })
             {
                 if (_closing) throw new OperationCanceledException();
                 var watch = Stopwatch.StartNew();
@@ -383,6 +385,8 @@ public sealed partial class MainWindow
                 if (_currentTag != tag || ContentFrame.Content is not Microsoft.UI.Xaml.FrameworkElement { IsLoaded: true } view ||
                     view.ActualWidth < 300 || view.ActualHeight < 150)
                     throw new InvalidOperationException(tag);
+                if (PrimaryTags.Contains(tag) && !Equals((NavList.SelectedItem as Microsoft.UI.Xaml.Controls.ListViewItem)?.Tag,tag))
+                    throw new InvalidOperationException("Wrong active primary tab " + tag);
                 Write(new { tag, page = view.GetType().Name, view.ActualWidth, view.ActualHeight, elapsed = watch.ElapsedMilliseconds });
             }
             Write(new { completed = true });
@@ -468,8 +472,13 @@ public sealed partial class MainWindow
                     throw new InvalidOperationException("Smart prefetch still active");
                 Write(new { lookahead = false });
             }
-            var measureAudio = !outputLoss && (memory || cloud || longPause || hover);
+            var systemClock = cloud && !memory && !hover && !outputLoss && !pairedCast &&
+                Environment.GetEnvironmentVariable("TV_QA_SYSTEM_AUDIO") == "1" && observe is >= 40 and <= 90;
+            var measureAudio = !systemClock && !outputLoss && (memory || cloud || longPause || hover);
             await services.Database.SetSettingAsync("playback.volume", measureAudio ? "35" : "0", token);
+            if (systemClock)
+                await services.Database.SetSettingAsync("playback.audioOutput",
+                    Environment.GetEnvironmentVariable("TV_QA_DIRECTSOUND") == "1" ? "1" : "0", token);
             using var origin = cloud ? new PlaybackStabilityRegressions.PacedMediaOrigin(
                 Environment.GetEnvironmentVariable("TV_QA_MEDIA") ?? throw new InvalidOperationException()) : null;
             long lastSignal = 0, resume = 0, firstSignal = 0;
@@ -528,11 +537,28 @@ public sealed partial class MainWindow
                     { UseBoundedRanges = true });
                 var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "QA Range", Url = url,
                     SiteKey = pairedCast ? "local" : "CloudFixture", VodId = id };
+                if ((memory && hover || systemClock) && !pairedCast && !playerLayout && !lineRecovery &&
+                    Environment.GetEnvironmentVariable("TV_QA_SPLIT_CLOCK") is { } network &&
+                    network is "steady" or "short" or "long" or "early" or "audio" or "jitter" or "outage")
+                {
+                    var runId = Guid.NewGuid().ToString("N")[..12];
+                    var fixture = $"http://127.0.0.1:41793/{network}-{runId}/";
+                    string Route(string path) => services.Cloud.ProxyMedia(new CloudPlayResult(
+                        fixture + path, new Dictionary<string, string>(),path == "video.mp4" ? "video/mp4" : "audio/mp4",
+                        Path.GetExtension(path)) { UseBoundedRanges = true });
+                    request.Url = Route("video.mp4");
+                    request.MainVideoHeight = 1440;
+                    request.CurrentStreamBandwidthBps = 26_000_000;
+                    request.SeekOnAudioTrackChange = true;
+                    request.AudioTracks = [new Uri(Route("a192.m4a")),new Uri(Route("a128.m4a")),new Uri(Route("a64.m4a"))];
+                    Write(new { splitClock = network, runId, audioTracks = request.AudioTracks.Count });
+                }
                 if (playerLayout)
                 {
                     request.Title = "沿着海岸向北 · 极光与星空的漫长冬夜（第 42 集）";
-                    request.Lines = [new() { Name = "原画", Episodes = Enumerable.Range(1, 122)
-                        .Select(i => new Episode { Name = $"第{i:D3}集", Url = url }).ToList() }];
+                    PlaybackLine SampleLine(string label) => new() { Name = label, Episodes = Enumerable.Range(1,122)
+                        .Select(i => new Episode { Name = $"第{i:D3}集 · 跨越海岸的极光列车与漫长冬夜 4K.mp4", Url = url }).ToList() };
+                    request.Lines = [SampleLine("原画 · 4K 超高清 · 高码率线路含多语言字幕与备选音轨"), SampleLine("高清")];
                     request.EpisodeIndex = 41;
                 }
                 if (lineRecovery)
@@ -632,6 +658,161 @@ public sealed partial class MainWindow
                     pcmFrames = Interlocked.Read(ref pcmFrames), firstSignalFrame = Interlocked.Read(ref firstSignalFrame),
                     signalFrames = Interlocked.Read(ref signalFrames) });
             }
+            if (systemClock)
+            {
+                var audible = Environment.GetEnvironmentVariable("TV_QA_AUDIBLE_PROBE") == "1";
+                // Device queues make the volume command asynchronous. Measure onset
+                // and the following full, uninterrupted window independently.
+                var packets = 0;
+                var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool armed = false;
+                long onsetMs = 0;
+                int frames = 0, cycles = 0, peak = 0, quiet = 0, longest = 0;
+                bool positive = false, metering = false;
+                object sync = new();
+                using var probe = new Services.AI.ProcessAudioLoopbackCapture(bytes =>
+                {
+                    Interlocked.Increment(ref packets);
+                    lock (sync)
+                    {
+                        if (!metering)
+                        {
+                            if (armed && bytes.AsSpan().Length > 0)
+                            {
+                                foreach (var sample in System.Runtime.InteropServices.MemoryMarshal.Cast<byte,short>(bytes))
+                                {
+                                    if (Math.Abs((int)sample) <= 1) continue;
+                                    signal.TrySetResult();
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                        foreach (var value in System.Runtime.InteropServices.MemoryMarshal.Cast<byte,short>(bytes))
+                        {
+                            var amplitude = Math.Abs((int)value);
+                            peak = Math.Max(peak, amplitude);
+                            quiet = amplitude <= 1 ? quiet + 1 : 0;
+                            longest = Math.Max(longest,quiet);
+                            if (value < -1) positive = false;
+                            if (value > 1 && !positive) { ++cycles; positive = true; }
+                            ++frames;
+                        }
+                    }
+                }, processOnly: true);
+                probe.Start();
+                await WaitFor(x => x.State == VLCState.Playing && x.TimeMs > 1200 && x.AudioTrack >= 0 && vm.IsPlaying, 28000);
+                Write(new { loopbackPackets = Volatile.Read(ref packets), closed = probe.Completion.IsCompleted });
+                if (vm.Volume != 0 || player.CurrentRequest?.AudioTracks.Count != 3 || ContentFrame.Content is not PlayerPage)
+                    throw new InvalidOperationException("A muted split input in the real player page is required.");
+                Sample("native-playing");
+                var primary = player.LastSnapshot;
+                using var nativeChain = await player.RetainPresentationProbeAsync(token);
+                var interval = Stopwatch.StartNew();
+                var pausedOnce = false;
+                int previousLoss = -1, previousAudioLoss = -1;
+                long nextNetwork = 0;
+                var tail = new Queue<(long Tick, PlayerSnapshot Snap, int Played, int Lost, int Display, int VideoLost)>();
+                long next = 0;
+                while (interval.Elapsed.TotalSeconds < observe)
+                {
+                    var stamp = interval.ElapsedMilliseconds;
+                    var current = player.LastSnapshot;
+                    if (_closing || current.State is VLCState.Ended or VLCState.Error || vm.Volume != 0)
+                        throw new InvalidOperationException("Playback interrupted or mute changed.");
+                    if (!pausedOnce && stamp > 5600 && current.IsPlaying && current.BufferingPercent >= 99.5f)
+                    {
+                        Sample("native-before-pause");
+                        vm.TogglePauseCommand.Execute(null);
+                        var sent = clock.ElapsedMilliseconds;
+                        // During the 12.4s outage the native input may not be able to
+                        // service its queue yet. The visible control must hold throughout.
+                        await WaitFor(x =>
+                        {
+                            if (vm.IsPlaying)
+                                throw new InvalidOperationException("The pause control reverted before acknowledgement.");
+                            return x.State == VLCState.Paused;
+                        }, Environment.GetEnvironmentVariable("TV_QA_SPLIT_CLOCK") == "outage" ? 16_000 : 8_000);
+                        var pauseAckMs = clock.ElapsedMilliseconds - sent;
+                        var parked = player.LastSnapshot.TimeMs;
+                        await Task.Delay(975,token);
+                        if (vm.IsPlaying || Math.Abs(player.LastSnapshot.TimeMs-parked)>200)
+                            throw new InvalidOperationException("A recovery moved the paused playhead.");
+                        vm.TogglePauseCommand.Execute(null);
+                        pausedOnce = true;
+                        Write(new { pauseAt = parked, pauseAckMs, resumeAt = interval.ElapsedMilliseconds });
+                        continue;
+                    }
+                    if (stamp >= next)
+                    {
+                        Sample("native-monitor");
+                        next += 5000;
+                    }
+                    using var activeMedia = player.MediaPlayer.Media;
+                    if (activeMedia != null)
+                    {
+                        var stats = activeMedia.Statistics;
+                        while (tail.Count > 0 && stamp - tail.Peek().Tick > 20_000) tail.Dequeue();
+                        if (stamp >= nextNetwork)
+                        {
+                            Write(new { networkAt = stamp, current.TimeMs, current.BufferingPercent,
+                                presents = nativeChain.LastPresentCount, vm.AdaptiveTelemetrySummary });
+                            nextNetwork = stamp + (stamp < 25000 ? 750 : 2500);
+                        }
+                        if (stats.LostPictures != previousLoss || stats.LostAudioBuffers != previousAudioLoss)
+                        {
+                            previousLoss = stats.LostPictures;
+                            previousAudioLoss = stats.LostAudioBuffers;
+                            Write(new { changeAt = stamp, pausedOnce, current.TimeMs, current.MediaGeneration,
+                                current.BufferingPercent, stats.LostPictures, stats.DisplayedPictures,
+                                stats.PlayedAudioBuffers, stats.LostAudioBuffers, current.AudioClock });
+                        }
+                        tail.Enqueue((stamp,current,stats.PlayedAudioBuffers,stats.LostAudioBuffers,stats.DisplayedPictures,stats.LostPictures));
+                    }
+                    await Task.Delay(210,token);
+                }
+                var a = tail.Peek();
+                var b = tail.Last();
+                if (!pausedOnce || !b.Snap.IsPlaying || a.Snap.MediaGeneration != b.Snap.MediaGeneration ||
+                    b.Tick - a.Tick < 19_000 || b.Snap.AudioTrack < 0 ||
+                    player.CurrentRequest?.AudioTracks.Count != 3 || ContentFrame.Content is not PlayerPage)
+                    throw new InvalidOperationException("Native playback did not settle on the selected split track.");
+                if (audible)
+                {
+                    // Do not sound the test cue unless the process-only meter is already running.
+                    var recent = Volatile.Read(ref packets);
+                    await Task.Delay(500,token);
+                    if (recent < 20 || probe.Completion.IsCompleted || Volatile.Read(ref packets) - recent < 2)
+                        throw new InvalidOperationException("Process audio meter inactive, staying muted.");
+                    try
+                    {
+                        var change = clock.ElapsedMilliseconds;
+                        lock (sync) armed = true;
+                        vm.Volume = 8;
+                        await signal.Task.WaitAsync(TimeSpan.FromMilliseconds(1200),token);
+                        onsetMs = clock.ElapsedMilliseconds - change;
+                        lock (sync) metering = true;
+                        await Task.Delay(2800,token);
+                    }
+                    finally
+                    {
+                        vm.Volume = 0;
+                        lock (sync) { metering = false; armed = false; }
+                    }
+                    Write(new { processTone = true, volume = 8, onsetMs, frames, peak, cycles,
+                        hz = (int)Math.Round(cycles * 16000d / Math.Max(frames,1)), longestQuietMs = longest / 16d });
+                }
+                Write(new { completed = true, systemOutput = true, volume = vm.Volume, generation = b.Snap.MediaGeneration,
+                    backend = player.AudioBackendLabel, late = b.Snap.AudioClock.Late, flush = b.Snap.AudioClock.Flush,
+                    advanceMs = b.Snap.TimeMs-primary.TimeMs, tailMs = b.Snap.TimeMs-a.Snap.TimeMs,
+                    silence = b.Snap.AudioClock.Silence, drift = b.Snap.AudioClock.Drift, lostPictures = b.VideoLost,
+                    lostAudio = b.Lost, tailPicturesLost = b.VideoLost-a.VideoLost,
+                    tailLate = b.Snap.AudioClock.Late-a.Snap.AudioClock.Late,
+                    tailFlush = b.Snap.AudioClock.Flush-a.Snap.AudioClock.Flush,
+                    tailSilence = b.Snap.AudioClock.Silence-a.Snap.AudioClock.Silence,
+                    tailPlayed = b.Played-a.Played, tailLost = b.Lost-a.Lost, tailDisplay = b.Display-a.Display });
+                return;
+            }
             if (pairedCast)
             {
                 await WaitFor(x => x.State == VLCState.Playing && x.TimeMs >= 1200 && x.AudioTrack >= 0 && vm.IsPlaying, 16000);
@@ -661,7 +842,10 @@ public sealed partial class MainWindow
                     Mark(name + "-ready");
                     if (renderFrame)
                     {
-                        if (!_compact && memory) await surface.VerifyPointerAndLevelAsync(Write, token);
+                        if (!_compact && memory) {
+                            await surface.VerifyPlaylistLayoutAsync(Write, target => RenderTestPanelAsync(root, "episodes-XAML-" + name, target, Write), token);
+                            await surface.VerifyPointerAndLevelAsync(Write, token);
+                        }
                         await CaptureRootAsync(root, "player-" + name, 120, Write);
                     }
                     else await Task.Delay(520, token);
@@ -695,6 +879,41 @@ public sealed partial class MainWindow
                 await Check("restored", Microsoft.UI.Windowing.AppWindowPresenterKind.Overlapped);
                 await Task.Delay(1400, token);
                 Mark("settled");
+                if (renderFrame && memory)
+                {
+                    vm.Rate = 1.5;
+                    await WaitFor(x => x.State == VLCState.Playing && Math.Abs(x.Rate - 1.5) < 0.01, 5000);
+                    vm.TogglePauseCommand.Execute(null);
+                    await WaitFor(x => x.State == VLCState.Paused && !vm.IsPlaying, 5000);
+                    await Task.Delay(280, token);
+                    var paused = player.LastSnapshot;
+                    var original = player.CurrentRequest?.Url;
+                    Write(new { decoderCheck = "before", paused.MediaGeneration, paused.TimeMs, paused.Rate, paused.AudioTrack, paused.SubtitleTrack });
+                    await surface.ClickDecoderPreferenceAsync(Write, token);
+                    await WaitFor(x => x.MediaGeneration > paused.MediaGeneration &&
+                        x.State == VLCState.Paused && !x.PositionPending, 12000);
+                    await Task.Delay(500, token);
+                    var switched = player.LastSnapshot;
+                    Write(new { decoderCheck = "paused", switched.MediaGeneration, switched.TimeMs, switched.Rate,
+                        switched.AudioTrack, switched.SubtitleTrack, player.HardwareDecoding, vm.IsPlaying });
+                    if (player.HardwareDecoding != software || vm.IsPlaying || switched.State != VLCState.Paused ||
+                        original != player.CurrentRequest?.Url || Math.Abs(switched.TimeMs - paused.TimeMs) > 1300)
+                        throw new InvalidOperationException("Decoder switch changed position, playback state or source.");
+                    vm.TogglePauseCommand.Execute(null);
+                    await WaitFor(x => x.State == VLCState.Playing && vm.IsPlaying && x.AudioTrack == paused.AudioTrack &&
+                        x.SubtitleTrack == paused.SubtitleTrack && x.TimeMs > paused.TimeMs + 1000 && Math.Abs(x.Rate - 1.5) < .01, 11000);
+                    var first = player.LastSnapshot;
+                    await surface.ClickDecoderPreferenceAsync(Write, token);
+                    await WaitFor(x => x.State == VLCState.Playing && vm.IsPlaying && x.MediaGeneration > first.MediaGeneration &&
+                        !x.PositionPending && x.TimeMs > first.TimeMs + 1000 && Math.Abs(x.Rate - 1.5) < .01 &&
+                        x.AudioTrack == paused.AudioTrack && x.SubtitleTrack == paused.SubtitleTrack, 13000);
+                    var again = player.LastSnapshot;
+                    if (player.HardwareDecoding == software || original != player.CurrentRequest?.Url ||
+                        PlaybackFeatures.IsEnabled(services.Database,PlaybackFeatures.HardwareKey) == software)
+                        throw new InvalidOperationException("Original decoder preference was not applied and stored.");
+                    Write(new { decoderCheck = "playing", again.MediaGeneration, again.TimeMs, again.Rate,
+                        again.AudioTrack, again.SubtitleTrack, player.HardwareDecoding, vm.IsPlaying });
+                }
                 Write(new { completed = true, playerLayout, capture = renderFrame });
                 return;
             }
@@ -1090,6 +1309,134 @@ namespace TV.Views
     public sealed partial class PlayerPage
     {
         private Windows.Foundation.Point? _testHover;
+
+        internal async Task ClickDecoderPreferenceAsync(Action<object> write, CancellationToken token)
+        {
+            ShowControls();
+            try
+            {
+                PlaybackOptionsFlyout.ShowAt(PlaybackOptionsButton);
+                for (int tick = 0; tick < 50 && !(PlaybackOptionsFlyout.IsOpen && ColorEnhancementMenu.ActualWidth > 0); tick++)
+                    await Task.Delay(50, token);
+                if (!PlaybackOptionsFlyout.IsOpen || ColorEnhancementMenu.ActualWidth <= 0)
+                    throw new InvalidOperationException("No playback options");
+                var parent = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(ColorEnhancementMenu);
+                var expand = (Microsoft.UI.Xaml.Automation.Provider.IExpandCollapseProvider)parent.GetPattern(
+                    Microsoft.UI.Xaml.Automation.Peers.PatternInterface.ExpandCollapse);
+                expand.Expand();
+                var item = (Microsoft.UI.Xaml.Controls.ToggleMenuFlyoutItem)ColorEnhancementMenu.Items[0];
+                for (int tick = 0; tick < 50 && item.ActualWidth <= 0; tick++) await Task.Delay(50, token);
+                await Task.Delay(260, token);
+                if (!item.IsEnabled || item.ActualWidth <= 0 || item.IsChecked != ViewModel.Service.HardwareDecoding ||
+                    !ColorEnhancementMenu.Items.OfType<Microsoft.UI.Xaml.Controls.MenuFlyoutItem>()
+                        .Any(row => row.Text.Contains(ViewModel.RendererName, StringComparison.Ordinal)))
+                    throw new InvalidOperationException("Decoder and renderer are not available in the open menu.");
+                write(new { menu = ColorEnhancementMenu.Text, item.Text, item.IsChecked, item.ActualWidth, ViewModel.RendererName });
+                // The popup owns this presenter. Check its live item bounds without moving it
+                // into another XAML parent (RenderTargetBitmap cannot render an open popup).
+                Microsoft.UI.Xaml.DependencyObject? p = item;
+                while (p is not null && p is not Microsoft.UI.Xaml.Controls.MenuFlyoutPresenter)
+                    p = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(p);
+                if (p is not Microsoft.UI.Xaml.FrameworkElement block) throw new InvalidOperationException("No decoder presenter");
+                foreach (var element in ColorEnhancementMenu.Items.Where(x => x is not Microsoft.UI.Xaml.Controls.MenuFlyoutSeparator))
+                {
+                    var origin = element.TransformToVisual(block).TransformPoint(default);
+                    if (element.ActualWidth < 40 || origin.X < -1 || origin.X + element.ActualWidth > block.ActualWidth + 1)
+                        throw new InvalidOperationException("Decoder row clipped");
+                }
+                var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(item);
+                var toggle = (Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer.GetPattern(
+                    Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Toggle);
+                toggle.Toggle();
+                await Task.Delay(100, token);
+            }
+            finally { PlaybackOptionsFlyout.Hide(); }
+        }
+
+        internal async Task VerifyPlaylistLayoutAsync(Action<object> write, Func<Microsoft.UI.Xaml.FrameworkElement, Task> capture, CancellationToken token)
+        {
+            ShowControls();
+            try
+            {
+                PlaylistFlyout.ShowAt(PlaylistButton);
+                for (int tick = 0; tick < 50 && !(PlaylistFlyout.IsOpen && PlaylistSort.ActualWidth > 0); tick++)
+                    await Task.Delay(25, token);
+                Microsoft.UI.Xaml.DependencyObject? parent = PlaylistSort;
+                while (parent != null && parent is not Microsoft.UI.Xaml.Controls.FlyoutPresenter)
+                    parent = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(parent);
+                if (parent is not Microsoft.UI.Xaml.Controls.FlyoutPresenter host)
+                    throw new InvalidOperationException("No visible playlist flyout presenter");
+                foreach (var viewport in new[] { ActualWidth, 3840d })
+                {
+                    SizePlaylist(viewport);
+                    await Task.Delay(280, token);
+                    host.UpdateLayout();
+                    var right = host.ActualWidth - host.Padding.Right - host.BorderThickness.Right;
+                    var bottom = host.ActualHeight - host.Padding.Bottom - host.BorderThickness.Bottom;
+                    foreach (var child in new Microsoft.UI.Xaml.FrameworkElement[]
+                             { PlaylistLineChoice, PlaylistQuery, PlaylistSort, PlaylistRange, PlaylistEpisodes })
+                    {
+                        var p = child.TransformToVisual(host).TransformPoint(new Windows.Foundation.Point());
+                        var dx = p.X + child.ActualWidth - right;
+                        var dy = p.Y + child.ActualHeight - bottom;
+                        write(new { playlist = child.Name, viewport, host = host.ActualWidth, right, p.X, p.Y,
+                            child.ActualWidth, child.ActualHeight, dx, dy });
+                        if (!child.IsLoaded || child.ActualWidth < 1 || child.ActualHeight < 1 ||
+                            p.X < host.Padding.Left - 1 || p.Y < host.Padding.Top - 1 || dx > 1 || dy > 1)
+                            throw new InvalidOperationException("Playlist clips " + child.Name);
+                    }
+                }
+
+                var wasReversed = _playlistReversed;
+                var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(PlaylistSort);
+                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(
+                    Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+                await Task.Delay(180, token);
+                if (_playlistReversed == wasReversed || PlaylistSort.Content as string != (_playlistReversed ? "正序" : "倒序") ||
+                    PlaylistEpisodes.Items.Count != 50) throw new InvalidOperationException("Playlist sorting lost its page");
+                PlaylistQuery.Text = "042";
+                await Task.Delay(140, token);
+                if (PlaylistEpisodes.Items.Count != 1 || PlaylistEpisodes.Items[0] is not Episode e || !e.Name.Contains("042"))
+                    throw new InvalidOperationException("Playlist did not filter the current line");
+                PlaylistQuery.Text = "";
+                if (_playlistReversed != wasReversed) OnPlaylistSort(PlaylistSort,new Microsoft.UI.Xaml.RoutedEventArgs());
+                var desired = Math.Min(host.ActualWidth, ActualWidth < 1100 ? 350 : 490);
+                PlaylistFlyout.Hide();
+                await Task.Delay(300,token);
+                if (PlaylistFlyout.IsOpen) throw new InvalidOperationException("Playlist did not close");
+                var parentData = PlayerPlaylistPanel.DataContext;
+                PlaylistFlyout.Content = null;
+                if (ReferenceEquals(host.Content,PlayerPlaylistPanel)) host.Content = null;
+                var inline = new Microsoft.UI.Xaml.Controls.FlyoutPresenter
+                {
+                    Style = PlaylistFlyout.FlyoutPresenterStyle,
+                    RequestedTheme = Microsoft.UI.Xaml.ElementTheme.Dark,
+                    DataContext = parentData ?? ViewModel,
+                    Width = desired
+                };
+                try
+                {
+                    inline.Content = PlayerPlaylistPanel;
+                    UpdatePlaylist(false);
+                    // Render also in the previously measured small viewport. A fixed-width
+                    // child used to clip the sort button even inside the same presenter style.
+                    await capture(inline);
+                }
+                finally
+                {
+                    inline.Content = null;
+                    PlaylistFlyout.Content = PlayerPlaylistPanel;
+                    PlaylistEpisodes.ItemsSource = null;
+                    _playlistRows = [];
+                }
+            }
+            finally
+            {
+                PlaylistFlyout.Hide();
+                await Task.Delay(200, token);
+            }
+        }
+
 
         internal async Task VerifyWindowChromeAsync(bool compact, Action<object> write, CancellationToken token)
         {

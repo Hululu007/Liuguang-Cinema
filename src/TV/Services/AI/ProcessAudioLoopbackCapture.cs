@@ -57,7 +57,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             }
             catch (Exception ex)
             {
-                Diagnostics.Log($"WASAPI process loopback unavailable, using default loopback: {ex.Message}");
+                Diagnostics.Log($"WASAPI process loopback unavailable: {ex.GetType().Name}, processOnly={_processOnly}");
             }
 
             if (_processOnly && client is null) return;
@@ -223,10 +223,13 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                 var hr = ActivateAudioInterfaceAsync(VirtualAudioDeviceProcessLoopback, ref iid, pvPtr, handler, out operation);
                 if (hr < 0)
                 {
+                    Diagnostics.Log($"WASAPI process activation rejected: 0x{hr:X8}");
                     handler.FreeNativeBuffersNow();
                     return null;
                 }
-                return handler.WaitResult(TimeSpan.FromSeconds(3));
+                var result = handler.WaitResult(TimeSpan.FromSeconds(3));
+                if (result is null) Diagnostics.Log($"WASAPI process activation failed: 0x{handler.Status:X8}");
+                return result;
             }
             finally
             {
@@ -390,6 +393,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         private nint _pvPtr = pvPtr;
         private nint _paramPtr = paramPtr;
         private IAudioClient? _result;
+        internal int Status { get; private set; } = unchecked((int)0x800705B4); // timeout
 
         public void Dispose() => ReleaseCallerOwnership();
 
@@ -397,10 +401,11 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         {
             try
             {
-                if (activateOperation.GetActivateResult(out var hr, out var iface) == 0 && hr >= 0)
-                    _result = iface as IAudioClient;
+                var call = activateOperation.GetActivateResult(out var hr, out var iface);
+                Status = call < 0 ? call : hr;
+                if (Status >= 0) _result = iface as IAudioClient;
             }
-            catch { }
+            catch (Exception error) { Status = error.HResult; }
             finally
             {
                 Volatile.Write(ref _completed, 1);

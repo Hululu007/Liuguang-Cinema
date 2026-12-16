@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(WinUIPlaybackQA)' == 'true'">
     <Compile Include="..\..\scripts\winui-playback-regressions.cs" Link="QA\WinUIPlayback.cs" />
+    <Compile Include="..\..\scripts\winui-search-regressions.cs" Link="QA\WinUISearch.cs" />
     <Compile Include="..\..\scripts\winui-bilibili-regressions.cs" Link="QA\WinUIBilibili.cs" />
     <Compile Include="..\..\scripts\winui-optics-regressions.cs" Link="QA\WinUIOptics.cs" />
     <Compile Include="..\..\scripts\winui-casting-regressions.cs" Link="QA\WinUICasting.cs" />
@@ -72,6 +73,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Jint" Version="4.18.1" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.*" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.*" />
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.*" />

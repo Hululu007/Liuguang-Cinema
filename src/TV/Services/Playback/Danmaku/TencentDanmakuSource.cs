@@ -26,7 +26,7 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     };
 
-    private sealed record TencentCandidate(
+    internal sealed record TencentCandidate(
         string Cid,
         string Title,
         string? Year,
@@ -132,18 +132,38 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         if ((int)exchange.StatusCode < 200 || (int)exchange.StatusCode >= 300)
             throw new HttpRequestException($"腾讯视频搜索返回 HTTP {(int)exchange.StatusCode}。", null, exchange.StatusCode);
 
-        using var doc = JsonDocument.Parse(exchange.Payload.Content);
-        var list = new List<TencentCandidate>();
-        if (!TryWalk(doc.RootElement, out var items, "data", "normalList", "itemList") || items.ValueKind != JsonValueKind.Array)
-            return list;
+        return ParseSearch(exchange.Payload.Content);
+    }
 
-        foreach (var card in items.EnumerateArray())
+    private static IEnumerable<JsonElement> Cards(JsonElement root)
+    {
+        // A MainNeed placeholder may refer to a separate block of official shows.
+        // Prefer those series cards to same-title clips in the ordinary result list.
+        if (TryWalk(root, out var blocks, "data", "areaBoxList") && blocks.ValueKind == JsonValueKind.Array)
+            foreach (var block in blocks.EnumerateArray().Take(6))
+                if (TryWalk(block, out var rows, "itemList") && rows.ValueKind == JsonValueKind.Array)
+                    foreach (var row in rows.EnumerateArray().Take(20)) yield return row;
+        if (TryWalk(root, out var items, "data", "normalList", "itemList") && items.ValueKind == JsonValueKind.Array)
+            foreach (var card in items.EnumerateArray().Take(32)) yield return card;
+    }
+
+    private static bool IsId(string id) => id.Length is > 0 and <= 48 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+    private static bool Trailer(JsonElement row) => row.ValueKind == JsonValueKind.Object &&
+        (row.TryGetProperty("isTrailer", out var flag) || row.TryGetProperty("is_trailer", out flag)) &&
+        (flag.ValueKind == JsonValueKind.True || ReadScalar(flag) is "1" or "true");
+
+    internal static List<TencentCandidate> ParseSearch(byte[] payload)
+    {
+        using var doc = JsonDocument.Parse(payload);
+        var list = new List<TencentCandidate>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var card in Cards(doc.RootElement))
         {
-            if (!card.TryGetProperty("videoInfo", out var vi) || vi.ValueKind != JsonValueKind.Object) continue;
+            if (!TryWalk(card, out var vi, "videoInfo") || vi.ValueKind != JsonValueKind.Object) continue;
             var title = PlaybackParsing.StripHtml(Text(vi, "title"));
             if (title.Length == 0) continue;
             var cid = TryWalk(card, out var docId, "doc", "id") ? ReadScalar(docId) : string.Empty;
-            if (cid.Length == 0) continue;
+            if (!IsId(cid)) continue;
 
             var year = Text(vi, "year");
             if (year == "0") year = string.Empty;
@@ -154,23 +174,25 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
             {
                 foreach (var site in sites.EnumerateArray())
                 {
-                    if (!site.TryGetProperty("episodeInfoList", out var epList) || epList.ValueKind != JsonValueKind.Array)
+                    if (!TryWalk(site, out var epList, "episodeInfoList") || epList.ValueKind != JsonValueKind.Array)
                         continue;
-                    foreach (var ep in epList.EnumerateArray())
+                    foreach (var ep in epList.EnumerateArray().Take(500))
                     {
                         var vid = Text(ep, "id");
                         var epTitle = Text(ep, "title");
-                        if (vid.Length == 0) continue;
-                        var isTrailer = ep.TryGetProperty("isTrailer", out var tr) && tr.ValueKind == JsonValueKind.True;
-                        if (isTrailer) continue;
+                        if (!IsId(vid) || Trailer(ep) || MediaMatching.IsSpecialEpisodeTitle(epTitle)) continue;
                         var num = int.TryParse(epTitle, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : MediaMatching.EpisodeNumber(epTitle);
-                        embedded.Add(new AggregateEpisode(vid, epTitle.Length > 0 ? $"第{epTitle}集" : $"第{embedded.Count + 1}集", num));
+                        var display = epTitle.Length == 0 ? $"第{embedded.Count + 1}集" : epTitle.All(char.IsAsciiDigit) ? $"第{epTitle}集" : epTitle;
+                        embedded.Add(new AggregateEpisode(vid, display, num));
                     }
                     if (embedded.Count > 0) break;
                 }
             }
 
-            if (embedded.Count == 0 && !IsLongFormType(typeName)) continue;
+            if (embedded.Count == 0 && (!IsLongFormType(typeName) ||
+                vi.TryGetProperty("videoDoc", out var video) && video.ValueKind == JsonValueKind.Object &&
+                (!vi.TryGetProperty("coverDoc", out var cover) || cover.ValueKind != JsonValueKind.Object))) continue;
+            if (!seen.Add(cid)) continue;
             list.Add(new TencentCandidate(cid, title, year.Length == 4 ? year : null, typeName, embedded));
         }
         return list;
@@ -217,8 +239,7 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
                 {
                     if (!item.TryGetProperty("item_params", out var p) || p.ValueKind != JsonValueKind.Object) continue;
                     var vid = Text(p, "vid");
-                    if (vid.Length == 0) continue;
-                    if (Text(p, "is_trailer") == "1") continue;
+                    if (!IsId(vid) || Trailer(p)) continue;
                     var epTitle = Text(p, "title");
                     if (epTitle.Length == 0) epTitle = Text(p, "play_title");
                     var num = int.TryParse(epTitle, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : MediaMatching.EpisodeNumber(epTitle);
@@ -243,7 +264,7 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         {
             if (prop.Value.ValueKind != JsonValueKind.Object) continue;
             var name = Text(prop.Value, "segment_name");
-            if (name.Length == 0) continue;
+            if (!ValidSegmentPath(name)) continue;
             var startMs = long.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) ? s : 0L;
             segmentNames.Add((startMs, name));
         }
@@ -272,6 +293,14 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         var all = new List<DanmakuEntry>(parts.Sum(p => p.Count));
         foreach (var part in parts) all.AddRange(part);
         return DanmakuService.NormalizeAndDownsample(all);
+    }
+
+    internal static bool ValidSegmentPath(string name)
+    {
+        if (name.Length is 0 or > 240) return false;
+        var components = name.Split('/');
+        return components.Length <= 8 && components.All(part => part.Length is > 0 and <= 160 && part[0] != '.' &&
+            part.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'));
     }
 
     internal static List<DanmakuEntry> ParseSegment(byte[] utf8Json)

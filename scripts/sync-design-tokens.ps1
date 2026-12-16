@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Write)
+param([switch]$Write, [switch]$Android)
 # Read XAML as data. Do not create controls or load a production profile.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,6 +23,19 @@ function Read-DesignColor([string]$Value) {
     if ($Value -cmatch '^#[a-fA-F0-9]{6}$') { return '#FF' + $Value.Substring(1).ToUpperInvariant() }
     if ($Value -cmatch '^#[a-fA-F0-9]{8}$') { return $Value.ToUpperInvariant() }
     throw "Literal color expected ($Value)"
+}
+function Read-DesignStops($Brush) {
+    foreach ($stop in $Brush.SelectNodes('*')) {
+        [ordered]@{
+            offset = [double]::Parse($stop.GetAttribute('Offset'), [cultureinfo]::InvariantCulture)
+            color = Read-DesignColor $stop.GetAttribute('Color')
+        }
+    }
+}
+function Read-DesignPoint([string]$Point) {
+    $parts = $Point.Split(',')
+    if ($parts.Count -ne 2) { throw "Missing light coordinate $Point" }
+    foreach ($part in $parts) { [double]::Parse($part, [cultureinfo]::InvariantCulture) }
 }
 function Get-RelativeLuminance([string]$Color, [string]$Under) {
     $alpha = [Convert]::ToByte($Color.Substring(1, 2), 16) / 255.0
@@ -51,7 +64,7 @@ function Assert-DesignPair([string]$Label, [string]$Ink, [string]$Background, [s
 
 $base = Read-DesignDictionary 'Tokens.xaml' ''
 $tokens = [ordered]@{
-    version = 1
+    version = 3
     colorFormat = '#AARRGGBB'
     layoutUnit = 'Windows effective pixel'
     themes = [ordered]@{}
@@ -75,14 +88,34 @@ foreach ($key in 'classicDark','classicLight','summerLight','summerNight') {
     foreach ($role in 'ToggleButtonForegroundPointerOver','ToggleButtonBackgroundPointerOver','ToggleButtonForegroundCheckedPointerOver','ToggleButtonBackgroundCheckedPointerOver','ListViewItemForegroundPointerOver','ListViewItemBackgroundPointerOver') {
         $colors[$role] = Read-DesignColor $controls[$role].GetAttribute('Color')
     }
-    $canvas = @($map.AppCanvasGradientBrush.SelectNodes('*') | ForEach-Object {
+    $canvas = @(Read-DesignStops $map.AppCanvasGradientBrush)
+    $glows = @(foreach ($name in 'Primary','Secondary','Accent') {
+        $brush = $map['BackdropGlow' + $name + 'Brush']
         [ordered]@{
-            offset = [double]::Parse($_.GetAttribute('Offset'), [cultureinfo]::InvariantCulture)
-            color = Read-DesignColor $_.GetAttribute('Color')
+            center = @(Read-DesignPoint $brush.GetAttribute('Center'))
+            origin = @(Read-DesignPoint $brush.GetAttribute('GradientOrigin'))
+            radius = @(Read-DesignPoint ($brush.GetAttribute('RadiusX') + ',' + $brush.GetAttribute('RadiusY')))
+            stops = @(Read-DesignStops $brush)
         }
     })
+    $ambient = [ordered]@{
+        start = @(Read-DesignPoint $map.AppCanvasGradientBrush.GetAttribute('StartPoint'))
+        end = @(Read-DesignPoint $map.AppCanvasGradientBrush.GetAttribute('EndPoint'))
+        solarKey = Read-DesignColor $map.SolarCanvasKeyColor.InnerText
+        solarMid = Read-DesignColor $map.SolarCanvasMidColor.InnerText
+        glows = $glows
+        edge = @(Read-DesignStops $map.GlassEdgeBrush)
+        caustic = @(Read-DesignStops $map.GlassCausticBrush)
+        inner = @(Read-DesignStops $map.GlassInnerBevelBrush)
+        chip = @(Read-DesignStops $map.GlassChipBrush)
+        rail = Read-DesignColor $map.GlassRailBrush.GetAttribute('FallbackColor')
+    }
+    if ($ambient.edge.Count -lt 2 -or $ambient.inner.Count -lt 2 -or $ambient.caustic.Count -lt 2 -or
+        $ambient.chip.Count -lt 2 -or @($glows | Where-Object { $_.stops.Count -lt 2 }).Count) {
+        throw "Review $key glass layers"
+    }
     if ($canvas.Count -lt 2) { throw "Missing $key gradient" }
-    $tokens.themes[$key] = [ordered]@{ colors = $colors; canvasGradient = $canvas }
+    $tokens.themes[$key] = [ordered]@{ colors = $colors; canvasGradient = $canvas; ambient = $ambient }
     foreach ($ink in 'PrimaryText','SecondaryText','TertiaryText','ActionRed','Link','Positive','Danger') {
         foreach ($panel in 'AppBackground','Surface','SurfaceAlt','SurfaceElevated','SurfaceHover','Card','Glass') {
             $checks.Add((Assert-DesignPair "$key $ink/$panel" $colors[$ink] $colors[$panel] $colors.AppBackground))
@@ -120,10 +153,44 @@ if ([int]$columnGap -ne $tokens.geometry.PosterColumnGap) { throw 'Shelf gap and
 $heights = @('PrimaryButtonHeight','SecondaryButtonHeight','IconButtonSize','InputHeight' |
     ForEach-Object { $tokens.geometry[$_] } | Select-Object -Unique)
 if ($heights.Count -ne 1 -or $heights[0] -lt 44) { throw 'Misaligned desktop action controls' }
-$json = ($tokens | ConvertTo-Json -Depth 8).Replace([Environment]::NewLine,"`n") + "`n"
+# Windows is the source of the optical profiles. Fail on reordered/missing stops.
+$engine = [IO.File]::ReadAllText((Join-Path $root 'src/TV/Controls/GlassOpticsEngine.cs'))
+$optics = [ordered]@{ light = [ordered]@{}; cinema = [ordered]@{}; dark = [ordered]@{}; profiles = [ordered]@{} }
+$brushes = [ordered]@{solarFill=4; solarBevel=4; transmission=5; lensCore=4; rim=5; caustic=3; bottomBounce=3}
+foreach ($brush in $brushes.Keys) {
+    $pattern = '_' + $brush + 'Brush\.ColorStops\.Add\(_compositor\.CreateColorGradientStop\((\d\.\d+)f, Color\.FromArgb\((?:(?:Amb|Scale)A\()?(\d+)\)?, (\d+), (\d+), (\d+)\)'
+    $stops = [regex]::Matches($engine,$pattern)
+    $modes = if ($brushes[$brush] -eq 3) { 'light','dark' } else { 'light','cinema','dark' }
+    if ($stops.Count -ne $brushes[$brush] * $modes.Count) { throw "Review $brush in GlassOpticsEngine" }
+    $offset = 0
+    foreach ($name in $modes) {
+        $ramp = foreach ($i in 1..$brushes[$brush]) {
+            $g = $stops[$offset++].Groups
+            $color = '#{0:X2}{1:X2}{2:X2}{3:X2}' -f [byte]$g[2].Value,[byte]$g[3].Value,[byte]$g[4].Value,[byte]$g[5].Value
+            $g[1].Value + ' ' + $color
+        }
+        if (!$ramp[0].StartsWith('0.00 ') -or !$ramp[-1].StartsWith('1.00 ')) { throw "Bad $name/$brush ramp" }
+        $optics[$name][$brush] = $ramp
+    }
+    if ($modes.Count -eq 2) { $optics.cinema[$brush] = $optics.dark[$brush] }
+}
+$profiles = [regex]::Matches($engine,'(?:GlassOpticsProfile\.(\w+)|_) => \((\d\.\d+)f, (\d\.\d+)f, (\d\.\d+)f, (\d+), (\d+)\)')
+if ($profiles.Count -ne 5) { throw 'Review optical gesture profiles' }
+foreach ($profile in $profiles) {
+    $g = $profile.Groups
+    $name = if ($g[1].Value) { $g[1].Value } else { 'Standard' }
+    $optics.profiles[$name] = [ordered]@{ hover = [double]$g[2].Value; bend = [double]$g[3].Value; ripple = [double]$g[4].Value; enterMs = [int]$g[5].Value; exitMs = [int]$g[6].Value }
+}
+$tokens.optics = $optics
+$json = ($tokens | ConvertTo-Json -Depth 12).Replace([Environment]::NewLine,"`n") + "`n"
 if ($Write) { [IO.File]::WriteAllText($destination, $json, [Text.UTF8Encoding]::new($false)) }
 if (![IO.File]::Exists($destination) -or [IO.File]::ReadAllText($destination).Replace("`r`n","`n") -cne $json) {
     throw "Run pwsh -File scripts/sync-design-tokens.ps1 -Write and review the palette diff."
+}
+if ($Android) {
+    $asset = Join-Path $root 'Android/app/src/main/assets/tokens.json'
+    if ($Write) { [IO.File]::WriteAllText($asset, $json, [Text.UTF8Encoding]::new($false)) }
+    if ([IO.File]::ReadAllText($asset).Replace("`r`n","`n") -cne $json) { throw 'Android optical data is out of sync' }
 }
 $minimum = ($checks | Measure-Object -Minimum).Minimum
 "PASS 4 themes, $($checks.Count) ink/background pairs, minimum $([Math]::Round($minimum, 3)), aligned controls, synchronized design data"

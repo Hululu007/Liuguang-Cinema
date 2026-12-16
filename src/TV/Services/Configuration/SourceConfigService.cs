@@ -163,6 +163,25 @@ public sealed partial class SourceConfigService : IDisposable
         }, selectRepoId, cancellationToken).ConfigureAwait(false);
     }
 
+    // Re-fetch one leaf through a session-free route. Preserve local selection and overrides.
+    internal async Task<bool> AddLinkedRepositoryAsync(string url, string name, CancellationToken token)
+    {
+        if (!Link.LinkSyncPolicy.PublicRepository(url)) return false;
+        var uri = new Uri(url);
+        using var isolated = new SourceHttpClient(null, null, false, publicOnly: true);
+        var (doc, _, final) = await ReadRepositoryEntryAsync(uri, name, token, isolated).ConfigureAwait(false);
+        if (doc is null || final is null || (doc.Sites.Count + doc.Lives.Count) is < 1 or > 4096 ||
+            !Link.LinkSyncPolicy.PublicRepository(final.AbsoluteUri)) return false;
+        HydrateDocument(doc, url, null);
+        var entry = new ImportedRepository(url, name, doc)
+            { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(doc) };
+        await UpdateImportsAsync(list =>
+        {
+            if (!list.Any(item => item.Url.Equals(url, StringComparison.OrdinalIgnoreCase))) list.Add(entry);
+        }, null, token).ConfigureAwait(false);
+        return true;
+    }
+
     public Task RenameImportAsync(string url, string newName, CancellationToken cancellationToken = default)
     {
         var trimmed = newName?.Trim() ?? string.Empty;
@@ -430,6 +449,12 @@ public sealed partial class SourceConfigService : IDisposable
             if (string.IsNullOrWhiteSpace(site.RepositorySpider) && spider.Length > 0)
                 site.RepositorySpider = spider;
         }
+        if (Uri.TryCreate(repositoryUrl, UriKind.Absolute, out var origin) && origin.IsFile)
+        {
+            var identity = "local:" + Link.LinkIdentity.Hash(string.Concat(doc.Sites
+                .Select(site => Link.LinkIdentity.Digest(site, "file")).Order(StringComparer.Ordinal)));
+            foreach (var site in doc.Sites) site.LocalLinkIdentity = identity;
+        }
         foreach (var live in doc.Lives)
             live.IsBuiltIn = false;
     }
@@ -679,11 +704,11 @@ public sealed partial class SourceConfigService : IDisposable
         }
     }
 
-    private async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri)> ReadRepositoryEntryAsync(Uri uri, string name, CancellationToken token)
+    private async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri)> ReadRepositoryEntryAsync(Uri uri, string name, CancellationToken token, SourceHttpClient? isolated = null)
     {
         try
         {
-            var payload = await _http.GetBytesAsync(uri.AbsoluteUri, maxBytes: 8 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
+            var payload = await (isolated ?? _http).GetBytesAsync(uri.AbsoluteUri, maxBytes: 8 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
             ConfigDocument? document;
             try { document = Parse(DecodeConfig(payload.Content)); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { document = null; }

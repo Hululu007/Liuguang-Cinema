@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using TV.Models;
+using TV.Services.Link;
 
 namespace TV.Services.Persistence;
 
@@ -84,6 +85,11 @@ public sealed partial class DatabaseService : IDisposable
 
     public async Task SetSettingAsync(string key, string value, CancellationToken cancellationToken = default)
     {
+        if (LinkSyncPolicy.IsPreference(key))
+        {
+            await SetSettingsAsync([(key, value)], cancellationToken).ConfigureAwait(false);
+            return;
+        }
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -121,6 +127,9 @@ public sealed partial class DatabaseService : IDisposable
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = "INSERT INTO settings(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            var stamps = settings.Where(pair => LinkSyncPolicy.Changed(pair.Key, _settings.GetValueOrDefault(pair.Key), pair.Value))
+                .Select(pair => (Key: LinkSyncPolicy.ClockKey(pair.Key), Value: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            if (stamps.Count != 0) settings = [..settings, ..stamps];
             var keyParameter = command.Parameters.Add("$key", SqliteType.Text);
             var valueParameter = command.Parameters.Add("$value", SqliteType.Text);
             foreach (var (key, value) in settings)
@@ -131,6 +140,7 @@ public sealed partial class DatabaseService : IDisposable
             }
             await transaction.CommitAsync(token).ConfigureAwait(false);
             foreach (var (key, value) in settings) _settings[key] = value;
+            if (stamps.Count > 0) LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
     }
@@ -396,6 +406,7 @@ public sealed partial class DatabaseService : IDisposable
             trim.CommandText = "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY updated DESC,rowid DESC LIMIT 200)";
             await trim.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
     }
@@ -590,6 +601,7 @@ public sealed partial class DatabaseService : IDisposable
             command.Parameters.AddWithValue("$added", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             command.Parameters.AddWithValue("$data", dataJson);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
     }

@@ -152,7 +152,7 @@
                                             <TextBlock Text="{Binding SourceSummary}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <controls:WrapPanel Grid.Column="1" HorizontalSpacing="8" VerticalSpacing="8" VerticalAlignment="Center">
-                                            <Button Content="导入链接" Style="{StaticResource PrimaryButtonStyle}"
+                                            <Button x:Name="ImportRepositoryLink" Content="导入链接" Style="{StaticResource PrimaryButtonStyle}"
                                                     Padding="16,0" MinWidth="100" VerticalAlignment="Center">
                                                 <Button.Flyout>
                                                     <Flyout Placement="BottomEdgeAlignedRight">
@@ -253,19 +253,21 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="FindPacks" Text="仓库资源包" Style="{StaticResource SectionTitleText}" />
+                                            <TextBlock x:Name="FindPacks" Text="仓库适配包" Style="{StaticResource SectionTitleText}" />
                                         </StackPanel>
                                         <controls:WrapPanel Grid.Column="1" HorizontalSpacing="8" VerticalSpacing="8" VerticalAlignment="Center">
                                             <Button Content="{Binding UpdateAllRepoPacksLabel}" Command="{Binding UpdateAllRepoPacksCommand}"
                                                     Style="{StaticResource PrimaryButtonStyle}"
                                                     Visibility="{Binding HasRepoPackUpdates, Converter={StaticResource BoolToVisibility}}"
-                                                    AutomationProperties.Name="更新全部仓库资源包" />
+                                                    AutomationProperties.Name="更新全部仓库适配包" />
                                             <Button Content="导入 ZIP" Click="OnImportRepoPackClick" Style="{StaticResource SecondaryButtonStyle}"
-                                                    AutomationProperties.Name="导入本地资源包" />
+                                                    AutomationProperties.Name="导入本地适配包" />
                                             <Button Content="检查更新" Command="{Binding RefreshRepoPacksCommand}"
                                                     Style="{StaticResource SecondaryButtonStyle}" AutomationProperties.Name="检查适配包更新" />
                                         </controls:WrapPanel>
                                     </Grid>
+                                    <TextBlock Text="适配包只提供站点兼容规则，不含视频资源。请先导入对应的片源仓库。"
+                                               Style="{StaticResource BodyText}" TextWrapping="Wrap" />
                                     <ProgressBar Value="{Binding RepoPackDownloadProgress}" Maximum="100" Height="3"
                                                  Foreground="{ThemeResource VermilionBrush}"
                                                  Visibility="{Binding IsDownloadingRepoPack, Converter={StaticResource BoolToVisibility}}" />
@@ -298,12 +300,12 @@
                                                             <Button Content="{Binding ActionLabel}" Style="{StaticResource SecondaryButtonStyle}"
                                                                     IsEnabled="{Binding CanDownload}"
                                                                     Tag="{Binding}" Click="OnDownloadRepoPackClick"
-                                                                    AutomationProperties.Name="下载仓库资源包" />
+                                                                    AutomationProperties.Name="下载仓库适配包" />
                                                             <Button Style="{StaticResource IconButtonStyle}"
                                                                     Visibility="{Binding IsInstalled, Converter={StaticResource BoolToVisibility}}"
                                                                     Tag="{Binding}" Click="OnRemoveRepoPackClick"
-                                                                    ToolTipService.ToolTip="卸载资源包"
-                                                                    AutomationProperties.Name="卸载仓库资源包">
+                                                                    ToolTipService.ToolTip="卸载适配包"
+                                                                    AutomationProperties.Name="卸载仓库适配包">
                                                                 <controls:LineIcon PathData="{StaticResource IconTrash}" IconSize="15" />
                                                             </Button>
                                                         </StackPanel>
@@ -314,12 +316,27 @@
                                     </ItemsControl>
                                     <Button Content="{Binding RepoPacksToggleLabel}" Command="{Binding ToggleRepoPacksExpandedCommand}"
                                             Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Left"
-                                            AutomationProperties.Name="展开或收起仓库资源包列表"
+                                            AutomationProperties.Name="展开或收起仓库适配包列表"
                                             Visibility="{Binding HasMoreRepoPacks, Converter={StaticResource BoolToVisibility}}" />
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource SettingsCardStyle}">
                                 <StackPanel Spacing="8">
+                                    <Grid ColumnSpacing="16" MinHeight="{StaticResource SettingsRowMinHeight}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="4">
+                                            <TextBlock x:Name="FindSiteLink" Text="站点解析深度联动" Style="{StaticResource LabelText}" TextWrapping="Wrap" />
+                                            <TextBlock Text="遇到依赖安卓环境的站点时，让已绑定的手机读取目录，在电脑上搜索、选集和播放。" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                            <TextBlock x:Name="SiteLinkStatus" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="SiteLinkSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
+                                            AutomationProperties.Name="站点解析深度联动" Toggled="OnSiteLinkToggled" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Button Content="连接手机与使用指南" Click="OnSiteLinkClick" Style="{StaticResource SecondaryButtonStyle}" />
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />

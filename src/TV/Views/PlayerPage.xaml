@@ -330,7 +330,7 @@
                                     <MenuFlyoutItem Text="弹幕设置…" Click="OnDanmakuSettingsClick" AutomationProperties.Name="弹幕" />
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutSubItem x:Name="AspectRatioMenu" Text="画面比例" />
-                                    <MenuFlyoutSubItem x:Name="ColorEnhancementMenu" Text="色彩与画质" />
+                                    <MenuFlyoutSubItem x:Name="ColorEnhancementMenu" Text="解码、渲染与画质" />
                                     <MenuFlyoutSubItem x:Name="SyncDelayMenu" Text="音画延迟微调" />
                                     <MenuFlyoutItem Text="片头片尾设置…" Click="OnTimingSettingsClick"
                                                     Visibility="{Binding IsLivePlayback, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
@@ -501,22 +501,38 @@
                                             <controls:LineIcon PathData="{StaticResource IconPlaylist}" IconSize="22" Foreground="#FFF8F7F2" />
                                             <Button.Flyout>
                                                 <Flyout x:Name="PlaylistFlyout" Placement="TopEdgeAlignedRight"
-                                                        FlyoutPresenterStyle="{StaticResource PlayerGlassStaticFlyoutPresenterStyle}"
+                                                        FlyoutPresenterStyle="{StaticResource PlaylistFlyoutPresenterStyle}"
                                                         Opening="OnPlaylistOpening" Opened="OnPlaylistOpened" Closed="OnPlaylistClosed">
-                                                    <StackPanel x:Name="PlayerPlaylistPanel" Width="328" Spacing="10">
-                                                        <controls:AnchoredChoice x:Name="PlaylistLineChoice" Header="线路" ItemsSource="{Binding Lines}" DisplayMemberPath="Name"
-                                                                                 SelectedItem="{Binding SelectedLine, Mode=TwoWay}" HorizontalAlignment="Stretch" PlaceholderText="选择线路" />
-                                                        <Grid x:Name="PlaylistTools" ColumnSpacing="8">
+                                                    <Grid x:Name="PlayerPlaylistPanel" HorizontalAlignment="Stretch" MaxWidth="460">
+                                                        <Grid.RowDefinitions>
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="*" />
+                                                        </Grid.RowDefinitions>
+                                                        <Grid x:Name="PlaylistSourceRow" Margin="0,0,0,10">
                                                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                            <TextBox x:Name="PlaylistQuery" MaxLength="64" PlaceholderText="查找分集" TextChanged="OnPlaylistFilter" KeyDown="OnPlaylistKey"
+                                                            <controls:AnchoredChoice x:Name="PlaylistLineChoice" MinWidth="0" Header="线路" ItemsSource="{Binding Lines}" DisplayMemberPath="Name"
+                                                                                     SelectedItem="{Binding SelectedLine, Mode=TwoWay}" HorizontalAlignment="Stretch" PlaceholderText="选择线路" />
+                                                            <DropDownButton x:Name="PlaylistSource" Grid.Column="1" Margin="8,0,0,0" Content="换源" VerticalAlignment="Bottom"
+                                                                            Style="{StaticResource PlayerDropDownButtonStyle}" AutomationProperties.Name="切换已匹配的片源">
+                                                                <DropDownButton.Flyout>
+                                                                    <MenuFlyout x:Name="PlaylistSourceMenu" Placement="TopEdgeAlignedRight"
+                                                                                MenuFlyoutPresenterStyle="{StaticResource PlayerGlassMenuFlyoutPresenterStyle}" />
+                                                                </DropDownButton.Flyout>
+                                                            </DropDownButton>
+                                                        </Grid>
+                                                        <Grid x:Name="PlaylistTools" Margin="0,0,0,10" Grid.Row="1" ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBox x:Name="PlaylistQuery" MinWidth="0" MaxLength="64" PlaceholderText="查找分集" TextChanged="OnPlaylistFilter" KeyDown="OnPlaylistKey"
                                                                      AutomationProperties.Name="查找分集" />
                                                             <Button x:Name="PlaylistSort" Grid.Column="1" Content="倒序" Style="{StaticResource SecondaryButtonStyle}" Click="OnPlaylistSort" />
                                                         </Grid>
-                                                        <Grid x:Name="PlaylistRangeSlot" MinHeight="40">
+                                                        <Grid x:Name="PlaylistRangeSlot" Grid.Row="2" Margin="0,0,0,10">
                                                             <controls:AnchoredChoice x:Name="PlaylistRange" Header="分段" HorizontalAlignment="Stretch" AutomationProperties.Name="分集范围" />
                                                             <TextBlock x:Name="PlaylistMatches" VerticalAlignment="Center" Style="{StaticResource SecondaryText}" />
                                                         </Grid>
-                                                        <Grid x:Name="PlaylistListSlot">
+                                                        <Grid x:Name="PlaylistListSlot" Grid.Row="3">
                                                         <ListView x:Name="PlaylistEpisodes" SelectionMode="Single" Padding="0,0,8,0" IsItemClickEnabled="True" ItemClick="OnPlaylistItem"
                                                                   ScrollViewer.HorizontalScrollMode="Disabled" AutomationProperties.Name="集数列表">
                                                             <ListView.ItemTemplate>
@@ -528,7 +544,7 @@
                                                         </ListView>
                                                         <TextBlock Text="未找到分集" x:Name="PlaylistEmpty" VerticalAlignment="Center" TextAlignment="Center" Visibility="Collapsed" Foreground="#D6FFFFFF" />
                                                         </Grid>
-                                                    </StackPanel>
+                                                    </Grid>
                                                 </Flyout>
                                             </Button.Flyout>
                                         </Button>

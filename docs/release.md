@@ -19,7 +19,7 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 
 - 通过 `scripts/run-playback-stress.ps1` 和已知音视频样片检查冷起、连续播放、暂停、倍速、快速定位、弹幕与限速代理。比较掉帧增量时也保留首帧之前和刚打开时的数据。
 - 单独用 `-p:WinUIPlaybackQA=true` 构建，指定独立输出目录。使用无账号、含仓库配置的临时数据夹作为 `-FixtureDirectory`。用 `scripts/run-winui-playback.ps1` 分别运行长暂停、连续定位和 `-Site CloudFixture -Media <样片> -Hover`，检查真实图像、时间误差、悬停时的声音和关闭。一次只开一个测试窗口。对 CloudFixture 或使用内存音频的真实站点追加 `-SteadySeconds 55` 可在操作前连续观察 55 秒，普通样本可选 12–120 秒，指定长片类型后可选 12–1800 秒。使用长度足够的样片。测试同时记录 UI 调度、[DXGI 提交次数](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getlastpresentcount)、解码器统计和 GC 停顿。独立帧队列按成功提交次数和队列丢帧另行计数。检查锁帧、解锁、显示回调间隔，以及超时帧的纹理上传、绘制和提交耗时。连续定位时分别列出落点耗时 TimingsMs 和恢复推进耗时 ProgressMs。连续跳转和恢复同时记录新画面首次提交及后续间隔。任一步出现 3 帧及以上集中丢失、独立队列丢帧或持续画面提交间隔超过 500 毫秒，需要复核。保留更小的解码丢帧数。使用内存音频并加上 `-TraceNative` 时，还会记录原生 D3D11 首次等待及超过 12 毫秒的帧等待。异常发生时单独写入事件行，持续长播每分钟记录一次，切换媒体会话会中止同次稳态验收。提交计数用于定位停顿，不等于显示器实际刷新时间。受控本地样片或已固定类型、作品编号且只向内存解码的长片可加 `-TraceNative`，将标准错误的接收时间和事件类别写到 `native-events.log`，与 `diagnostic.log` 中的预览、播放及关闭事件对照。内存音频诊断会定期刷新进程内的原生输出流。接收时间仍受缓冲、管道和调度影响。另在缩略图解码器的原生日志回调中记录分类和时刻，以区分缓冲输出和实际解码阶段。
-- `scripts/run-winui-lifecycle.ps1` 默认循环切页。用 `-Scenario DesktopLayout` 检查不同窗口宽度、字号、主题、光心与离线模拟的 B 站账户切换。在本地设置 `TV_QA_BOARD_EDIT=1` 后，DesktopLayout 还会在组件的独立频道停留至多 85 秒，供手动验证右键、拖动和取消。常规测试核对默认放映室首次加载、单个小部件改绑片单与筛选、布局草稿、取消还原、8 种样式的三档尺寸和组件移除后的状态。只在该次临时目录写入 `resume.qa` 可提前继续。用 `-Scenario PlayerLayout` 检查主窗口、全屏、画中画和暂停返回，核对画面帧、解码音频和控件范围。用 `-Scenario PresenterTiming` 在相同切换时序下停用 XAML 抓帧，对照画面丢帧和音频计数。用内存音频跑布局时，核对 0、9、10、35、99、100% 的文字和轨道位置，检查失去离开事件、静音恢复、键盘焦点和缩略图撤回。用 `-Scenario LineRecovery` 检查上游 410 后同集换线和断点。用 `-Scenario OutputLoss` 检查无播放设备时的视频、暂停恢复和悬浮预览。按场景指定 `-Mode software` 或 `-Mode hardware`。
+- `scripts/run-winui-lifecycle.ps1` 默认循环切页。用 `-Scenario DesktopLayout` 检查不同窗口宽度、字号、主题、光心与离线模拟的 B 站账户切换。在本地设置 `TV_QA_BOARD_EDIT=1` 后，DesktopLayout 还会在主导航「我的频道」停留至多 85 秒，供手动验证右键、拖动和取消。常规测试核对默认放映室首次加载、单个小部件改绑片单与筛选、布局草稿、取消还原、8 种样式的三档尺寸和组件移除后的状态。只在该次临时目录写入 `resume.qa` 可提前继续。用 `-Scenario PlayerLayout` 检查主窗口、全屏、画中画和暂停返回，核对画面帧、解码音频和控件范围。恢复窗口后，在 1.5 倍速下展开「解码、渲染与画质」，检查实际子菜单各行边界。暂停时切换软硬解，继续后切回，检查媒体地址、播放状态、进度、音轨、字幕轨、倍速及设置回写。用 `-Scenario PresenterTiming` 在相同切换时序下停用 XAML 抓帧，对照画面丢帧和音频计数。用内存音频跑布局时，核对 0、9、10、35、99、100% 的文字和轨道位置，检查失去离开事件、静音恢复、键盘焦点和缩略图撤回。用 `-Scenario LineRecovery` 检查上游 410 后同集换线和断点。用 `-Scenario OutputLoss` 检查无播放设备时的视频、暂停恢复和悬浮预览。按场景指定 `-Mode software` 或 `-Mode hardware`。
 - 使用上述 QA 构建和隔离目录运行 `scripts/run-winui-lifecycle.ps1 -Scenario RepositorySync`，在临时副本中替换站名、目录和检索开关，再验证站点增删、首页数据和搜索范围。测试窗口自动关闭。
 - 真实站点以超过 30 分钟的电视剧、动画和电影为样本。给 `scripts/run-winui-playback.ps1` 传入 `-AppDirectory`、`-FixtureDirectory`、`-OutputDirectory`、`-Processors` 和 `-DecodeToMemory`。电视剧用 `-Site JPian -Genre drama`，电影用 `-Site JPian -Genre movie`，动画用 `-Site DMmodu -Genre animation` 与 `-Site giri -Genre animation`。用 `-SamplePage` 选候选页，脚本记录随机种子并打乱片单，再在所选线路上抽集。排除明显的短剧、解说、预告与动态漫，复核片名，播放器实际读出的片长必须超过 30 分钟。复测用 `-SampleSeed`、`-SampleRank`、`-SampleLine` 与 `-ExpectedSampleId`，源端变更后要再次核对片名和集号。对有插播的原片，同时核对 `window.jsonl` 中的 `cleanup`、实际播放时长与跳转后的音画。清单识别与播放验收分别记录。
 - 分片阻塞测试使用本机 200 秒连续音画样本，`index.m3u8` 包含 50 个 4 秒的独立分片，文件依次为 `chunk-000.ts` 至 `chunk-049.ts`。给 `scripts/run-winui-playback.ps1` 传入 `-Site CloudFixture -Media <清单> -DecodeToMemory -SteadySeconds 16`，分别追加 `-SeekDuringStall` 和 `-StopDuringStall`。再加 `-DisableSmartPrefetch` 各跑一次。第 6 片只传开头，随后停 34 秒。检查快进目的片在阻塞期间已请求且 3.5 秒内音画推进，单独停止在 2.5 秒内完成。检查自动退出和后续重开。
@@ -29,6 +29,22 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 - 当没有可用的扬声器端点时，只有明确传入 `-DecodeToMemory` 才使用测试音频回调。验证非零 PCM、时钟、定位和音画推进，单独注明实际输出设备、听感和回环采集未测。CI 也采用该模式。不要改系统音量或把静音当成音频通过。
 - 构建正式包时，先裁剪插件，再用独立的 PowerShell 进程调用 `scripts/New-LibVlcPluginCache.ps1`。仅索引随包的 x64 插件，不打开音视频。用 `scripts/Test-PublishedAssets.ps1 -AppDirectory $app -RequireVlcCache` 校验发布树和安装结果。插件列表、路径或修改时间变化后应重新构建。仍保留 LibVLC 对陈旧索引的扫描回退。
 - 测试结束重新构建常规 Release。`Test-PublishedAssets.ps1` 从程序集元数据拒绝测试入口，核对协议、免责声明、扫码发送与接收页面、内置组件、默认放映室的两份图片、缺图插画、MiSans 字体及许可。完整检查清单见[3.0 复验](项目经验/复验/流光影院3.0-2026-12-14.md)。
+
+### 高码率和独立音轨
+
+用 [New-SplitClockFixture.ps1](../scripts/New-SplitClockFixture.ps1) 的 `-OutputDirectory` 生成 128 秒 1440p60 画面和三条独立 AAC 轨道。在另一个终端运行 `node scripts/av-clock-fixture.mjs <样片目录>`。端口 41793 仅供本机合成样片使用。主窗口仍使用独立 QA 构建、隔离的 `TV_DATA_ROOT`、测试仓库和正常的 `-Media` 参数。
+
+- 内存输出使用 `-Site CloudFixture -SplitClock steady -DecodeToMemory -Hover -SteadySeconds 40`。分别记录起播损失、持续播放、悬停预览和关闭。结合 `short`、`long`、`early`、`audio` 和 `jitter` 复测短抖动、长断流与音频迟到。
+- 系统音频链路使用 `-Site CloudFixture -NativeClock jitter -SteadySeconds 80`，另用 `-NativeClock outage -SteadySeconds 76` 检查暂停与恢复。应用默认静音。同样的 `-NativeClock` 场景可另加 `-UseDirectSound` 对照系统兼容后端，隔离配置只影响本次进程。`window.jsonl` 在损失计数变化时记录进度、缓存、音轨与画面，另保留暂停前快照和恢复时刻。两类检查单独运行，不改系统音量。仅在用户明确允许时用 `-AudibleProbe` 对合成样片做短时低音量检查。
+- 在常规构建上用 `scripts/run-release-regressions.ps1 -ClockMode proxy-pause -ClockNetwork jitter -PlaybackStressSeconds 80` 单独复验静音设备输出。用 `-ClockMode proxy -ClockNetwork jitter -DecodeToMemory -PlaybackStressSeconds 88` 检查波形。两者都使用正式的分片并发上限。分离音轨只有在持续丢包、冲刷和漂移同时达标时才允许跳过原地校时，重开次数仍限一次。
+- 核对单调时钟、播放进度、音频缓冲、连续迟到、冲刷、静音插入、丢帧及自愈次数。发生手动暂停、定位、选择音轨或更换媒体时，旧操作不能复写当前进度或自动恢复声音。保留首帧和异常窗口的原始计数。
+
+### 双端联动与 Android 发行
+
+- [Android 项目](https://github.com/binchen6/Liuguang-Cinema-Android)独立维护，放在本地 `Android` 子目录或通过参数 `-AndroidDirectory` 指向其他检出目录。电脑端不能依赖该目录才能构建。参照[构建与验证说明](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CONTRIBUTING.md)准备公开资源和 SDK。
+- 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包运行 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量。它不能覆盖物理适配器、真实 USB 网络、网卡切换和厂商后台策略。
+- `scripts/test-android-cast.ps1` 接收 `-Serial`、`-AppDirectory`、`-FixtureDirectory` 和 `-Media`。用临时配置和自制样片检查双向投屏、重新选集、暂停和取回。以上两项设备脚本退出时恢复 `TV_DATA_ROOT`，清理本次启动的进程和临时邀请。启动蓝牙测试前检查两台模拟器的 `dumpsys bluetooth_manager` 均为 `ON` 且仍互相绑定。若日志出现 `Unable to connect to packet streamer`，先检查虚拟网络服务的临时目录与端口，再启动两台模拟器。只在绑定和授权范围内交换数据，密钥、登录状态和媒体凭据不得出现在日志或发布物中。
+- 按[四套布局与遥控路径](项目经验/专题/多端设计/Android与TV.md)和[验收表](项目经验/专题/多端设计/状态与验收.md)逐项验证。Android 3.0 单独创建草稿和标签，校验 CI 归档对应提交、签名、设备安装入口和配套原生源码。Windows 3.0.5 仍走下方 Windows 工作流。两端各自核对发行附件与摘要。
 
 ### 安装与升级
 

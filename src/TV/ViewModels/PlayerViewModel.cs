@@ -73,6 +73,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private int _pendingLineIndex = -1;
     private int _pendingEpisodeIndex = -1;
     private int _recoveryRunning;
+    private readonly AudioClockRecovery _audioClock = new();
     private readonly PlaybackRecoveryPolicy _recovery = new();
     private bool _endHandled;
     private bool _adaptiveQuality = true;
@@ -417,6 +418,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         request = request.Copy();
         _request = request;
         _recovery.Reset(PlaybackSeekCoordinator.NowMs());
+        _audioClock.Reset();
         _endHandled = false;
         OnPropertyChanged(nameof(CanCastToDevice));
         IsMusicMode = request.IsMusic || AudioMedia.IsAudio(request.Url);
@@ -455,6 +457,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         PlaybackRequest? pendingMedia = null;
         try
         {
+            if (request.LinkedSiteDigest != null)
+            {
+                StatusMessage = "正在读取联动记录的分集…";
+                await TV.Services.Link.LinkSync.ResolveResumeAsync(_services, request, token);
+                if (!IsCurrentLoad(generation, token)) return;
+            }
             var settings = _services.Database;
 #if WINUI_PLAYBACK_QA
             Diagnostics.Log("QA open before settings");
@@ -483,7 +491,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (!IsCurrentLoad(generation, token)) return;
             SetInitialPosition(request.StartPositionMs);
             _services.Player.HardwareDecoding = !request.ForceSoftwareDecoding &&
-                !string.Equals(await settings.GetSettingAsync("playback.hardware", token), "false", StringComparison.OrdinalIgnoreCase);
+                !string.Equals(await settings.GetSettingAsync(PlaybackFeatures.HardwareKey, token), "false", StringComparison.OrdinalIgnoreCase);
             _services.Player.NetworkCachingMs = await ReadIntAsync("playback.networkCache", PlayerService.DefaultNetworkCachingMs, 800, 12000);
             _services.Player.LiveCachingMs = await ReadIntAsync("playback.liveCache", 1500, 500, 8000);
             _services.Player.AudioOutputMode = await ReadIntAsync("playback.audioOutput", 0, 0, 1);
@@ -569,22 +577,43 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 Diagnostics.Log("QA open plan");
 #endif
                 var plan = EvaluateSmartPlan(media, default);
-                // A local file can resolve before the page loads. Wait for the host,
-                // not for a native surface that the chosen renderer will discard.
-                if (!media.IsMusic && plan.SkipNativeVideoViewPreInit && !_customRenderingFailed && VideoOutputRequested == null)
+                using var priming = media is { Kind: PlaybackKind.Vod, IsMusic: false, IsIncomingCast: false,
+                    UsesNativeAdaptiveBitrate: false, StartPositionMs: 0, AudioTracks.Count: > 0 } &&
+                    !startPaused && !_services.Player.IsVideoOutputReady && _services.HasCloud &&
+                    IsLoopbackProxyUrl(media.Url) && PlaybackFeatures.IsEnabled(_services.Database, PlaybackFeatures.SmartPrefetchKey)
+                    ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
+                priming?.CancelAfter(TimeSpan.FromMilliseconds(900));
+                var head = priming == null ? Task.CompletedTask :
+                    _services.Cloud.PrimeSplitStartAsync(media.Url, media.AudioTracks[0], priming.Token);
+                try
                 {
-                    var host = _pendingHost ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
-                    await host.Task.WaitAsync(TimeSpan.FromSeconds(8), token);
-                }
-                if (!media.IsMusic && !_customRenderingActive &&
-                    !(plan.SkipNativeVideoViewPreInit && !_customRenderingFailed && CustomVideoOutputRequested is not null))
-                    await EnsureVideoOutputAsync(token);
+                    // A local file can resolve before the page loads. Wait for the host,
+                    // not for a native surface that the chosen renderer will discard.
+                    if (!media.IsMusic && plan.SkipNativeVideoViewPreInit && !_customRenderingFailed && VideoOutputRequested == null)
+                    {
+                        var host = _pendingHost ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                        await host.Task.WaitAsync(TimeSpan.FromSeconds(8), token);
+                    }
+                    if (!media.IsMusic && !_customRenderingActive &&
+                        !(plan.SkipNativeVideoViewPreInit && !_customRenderingFailed && CustomVideoOutputRequested is not null))
+                        await EnsureVideoOutputAsync(token);
 #if WINUI_PLAYBACK_QA
-                Diagnostics.Log("QA open before configure");
+                    Diagnostics.Log("QA open before configure");
 #endif
-                await ConfigureVideoProcessingAsync(media, token);
-                if (!media.IsMusic && !_customRenderingActive && !_services.Player.IsVideoOutputReady)
-                    await EnsureVideoOutputAsync(token);
+                    await ConfigureVideoProcessingAsync(media, token);
+                    if (!media.IsMusic && !_customRenderingActive && !_services.Player.IsVideoOutputReady)
+                        await EnsureVideoOutputAsync(token);
+                }
+                finally
+                {
+                    if (priming != null)
+                    {
+                        if (!head.IsCompleted) await priming.CancelAsync();
+                        try { await head; }
+                        catch (OperationCanceledException) when (priming.IsCancellationRequested) { }
+                    }
+                }
+                token.ThrowIfCancellationRequested();
                 // Read the latest accepted device settings after preparing the output,
                 // before LibVLC can start at the previous volume or play a paused item.
                 if (request.IsIncomingCast && readLaunch != null)
@@ -1209,6 +1238,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             SelectedQuality = quality;
             return;
         }
+        _services.Player.InvalidateAudioRepair();
         _settingQuality = true;
         CancellationTokenSource switching;
         try { switching = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token); }
@@ -1514,6 +1544,69 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         await WaitForVideoAttachmentAsync(token);
     }
 
+    private bool _decoderSwitchPending;
+
+    internal bool CanChooseDecoder => !_disposed && !_decoderSwitchPending && !IsMusicMode && !IsCasting &&
+        !_settingQuality && _recoveryRunning == 0 && _request is { IsIncomingCast: false };
+    internal string RendererName => _customRenderingActive ? "增强画面" : Service.HasHdrSurface ? "原生 HDR" : "原生 D3D11";
+
+    internal async Task<string?> SetHardwareDecodingAsync(bool hardware)
+    {
+        if (!CanChooseDecoder) return null;
+        var generation = _loadGeneration;
+        var token = _loadCts.Token;
+        var media = _resolvedMedia;
+        var entered = false;
+        var ownsRecovery = false;
+        var label = hardware ? "硬件解码优先" : "软件解码";
+        var deferred = label + "将在下次打开时生效";
+        _decoderSwitchPending = true;
+        Service.InvalidateAudioRepair();
+        try
+        {
+            await _services.Database.SetSettingAsync(PlaybackFeatures.HardwareKey, hardware ? "true" : "false");
+            if (App.Window.ViewModel.TryGetSettings() is { } settings) settings.HardwareDecoding = hardware;
+            if (!IsCurrentLoad(generation, token) || _disposed) return null;
+            if (media is null || !ReferenceEquals(_resolvedMedia, media) || IsCasting || _seek.IsDragging ||
+                _settingQuality || _choosingSource is not null || Interlocked.CompareExchange(ref _recoveryRunning, 1, 0) != 0)
+                return deferred;
+            ownsRecovery = true;
+            await _loadGate.WaitAsync(token);
+            entered = true;
+            if (!IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, media) || _disposed) return null;
+            if (IsCasting || _seek.IsDragging || _settingQuality || _choosingSource is not null) return deferred;
+            if (hardware && media.ForceSoftwareDecoding) return "当前片源需要软解，已保存硬解偏好";
+            if (Service.HardwareDecoding == hardware) return label;
+            var updated = await Service.TryChangeDecoderAsync(media, hardware, token);
+            if (!IsCurrentLoad(generation, token) || _disposed) return null;
+            if (updated is null) return deferred;
+            _resolvedMedia = updated;
+            _softwareDecodeFallbackTried = false;
+            _endHandled = false;
+            var now = PlaybackSeekCoordinator.NowMs();
+            _recovery.RestartClock(now);
+            if (!_seek.IsDragging && _seek.ActiveSeekTargetMs < 0)
+            {
+                _seek.Reset(now, updated.StartPositionMs, _seek.ManualPaused);
+                SeekPerformed?.Invoke(this, updated.StartPositionMs);
+            }
+            _timer.Start();
+            return label;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"切换解码未完成: {ex.GetType().Name}");
+            return IsCurrentLoad(generation, token) ? "解码切换未完成，可重新加载后重试" : null;
+        }
+        finally
+        {
+            if (entered) _loadGate.Release();
+            if (ownsRecovery) Interlocked.Exchange(ref _recoveryRunning, 0);
+            _decoderSwitchPending = false;
+        }
+    }
+
     internal async Task<bool> ToggleColorRestorationAsync()
     {
         var enabled = !await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ColorRestorationKey, CancellationToken.None);
@@ -1566,7 +1659,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         retry.StartPositionMs = ResumeCurrentPositionMs();
         retry.PreserveRequestedPosition = true;
         retry.Notice = notice;
-        await LoadAsync(retry);
+        await LoadWithIntentAsync(retry, startPaused: _seek.ManualPaused || Service.LastSnapshot.State == VLCState.Paused);
     }
 
     internal void HandleCustomVideoFailure()
@@ -2476,6 +2569,19 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _ = RecoverPlaybackAsync(decoderFailed ? PlaybackRecoveryReason.DecoderFailure : PlaybackRecoveryReason.StalledClock,
                     snapshot.MediaGeneration);
             }
+            // Give terminal, stalled, decoder, output-device and adaptive recovery priority.
+            if (!IsCurrentLoad(generation, tickToken) || !ReferenceEquals(_request, request)) return;
+            var audioRepair = _audioClock.Observe(nowMs, snapshot.AudioClock,
+                _hasPlayedMedia && !clockStalled && !seekGrace && !positionPending && !IsBuffering &&
+                !IsCasting && !request.IsIncomingCast && _choosingSource is null &&
+                PlayerService.EligibleForAudioRepair(_resolvedMedia) &&
+                !_seek.ManualPaused && !_seek.IsDragging && !_settingQuality && _recoveryRunning == 0 &&
+                PlayerService.EligibleForAudioRepair(snapshot), split: _resolvedMedia is { AudioTracks.Count: > 0 });
+            if (audioRepair != AudioRepair.None)
+            {
+                await RepairAudioAsync(snapshot, audioRepair, generation, tickToken);
+                return;
+            }
             if (snapshot.State == VLCState.Playing)
             {
                 if (snapshot.TimeMs > 0 && string.Equals(QualityMessage, "已切换兼容解码模式，正在恢复播放。", StringComparison.Ordinal))
@@ -2548,16 +2654,16 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var (higherOpt, _) = _automaticQualityIntent ? AdaptiveQualityLadder.FindNextHigher(ladder, effectiveCurrent) : default;
         var hasHigher = _automaticQualityIntent && (canRaiseBitrate || (higherOpt is not null && CanSelectQuality(higherOpt)));
 
-        var telemetry = _services.HasCloud ? _services.Cloud.GetPlaybackTelemetry() : default;
-        var streamBitrateBytes = _resolvedMedia?.CurrentStreamBandwidthBps > 0
-            ? _resolvedMedia.CurrentStreamBandwidthBps / 8.0
-            : telemetry.StreamBitrateBytesPerSec;
+        var address = _resolvedMedia?.Url;
+        var telemetry = _services.HasCloud ? _services.Cloud.GetPlaybackTelemetry(address, snapshot.LengthMs) : default;
+        var declaredRate = _resolvedMedia?.CurrentStreamBandwidthBps > 0 ? _resolvedMedia.CurrentStreamBandwidthBps / 8.0 : 0;
+        var streamBitrateBytes = declaredRate > 0 ? declaredRate : telemetry.StreamBitrateBytesPerSec;
         var nextHigherBitrateBytes = canRaiseBitrate && nextHigherSameResBps > 0
             ? nextHigherSameResBps / 8.0
             : (higherOpt?.BandwidthBps is > 0 ? higherOpt.BandwidthBps.Value / 8.0 : 0);
 
         var frame = CustomVideoMetrics?.Invoke() ?? default;
-        var canSwitch = _automaticQualityIntent && _adaptiveQuality && !_settingQuality &&
+        var canSwitch = _automaticQualityIntent && _adaptiveQuality && !_settingQuality && _recoveryRunning == 0 &&
             _resolvedMedia is { HasFixedVideoTrack: false } && !_seek.ManualPaused &&
             !_seek.IsInSeekGracePeriod(nowMs) && !snapshot.PositionPending &&
             !IsCasting && _request?.IsIncomingCast != true;
@@ -2585,8 +2691,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var effectiveConcurrency = Math.Min(adaptive.RecommendedConcurrency, smartPlan.PreferredConcurrencyCap);
 
         CustomEnhancementScaleChanged?.Invoke(effectiveScale);
-        if (_services.HasCloud)
-            _services.Cloud.SetAdaptiveProfile(effectiveBuffer, effectiveConcurrency, streamBitrateBytes);
+        if (_services.HasCloud && address != null)
+            _services.Cloud.SetAdaptiveProfile(effectiveBuffer, effectiveConcurrency, declaredRate, address);
 
         if (telemetry.BytesPerSecond > 0 || telemetry.BufferedSeconds > 0)
         {
@@ -2605,7 +2711,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
         if (adaptive.SuggestLowerQuality)
             _ = ApplyAdaptiveStepDownAsync(adaptive, FindLowerSameResolutionBitrateCap(adaptive.TargetBytesPerSecond), lowerOpt, lowerOptSameRes);
-        else if (adaptive.SuggestRaiseQuality)
+        else if (adaptive.SuggestRaiseQuality && !_services.Player.IsAudioPipelineUnderPressure)
             _ = ApplyAdaptiveStepUpAsync(canRaiseBitrate, higherOpt);
     }
 
@@ -2651,6 +2757,54 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _adaptiveDowngradeSteps = Math.Max(0, _adaptiveDowngradeSteps - 1);
         await ApplyQualityAsync(higherOption, refresh: false, targetMaxBandwidthBps: null,
             automaticNotice: AdaptiveNoticeKind.QualityRestored);
+    }
+
+    private async Task RepairAudioAsync(PlayerSnapshot snapshot, AudioRepair action, long generation, CancellationToken token)
+    {
+        if (_resolvedMedia is not { } current || Interlocked.CompareExchange(ref _recoveryRunning, 1, 0) != 0) return;
+        var entered = false;
+        var applied = false;
+        var failed = false;
+        try
+        {
+            entered = await _loadGate.WaitAsync(0, token);
+            if (!entered || !IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, current) ||
+                _settingQuality || _choosingSource is not null || IsCasting || _seek.IsDragging || _seek.ManualPaused ||
+                _seek.IsInSeekGracePeriod(PlaybackSeekCoordinator.NowMs())) return;
+            var player = _services.Player;
+            var repaired = await player.TryRepairAudioAsync(snapshot, current, action, token);
+            if (repaired is null || !IsCurrentLoad(generation, token) || !ReferenceEquals(_resolvedMedia, current)) return;
+            applied = true;
+            var now = PlaybackSeekCoordinator.NowMs();
+            _recovery.RestartClock(now);
+            if (action == AudioRepair.Reopen)
+            {
+                _resolvedMedia = repaired;
+                _endHandled = false;
+                if (!_seek.IsDragging && _seek.ActiveSeekTargetMs < 0 && !_seek.IsInSeekGracePeriod(now))
+                {
+                    _seek.Reset(now, repaired.StartPositionMs, _seek.ManualPaused,
+                        lockWindowMs: _isLocalFile ? 2600 : 9500, currentSeekGeneration: snapshot.SeekGeneration);
+                    SeekPerformed?.Invoke(this, repaired.StartPositionMs);
+                }
+            }
+            var sample = snapshot.AudioClock;
+            Diagnostics.Log($"音频时钟自愈: generation={sample.Media}, action={action}, late={sample.Late}, flush={sample.Flush}, drift={sample.Drift}, split={current.AudioTracks.Count}");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!IsCurrentLoad(generation, token)) return;
+            failed = true;
+            Diagnostics.Log($"音频时钟恢复未完成: action={action}, {ex.GetType().Name}");
+            QualityMessage = "未能重新同步音频，可手动重新加载";
+        }
+        finally
+        {
+            if (IsCurrentLoad(generation, token)) _audioClock.Complete(PlaybackSeekCoordinator.NowMs(), action, applied, failed);
+            if (entered) _loadGate.Release();
+            Interlocked.Exchange(ref _recoveryRunning, 0);
+        }
     }
 
     [RelayCommand]
@@ -2803,6 +2957,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 StatusMessage = "当前来源暂时不可用，进度已保留。请稍后重试。";
                 return;
             }
+            // Offer the existing matches before considering a new cross-site search.
+            if (!request.RecoverMissingSource && KnownSources is { Count: > 0 } matches)
+            {
+                StatusMessage = "当前线路无法播放。请从已匹配的片源中选择。";
+                SourceRecoveryOffered?.Invoke(this, matches.Select(source => source.Item).ToArray());
+                return;
+            }
             StatusMessage = request.RecoverMissingSource ? "历史来源失效，正在自动获取最新资源…" : "当前来源可能失效，正在查找可用来源…";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(24));
@@ -2815,7 +2976,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
             if (request.RecoverMissingSource)
             {
-                var selected = candidates[0];
+                var selected = candidates.FirstOrDefault(candidate =>
+                    TV.Services.Vod.SourceRecoveryService.FindEpisode(request, PlaybackParsing.ParseLines(candidate)) != null);
+                if (selected is null)
+                {
+                    StatusMessage = "尚未找到相同分集，已保留进度。请回到详情手动选集。";
+                    return;
+                }
                 var next = _services.SourceRecovery.Switch(request, selected);
                 next.RecoverMissingSource = false;
                 next.StartPositionMs = resume;
@@ -2855,9 +3022,63 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _timer.Start();
     }
 
+    private CancellationTokenSource? _choosingSource;
+
+    internal long SourceDialogGeneration => _loadGeneration;
+    internal IReadOnlyList<PlaybackSource> KnownSources =>
+        _request is { Kind: PlaybackKind.Vod, IsMusic: false, IsIncomingCast: false, Sources.Count: > 1 } current &&
+        !_services.PlayerOnly && !IsCasting ? current.Sources
+            .Where(candidate => candidate.Item.SiteKey != current.SiteKey && _services.SourceRecovery.IsCurrent(candidate))
+            .ToArray() : [];
+
+    internal async Task SwitchKnownSourceAsync(PlaybackSource source)
+    {
+        if (_disposed || _request is not { } current || !KnownSources.Contains(source)) return;
+        var generation = _loadGeneration;
+        using var owner = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
+        owner.CancelAfter(TimeSpan.FromSeconds(16));
+        _services.Player.InvalidateAudioRepair();
+        _choosingSource?.Cancel();
+        _choosingSource = owner;
+        QualityMessage = $"正在读取 {source.Site.Name} 的剧集…";
+        try
+        {
+            var detail = await _services.SourceRecovery.ReadKnownSourceAsync(source, owner.Token);
+            if (!ReferenceEquals(_choosingSource, owner) || !IsCurrentLoad(generation, owner.Token) ||
+                !ReferenceEquals(_request, current) || IsCasting || _seek.IsDragging) return;
+            var next = _services.SourceRecovery.Switch(current, detail);
+            next.StartPositionMs = ResumeCurrentPositionMs();
+            next.PreserveRequestedPosition = true;
+            next.RecoverMissingSource = false;
+            QualityMessage = "";
+            await LoadWithIntentAsync(next, startPaused: _seek.ManualPaused);
+        }
+        catch (OperationCanceledException)
+        {
+            if (ReferenceEquals(_choosingSource, owner) && ReferenceEquals(_request, current) && !_disposed)
+                QualityMessage = "读取片源超时，原播放已保留";
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_choosingSource, owner) && ReferenceEquals(_request, current) && !_disposed)
+                QualityMessage = ex is InvalidDataException ? "新来源缺少可确认的分集，请回到详情选集" : "该片源暂不可用，原播放已保留";
+            Diagnostics.Log($"切换已匹配片源失败: {ex.GetType().Name}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_choosingSource, owner)) _choosingSource = null;
+        }
+    }
+
     internal async Task SwitchSourceAsync(VodItem source)
     {
         if (_request is null) return;
+        if (KnownSources.FirstOrDefault(candidate => ReferenceEquals(candidate.Item, source)) is { } known)
+        {
+            await SwitchKnownSourceAsync(known);
+            return;
+        }
+        if (IsCasting || _seek.IsDragging) return;
         var next = _services.SourceRecovery.Switch(_request, source);
         next.StartPositionMs = ResumeCurrentPositionMs();
         next.PreserveRequestedPosition = true;
@@ -2865,7 +3086,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         await LoadAsync(next);
     }
 
-    public void BeginSeek() => _seek.BeginDrag();
+    public void BeginSeek()
+    {
+        _services.Player.InvalidateAudioRepair();
+        _seek.BeginDrag();
+    }
 
     public void PreviewSeek(double value)
     {
@@ -2875,6 +3100,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     internal void CancelSeek()
     {
+        _services.Player.InvalidateAudioRepair();
         _seek.CancelDrag();
         UpdatePositionText((long)PositionMs);
     }
