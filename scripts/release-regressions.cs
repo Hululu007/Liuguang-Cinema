@@ -5975,7 +5975,7 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     var wbiStateType = wbiStateField.FieldType;
     void ResetWbiState() => wbiStateField.SetValue(null, Activator.CreateInstance(wbiStateType,
         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
-        new object?[] { "", "", "", DateTimeOffset.MinValue }, null));
+        new object?[] { "", "", "", "", DateTimeOffset.MinValue }, null));
     (string Buvid3, string Img, DateTimeOffset ExpiresAt) ReadWbiState()
     {
         var state = wbiStateField.GetValue(null)!;
@@ -6050,8 +6050,8 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     {
         ResetWbiState();
         var always412Provider = new BilibiliVodProvider(always412Http, null);
-        await CheckThrows<HttpRequestException>(() => always412Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1),
-            "Bilibili stops after one WBI refresh when the rejection persists");
+        await CheckThrows<SiteVerificationRequiredException>(() => always412Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_Bili" }, "测试", 1),
+            "Bilibili stops after one WBI refresh and requests in-app official verification when 412 persists");
         Check(always412Fixture.SearchCalls == 2,
             "A persistent WBI 412 performs exactly one retry instead of looping");
     }
