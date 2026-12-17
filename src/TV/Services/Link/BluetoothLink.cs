@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Storage.Streams;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Rfcomm;
 using Windows.Networking.Sockets;
@@ -42,6 +44,14 @@ internal sealed class BluetoothLink : IDisposable
         {
             ObjectDisposedException.ThrowIf(_closed, this);
             token.ThrowIfCancellationRequested();
+            // Publish a short standard SDP ServiceName alongside the custom UUID. Some
+            // Android stacks cache only named services when the first bond predates this app.
+            using var name=new DataWriter();
+            var title=System.Text.Encoding.UTF8.GetBytes("Liuguang Cinema");
+            name.WriteByte(0x25);
+            name.WriteByte((byte)title.Length);
+            name.WriteBytes(title);
+            provider.SdpRawAttributes[0x0100]=name.DetachBuffer();
             provider.StartAdvertising(_listener, false);
             _provider = provider;
         }
@@ -87,6 +97,7 @@ internal sealed class BluetoothLink : IDisposable
             lock (_gate) accept = _accepted;
             if (accept is null || socket.Information.ProtectionLevel != SocketProtectionLevel.BluetoothEncryptionWithAuthentication)
             {
+                if (accept!=null) Diagnostics.Log("蓝牙连接缺少加密认证，已拒绝");
                 socket.Dispose();
                 return;
             }
@@ -119,15 +130,37 @@ internal sealed class BluetoothLink : IDisposable
     // WinRT exposes two sequential streams. Avoid a second buffer around the TLS records.
     private sealed class Duplex(StreamSocket socket) : Stream
     {
-        private readonly Stream _read = socket.InputStream.AsStreamForRead(0);
+        private readonly IInputStream _read = socket.InputStream;
         private readonly Stream _write = socket.OutputStream.AsStreamForWrite(0);
+        private readonly byte[] _scratch = new byte[16*1024];
         private int _disposed;
-        public override ValueTask<int> ReadAsync(Memory<byte> data, CancellationToken token = default) =>
-            _read.ReadAsync(data, token);
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken token = default) =>
-            _write.WriteAsync(data, token);
-        public override int Read(byte[] buffer, int offset, int count) => _read.Read(buffer, offset, count);
-        public override void Write(byte[] buffer, int offset, int count) => _write.Write(buffer, offset, count);
+        public override async ValueTask<int> ReadAsync(Memory<byte> data, CancellationToken token = default)
+        {
+            if (data.IsEmpty) return 0;
+            // ClientHello is much shorter than the record buffer. Do not wait for a
+            // full 16 KiB read before sending the server certificate.
+            var size=Math.Min(_scratch.Length,data.Length);
+            var buffer=_scratch.AsBuffer(0,0,size);
+            var received=await _read.ReadAsync(buffer,(uint)size,InputStreamOptions.Partial)
+                .AsTask(token).ConfigureAwait(false);
+            var bytes=checked((int)received.Length);
+            if (bytes>size) throw new InvalidDataException();
+            if (!ReferenceEquals(received,buffer)) received.CopyTo(0,_scratch,0,bytes);
+            _scratch.AsMemory(0,bytes).CopyTo(data);
+            return bytes;
+        }
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken token = default)
+        {
+            while (!data.IsEmpty)
+            {
+                var size=Math.Min(data.Length,4096);
+                await _write.WriteAsync(data[..size],token).ConfigureAwait(false);
+                data=data[size..];
+            }
+            await _write.FlushAsync(token).ConfigureAwait(false);
+        }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         protected override void Dispose(bool disposing)
         {
             if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)

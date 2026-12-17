@@ -382,6 +382,12 @@ public sealed class SiteVerificationDialog
             var displayedRoot = CookieCollectionUri(displayed).AbsoluteUri;
             if (!uris.Contains(displayedRoot, StringComparer.OrdinalIgnoreCase)) uris.Add(displayedRoot);
             if (!uris.Contains(displayed.AbsoluteUri, StringComparer.OrdinalIgnoreCase)) uris.Add(displayed.AbsoluteUri);
+            if (_challenge.TargetUri.Host.EndsWith(".bilibili.com", StringComparison.OrdinalIgnoreCase) ||
+                _challenge.TargetUri.Host.Equals("bilibili.com", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var biliOrigin in new[] { "https://www.bilibili.com/", "https://api.bilibili.com/", "https://search.bilibili.com/" })
+                    if (!uris.Contains(biliOrigin, StringComparer.OrdinalIgnoreCase)) uris.Add(biliOrigin);
+            }
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var uri in uris)
             {
@@ -451,7 +457,19 @@ public sealed class SiteVerificationDialog
             }
             var finalCookies = SiteSessionStore.MergeCookies(header, exchange.SetCookies);
             if (string.IsNullOrWhiteSpace(finalCookies)) finalCookies = header;
+            var isBiliChallenge = _challenge.TargetUri.Host.EndsWith(".bilibili.com", StringComparison.OrdinalIgnoreCase) ||
+                _challenge.TargetUri.Host.Equals("bilibili.com", StringComparison.OrdinalIgnoreCase);
+            if (isBiliChallenge &&
+                !finalCookies.Contains("buvid3=", StringComparison.OrdinalIgnoreCase) &&
+                !finalCookies.Contains("bili_ticket=", StringComparison.OrdinalIgnoreCase) &&
+                !finalCookies.Contains("SESSDATA=", StringComparison.OrdinalIgnoreCase))
+            {
+                status.Text = "尚未检测到 B 站验证会话，请在页面中完成验证后重试。";
+                return false;
+            }
             await _services.SiteSessions.SaveAsync(_challenge.TargetUri, finalCookies, ua);
+            if (isBiliChallenge)
+                await _services.SiteSessions.SaveAsync(new Uri("https://api.bilibili.com/"), finalCookies, ua);
             if (!MediaRequestHeaders.SameOrigin(_challenge.TargetUri, displayed))
                 await _services.SiteSessions.SaveAsync(displayed, finalCookies, ua);
             if (!MediaRequestHeaders.SameOrigin(_challenge.TargetUri, exchange.Payload.FinalUri) &&

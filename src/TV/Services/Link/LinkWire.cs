@@ -8,6 +8,7 @@ namespace TV.Services.Link;
 internal static class LinkWire
 {
     internal const int Port = 41765;
+    internal const int CablePort = 41767;
     internal const int MaxBytes = 2 * 1024 * 1024;
     internal static string RandomKey() => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
     internal static string Proof(string key, string nonce) =>
@@ -35,6 +36,16 @@ internal static class LinkWire
     {
         var data = JsonSerializer.SerializeToUtf8Bytes(message, JsonSerializerOptions.Web);
         if (data.Length is <= 0 or > MaxBytes) throw new InvalidDataException("联动请求过大。");
+        // One write for small messages avoids two TLS records and a radio round trip
+        // for the length prefix alone. Keep large media/catalogue replies bounded.
+        if (data.Length<=16*1024-4)
+        {
+            var frame=GC.AllocateUninitializedArray<byte>(data.Length+4);
+            BinaryPrimitives.WriteInt32BigEndian(frame,data.Length);
+            data.CopyTo(frame,4);
+            await stream.WriteAsync(frame,token).ConfigureAwait(false);
+            return;
+        }
         var prefix = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(prefix, data.Length);
         await stream.WriteAsync(prefix, token).ConfigureAwait(false);

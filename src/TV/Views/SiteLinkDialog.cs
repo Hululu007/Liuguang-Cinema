@@ -71,7 +71,8 @@ internal static class SiteLinkDialog
         };
         var status = Note(link.Status, "LabelText");
         var fingerprint = Note("", "MetaText");
-        var image = new Image { Width = 216, Height = 216, Stretch = Stretch.Uniform };
+        var qrSide = Math.Clamp(root.Size.Width-132,176,244);
+        var image = new Image { Width = qrSide, Height = qrSide, Stretch = Stretch.Uniform };
         AutomationProperties.SetName(image, "站点联动配对二维码，两分钟有效");
         var frame = new Border
         {
@@ -89,7 +90,7 @@ internal static class SiteLinkDialog
         var instructions = Note("");
         var radio = Note("", "MetaText");
         var next = Note("", "MetaText");
-        var standby = new CheckBox { Content = "网络断开时改用蓝牙", IsChecked = link.Bluetooth && !link.BluetoothOnly };
+        var standby = new CheckBox { Content = "断开时自动改用蓝牙", IsChecked = link.Bluetooth && !link.BluetoothOnly };
         var scanAdapters = new Button { Content = "刷新", Style = (Style)Application.Current.Resources["SecondaryButtonStyle"] };
         var addressRow = new Grid { ColumnSpacing = 8 };
         addressRow.ColumnDefinitions.Add(new ColumnDefinition());
@@ -98,6 +99,51 @@ internal static class SiteLinkDialog
         scanAdapters.VerticalAlignment = VerticalAlignment.Bottom;
         addressRow.Children.Add(adapters);
         addressRow.Children.Add(scanAdapters);
+        var usbNote=Note("","MetaText");
+        var lanNote=Note("","MetaText");
+        var chooseTool=new Button { Content="选择并信任 adb.exe", Style=(Style)Application.Current.Resources["SecondaryButtonStyle"] };
+        var forgetTool=new HyperlinkButton { Content="取消对工具的信任" };
+        var helper=Note("","MetaText");
+        var bluetoothSettings=new HyperlinkButton { Content="打开系统蓝牙设置", NavigateUri=new Uri("ms-settings:bluetooth") };
+        var bluetoothRetry=new Button { Content="重试蓝牙", Style=(Style)Application.Current.Resources["SecondaryButtonStyle"] };
+        var bluetoothActions=new StackPanel { Orientation=Orientation.Horizontal, Spacing=8,
+            Children = { bluetoothSettings, bluetoothRetry } };
+        var usbSetup=new Expander
+        {
+            Header="首次使用数据线", HorizontalAlignment=HorizontalAlignment.Stretch,
+            HorizontalContentAlignment=HorizontalAlignment.Stretch,
+            Content=new StackPanel { Spacing=8, Children =
+            {
+                Note("已运行 ADB 可直接连接。否则请从 Android 官网获取并解压平台工具，选择其中的 adb.exe。以后开启数据线联动时，电脑可自动启动这份工具。","MetaText"),
+                new HyperlinkButton { Content="获取官方平台工具", NavigateUri=new Uri("https://developer.android.com/tools/releases/platform-tools?hl=zh-cn") },
+                chooseTool, forgetTool, helper
+            }}
+        };
+        chooseTool.Click+=async (_,_) =>
+        {
+            chooseTool.IsEnabled=false;
+            try
+            {
+                var picker=new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+                picker.FileTypeFilter.Add(".exe");
+                var picked=await picker.PickSingleFileAsync();
+                if (picked==null) return;
+                await Task.Run(()=>UsbTools.Remember(picked.Path));
+                helper.Text="已记住平台工具。文件变化后需要重新选择。";
+            }
+            catch (InvalidDataException ex) { helper.Text=ex.Message; }
+            catch (Exception ex)
+            {
+                Diagnostics.Log($"选择平台工具失败: {ex.GetType().Name}");
+                helper.Text="请确认解压完整，并选择官方 adb.exe。";
+            }
+            finally { chooseTool.IsEnabled=true; }
+        };
+        forgetTool.Click+=(_,_) =>
+        {
+            try { UsbTools.Forget(); helper.Text="已取消自动启动，不影响其他程序使用 ADB。"; }
+            catch (Exception ex) { Diagnostics.Log($"取消平台工具信任失败: {ex.GetType().Name}"); helper.Text="保存失败，请重试"; }
+        };
         var routes = new Grid { ColumnSpacing = 6 };
         var options = new List<Button>();
         foreach (var (icon, title) in new[] { ("\uE701", "局域网"), ("\uE88E", "数据线"), ("\uE702", "蓝牙") })
@@ -155,7 +201,7 @@ internal static class SiteLinkDialog
                 MaxHeight = DialogKit.ComputeResponsiveHeight(root.Size.Height, 600, 190, 690),
                 Content = new StackPanel { Spacing = 12, Children =
                 {
-                    status, routes, instructions, addressRow, standby, radio,
+                    status, routes, instructions, addressRow, lanNote, usbNote, usbSetup, standby, radio, bluetoothActions,
                     titleHint, frame, fingerprint, copy, next,
                     Note("双向同步", "LabelText"), syncStatus, syncNow, choices,
                     Note("只同步双方开启的项目。账号、文件和组件授权留在本机。手机会收到所选站点的搜索词与作品编号，播放沿用电脑设置。", "MetaText"),
@@ -176,12 +222,14 @@ internal static class SiteLinkDialog
                 options[i].Style = (Style)Application.Current.Resources[i == path ? "PrimaryButtonStyle" : "SecondaryButtonStyle"];
                 AutomationProperties.SetItemStatus(options[i], i == path ? "已选择" : "");
             }
-            addressRow.Visibility = standby.Visibility = path == 2 ? Visibility.Collapsed : Visibility.Visible;
-            adapters.Header = path == 1 ? "USB 共享网络" : "电脑所在网络";
+            addressRow.Visibility=path==0 ? Visibility.Visible : Visibility.Collapsed;
+            standby.Visibility=path==2 ? Visibility.Collapsed : Visibility.Visible;
+            usbSetup.Visibility=usbNote.Visibility=path==1 ? Visibility.Visible : Visibility.Collapsed;
+            adapters.Header="电脑所在网络";
             instructions.Text = path switch
             {
-                1 => "连接数据线，打开手机的「USB 网络共享」，再选新出现的网络。仅传输文件无法连接。",
-                2 => "在两端的系统蓝牙设置中配对，再在手机上选择这台电脑。无需连接同一网络。",
+                1 => "用数据线连接一台手机，打开「开发者选项 → USB 调试」，解锁并授权这台电脑。无需共享网络。",
+                2 => "先在系统蓝牙设置中配对，再用流光影院扫描下方二维码。无需同一网络。",
                 _ => "手机和电脑连到同一路由器。电脑可以插网线，请避开访客网络。"
             };
         }
@@ -193,6 +241,17 @@ internal static class SiteLinkDialog
             status.Text = link.Status;
             radio.Visibility = RadioRequested() ? Visibility.Visible : Visibility.Collapsed;
             radio.Text = link.BluetoothStatus;
+            bluetoothActions.Visibility=radio.Visibility;
+            bluetoothRetry.Visibility = RadioRequested() && !link.BluetoothReady && !link.BluetoothStarting
+                ? Visibility.Visible : Visibility.Collapsed;
+            bluetoothRetry.IsEnabled = !busy;
+            if (path == 1) usbNote.Text = link.Enabled ? link.CableStatus : "USB 通道未开启";
+            usbNote.Visibility=path==1 && usbNote.Text.Length>0 ? Visibility.Visible : Visibility.Collapsed;
+            lanNote.Text = link.Address.Length > 0 ? "局域网监听 · " + link.Address
+                : link.SavedNetwork.Length > 0 ? "已记住网卡 · " + link.SavedNetwork
+                : link.Enabled ? "正在准备局域网监听…" : "局域网未开启";
+            lanNote.Visibility = path == 0 ? Visibility.Visible : Visibility.Collapsed;
+            forgetTool.Visibility=UsbTools.Configured ? Visibility.Visible : Visibility.Collapsed;
             titleHint.Visibility = link.Paired ? Visibility.Collapsed : Visibility.Visible;
             next.Text = link.Paired ? "绑定已保存。手机开启联动后会自动连接，两端使用同一仓库即可选片。"
                 : "二维码两分钟有效，关闭此页后失效。无法扫码时可在手机上粘贴完整配对串。";
@@ -213,26 +272,34 @@ internal static class SiteLinkDialog
             if (payload.Length > 0)
                 fingerprint.Text = "证书指纹  " + string.Join(" ", link.CertificateId.Chunk(8).Select(chunk => new string(chunk)));
             confirm.Visibility = link.Paired ? Visibility.Visible : Visibility.Collapsed;
-            dialog.PrimaryButtonText = link.Paired ? !link.Enabled && confirm.IsChecked != true ? "恢复联动" : "解除绑定" : !link.Enabled ? "开启并配对" :
-                payload.Length == 0 ? "显示配对码" : "更新配对码";
-            dialog.IsPrimaryButtonEnabled = !busy && (link.Paired && (link.Enabled || confirm.IsChecked == true) ? confirm.IsChecked == true : path == 2 || adapters.SelectedIndex >= 0);
+            var unbind=link.Paired && confirm.IsChecked==true;
+            dialog.PrimaryButtonText=unbind ? "解除绑定" : !link.Enabled ? link.Paired ? "恢复联动" : "开启并配对" :
+                link.Paired ? link.Connected ? "已连接" : "重试连接" :
+                needInvitation ? "等待设备" : payload.Length==0 ? "显示配对码" : "更新配对码";
+            dialog.IsPrimaryButtonEnabled=!busy && (unbind || !link.Connected && !needInvitation && (path!=0 || adapters.SelectedIndex>=0));
         }
 
         async Task PairAsync(bool configure = true)
         {
-            if (closed || busy || path != 2 && adapters.SelectedIndex < 0) return;
+            if (closed || busy || path == 0 && adapters.SelectedIndex < 0) return;
             busy = true;
             needInvitation = false;
             adapters.IsEnabled = routes.IsHitTestVisible = standby.IsEnabled = scanAdapters.IsEnabled = false;
             try
             {
-                var selected = path == 2 ? null : networks[adapters.SelectedIndex];
+                var selected = path == 0 ? networks[adapters.SelectedIndex] : null;
                 var useRadio = RadioRequested();
                 var usb = path == 1;
                 if (configure)
                     await Task.Run(() => link.Configure(true, selected, useRadio, usb));
                 if (closed || !link.Enabled || link.Paired) return;
-                if (useRadio && !link.BluetoothReady && (path == 2 || link.BluetoothStarting))
+                var canGenerate = path switch
+                {
+                    1 => link.CableReady || useRadio && link.BluetoothReady,
+                    2 => link.BluetoothReady,
+                    _ => link.Address.Length > 0 || useRadio && link.BluetoothReady
+                };
+                if (!canGenerate)
                 {
                     needInvitation = true;
                     return;
@@ -267,12 +334,15 @@ internal static class SiteLinkDialog
             try
             {
                 var current = preserve ? link.Address : "";
+                var savedName = preserve ? link.SavedNetwork : "";
                 networks = CastInterface.ReadAvailable();
                 adapters.ItemsSource = networks.Select(item => $"{item.Name} · {item.Address}").ToArray();
                 var index = Array.FindIndex(networks, n => n.Address.ToString() == current);
-                if (index < 0) index = Array.FindIndex(networks, n => n.UsbTether == (path == 1));
+                if (index < 0 && savedName.Length > 0)
+                    index = Array.FindIndex(networks, n => n.Name == savedName);
+                if (index < 0) index = Array.FindIndex(networks, n => !n.UsbTether);
                 adapters.SelectedIndex = index < 0 && networks.Length > 0 && path == 0 ? 0 : index;
-                adapters.PlaceholderText = path == 1 ? "共享后刷新，手动选择网络" : "连接后刷新";
+                adapters.PlaceholderText = "连接后刷新";
             }
             finally { editing = false; }
         }
@@ -292,13 +362,18 @@ internal static class SiteLinkDialog
                 if (busy) return;
                 path = options.IndexOf(pick);
                 SelectPath();
-                ReloadAdapters(false);
+                ReloadAdapters(true);
                 await ChangedAsync();
             };
         }
-        scanAdapters.Click += async (_, _) => { ReloadAdapters(false); await ChangedAsync(); };
+        scanAdapters.Click += async (_, _) => { ReloadAdapters(true); await ChangedAsync(); };
         standby.Click += async (_, _) => await ChangedAsync();
         adapters.SelectionChanged += async (_, _) => await ChangedAsync();
+        bluetoothRetry.Click += async (_, _) =>
+        {
+            if (busy) return;
+            await PairAsync();
+        };
         SelectPath();
         ReloadAdapters(true);
         confirm.Checked += (_, _) => Refresh();
@@ -332,7 +407,7 @@ internal static class SiteLinkDialog
             // The service owns radio retries. Reconfiguring every tick would interrupt
             // Bluetooth startup or prevent a LAN invitation when the optional radio is off.
             if (needInvitation && !busy && !closed && link.Enabled && !link.Paired &&
-                (link.BluetoothReady || path != 2 && !link.BluetoothStarting))
+                (path!=1 || link.CableReady) && (link.BluetoothReady || path != 2 && !link.BluetoothStarting))
                 await PairAsync(configure: false);
         };
         dialog.Opened += async (_, _) =>
@@ -340,8 +415,19 @@ internal static class SiteLinkDialog
             timer.Start();
             if (link.Enabled && !link.Paired) await PairAsync();
         };
+        void OnLinkChanged()
+        {
+            dialog.DispatcherQueue.TryEnqueue(async () =>
+            {
+                if (closed) return;
+                Refresh();
+                if (needInvitation && !busy && link.Enabled && !link.Paired)
+                    await PairAsync(configure: false);
+            });
+        }
+        link.Changed += OnLinkChanged;
         Refresh();
         try { await DialogKit.ShowAsync(dialog); }
-        finally { closed = true; timer.Stop(); link.CancelPairing(); image.Source = null; payload = ""; }
+        finally { closed = true; link.Changed -= OnLinkChanged; timer.Stop(); link.CancelPairing(); image.Source = null; payload = ""; }
     }
 }

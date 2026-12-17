@@ -5705,11 +5705,15 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
               classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Guazi" }])!.ToString() == "None",
             "SourceSite.ClassifyTool maps Settings/CloudDrive/Files/Push/Market special sites across all repos without catching normal VOD sites");
 
-        // ImageCacheService inline header suffix unwrapping
+        // ImageCacheService inline header suffix unwrapping, Douban CDN referer & cover upgrade
         var unwrapMethod = typeof(TV.Services.Imaging.ImageCacheService).GetMethod("Unwrap", BindingFlags.NonPublic | BindingFlags.Static)!;
         Check((string?)unwrapMethod.Invoke(null, ["https://img3.doubanio.com/p1.jpg@Referer=https://api.douban.com/@User-Agent=Mozilla"]) == "https://img3.doubanio.com/p1.jpg" &&
               (string?)unwrapMethod.Invoke(null, ["https://img3.doubanio.com/p2.jpg@Headers={\"Referer\":\"https://www.douban.com/\"}"]) == "https://img3.doubanio.com/p2.jpg",
             "ImageCacheService.Unwrap strips TVBox inline @Referer/@User-Agent/@Headers suffixes");
+        Check(TV.Services.Imaging.ImageCacheService.ResolveReferer(new Uri("https://img9.doubanio.com/view/photo/s_ratio_poster/public/p123.jpg")) == "https://movie.douban.com/" &&
+              TV.Services.Imaging.ImageCacheService.ResolveReferer(new Uri("https://i0.hdslb.com/bfs/archive/x.jpg")) == "https://www.bilibili.com/" &&
+              TV.Services.Metadata.DoubanService.UpgradeDoubanCoverUrl("http://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg") == "https://img1.doubanio.com/view/photo/m_ratio_poster/public/p1.jpg",
+            "ImageCacheService resolves doubanio/hdslb referers and DoubanService upgrades poster URLs to HTTPS m_ratio_poster");
 
         // BilibiliVodProvider gzip decompression + expanded native provider routing
         using (var gzBuf = new MemoryStream())

@@ -23,8 +23,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         ["Referer"] = SiteUrl
     };
     private static readonly SemaphoreSlim PublicWbiGate = new(1, 1);
-    private sealed record WbiState(string Buvid3, string Img, string Sub, DateTimeOffset ExpiresAt);
-    private static volatile WbiState _wbiState = new(string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
+    private sealed record WbiState(string Buvid3, string Buvid4, string Img, string Sub, DateTimeOffset ExpiresAt);
+    private static volatile WbiState _wbiState = new(string.Empty, string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
     private static readonly Dictionary<int, (string Label, int Height)> QualityFormats = new()
     {
         [6] = ("240P 极速", 240), [15] = ("360P 流畅", 360), [16] = ("360P 流畅", 360),
@@ -254,9 +254,11 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var effectiveCookie = string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie;
         if (CookieValue(effectiveCookie, "buvid3") is null)
         {
-            var (buvid3, _, _) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+            var (buvid3, buvid4, _, _) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
             if (buvid3.Length > 0)
                 cookie = AppendCookie(string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie, "buvid3", buvid3);
+            if (buvid4.Length > 0 && CookieValue(cookie, "buvid4") is null)
+                cookie = AppendCookie(cookie, "buvid4", buvid4);
         }
         var danmaku = new Uri($"{Api}/x/v1/dm/list.so?oid={ids[1]}");
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase)
@@ -527,39 +529,56 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     {
         for (var attempt = 0; ; attempt++)
         {
-            var (buvid3, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+            var (buvid3, buvid4, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
             var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
             var accountCookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
-            var sessionCookie = MergeCookies(accountCookie, siteCookie);
+            var verifiedSession = await ReadVerifiedBiliSessionAsync(token).ConfigureAwait(false);
+            var sessionCookie = MergeCookies(MergeCookies(accountCookie, verifiedSession?.CookieHeader), siteCookie);
             if (buvid3.Length > 0 && CookieValue(sessionCookie, "buvid3") is null)
                 sessionCookie = AppendCookie(sessionCookie, "buvid3", buvid3);
+            if (buvid4.Length > 0 && CookieValue(sessionCookie, "buvid4") is null)
+                sessionCookie = AppendCookie(sessionCookie, "buvid4", buvid4);
             try
             {
                 if (img.Length > 0 && sub.Length > 0)
                 {
                     var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
-                    return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie).ConfigureAwait(false);
+                    return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie, userAgent: verifiedSession?.UserAgent).ConfigureAwait(false);
                 }
                 if (path.Contains("/wbi/", StringComparison.Ordinal))
                     throw new InvalidDataException("哔哩哔哩 WBI 校验参数暂不可用，请稍后重试。");
                 var rawQuery = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
-                return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie).ConfigureAwait(false);
+                return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie, userAgent: verifiedSession?.UserAgent).ConfigureAwait(false);
             }
             catch (HttpRequestException ex) when (attempt == 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed)
             {
                 Diagnostics.Log($"哔哩 WBI 请求被拒绝，刷新校验参数后重试 ({site.Key})");
-                _wbiState = new WbiState(string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
+                _wbiState = new WbiState(string.Empty, string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
                 await Task.Delay(TimeSpan.FromMilliseconds(400), token).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (attempt > 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed &&
+                path.Contains("/wbi/", StringComparison.Ordinal))
+            {
+                throw new SiteVerificationRequiredException(site.Key, site.Name,
+                    new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge,
+                    "哔哩哔哩需要在官方页面完成验证后搜索。");
             }
         }
     }
 
-    private async Task<(string Buvid3, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
+    private async Task<SiteSession?> ReadVerifiedBiliSessionAsync(CancellationToken token)
+    {
+        if (http.Sessions is not { } sessions) return null;
+        return await sessions.GetAsync(new Uri("https://api.bilibili.com/"), token).ConfigureAwait(false)
+            ?? await sessions.GetAsync(new Uri("https://search.bilibili.com/"), token).ConfigureAwait(false);
+    }
+
+    private async Task<(string Buvid3, string Buvid4, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
     {
         var now = DateTimeOffset.UtcNow;
         var cached = _wbiState;
         if (now < cached.ExpiresAt && cached.Buvid3.Length > 0 && cached.Img.Length > 0 && cached.Sub.Length > 0)
-            return (cached.Buvid3, cached.Img, cached.Sub);
+            return (cached.Buvid3, cached.Buvid4, cached.Img, cached.Sub);
 
         await PublicWbiGate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -567,7 +586,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             now = DateTimeOffset.UtcNow;
             cached = _wbiState;
             if (now < cached.ExpiresAt && cached.Buvid3.Length > 0 && cached.Img.Length > 0 && cached.Sub.Length > 0)
-                return (cached.Buvid3, cached.Img, cached.Sub);
+                return (cached.Buvid3, cached.Buvid4, cached.Img, cached.Sub);
 
             if (cached.Buvid3.Length == 0)
             {
@@ -575,7 +594,8 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 {
                     var spi = await ReadApiAsync(site, "/x/frontend/finger/spi", token).ConfigureAwait(false);
                     var b3 = Text(spi, "b_3");
-                    if (b3.Length > 0) _wbiState = _wbiState with { Buvid3 = b3 };
+                    var b4 = Text(spi, "b_4");
+                    if (b3.Length > 0) _wbiState = _wbiState with { Buvid3 = b3, Buvid4 = b4 };
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
                 {
@@ -585,7 +605,9 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
             try
             {
-                var navCookie = _wbiState.Buvid3.Length > 0 ? $"buvid3={_wbiState.Buvid3}" : null;
+                var navCookie = _wbiState.Buvid3.Length > 0
+                    ? (_wbiState.Buvid4.Length > 0 ? $"buvid3={_wbiState.Buvid3}; buvid4={_wbiState.Buvid4}" : $"buvid3={_wbiState.Buvid3}")
+                    : null;
                 var nav = await ReadApiQueryAsync(site, "/x/web-interface/nav", string.Empty, token, navCookie).ConfigureAwait(false);
                 var wbi = Value(nav, "wbi_img");
                 var img = Text(wbi, "img_url");
@@ -594,7 +616,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 {
                     // Without buvid3 the context is incomplete and 412-prone; retry it soon instead of caching for 30 minutes.
                     var ttl = _wbiState.Buvid3.Length > 0 ? TimeSpan.FromMinutes(30) : TimeSpan.FromSeconds(45);
-                    _wbiState = new WbiState(_wbiState.Buvid3, img, sub, DateTimeOffset.UtcNow + ttl);
+                    _wbiState = new WbiState(_wbiState.Buvid3, _wbiState.Buvid4, img, sub, DateTimeOffset.UtcNow + ttl);
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
@@ -603,7 +625,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             }
 
             cached = _wbiState;
-            return (cached.Buvid3, cached.Img, cached.Sub);
+            return (cached.Buvid3, cached.Buvid4, cached.Img, cached.Sub);
         }
         finally
         {
@@ -615,9 +637,11 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         ReadApiQueryAsync(site, path, string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}")), token);
 
     private async Task<JsonElement> ReadApiQueryAsync(SourceSite site, string path, string query, CancellationToken token,
-        string? session = null, bool allowLoginRetry = true)
+        string? session = null, bool allowLoginRetry = true, string? userAgent = null)
     {
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(userAgent) && userAgent.IndexOfAny(['\r', '\n']) < 0)
+            headers["User-Agent"] = userAgent.Trim();
         var cookie = session ?? site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
         if (!string.IsNullOrWhiteSpace(cookie) && !Uri.TryCreate(cookie, UriKind.Absolute, out _) && cookie.IndexOfAny(['\r', '\n']) < 0)
             headers["Cookie"] = cookie;
@@ -632,6 +656,10 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             data = Value(root, "result");
         if (code.ValueKind != JsonValueKind.Number || !code.TryGetInt32(out var status))
             throw new InvalidDataException("哔哩哔哩响应格式无法识别。");
+        if (status == 0 && !string.IsNullOrWhiteSpace(Text(data, "v_voucher")))
+            throw new SiteVerificationRequiredException(site.Key, site.Name,
+                new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge,
+                "哔哩哔哩需要在官方页面完成验证后搜索。");
         if (status == 0 || path == "/x/web-interface/nav" && status == -101) return data.Clone();
         if (status == -101 && session is not null && allowLoginRetry)
         {

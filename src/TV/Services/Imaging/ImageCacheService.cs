@@ -28,21 +28,21 @@ public sealed partial class ImageCacheService : IDisposable
 
     private sealed record DecodedImage(BitmapImage Image, long Pixels);
 
-    private const int MaxMemoryItems = 140;
-    private const long MaxMemoryPixels = 24_000_000;
+    private const int MaxMemoryItems = 240;
+    private const long MaxMemoryPixels = 48_000_000;
     private const int MaxBytesPerImage = 8 * 1024 * 1024;
     private const int DefaultCardDecodeWidth = 352;
     private const int HighResDecodeWidth = 768;
-    private const long MaxDiskCacheBytes = 160L * 1024 * 1024;
+    private const long MaxDiskCacheBytes = 200L * 1024 * 1024;
     private const int MaxDiskCacheAgeDays = 14;
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(7);
+    private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromSeconds(30);
     private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
 
     private readonly HttpClient _client;
     private readonly DispatcherQueue? _dispatcher;
-    private readonly SemaphoreSlim _networkGate = new(16, 16);
-    private readonly SemaphoreSlim _decodeGate = new(4, 4);
+    private readonly SemaphoreSlim _networkGate = new(24, 24);
+    private readonly SemaphoreSlim _decodeGate = new(6, 6);
     private readonly SemaphoreSlim _diskGate = new(2, 2);
     private readonly ArtworkRequests<BitmapImage?> _pending = new();
     private readonly ArtworkRequests<ArtworkBytes?> _pendingBytes = new();
@@ -63,10 +63,10 @@ public sealed partial class ImageCacheService : IDisposable
         {
             AutomaticDecompression = DecompressionMethods.All,
             AllowAutoRedirect = false,
-            ConnectTimeout = TimeSpan.FromSeconds(5),
+            ConnectTimeout = TimeSpan.FromSeconds(4),
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-            MaxConnectionsPerServer = 24,
+            MaxConnectionsPerServer = 32,
             EnableMultipleHttp2Connections = true,
             UseCookies = false
         };
@@ -138,7 +138,7 @@ public sealed partial class ImageCacheService : IDisposable
 
     // Keep recently fetched bytes briefly. Rendering and disk normalization
     // run in parallel, and a card can become visible before the write finishes.
-    private const int WarmLimit = 12 * 1024 * 1024;
+    private const int WarmLimit = 20 * 1024 * 1024;
     private readonly LinkedList<WarmItem> _warm = new();
     private int _warmBytes;
     private readonly Queue<string> _lookahead = new();
@@ -197,7 +197,7 @@ public sealed partial class ImageCacheService : IDisposable
             if (_disposed) return;
             _lookahead.Clear();
             foreach (var url in next) _lookahead.Enqueue(url);
-            while (_warming < Math.Min(3, _lookahead.Count))
+            while (_warming < Math.Min(4, _lookahead.Count))
             {
                 _warming++;
                 _ = Task.Run(WarmAsync);
@@ -410,41 +410,71 @@ public sealed partial class ImageCacheService : IDisposable
         if (url.StartsWith("W|", StringComparison.Ordinal))
             return await Widgets.WidgetNetwork.FetchPosterAsync(url[2..], cts.Token).ConfigureAwait(false);
         var uri = new Uri(url);
+        var suppressReferer = false;
+        var upgradedHttps = false;
         for (var hop = 0; hop <= 6; hop++)
         {
             if (!SourceHttpClient.IsPublicHttpAddress(uri)) throw new InvalidDataException("图片地址未通过公网安全校验。");
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
             request.Headers.TryAddWithoutValidation("Accept", "image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8");
-            var referer = ResolveReferer(uri);
+            var referer = suppressReferer ? null : ResolveReferer(uri);
             if (referer is not null) request.Headers.TryAddWithoutValidation("Referer", referer);
 
-            using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location && hop < 6)
+            HttpResponseMessage response;
+            try
             {
-                if (!Uri.TryCreate(uri, location, out var next) || next.Scheme != Uri.UriSchemeHttps || next.UserInfo.Length != 0)
-                    throw new InvalidDataException("图片重定向地址无效。");
-                uri = next;
+                response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            }
+            catch (HttpRequestException) when (!upgradedHttps && uri.Scheme == Uri.UriSchemeHttp && uri.IsDefaultPort)
+            {
+                upgradedHttps = true;
+                var builder = new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 };
+                uri = builder.Uri;
                 continue;
             }
-            response.EnsureSuccessStatusCode();
-            if (response.Content.Headers.ContentLength > MaxBytesPerImage)
-                throw new InvalidDataException("图片体积超过允许大小。");
-
-            await using var stream = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
-            var capacity = response.Content.Headers.ContentLength is > 0 and <= MaxBytesPerImage
-                ? (int)response.Content.Headers.ContentLength.Value
-                : 48 * 1024;
-            using var memory = new MemoryStream(capacity);
-            var buffer = new byte[32 * 1024];
-            int read;
-            while ((read = await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false)) > 0)
+            using (response)
             {
-                if (memory.Length + read > MaxBytesPerImage)
+                if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location && hop < 6)
+                {
+                    if (!Uri.TryCreate(uri, location, out var next) ||
+                        next.Scheme is not ("https" or "http") || next.UserInfo.Length != 0)
+                        throw new InvalidDataException("图片重定向地址无效。");
+                    uri = next;
+                    continue;
+                }
+                if ((int)response.StatusCode is 400 or 401 or 403 or 418 && !suppressReferer && referer is not null)
+                {
+                    suppressReferer = true;
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode && !upgradedHttps && uri.Scheme == Uri.UriSchemeHttp && uri.IsDefaultPort &&
+                    (int)response.StatusCode is 403 or 404 or 418 or >= 500)
+                {
+                    upgradedHttps = true;
+                    var builder = new UriBuilder(uri) { Scheme = Uri.UriSchemeHttps, Port = -1 };
+                    uri = builder.Uri;
+                    continue;
+                }
+                response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength > MaxBytesPerImage)
                     throw new InvalidDataException("图片体积超过允许大小。");
-                memory.Write(buffer, 0, read);
+
+                await using var stream = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                var capacity = response.Content.Headers.ContentLength is > 0 and <= MaxBytesPerImage
+                    ? (int)response.Content.Headers.ContentLength.Value
+                    : 48 * 1024;
+                using var memory = new MemoryStream(capacity);
+                var buffer = new byte[32 * 1024];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false)) > 0)
+                {
+                    if (memory.Length + read > MaxBytesPerImage)
+                        throw new InvalidDataException("图片体积超过允许大小。");
+                    memory.Write(buffer, 0, read);
+                }
+                return memory.ToArray();
             }
-            return memory.ToArray();
         }
         throw new InvalidDataException("图片重定向次数过多。");
     }
@@ -602,11 +632,11 @@ public sealed partial class ImageCacheService : IDisposable
     private static string DiskCachePath(string url) =>
         Path.Combine(AppPaths.Images, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url))) + ".img");
 
-    private static string? ResolveReferer(Uri uri)
+    internal static string? ResolveReferer(Uri uri)
     {
         var host = uri.Host;
         static bool Matches(string host, string domain) => host.Equals(domain, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
-        if (Matches(host, "douban.com")) return "https://movie.douban.com/";
+        if (Matches(host, "douban.com") || Matches(host, "doubanio.com")) return "https://movie.douban.com/";
         if (Matches(host, "baidu.com") || Matches(host, "bdstatic.com")) return "https://www.baidu.com/";
         if (Matches(host, "qpic.cn") || Matches(host, "gtimg.com")) return "https://v.qq.com/";
         if (Matches(host, "hdslb.com") || Matches(host, "biliimg.com")) return "https://www.bilibili.com/";
@@ -614,6 +644,10 @@ public sealed partial class ImageCacheService : IDisposable
         if (Matches(host, "iqiyipic.com")) return "https://www.iqiyi.com/";
         if (Matches(host, "ykimg.com")) return "https://www.youku.com/";
         if (Matches(host, "mgtv.com")) return "https://www.mgtv.com/";
+        if (Matches(host, "126.net") || Matches(host, "163.com")) return "https://music.163.com/";
+        if (Matches(host, "xhscdn.com")) return "https://www.xiaohongshu.com/";
+        if (Matches(host, "tmdb.org") || Matches(host, "themoviedb.org") || Matches(host, "byteimg.com") ||
+            Matches(host, "pstatp.com") || Matches(host, "douyinpic.com")) return null;
         return uri.GetLeftPart(UriPartial.Authority) + "/";
     }
 

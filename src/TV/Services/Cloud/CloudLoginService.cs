@@ -15,6 +15,8 @@ public sealed class CloudLoginService
         public Dictionary<string, string> Parameters { get; } = new();
         public string Token { get; set; } = string.Empty;
         public string Cookie { get; set; } = string.Empty;
+        public string AliHost { get; set; } = "https://passport.aliyundrive.com/newlogin/qrcode/";
+        public bool UcUseGet { get; set; }
         public CookieContainer? BaiduCookies { get; init; }
     }
 
@@ -106,13 +108,28 @@ public sealed class CloudLoginService
 
     private async Task<State> StartAliAsync(CancellationToken cancellationToken)
     {
-        const string url = "https://passport.aliyundrive.com/newlogin/qrcode/generate.do?appName=aliyun_drive&fromSite=52&appEntrance=web&isMobile=false&lang=zh_CN&returnUrl=&bizParams=&_bx-v=2.2.3";
-        var result = await _http.GetAsync(url, cancellationToken: cancellationToken).ConfigureAwait(false);
+        const string query = "generate.do?appName=aliyun_drive&fromSite=52&appEntrance=web&isMobile=false&lang=zh_CN&returnUrl=&bizParams=&_bx-v=2.2.3";
+        var host = "https://passport.aliyundrive.com/newlogin/qrcode/";
+        CloudHttpResult result;
+        try
+        {
+            result = await _http.GetAsync(host + query, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (String(Path(result.Json, "content", "data"), "codeContent").Length == 0)
+            {
+                host = "https://passport.alipan.com/newlogin/qrcode/";
+                result = await _http.GetAsync(host + query, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            host = "https://passport.alipan.com/newlogin/qrcode/";
+            result = await _http.GetAsync(host + query, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         var data = Path(result.Json, "content", "data");
         var content = String(data, "codeContent");
-        if (content.Length == 0) throw new InvalidOperationException("阿里二维码生成失败。");
+        if (content.Length == 0) throw new InvalidOperationException("阿里二维码生成失败，请点击刷新重试。");
         var session = CreateSession(CloudProviderKind.Ali, content);
-        var state = new State { Session = session };
+        var state = new State { Session = session, AliHost = host };
         state.Parameters["t"] = String(data, "t");
         state.Parameters["ck"] = String(data, "ck");
         state.Parameters["appName"] = "aliyun_drive";
@@ -129,11 +146,18 @@ public sealed class CloudLoginService
 
     private async Task<State> StartQuarkAsync(CancellationToken cancellationToken)
     {
-        const string clientId = "386";
+        var clientId = "386";
         var url = "https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=" + clientId + "&v=1.2&request_id=" + Guid.NewGuid();
         var result = await _http.GetAsync(url, cancellationToken: cancellationToken).ConfigureAwait(false);
         var token = String(Path(result.Json, "data", "members"), "token");
-        if (token.Length == 0) throw new InvalidOperationException("网盘二维码生成失败。");
+        if (token.Length == 0)
+        {
+            clientId = "532";
+            url = "https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=" + clientId + "&v=1.2&request_id=" + Guid.NewGuid();
+            result = await _http.GetAsync(url, cancellationToken: cancellationToken).ConfigureAwait(false);
+            token = String(Path(result.Json, "data", "members"), "token");
+        }
+        if (token.Length == 0) throw new InvalidOperationException("夸克二维码生成失败，请点击刷新重试。");
         var content = "https://su.quark.cn/4_eMHBJ?uc_param_str=&token=" + Uri.EscapeDataString(token) + "&client_id=" + clientId;
         var state = new State { Session = CreateSession(CloudProviderKind.Quark, content), Token = token, Cookie = CookieHeader(result.Cookies) };
         state.Parameters["client_id"] = clientId;
@@ -142,24 +166,39 @@ public sealed class CloudLoginService
         return state;
     }
 
-    private Task<CloudHttpResult> UcQrRequestAsync(string action, string? token, CancellationToken ct)
+    private async Task<CloudHttpResult> UcQrRequestAsync(string action, string? token, bool useGet, CancellationToken ct)
     {
-        var form = new Dictionary<string, string> { ["client_id"] = "381", ["v"] = "1.2",
-            ["request_id"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture) };
+        var requestId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var headers = new Dictionary<string, string> { ["Origin"] = "https://broccoli.uc.cn", ["Referer"] = "https://broccoli.uc.cn/" };
+        if (useGet)
+        {
+            var query = $"client_id=381&v=1.2&request_id={requestId}" + (token is not null ? "&token=" + Uri.EscapeDataString(token) : string.Empty);
+            return await _ucAccountHttp.GetAsync("https://api.open.uc.cn/cas/ajax/" + action + "?" + query, headers, ct).ConfigureAwait(false);
+        }
+        var form = new Dictionary<string, string> { ["client_id"] = "381", ["v"] = "1.2", ["request_id"] = requestId };
         if (token is not null) form["token"] = token;
-        return _ucAccountHttp.PostFormAsync("https://api.open.uc.cn/cas/ajax/" + action, form,
-            new Dictionary<string, string> { ["Origin"] = "https://broccoli.uc.cn", ["Referer"] = "https://broccoli.uc.cn/" }, ct);
+        return await _ucAccountHttp.PostFormAsync("https://api.open.uc.cn/cas/ajax/" + action, form, headers, ct).ConfigureAwait(false);
     }
 
     private async Task<State> StartUcAsync(CancellationToken ct)
     {
-        var response = await UcQrRequestAsync("getTokenForQrcodeLogin", null, ct).ConfigureAwait(false);
+        var useGet = false;
+        CloudHttpResult response;
+        try
+        {
+            response = await UcQrRequestAsync("getTokenForQrcodeLogin", null, false, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            useGet = true;
+            response = await UcQrRequestAsync("getTokenForQrcodeLogin", null, true, ct).ConfigureAwait(false);
+        }
         var token = String(Path(response.Json, "data", "members"), "token");
         if (String(response.Json, "status") != "2000000" || token.Length == 0)
-            throw new InvalidOperationException("UC 二维码生成失败。");
+            throw new InvalidOperationException("UC 二维码生成失败，请点击刷新重试。");
         var content = "https://su.uc.cn/1_n0ZCv?uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt&token="
             + Uri.EscapeDataString(token) + "&client_id=381&uc_biz_str=S%3Acustom%7CC%3Atitlebar_fix";
-        return new State { Session = CreateSession(CloudProviderKind.UC, content), Token = token };
+        return new State { Session = CreateSession(CloudProviderKind.UC, content), Token = token, UcUseGet = useGet };
     }
 
     private async Task<State> StartBaiduAsync(CancellationToken cancellationToken)
@@ -314,7 +353,7 @@ public sealed class CloudLoginService
     {
         if (state.Cookie.Length == 0)
         {
-            var response = await UcQrRequestAsync("getServiceTicketByQrcodeToken", state.Token, ct).ConfigureAwait(false);
+            var response = await UcQrRequestAsync("getServiceTicketByQrcodeToken", state.Token, state.UcUseGet, ct).ConfigureAwait(false);
             var status = String(response.Json, "status");
             if (status == "50004001") { state.Session.Status = "等待扫码"; return; }
             if ((int)response.StatusCode >= 400 || status.Length == 0) throw new InvalidOperationException("UC 扫码状态读取失败。");
@@ -340,7 +379,7 @@ public sealed class CloudLoginService
 
     private async Task PollAliAsync(State state, CancellationToken cancellationToken)
     {
-        var result = await _http.PostFormAsync("https://passport.aliyundrive.com/newlogin/qrcode/query.do?appName=aliyun_drive&fromSite=52&_bx-v=2.2.3", state.Parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var result = await _http.PostFormAsync(state.AliHost + "query.do?appName=aliyun_drive&fromSite=52&_bx-v=2.2.3", state.Parameters, cancellationToken: cancellationToken).ConfigureAwait(false);
         var data = Path(result.Json, "content", "data");
         var status = String(data, "qrCodeStatus");
         state.Session.Status = status switch { "CONFIRMED" => "正在登录", "SCANNED" => "已扫码，请在手机确认", "EXPIRED" => "二维码已过期", _ => "等待扫码" };

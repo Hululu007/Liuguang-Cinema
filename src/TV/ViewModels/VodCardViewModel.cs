@@ -237,6 +237,22 @@ public sealed partial class VodCardViewModel : ObservableObject
         IsMetadataLoading = true;
         try
         {
+            // Fast path: when a card has no cover (empty URL or broken source), immediately backfill
+            // via Douban's lightweight cached JSON suggest (~100ms) even on non-priority grid cards.
+            if (Poster is null)
+            {
+                var coverMeta = await _services.Douban.GetCoverAsync(item, token);
+                if (revision != _visualRevision) return;
+                if (coverMeta is not null && !string.IsNullOrWhiteSpace(coverMeta.Picture))
+                {
+                    item.DoubanId = string.IsNullOrWhiteSpace(item.DoubanId) ? coverMeta.SubjectId : item.DoubanId;
+                    item.DoubanPicture = coverMeta.Picture;
+                    var fetched = await _services.Images.GetImageAsync(coverMeta.Picture, large, token);
+                    if (revision != _visualRevision) return;
+                    if (fetched is not null) Poster = fetched;
+                }
+            }
+            if (!priority && Poster is not null && !string.IsNullOrWhiteSpace(Rating)) return;
             var metadata = priority ? await _services.Douban.GetMetadataAsync(item, token) : await _services.Douban.GetCachedMetadataAsync(item, token);
             if (revision != _visualRevision) return;
             if (metadata is null) return;

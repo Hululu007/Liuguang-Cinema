@@ -20,8 +20,12 @@ public sealed class DoubanService : IDisposable
     private readonly SourceHttpClient _http;
     private readonly DatabaseService _database;
     private readonly SemaphoreSlim _requestLock = new(1, 1);
+    private readonly SemaphoreSlim _coverLock = new(3, 3);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<DoubanMetadata?>> _pending = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<DoubanMetadata?>> _pendingCovers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DoubanMetadata? Value, long ExpiresAt)> _coverMemory = new();
     private DateTimeOffset _lastRequest = DateTimeOffset.MinValue;
+    private long _nextCoverTick;
     private bool? _enabledCache;
     private DateTimeOffset _enabledCachedAt = DateTimeOffset.MinValue;
 
@@ -127,6 +131,149 @@ public sealed class DoubanService : IDisposable
         return _pending.GetOrAdd(key, _ => GetCoreAsync(key, title, item.Year, CancellationToken.None)).WaitAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Fast, cached cover-only lookup using Douban's lightweight JSON suggest endpoint (~100ms).
+    /// Used to automatically backfill missing or broken covers on list/search/home cards without
+    /// scraping full HTML pages or blocking behind the 900ms detail-metadata lock.
+    /// </summary>
+    public Task<DoubanMetadata?> GetCoverAsync(VodItem item, CancellationToken cancellationToken = default)
+    {
+        var title = PlaybackParsing.CleanTitle(item.Name);
+        var norm = Normalize(title);
+        if (norm.Length < 2) return Task.FromResult<DoubanMetadata?>(null);
+        var year = item.Year?.Trim() ?? string.Empty;
+        var key = $"{norm}|{year}";
+        if (_coverMemory.TryGetValue(key, out var hit) && hit.ExpiresAt > Environment.TickCount64)
+            return Task.FromResult(hit.Value);
+        return _pendingCovers.GetOrAdd(key, _ => GetCoverCoreAsync(key, title, year, CancellationToken.None)).WaitAsync(cancellationToken);
+    }
+
+    private async Task<DoubanMetadata?> GetCoverCoreAsync(string key, string title, string year, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!await IsEnabledAsync(cancellationToken).ConfigureAwait(false)) return null;
+            // Reuse full metadata cache if already present.
+            var fullCached = await _database.GetMetadataAsync(key, cancellationToken).ConfigureAwait(false);
+            if (fullCached is not null && fullCached.ExpiresAt > DateTimeOffset.UtcNow)
+            {
+                var fullMeta = ReadMetadata(fullCached.Json);
+                if (fullMeta is not null && !string.IsNullOrWhiteSpace(fullMeta.Picture))
+                {
+                    CacheCoverInMemory(key, fullMeta, 30 * 60_000L);
+                    return fullMeta;
+                }
+            }
+            var coverKey = "cover:v1:" + key;
+            var cached = await _database.GetMetadataAsync(coverKey, cancellationToken).ConfigureAwait(false);
+            if (cached is not null && cached.ExpiresAt > DateTimeOffset.UtcNow)
+            {
+                var meta = ReadMetadata(cached.Json);
+                CacheCoverInMemory(key, meta, meta is null ? 5 * 60_000L : 30 * 60_000L);
+                return meta;
+            }
+
+            await _coverLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var now = Environment.TickCount64;
+                var wait = Interlocked.Read(ref _nextCoverTick) - now;
+                if (wait is > 0 and <= 800) await Task.Delay((int)wait, cancellationToken).ConfigureAwait(false);
+                Interlocked.Exchange(ref _nextCoverTick, Environment.TickCount64 + 180);
+
+                var candidates = await FetchSuggestDirectAsync(title, cancellationToken).ConfigureAwait(false);
+                var best = PickBestCover(candidates, title, year);
+                if (best is null && title.Contains(' '))
+                {
+                    var shortTitle = title.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+                    if (Normalize(shortTitle).Length >= 2)
+                    {
+                        candidates = await FetchSuggestDirectAsync(shortTitle, cancellationToken).ConfigureAwait(false);
+                        best = PickBestCover(candidates, shortTitle, year);
+                    }
+                }
+                DoubanMetadata? result = best is null ? null : new DoubanMetadata
+                {
+                    SubjectId = best.Id,
+                    Title = best.Title,
+                    Picture = UpgradeDoubanCoverUrl(best.Picture)
+                };
+                var json = result is null ? string.Empty : JsonSerializer.Serialize(result, JsonUtil.Options);
+                var expiry = DateTimeOffset.UtcNow.Add(result is null ? TimeSpan.FromHours(4) : TimeSpan.FromDays(30));
+                await _database.SaveMetadataAsync(coverKey, json, expiry, cancellationToken).ConfigureAwait(false);
+                CacheCoverInMemory(key, result, result is null ? 5 * 60_000L : 30 * 60_000L);
+                return result;
+            }
+            finally { _coverLock.Release(); }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            CacheCoverInMemory(key, null, 60_000L);
+            return null;
+        }
+        finally { _pendingCovers.TryRemove(key, out _); }
+    }
+
+    private void CacheCoverInMemory(string key, DoubanMetadata? value, long ttlMs)
+    {
+        if (_coverMemory.Count >= 512) _coverMemory.Clear();
+        _coverMemory[key] = (value, Environment.TickCount64 + ttlMs);
+    }
+
+    private async Task<List<SubjectCandidate>> FetchSuggestDirectAsync(string title, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var url = "https://movie.douban.com/j/subject_suggest?q=" + Uri.EscapeDataString(title);
+        var headers = new Dictionary<string, string>(BrowserHeaders, StringComparer.OrdinalIgnoreCase)
+        {
+            ["Referer"] = "https://movie.douban.com/"
+        };
+        var json = await _http.GetStringAsync(url, headers, deadline.Token).ConfigureAwait(false);
+        return ParseSuggestJson(json);
+    }
+
+    internal static string UpgradeDoubanCoverUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+        var clean = url.Trim();
+        if (clean.StartsWith("//", StringComparison.Ordinal)) clean = "https:" + clean;
+        else if (clean.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) clean = "https://" + clean[7..];
+        if (clean.Contains("doubanio.com", StringComparison.OrdinalIgnoreCase))
+            clean = clean.Replace("/s_ratio_poster/", "/m_ratio_poster/", StringComparison.OrdinalIgnoreCase);
+        return clean;
+    }
+
+    private static SubjectCandidate? PickBestCover(IReadOnlyList<SubjectCandidate> candidates, string title, string year)
+    {
+        var best = candidates
+            .Where(c => !string.IsNullOrWhiteSpace(c.Picture))
+            .Select(candidate => new { Candidate = candidate, Score = Score(candidate, title, year) })
+            .OrderByDescending(item => item.Score)
+            .FirstOrDefault();
+        return best is not null && best.Score >= 80 ? best.Candidate : null;
+    }
+
+    private static List<SubjectCandidate> ParseSuggestJson(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Array) return [];
+        var result = new List<SubjectCandidate>();
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var type = ReadSubjectString(item, "type");
+            if (type.Length > 0 && !type.Equals("movie", StringComparison.OrdinalIgnoreCase) &&
+                !type.Equals("tv", StringComparison.OrdinalIgnoreCase)) continue;
+            result.Add(new SubjectCandidate(
+                ReadSubjectString(item, "id"),
+                ReadSubjectString(item, "title"),
+                ReadSubjectString(item, "year"),
+                ReadSubjectString(item, "img")));
+        }
+        return result.Where(item => item.Id.Length > 0 && item.Title.Length > 0).ToList();
+    }
+
     public async Task<DoubanMetadata?> GetCachedMetadataAsync(VodItem item, CancellationToken cancellationToken = default)
     {
         if (!await IsEnabledAsync(cancellationToken).ConfigureAwait(false)) return null;
@@ -196,7 +343,19 @@ public sealed class DoubanService : IDisposable
         var best = candidates.Select(candidate => new { Candidate = candidate, Score = Score(candidate, title, year) })
             .OrderByDescending(item => item.Score).FirstOrDefault();
         if (best is null || best.Score < 80) return null;
-        return await ReadSubjectAsync(best.Candidate, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ReadSubjectAsync(best.Candidate, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !string.IsNullOrWhiteSpace(best.Candidate.Picture))
+        {
+            return new DoubanMetadata
+            {
+                SubjectId = best.Candidate.Id,
+                Title = best.Candidate.Title,
+                Picture = UpgradeDoubanCoverUrl(best.Candidate.Picture)
+            };
+        }
     }
 
     private async Task<DoubanMetadata> ReadSubjectAsync(SubjectCandidate candidate, CancellationToken cancellationToken)
@@ -208,8 +367,8 @@ public sealed class DoubanService : IDisposable
         var rating = document.QuerySelector("strong[property='v:average']")?.TextContent.Trim()
             ?? document.QuerySelector("[property='v:average']")?.TextContent.Trim() ?? string.Empty;
         if (decimal.TryParse(rating, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var score)) rating = score.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
-        var picture = document.QuerySelector("meta[property='og:image']")?.GetAttribute("content")
-            ?? document.QuerySelector("#mainpic img")?.GetAttribute("src") ?? candidate.Picture;
+        var picture = UpgradeDoubanCoverUrl(document.QuerySelector("meta[property='og:image']")?.GetAttribute("content")
+            ?? document.QuerySelector("#mainpic img")?.GetAttribute("src") ?? candidate.Picture);
         var summary = document.QuerySelector("span[property='v:summary']")?.TextContent.Trim()
             ?? document.QuerySelector("meta[property='og:description']")?.GetAttribute("content") ?? string.Empty;
         summary = Regex.Replace(summary, @"\s+", " ");
@@ -227,17 +386,7 @@ public sealed class DoubanService : IDisposable
     {
         var url = "https://movie.douban.com/j/subject_suggest?q=" + Uri.EscapeDataString(title);
         var json = await ThrottledGetStringAsync(url, cancellationToken).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(json);
-        var result = new List<SubjectCandidate>();
-        foreach (var item in document.RootElement.EnumerateArray())
-        {
-            result.Add(new SubjectCandidate(
-                item.TryGetProperty("id", out var id) ? id.GetString() ?? string.Empty : string.Empty,
-                item.TryGetProperty("title", out var name) ? name.GetString() ?? string.Empty : string.Empty,
-                item.TryGetProperty("year", out var year) ? year.GetString() ?? string.Empty : string.Empty,
-                item.TryGetProperty("img", out var image) ? image.GetString() ?? string.Empty : string.Empty));
-        }
-        return result.Where(item => item.Id.Length > 0 && item.Title.Length > 0).ToList();
+        return ParseSuggestJson(json);
     }
 
     private async Task<List<SubjectCandidate>> SearchAsync(string title, CancellationToken cancellationToken)
@@ -304,7 +453,11 @@ public sealed class DoubanService : IDisposable
         return query["url"] ?? href;
     }
 
-    public void Dispose() => _requestLock.Dispose();
+    public void Dispose()
+    {
+        _requestLock.Dispose();
+        _coverLock.Dispose();
+    }
 
     private sealed record SubjectCandidate(string Id, string Title, string Year, string Picture);
 }

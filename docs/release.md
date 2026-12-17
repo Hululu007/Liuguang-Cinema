@@ -42,9 +42,10 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 ### 双端联动与 Android 发行
 
 - [Android 项目](https://github.com/binchen6/Liuguang-Cinema-Android)独立维护，放在本地 `Android` 子目录或通过参数 `-AndroidDirectory` 指向其他检出目录。电脑端不能依赖该目录才能构建。参照[构建与验证说明](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CONTRIBUTING.md)准备公开资源和 SDK。
-- 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包运行 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量。它不能覆盖物理适配器、真实 USB 网络、网卡切换和厂商后台策略。
+- 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包分别运行局域网与媒体 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`、USB 数据线 ADB 反向隧道 `-Cable` 与蓝牙中继 `-RadioRelaySerial <第二台模拟器>`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量（Android 17 模拟器需同时授予 `ACCESS_LOCAL_NETWORK`）。模拟器不能覆盖物理蓝牙适配器、网卡切换和厂商后台策略。
 - `scripts/test-android-cast.ps1` 接收 `-Serial`、`-AppDirectory`、`-FixtureDirectory` 和 `-Media`。用临时配置和自制样片检查双向投屏、重新选集、暂停和取回。以上两项设备脚本退出时恢复 `TV_DATA_ROOT`，清理本次启动的进程和临时邀请。启动蓝牙测试前检查两台模拟器的 `dumpsys bluetooth_manager` 均为 `ON` 且仍互相绑定。若日志出现 `Unable to connect to packet streamer`，先检查虚拟网络服务的临时目录与端口，再启动两台模拟器。只在绑定和授权范围内交换数据，密钥、登录状态和媒体凭据不得出现在日志或发布物中。
-- 按[四套布局与遥控路径](项目经验/专题/多端设计/Android与TV.md)和[验收表](项目经验/专题/多端设计/状态与验收.md)逐项验证。Android 3.0 单独创建草稿和标签，校验 CI 归档对应提交、签名、设备安装入口和配套原生源码。Windows 3.0.5 仍走下方 Windows 工作流。两端各自核对发行附件与摘要。
+- 按[四套布局与遥控路径](项目经验/专题/多端设计/Android与TV.md)和[验收表](项目经验/专题/多端设计/状态与验收.md)逐项验证。Android 独立发版。主分支通过后建空附件正式版草稿，再推新标签。核对标签 CI 归档的提交和摘要，用原发行证书签名，下载草稿复核 APK 与原生组件源码。Windows 3.0.6 走下方 Windows 工作流。
+- Android 补丁用 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom` 同时核对生产包名、更大的版本码和新旧平台证书。公开前在保留数据的手机与电视上实装。公开后用旧版在「我的 → 关于流光影院」实际检查，跟随发布页下载并由系统确认更新。记录 UID、首次安装时间、仓库、播放记录、收藏、偏好与绑定是否保留。关闭电脑同步，避免把重新同步计作原地保留。参见[双端 3.0.6 与 Android 3.0.2 复验](项目经验/复验/双端3.0.6与Android3.0.2-2026-12-17.md)与[3.0 到 3.0.1 的复验](项目经验/复验/Android3.0.1-2026-12-17.md)。
 
 ### 安装与升级
 

@@ -4,15 +4,19 @@ using TV.Services.Vod;
 
 namespace TV.Services.Link;
 
+internal enum LinkMedium { Lan, Usb, Bluetooth }
+
 /// <summary>One authenticated connection. Pending operations never cross a reconnect.</summary>
-internal sealed class LinkSession(Stream stream, CancellationToken lifetime, bool bluetooth = false) : IDisposable
+internal sealed class LinkSession(Stream stream, CancellationToken lifetime, LinkMedium medium = LinkMedium.Lan) : IDisposable
 {
-    internal bool Bluetooth { get; } = bluetooth;
+    internal LinkMedium Medium { get; } = medium;
+    internal bool Bluetooth => Medium==LinkMedium.Bluetooth;
+    internal bool Usb => Medium==LinkMedium.Usb;
     internal object CatalogStamp { get; } = new();
     internal CancellationToken Lifetime => _stop.Token;
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     private readonly SemaphoreSlim _writer = new(1, 1);
-    private readonly SemaphoreSlim _capacity = bluetooth ? new(3, 3) : new(6, 6);
+    private readonly SemaphoreSlim _capacity = medium==LinkMedium.Bluetooth ? new(3, 3) : new(6, 6);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private long _sequence;
     private volatile Dictionary<string, bool> _sites = new(StringComparer.Ordinal);
@@ -43,13 +47,13 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, boo
                 SyncStatus = "正在核对两台设备的记录…";
                 var rows = await sync.SnapshotAsync(scopes, token).ConfigureAwait(false);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(50));
+                timeout.CancelAfter(TimeSpan.FromSeconds(Bluetooth ? 45 : 25));
                 var id = Interlocked.Increment(ref _syncId);
                 var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _syncReply = reply;
                 await SendAsync(new { kind = "sync", id, scopes = (int)scopes, clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), rows }, timeout.Token).ConfigureAwait(false);
                 var frame = await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
-                if (frame.String("error") != "") throw new InvalidDataException("手机同步失败。");
+                if (frame.String("error") != "") throw new InvalidDataException("手机同步处理失败，将重新核对。");
                 if (frame.GetProperty("scopes").GetInt32() != (int)scopes) throw new InvalidDataException("同步范围已变化。");
                 var (count, deferred) = await sync.MergeAsync(scopes, rows, frame, token, binding).ConfigureAwait(false);
                 var phone = Math.Clamp(frame.GetProperty("applied").GetInt32(), 0, LinkSyncPolicy.Limit);
@@ -57,14 +61,34 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, boo
                 SyncStatus = $"{DateTime.Now:HH:mm:ss} 已同步 · 电脑更新 {count} 条 · 手机更新 {phone} 条" +
                     (deferred == 0 ? "" : $" · {deferred} 条等待仓库匹配或网络恢复");
             }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                SyncStatus = "同步超时，将自动重试";
+                Diagnostics.Log("联动同步超时");
+            }
+            catch (InvalidDataException ex)
+            {
+                SyncStatus = ex.Message.Contains("范围") ? "同步范围已变化，正在重新协商" : "同步数据需要重新核对";
+                Diagnostics.Log($"联动同步校验失败: {ex.Message}");
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                SyncStatus = "同步数据格式异常，将自动重试";
+                Diagnostics.Log($"联动同步数据异常: {ex.GetType().Name}");
+            }
+            catch (IOException ex)
+            {
+                SyncStatus = "连接中断，恢复后继续同步";
+                Diagnostics.Log($"联动同步连接中断: {ex.GetType().Name}");
+            }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
                 SyncStatus = "暂时无法完成同步，将自动重试";
                 Diagnostics.Log($"联动同步失败: {ex.GetType().Name}");
             }
             finally { _syncReply = null; }
-            if (await _syncSignal.WaitAsync(TimeSpan.FromSeconds(45), token).ConfigureAwait(false))
-                await Task.Delay(1200, token).ConfigureAwait(false);
+            if (await _syncSignal.WaitAsync(TimeSpan.FromSeconds(30), token).ConfigureAwait(false))
+                await Task.Delay(250, token).ConfigureAwait(false);
         }
     }
 
@@ -156,6 +180,10 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, boo
                     "unsupported" => "手机暂时无法读取这个站点，请在手机上检查仓库和目录权限。",
                     "timeout" => "手机读取超时，请检查站点网络后重试。",
                     "large" => "站点单页数据过大，请换一个分类或缩小搜索范围。",
+                    "permission" => "手机未授予读取权限，请在手机上允许后重试。",
+                    "debug" => "手机数据线调试未授权或已断开，请核对 USB 调试授权。",
+                    "bluetooth" => "手机蓝牙未就绪，请重新配对或切换连接方式。",
+                    "certificate" => "证书校验失败，请重新核对绑定关系。",
                     _ => "手机未能读取目录，请先在手机上检查该站点。"
                 });
             return response.GetProperty("data");

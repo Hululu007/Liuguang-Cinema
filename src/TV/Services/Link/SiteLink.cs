@@ -13,8 +13,8 @@ using TV.Services.Vod;
 
 namespace TV.Services.Link;
 
-/// <summary>Explicit private network / Bluetooth listeners. Android always initiates pinned TLS.</summary>
-internal sealed class SiteLink : IDisposable
+/// <summary>Separate LAN, USB loopback and Bluetooth listeners. Android always initiates pinned TLS.</summary>
+internal sealed partial class SiteLink : IDisposable
 {
     private sealed record State(bool Enabled = false, string Network = "", string Certificate = "",
         string Key = "", string Peer = "", LinkScope Scopes = LinkScope.None, bool Bluetooth = false, bool Usb = false);
@@ -60,13 +60,14 @@ internal sealed class SiteLink : IDisposable
     internal bool Paired { get { lock (_gate) return _state.Key.Length > 0; } }
     internal bool Connected => _session is { Ready: true };
     internal string Address { get { lock (_gate) return _network?.Address.ToString() ?? ""; } }
+    internal string SavedNetwork { get { lock (_gate) return _state.Network; } }
     internal bool Bluetooth { get { lock (_gate) return _state.Bluetooth; } }
     internal bool BluetoothStarting { get { lock (_gate) return _radio != null && _bluetooth == null && _radioProblem.Length == 0; } }
     internal bool BluetoothReady { get { lock (_gate) return _bluetooth != null; } }
     internal string BluetoothStatus { get { lock (_gate) return _bluetooth != null ? "蓝牙已就绪" :
         _radioProblem.Length > 0 ? _radioProblem : _radio != null ? "正在准备蓝牙…" : "蓝牙未开启"; } }
     internal bool Usb { get { lock (_gate) return _state.Usb; } }
-    internal bool BluetoothOnly { get { lock (_gate) return _state.Bluetooth && _state.Network.Length == 0; } }
+    internal bool BluetoothOnly { get { lock (_gate) return _state.Bluetooth && !_state.Usb && _state.Network.Length == 0; } }
     internal string CertificateId { get { lock (_gate) return _certificate is null ? "" : Fingerprint(); } }
     internal string Status
     {
@@ -74,10 +75,16 @@ internal sealed class SiteLink : IDisposable
         {
             lock (_gate)
             {
-                if (_session is { Ready: true } session) return $"已连接 {_state.Peer} · {(session.Bluetooth ? "蓝牙" : _state.Usb ? "数据线" : "局域网")} · {session.Count} 个站点";
+                if (_session is { Ready: true } session) return $"已连接 {_state.Peer} · {(session.Bluetooth ? "蓝牙" : session.Usb ? "数据线" : "局域网")} · {session.Count} 个站点";
                 if (_problem.Length > 0 && _bluetooth == null) return _problem;
                 if (!_state.Enabled) return "已关闭";
-                if (_listener is null && _bluetooth == null) return _state.Bluetooth ? BluetoothStatus : "请选择局域网或 USB 共享网络";
+                if (_listener is null && _bluetooth is null && !_cableReady)
+                {
+                    if (_state.Usb && _state.Bluetooth) return $"{CableStatus} · {BluetoothStatus}";
+                    if (_state.Usb) return CableStatus;
+                    if (_state.Bluetooth) return BluetoothStatus;
+                    return "请选择连接方式";
+                }
                 if (_state.Key.Length > 0) return $"等待 {_state.Peer} 自动重连";
                 return _expires > DateTimeOffset.UtcNow && _code.Length != 0
                     ? $"等待扫码 · 剩余 {(int)(_expires - DateTimeOffset.UtcNow).TotalSeconds + 1} 秒" : "尚未绑定手机";
@@ -97,6 +104,8 @@ internal sealed class SiteLink : IDisposable
         {
             var raw = SecretStore.Unprotect(File.ReadAllText(_path));
             _state = JsonSerializer.Deserialize<State>(raw) ?? throw new InvalidDataException();
+            // Older versions labelled a tethered LAN adapter as USB. Preserve that address as LAN.
+            if (_state.Usb && _state.Network.Length>0) _state=_state with { Usb=false };
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidDataException)
         {
@@ -144,7 +153,8 @@ internal sealed class SiteLink : IDisposable
             {
                 if (_disposed || !_state.Enabled) return;
                 if (_state.Bluetooth) StartBluetooth();
-                if (_listener is not null) return;
+                if (_state.Usb) { StartUsb(); return; }
+                if (_listener is not null || _state.Network.Length==0) return;
                 var selected = CastInterface.ReadAvailable().FirstOrDefault(item => item.Name == _state.Network);
                 if (selected is not null) Start(selected);
             }
@@ -160,7 +170,7 @@ internal sealed class SiteLink : IDisposable
         lock (_gate) saved = _state;
         var choices = CastInterface.ReadAvailable();
         var selected = choices.FirstOrDefault(item => item.Name == saved.Network);
-        if (saved.Network.Length == 0 && !saved.Bluetooth) selected = choices.FirstOrDefault();
+        if (saved.Network.Length == 0 && !saved.Bluetooth && !saved.Usb) selected = choices.FirstOrDefault();
         Configure(true, selected, saved.Bluetooth, saved.Usb, saved.Network);
     }
 
@@ -171,9 +181,13 @@ internal sealed class SiteLink : IDisposable
             lock (_gate)
             {
                 if (_disposed) return;
-                var name = network?.Name ?? savedNetwork ?? "";
+                // Keep the remembered LAN adapter while USB is selected; the cable
+                // listener is independent and must not erase the LAN preference.
+                var name = network?.Name ?? savedNetwork ?? (usb ? _state.Network : "");
+                if (usb) network = null;
                 if (enabled && _state.Enabled && name == _state.Network && _state.Usb == usb && bluetooth == _state.Bluetooth &&
-                    Equals(network?.Address, _network?.Address) && (!bluetooth || BluetoothReady)) return;
+                    Equals(network?.Address, _network?.Address) && (!bluetooth || BluetoothReady) &&
+                    (!usb || _cable!=null && !_cableWorker.IsCompleted)) return;
                 _problem = "";
                 if (!enabled)
                 {
@@ -184,6 +198,7 @@ internal sealed class SiteLink : IDisposable
                 {
                     _code = "";
                     Save(_state with { Enabled = true, Network = name, Bluetooth = bluetooth, Usb = usb });
+                    if (!usb || _cableWorker.IsCompleted) StopUsb();
                     if (!bluetooth) StopBluetooth();
                     else StartBluetooth();
                     if (!Equals(_network?.Address, network?.Address))
@@ -191,6 +206,7 @@ internal sealed class SiteLink : IDisposable
                         StopNetwork();
                         if (network != null) Start(network);
                     }
+                    if (usb) StartUsb();
                 }
             }
         }
@@ -268,7 +284,7 @@ internal sealed class SiteLink : IDisposable
                         stream.Dispose();
                         return;
                     }
-                    _ = HandleAsync(stream, certificate, true, token);
+                    _ = HandleAsync(stream, certificate, LinkMedium.Bluetooth, token);
                 }, deadline.Token).ConfigureAwait(false);
                 lock (_gate)
                 {
@@ -286,7 +302,7 @@ internal sealed class SiteLink : IDisposable
                 {
                     if (token.IsCancellationRequested) return;
                     _bluetooth = null;
-                    if (_network == null) _code = "";
+                    if (_network == null && !_cableReady) _code = "";
                     if (_session is { Bluetooth: true } bluetoothSession)
                     {
                         bluetoothSession.Dispose();
@@ -320,10 +336,10 @@ internal sealed class SiteLink : IDisposable
     {
         lock (_gate)
         {
-            if ((_listener is null && _bluetooth is null) || _state.Key.Length > 0) return "";
+            if ((_listener is null && _bluetooth is null && !_cableReady) || _state.Key.Length > 0) return "";
             _code = LinkWire.RandomKey();
             _expires = DateTimeOffset.UtcNow.AddMinutes(2);
-            var routes = (_bluetooth != null ? "&bt=1" : "") + (_network != null && _state.Usb ? "&usb=1" : "");
+            var routes = (_bluetooth != null ? "&bt=1" : "") + (_state.Usb && _cableReady ? "&cable=1" : "");
             return $"liuguang://site/v1?host={_network?.Address}&pin={Fingerprint()}&code={_code}&name={Uri.EscapeDataString(Environment.MachineName)}{routes}";
         }
     }
@@ -341,7 +357,8 @@ internal sealed class SiteLink : IDisposable
             _certificate?.Dispose();
             _certificate = null;
             if (_state.Enabled && _state.Bluetooth) StartBluetooth();
-            if (_state.Enabled && network != null) Start(network);
+            if (_state.Enabled && _state.Usb) StartUsb();
+            else if (_state.Enabled && network != null) Start(network);
         }
         Changed?.Invoke();
     }
@@ -371,14 +388,16 @@ internal sealed class SiteLink : IDisposable
         catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
     }
 
-    private async Task AcceptAsync(TcpListener listener, CastInterface network, X509Certificate2 certificate, CancellationToken token)
+    private async Task AcceptAsync(TcpListener listener, CastInterface? network, X509Certificate2 certificate, CancellationToken token)
     {
         try
         {
             while (!token.IsCancellationRequested)
             {
                 var client = await listener.AcceptTcpClientAsync(token).ConfigureAwait(false);
-                if (!network.Contains((client.Client.RemoteEndPoint as IPEndPoint)?.Address) || !_handshakes.Wait(0, CancellationToken.None))
+                var address=(client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                var allowed=network==null ? IPAddress.Loopback.Equals(address) && CableReady : network.Contains(address);
+                if (!allowed || !_handshakes.Wait(0, CancellationToken.None))
                 {
                     client.Dispose();
                     continue;
@@ -395,20 +414,24 @@ internal sealed class SiteLink : IDisposable
                     _handshakes.Release();
                     continue;
                 }
-                _ = HandleAsync(stream, certificate, false, token);
+                _ = HandleAsync(stream, certificate, network==null ? LinkMedium.Usb : LinkMedium.Lan, token);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException)
         {
             if (!token.IsCancellationRequested)
             {
-                lock (_gate) if (_listener == listener) ReportFailure(ex);
+                lock (_gate)
+                {
+                    if (_listener==listener) ReportFailure(ex);
+                    if (_cableListener==listener) { StopUsb(); _cableInfo="USB 监听已中断，请重试"; }
+                }
                 Changed?.Invoke();
             }
         }
     }
 
-    private async Task HandleAsync(Stream transport, X509Certificate2 certificate, bool bluetooth, CancellationToken token)
+    private async Task HandleAsync(Stream transport, X509Certificate2 certificate, LinkMedium medium, CancellationToken token)
     {
         LinkSession? session = null;
         var held = true;
@@ -416,13 +439,13 @@ internal sealed class SiteLink : IDisposable
         {
             using var stream = new LinkTlsStream(transport);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(bluetooth ? 30 : 12));
+            deadline.CancelAfter(TimeSpan.FromSeconds(medium==LinkMedium.Bluetooth ? 35 : 12));
             await stream.AuthenticateAsync(certificate, deadline.Token).ConfigureAwait(false);
             var challenge = LinkWire.RandomKey();
             await LinkWire.WriteAsync(stream, new { kind = "hello", version = 1, nonce = challenge }, deadline.Token).ConfigureAwait(false);
             var auth = await LinkWire.ReadAsync(stream, deadline.Token, 512 * 1024).ConfigureAwait(false);
             if (auth.String("kind") != "auth" || auth.GetProperty("version").GetInt32() != 1) return;
-            session = new LinkSession(stream, token, bluetooth);
+            session = new LinkSession(stream, token, medium);
             session.SetSites(auth);
             if (auth.TryGetProperty("scopes", out var value) && value.TryGetInt32(out var remote))
                 session.RemoteScopes = (LinkScope)remote & LinkScope.All;
@@ -506,6 +529,7 @@ internal sealed class SiteLink : IDisposable
 
     private void Stop()
     {
+        StopUsb();
         StopBluetooth();
         StopNetwork();
     }
@@ -534,7 +558,7 @@ internal sealed class SiteLink : IDisposable
         _listener?.Stop();
         _listener = null;
         _network = null;
-        if (_session is { Bluetooth: false } session)
+        if (_session is { Medium: LinkMedium.Lan } session)
         {
             session.Dispose();
             _session = null;
@@ -553,5 +577,7 @@ internal sealed class SiteLink : IDisposable
             Stop();
             _certificate?.Dispose();
         }
+        // Let a pending, bounded reverse removal finish before process exit. No waits inside _gate.
+        if (!_cableWorker.IsCompleted) _cableWorker.Wait(TimeSpan.FromMilliseconds(1500));
     }
 }

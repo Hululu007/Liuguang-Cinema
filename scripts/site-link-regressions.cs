@@ -288,6 +288,103 @@ internal static class SiteLinkRegressions
         catch (SiteUnavailableException) { check(fixture.Count == 1,"Changing a repository invalidates stale episode identifiers"); }
     }
 
+    // A scripted smart socket exercises parsing, no-rebind ownership and cleanup without
+    // starting SDK tools or selecting any device in ordinary release tests.
+    private sealed class AdbFixture
+    {
+        internal string Route = "";
+        internal int Added, Removed;
+        internal bool Deny;
+        internal string DenyReason = "unauthorized";
+        internal Task<Stream> Open(CancellationToken token) => Task.FromResult<Stream>(new Request(this));
+
+        private sealed class Request(AdbFixture fixture) : MemoryStream
+        {
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> memory,CancellationToken token=default)
+            {
+                token.ThrowIfCancellationRequested();
+                var command=System.Text.Encoding.ASCII.GetString(memory.Span);
+                if (command[..4]!= (command.Length-4).ToString("x4")) throw new InvalidDataException("ADB request length");
+                string reply;
+                if (fixture.Deny) reply="FAIL" + fixture.DenyReason.Length.ToString("x4") + fixture.DenyReason;
+                else switch (command[4..])
+                {
+                    case "reverse:list-forward":
+                        var list="host-12 tcp:41799 tcp:45670\n"+fixture.Route;
+                        reply="OKAY"+list.Length.ToString("x4")+list;
+                        break;
+                    case "reverse:forward:norebind:tcp:41767;tcp:41767":
+                        if (fixture.Route!="") throw new InvalidOperationException("Must never replace an existing mapping");
+                        fixture.Added++;
+                        fixture.Route="host-12 tcp:41767 tcp:41767\n";
+                        reply="OKAYOKAY000541767";
+                        break;
+                    case "reverse:killforward:tcp:41767":
+                        if (fixture.Route!="host-12 tcp:41767 tcp:41767\n") throw new InvalidOperationException("Unexpected USB removal");
+                        fixture.Removed++;
+                        fixture.Route="";
+                        reply="OKAYOKAY";
+                        break;
+                    default: throw new InvalidOperationException("Unexpected ADB command");
+                }
+                base.Write(System.Text.Encoding.ASCII.GetBytes(reply));
+                Position=0;
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    private static async Task CheckBridgeAsync(Action<bool,string> check,CancellationToken token)
+    {
+        var fixture=new AdbFixture { Deny=true };
+        var pipe=new UsbBridge(fixture.Open);
+        try { await pipe.EnsureAsync(token); throw new Exception("Expected denial"); }
+        catch (UsbBridge.NotReady denied) { check(denied.Message.Contains("授权"),"Unauthorized USB has a specific recovery prompt"); }
+        fixture.DenyReason="more than one device/emulator"; fixture.Added=0; fixture.Removed=0;
+        try { await pipe.EnsureAsync(token); throw new Exception("Expected multi-device rejection"); }
+        catch (UsbBridge.NotReady multiple) { check(multiple.Message.Contains("一台"),"Multiple USB devices have a clear single-device prompt"); }
+        fixture.DenyReason="unauthorized";
+        fixture.Deny=false;
+        fixture.Route="host-12 tcp:41767 tcp:45810\n";
+        try { await pipe.EnsureAsync(token); throw new Exception("Expected conflict"); }
+        catch (UsbBridge.NotReady) { }
+        await pipe.RemoveAsync(token);
+        check(fixture.Removed==0 && fixture.Added==0,"Preserve another application's USB reverse mapping");
+        fixture.Route="host-12 tcp:41767 tcp:41767\n";
+        await pipe.EnsureAsync(token);
+        await pipe.RemoveAsync(token);
+        check(fixture.Removed==0,"An existing identical mapping is not owned by this process");
+        fixture.Route="";
+        await pipe.EnsureAsync(token);
+        await pipe.EnsureAsync(token);
+        await pipe.RemoveAsync(token);
+        check(fixture.Added==1 && fixture.Removed==1,"One mapping for repeated checks, scoped USB cleanup");
+        await pipe.EnsureAsync(token);
+        fixture.Route="host-12 tcp:41767 tcp:45678\n";
+        try { await pipe.RemoveAsync(token); } catch (UsbBridge.NotReady) { }
+        check(fixture.Removed==1 && fixture.Route.Contains("45678"),"Changed USB mapping survives shutdown");
+    }
+
+    // Only built by the regression harness. Production always sends host:transport-usb.
+    private static async Task<Stream> EmulatorAsync(string serial,CancellationToken token)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(serial,@"\Aemulator-[0-9]{4,5}\z"))
+            throw new InvalidOperationException("The cable test requires an isolated emulator");
+        var socket=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp);
+        try
+        {
+            await socket.ConnectAsync(IPAddress.Loopback,5037,token);
+            var stream=new NetworkStream(socket,true);
+            var request="host:transport:"+serial;
+            await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(request.Length.ToString("x4")+request),token);
+            var status=new byte[4];
+            await stream.ReadExactlyAsync(status,token);
+            if (System.Text.Encoding.ASCII.GetString(status)!="OKAY") throw new InvalidDataException("Emulator offline");
+            return stream;
+        }
+        catch { socket.Dispose(); throw; }
+    }
+
     public static async Task RunAsync(Action<bool,string> check)
     {
         var peerDirectory = Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_DIR");
@@ -297,6 +394,11 @@ internal static class SiteLinkRegressions
         var link = services.SiteLink;
         var router = services.Vod;
         var device = peerDirectory != null && Environment.GetEnvironmentVariable("CINEMA_LINK_DEVICE") == "1";
+        var serial=device ? Environment.GetEnvironmentVariable("CINEMA_LINK_CABLE") : null;
+        var emulatedCable=!string.IsNullOrWhiteSpace(serial);
+        await CheckBridgeAsync(check,token);
+        var mock=new AdbFixture();
+        link.TestUsbTransport=mock.Open;
         await CheckSyncAsync(services,check,token);
         if (device) link.SetScopes(LinkScope.All);
         check(!link.Enabled && !link.Connected && !router.CanSearch(Site), "Link is opt-in and desktop limits remain intact");
@@ -322,9 +424,10 @@ internal static class SiteLinkRegressions
                 check(link.BluetoothReady && link.BluetoothOnly && link.Address == "", "Start authenticated RFCOMM-only listener: " + link.BluetoothStatus);
                 var radioCode = link.NewPairing();
                 check(Field(radioCode, "host") == "" && Field(radioCode,"bt") == "1", "Bluetooth enrollment has no network dependency");
-                link.Configure(true, Loop, bluetooth: true, usb: true);
+                link.Configure(true,null,bluetooth:true,usb:true);
+                await WaitAsync(()=>link.CableReady,token);
                 var mixed = link.NewPairing();
-                check(link.BluetoothReady && !link.BluetoothOnly && Field(mixed,"bt") == "1" && Field(mixed,"usb") == "1" &&
+                check(link.BluetoothReady && !link.BluetoothOnly && Field(mixed,"bt") == "1" && Field(mixed,"cable") == "1" && Field(mixed,"host")=="" &&
                     Field(mixed,"pin") == Field(radioCode,"pin"), "USB plus Bluetooth share one pinned identity");
             }
             finally
@@ -333,13 +436,35 @@ internal static class SiteLinkRegressions
             }
             check(!link.BluetoothReady && !link.PairingValid, "Disabling stops RFCOMM and revokes pending enrollment");
         }
-        link.Configure(true, Loop, usb: true);
+        link.Configure(true, Loop, usb:true);
+        await WaitAsync(()=>link.CableReady,token);
         var cable = link.NewPairing();
-        check(Field(cable, "usb") == "1" && !cable.Contains("bt="), "USB enrollment uses only the selected adapter");
-        link.Configure(true, Loop);
+        check(Field(cable,"cable")=="1" && Field(cable,"host")=="" && !cable.Contains("bt=") && link.Address=="" &&
+            link.SavedNetwork == Loop.Name, "Dedicated USB enrollment contains no network adapter or radio and preserves the saved LAN adapter");
+        link.Configure(true,Loop);
+        await link.CableStopped.WaitAsync(token);
+        check(mock.Route=="" && mock.Added>0 && mock.Removed==mock.Added,"Switching to LAN releases the USB mapping");
+        check(link.Address==Loop.Address.ToString() && link.SavedNetwork==Loop.Name,"LAN adapter is restored after USB");
+        link.Configure(true, Loop, usb:true);
+        await WaitAsync(()=>link.CableReady,token);
+        link.Configure(true,Loop);
+        link.Configure(true, Loop, usb:true);
+        await WaitAsync(()=>link.CableReady && mock.Route=="host-12 tcp:41767 tcp:41767\n",token);
+        check(mock.Added==mock.Removed+1,"Rapid USB/LAN switching waits for old mapping cleanup before installing a new one");
+        link.Configure(true,Loop);
+        await link.CableStopped.WaitAsync(token);
+        check(mock.Route=="" && mock.Removed==mock.Added,"Rapid channel switch leaves no stale USB mapping");
         var old = link.NewPairing();
-        check(!old.Contains("usb=") && Field(cable, "pin") == Field(old, "pin") && Field(cable, "code") != Field(old, "code"),
+        check(!old.Contains("cable=") && Field(cable, "pin") == Field(old, "pin") && Field(cable, "code") != Field(old, "code"),
             "Network transition changes enrollment code and retains the certificate");
+        if (emulatedCable)
+        {
+            link.TestUsbTransport = string.Equals(serial, "usb", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : ct => EmulatorAsync(serial!, ct);
+            link.Configure(true,null,usb:true);
+            await WaitAsync(()=>link.CableReady,token);
+        }
         var invite = link.NewPairing();
         check(invite.Length > 0 && invite != old && link.PairingValid, "Single pending QR with fresh key (" + link.Status + ")");
         var pin = Field(invite, "pin");
@@ -358,6 +483,8 @@ internal static class SiteLinkRegressions
                 {
                     await File.WriteAllTextAsync(handoff, invite.Replace("host=127.0.0.1", "host=10.0.2.2"), token);
                     await WaitAsync(() => link.Connected, token);
+                    if (emulatedCable) check(link.CurrentSession?.Usb==true && link.Address=="" && !link.Bluetooth,
+                        "ADB USB-only channel carries the authenticated Android session");
                     check(router.CanSearch(Site), "Android and Windows agree on site identity");
                     var remoteHome = await router.GetHomeAsync(Site, token);
                     check(remoteHome.Categories.Single().Id == "cinema", "Android home reaches the desktop router");
@@ -387,9 +514,15 @@ internal static class SiteLinkRegressions
                         if (Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_MEDIA") == "1")
                             await VerifyLinkedPlaybackAsync(services, resume, check, token);
                     }
-                    link.Configure(false, null);
-                    link.Configure(true, Loop);
-                    await WaitAsync(() => link.Connected, token);
+                    link.Configure(false,null);
+                    if (emulatedCable)
+                    {
+                        await link.CableStopped.WaitAsync(token);
+                        link.Configure(true,null,usb:true);
+                    }
+                    else link.Configure(true,Loop);
+                    await WaitAsync(()=>link.Connected,token);
+                    if (emulatedCable) check(link.CurrentSession?.Usb==true,"USB reconnect retains the binding and route");
                     check((await router.GetHomeAsync(Site, token)).List.Count > 0, "Android reconnects with the saved binding and reads again");
                 }
                 finally { File.Delete(handoff); }

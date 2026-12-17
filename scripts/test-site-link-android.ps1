@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
     [string]$AndroidDirectory = 'Android',
     [ValidatePattern('^emulator-[0-9]+$')][string]$RadioRelaySerial,
+    [switch]$Cable,
     [switch]$CaptureLink,
     [switch]$VerifyMedia
 )
@@ -21,14 +22,21 @@ if ((Invoke-LinkTestDevice shell getprop ro.kernel.qemu).Trim() -ne '1') { throw
 $apk = Join-Path $AndroidDirectory 'app/build/outputs/apk'
 Invoke-LinkTestDevice install -t -r (Join-Path $apk 'debug/app-debug.apk')
 Invoke-LinkTestDevice install -t -r (Join-Path $apk 'androidTest/debug/app-debug-androidTest.apk')
+if ($Cable -and $RadioRelaySerial) { throw "Select one transport per run." }
 $extra = @()
 $relay = $null
 $proc = $null
 $oldRoot = $env:TV_DATA_ROOT
 $oldMedia = $env:CINEMA_LINK_TEST_MEDIA
+$oldCable = $env:CINEMA_LINK_CABLE
 $oldDevice = $env:CINEMA_LINK_DEVICE
 $oldDir = $env:CINEMA_LINK_TEST_DIR
 try {
+    $env:CINEMA_LINK_CABLE = if ($Cable) { $Serial } else { $null }
+    if ($Cable) {
+        if (Invoke-LinkTestDevice reverse --list | Select-String ' tcp:41767 ') { throw "Test cable port in use" }
+        $extra += @('-e','cable','1')
+    }
     if ($RadioRelaySerial) {
         if ($RadioRelaySerial -eq $Serial -or ((adb -s $RadioRelaySerial shell getprop ro.kernel.qemu) | Out-String).Trim() -ne '1') {
             throw 'Use two different disposable emulators for the encrypted relay test.'
@@ -44,6 +52,7 @@ try {
         }
         Invoke-LinkTestDevice shell pm grant $package android.permission.BLUETOOTH_CONNECT
         adb -s $RadioRelaySerial shell pm grant $package android.permission.BLUETOOTH_CONNECT
+        adb -s $RadioRelaySerial shell pm grant $package android.permission.ACCESS_LOCAL_NETWORK 2>$null | Out-Null
         adb -s $RadioRelaySerial shell "run-as $package rm -f files/radio.ready"
         $relay = Start-Process -FilePath (Get-Command adb).Source -WindowStyle Hidden -PassThru -ArgumentList @(
             '-s',$RadioRelaySerial,'shell','am','instrument','-w','-r','-e','relay','1','-e','from',$from,
@@ -86,6 +95,10 @@ try {
     if ($proc.ExitCode -ne 0 -or !(Select-String -LiteralPath "$dir/android.log" -Pattern 'OK \(1 test\)' -Quiet)) {
         throw "Linked device test failed. Check $run."
     }
+    if ($Cable) {
+        if (Invoke-LinkTestDevice reverse --list | Select-String ' tcp:41767 ') { throw "USB mapping was not released" }
+        "PASS Cable over the emulator ADB transport, two sessions and release"
+    }
     if ($CaptureLink) {
         & adb -s $Serial exec-out run-as $package cat files/connected.png > "$dir/connected.png"
         if ($LASTEXITCODE -ne 0) { throw 'Missing paired capture.' }
@@ -97,6 +110,7 @@ try {
 finally {
     $env:TV_DATA_ROOT = $oldRoot
     $env:CINEMA_LINK_TEST_DIR = $oldDir
+    $env:CINEMA_LINK_CABLE = $oldCable
     $env:CINEMA_LINK_DEVICE = $oldDevice
     $env:CINEMA_LINK_TEST_MEDIA = $oldMedia
     foreach ($child in @($proc,$relay)) {

@@ -34,7 +34,15 @@
                           Foreground="{ThemeResource VermilionBrush}"
                           HorizontalAlignment="Center" VerticalAlignment="Center" />
         </Grid>
-        <TextBlock Grid.Row="2" Text="{Binding Status}" Style="{StaticResource BodyText}"
-                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        <Grid Grid.Row="2" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding Status}" Style="{StaticResource BodyText}" VerticalAlignment="Center"
+                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            <Button Grid.Column="1" Content="刷新二维码" Click="OnRefreshClick" Style="{StaticResource SecondaryButtonStyle}"
+                    VerticalAlignment="Center" AutomationProperties.Name="刷新二维码" />
+        </Grid>
     </Grid>
 </UserControl>
