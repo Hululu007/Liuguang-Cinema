@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$AppDirectory,
     [string]$OutputDirectory = 'artifacts/qa-page-smoke'
@@ -148,8 +148,8 @@ try {
     $linkGuide = Find-UiaByName $root '连接手机与使用指南'
     Activate-UiaElement $linkGuide '联动指南'
     foreach ($method in @(
-        @{ Name = '数据线'; Hint = '连接数据线，打开手机的「USB 网络共享」，再选新出现的网络。仅传输文件无法连接。' },
-        @{ Name = '蓝牙'; Hint = '在两端的系统蓝牙设置中配对，再在手机上选择这台电脑。无需连接同一网络。' },
+        @{ Name = '数据线'; Hint = '用数据线连接一台手机，打开「开发者选项 → USB 调试」，解锁并授权这台电脑。无需共享网络。' },
+        @{ Name = '蓝牙'; Hint = '先在系统蓝牙设置中配对，再用流光影院扫描下方二维码。无需同一网络。' },
         @{ Name = '局域网'; Hint = '手机和电脑连到同一路由器。电脑可以插网线，请避开访客网络。' }
     )) {
         $option = Find-UiaByName $root $method.Name
