@@ -1,10 +1,10 @@
 # 流光影院 · Liuguang Cinema
 
-[下载](https://github.com/binchen6/Liuguang-Cinema/releases) · [3.0.8 更新记录](docs/releases/release-3.0.8.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [九个使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md) · [项目经验](docs/项目经验/README.md) · [开发规则](AGENTS.md)
+[下载](https://github.com/binchen6/Liuguang-Cinema/releases) · [3.0.9 更新记录](docs/releases/release-3.0.9.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [九个使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md) · [项目经验](docs/项目经验/README.md) · [开发规则](AGENTS.md)
 
 流光影院是一款 Windows x64 桌面播放器。你可以播放本地文件，导入自己有权使用的点播仓库和直播列表，连接媒体服务器、网盘和哔哩哔哩，或把手机上的视频投到电脑。全新安装从空片库开始。
 
-配合 [Android 3.0.2](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest)，电脑可通过局域网、USB 数据线（ADB 反向本地回环，非 USB 网络共享）或经典蓝牙请求手机读取已授权的站点。视频仍在电脑上按本机设置播放。[查看连接与同步指南](docs/项目经验/专题/多端设计/安卓手机辅助读取.md)。
+配合 [Android 3.0.4](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest)，电脑可通过局域网、USB 数据线（ADB 反向本地回环，非 USB 网络共享）或经典蓝牙请求手机读取已授权的站点。视频仍在电脑上按本机设置播放。[查看连接与同步指南](docs/项目经验/专题/多端设计/安卓手机辅助读取.md)。
 
 [![流光影院 3.0.1 的点播首页](docs/assets/promo/01-hero-cinema.png)](docs/项目经验/专题/showcase.md)
 
@@ -52,8 +52,8 @@
 社区构建可能没有 Authenticode 签名。请对照同名的 `.sha256` 文件校验下载结果。若 Windows 发出提示，先核对下载来源和签名，详见[签名与系统提示](docs/项目经验/专题/smart-app-control.md)。
 
 ```powershell
-Get-FileHash .\TV-Setup-3.0.8-x64.exe -Algorithm SHA256
-Get-Content .\TV-Setup-3.0.8-x64.exe.sha256
+Get-FileHash .\TV-Setup-3.0.9-x64.exe -Algorithm SHA256
+Get-Content .\TV-Setup-3.0.9-x64.exe.sha256
 ```
 
 ---

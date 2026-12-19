@@ -38,10 +38,48 @@ internal static class SiteLinkRegressions
         foreach (var forbidden in new[] { "file:///test", "https://intranet/", "https://user:pass@example.org/box",
                          "https://example.org/box?key=abc", "http://10.0.0.1/file", "https://127.0.0.1:9443/secret" })
             check(!LinkSyncPolicy.PublicRepository(forbidden), "Private, local and credential-bearing subscriptions cannot be synchronized");
-        var repo = new ImportedRepository(Site.RepositoryUrl,"目录验收",new ConfigDocument { Sites = [Site] });
+        var sample = Enumerable.Range(1,80).Select(i => new SyncItem(1,$"https://example.org/repo{i}.json",1,Title:$"订阅{i}"))
+            .Concat(Enumerable.Range(1,700).Select(i => new SyncItem(2,$"work:{i}=part+1",1,Hash,$"作品{i}"))).ToArray();
+        check(sample.All(row => LinkSyncPolicy.Valid(row,LinkScope.All,2)), "Opaque IDs retain safe separators without carrying URLs");
+        var cursor = "";
+        var visited = new HashSet<string>();
+        for (var round = 0; round < 2; round++)
+        {
+            var (batch, remaining) = LinkSyncPolicy.Batch(sample.Reverse(),cursor);
+            check(batch.Count == Math.Min(LinkSyncPolicy.Limit,sample.Length - visited.Count) && !batch.Any(row => visited.Contains(row.Identity)),
+                "The last sync frame never wraps into an already acknowledged page");
+            check(batch.Count <= LinkSyncPolicy.Limit && JsonSerializer.SerializeToUtf8Bytes(new { rows = batch },JsonSerializerOptions.Web).Length < LinkWire.MaxBytes,
+                "Synchronization obeys both row and byte frame bounds");
+            foreach (var item in batch) visited.Add(item.Identity);
+            check(remaining == sample.Length - visited.Count,"The remaining count declines to zero at the page boundary");
+            cursor = batch[^1].Identity;
+        }
+        check(visited.Count == sample.Length,"Every subscription and record is eventually visited, not only the first batch");
+        var failed = LinkSyncPolicy.Rotate(sample.Where(row => row.Scope == 1),"",3);
+        var next = LinkSyncPolicy.Rotate(sample.Where(row => row.Scope == 1),failed[^1].Identity,3);
+        check(!next.Intersect(failed).Any(),"Three failed imports do not starve later repositories");
+        var heavy = Enumerable.Range(1,480).Select(i => new SyncItem(2,new string('字',500) + i,1,Hash,new string('片',160),new string('线',64),new string('集',96))).ToArray();
+        var (page, left) = LinkSyncPolicy.Batch(heavy,"");
+        var tail = LinkSyncPolicy.Batch(heavy,page[^1].Identity);
+        check(page.Count is > 0 and < 480 && tail.Rows.Count + tail.Remaining == left && !page.Intersect(tail.Rows).Any(),
+            "Escaped Unicode payloads are bounded before writing a frame and resume at the first unsent entry");
+        check(LinkSyncPolicy.Batch(sample, new string('f',64)) is { Rows.Count: 0, Remaining: 0 }, "An obsolete cursor ends the sweep");
+        check(LinkSyncPolicy.Batch([sample[0] with { At = 2 },sample[0]],"").Rows.Single().At == 2,
+            "Multiple revisions of one identity consume one slot and send the newest version");
+        foreach (var unsafeId in new[] { "https://example.org/work", "file:///private", "../private", "token=secret", "." })
+            check(!LinkSyncPolicy.PortableId(unsafeId),"Unsafe record identities remain local");
+        var repo = new ImportedRepository(Site.RepositoryUrl,"目录验收",new ConfigDocument { Sites = [Site] })
+            { ResolvedUrl = "https://mirror.example.org/final.json" };
         await db.SetSettingAsync("source.imports", JsonSerializer.Serialize(new[] {repo},JsonUtil.Options),token);
         await services.Config.InvalidateImportsCacheAsync(token);
-        check(LinkIdentity.Digest(services.Config.FindSite(Site.Key)!) == Hash, "Stored and in-memory repository identities agree");
+        check(LinkIdentity.Digest(services.Config.FindSite(Site.Key)!) == Hash, "Redirected subscriptions retain the same Android identity after reload");
+        var relative = new SourceSite { RepositoryUrl = Site.RepositoryUrl, Key = "relative", Type = 3, Api = "csp_NiuLai",
+            Jar = "./component.jar", Ext = JsonSerializer.SerializeToElement("./rules.json") };
+        TV.Services.Configuration.SourceConfigService.NormalizeLinks(new ConfigDocument { Sites = [relative] },
+            new Uri("https://mirror.example.org/folder/final.json"));
+        check(relative.Jar == "https://mirror.example.org/folder/component.jar" &&
+            relative.Ext.GetString() == "https://mirror.example.org/folder/rules.json" && relative.RepositoryUrl == Site.RepositoryUrl,
+            "Relative resources resolve against the redirect destination without changing subscription identity");
         var prefs = new TypePreferences { Scale = 113.42, Body = "Local Typeface", Caption = "My Subtitle Font" };
         await db.SetSettingAsync(TypePreferences.StorageKey,JsonSerializer.Serialize(prefs),token);
         var stamp = await db.GetSettingAsync(LinkSyncPolicy.ClockKey(TypePreferences.StorageKey),token);
@@ -99,6 +137,151 @@ internal static class SiteLinkRegressions
         check((await sync.MergeAsync(LinkScope.History,sent,reply,token,"second-device")).Applied == 1 &&
             (await db.GetHistoryEntryAsync(fresh.Id,token))?.PositionMs == 9100, "New device starts with independent sync acknowledgements");
         await db.DeleteHistoryAsync(fresh.Id,token);
+        await CheckSyncCapacityAsync(services, repo, check, token);
+    }
+
+    private static async Task CheckSyncCapacityAsync(AppServices services, ImportedRepository original,
+        Action<bool,string> check, CancellationToken token)
+    {
+        var db = services.Database;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 10_000;
+        var histories = Enumerable.Range(1,300).Select(i =>
+            new SyncItem(2,$"bulk-history-{i}",now,Hash,$"历史{i}","main","第1集",1000,100000)).ToList();
+        var favorites = Enumerable.Range(1,720).Select(i =>
+            new SyncItem(4,$"bulk-favorite-{i}",now,Hash,$"收藏{i}")).ToList();
+        var sites = new Dictionary<string,SourceSite> { [Hash] = Site };
+        var sync = new LinkSync(db, () => services.Config);
+        try
+        {
+            var reply = JsonSerializer.SerializeToElement(new { rows = histories },JsonSerializerOptions.Web);
+            check((await sync.MergeAsync(LinkScope.History,[],reply,token,"capacity")).Applied == 300 &&
+                (await db.GetHistoryAsync(token)).Count == 200 &&
+                (await db.GetHistoryAsync(DatabaseService.LinkQueryLimit,token)).Count(r => r.ReadRequest()?.VodId.StartsWith("bulk-history-",StringComparison.Ordinal) == true) == 300,
+                "All 300 incoming histories remain readable through the bounded link query while the UI stays at 200");
+            check((await db.ApplyLinkedAsync(favorites,sites,token)).Count == 720 &&
+                (await db.GetFavoritesAsync(token)).Count == 200,
+                "The library can retain 720 favorites without changing the default UI query");
+            var visited = new HashSet<string>();
+            for (var round = 0; round < 3; round++)
+            {
+                var batch = await sync.SnapshotAsync(LinkScope.Favorites,token);
+                if (round == 0) check(batch.SequenceEqual(await sync.SnapshotAsync(LinkScope.Favorites,token)),
+                    "An interrupted snapshot is retried without acknowledging its cursor");
+                if (round == 1) check(sync.PendingBatch == 0 && batch.Count < 480,
+                    "The 720-favorite sweep settles with a partial second frame");
+                if (round == 2) check(sync.PendingBatch > 0 && batch.Count == 480,
+                    "The next periodic sweep restarts after acknowledging the partial frame");
+                var bytes = batch.Sum(row => JsonSerializer.SerializeToUtf8Bytes(row,JsonSerializerOptions.Web).Length + 1);
+                check(batch.Count <= 480 && bytes <= 512 * 1024 &&
+                    JsonSerializer.SerializeToUtf8Bytes(new { rows = batch },JsonSerializerOptions.Web).Length < LinkWire.MaxBytes,
+                    "Real database snapshots obey the 480-row, 512-KiB rows and 2-MiB frame budgets");
+                foreach (var row in batch.Where(row => row.Id.StartsWith("bulk-favorite-",StringComparison.Ordinal))) visited.Add(row.Id);
+                sync.Delivered(batch);
+            }
+            check(visited.Count == 720,"All 720 favorites beyond the former SQL LIMIT 200 rotate onto the wire");
+            sync.Bind("new-peer",LinkScope.Favorites);
+            var reset = await sync.SnapshotAsync(LinkScope.Favorites,token);
+            check(reset.Count == 480 && sync.PendingBatch > 0,"A new binding gets the first page despite an unfinished previous sweep");
+            sync.Delivered(reset);
+            sync.Bind("new-peer",LinkScope.All);
+            check((await sync.SnapshotAsync(LinkScope.Favorites,token)).SequenceEqual(reset),
+                "A new scope starts with its own first page");
+
+            await db.DeleteSettingAsync("link.received.v1",token);
+            sync = new LinkSync(db, () => services.Config);
+            var first = await sync.SnapshotAsync(LinkScope.History | LinkScope.Favorites,token);
+            var keys = first.Select(row => row.Key).ToHashSet(StringComparer.Ordinal);
+            var outside = histories.First(row => !keys.Contains(row.Key));
+            var older = outside with { At = outside.At - 1, Position = 500 };
+            var stale = JsonSerializer.SerializeToElement(new { rows = new[] { older } },JsonSerializerOptions.Web);
+            check((await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,first,stale,token,"capacity")).Applied == 0 &&
+                (await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,outside.Id),token))?.PositionMs == 1000,
+                "An older local history outside the sent batch is compared against the complete local snapshot");
+            var seen = JsonSerializer.Deserialize<Dictionary<string,long>>((await db.GetSettingAsync("link.received.v1",token))!)!;
+            check(!seen.ContainsKey(older.Identity),"An unsent stale reply is not falsely acknowledged after a database rejection");
+            var writeRace = await db.ApplyLinkedAsync([older],sites,token);
+            check(writeRace.Count == 0 && writeRace.Accepted.Count == 0,
+                "The write-lock recheck does not acknowledge a reply rejected by a newer local database revision");
+            await db.DeleteHistoryAsync(DatabaseService.GetVodId(Site.Key,outside.Id),token);
+            check((await sync.MergeAsync(LinkScope.History,[],stale,token,"capacity")).Applied == 1,
+                "A revision never sent or accepted remains eligible after local removal instead of being falsely deduplicated");
+
+            // The full release suite also seeds unrelated, unshareable rows.
+            // Count only the *increase* caused by making this one key ambiguous.
+            await sync.SnapshotAsync(LinkScope.History | LinkScope.Favorites,token);
+            var excludedBeforeAmbiguity = sync.Excluded;
+            var peers = Enumerable.Range(1,6).Select(i => new SourceSite
+            {
+                RepositoryUrl = $"https://example.org/peer{i}.json", Key = Site.Key, Name = $"同键仓{i}",
+                Type = Site.Type, Api = Site.Api, Jar = Site.Jar, Ext = Site.Ext
+            }).ToArray();
+            var imports = new[] { original }.Concat(peers.Select(site =>
+                new ImportedRepository(site.RepositoryUrl,site.Name,new ConfigDocument { Sites = [site] }))).ToArray();
+            await db.SetSettingAsync("source.imports",JsonSerializer.Serialize(imports,JsonUtil.Options),token);
+            await services.Config.InvalidateImportsCacheAsync(token);
+            var otherHash = LinkIdentity.Digest(peers[0]);
+            check(otherHash != Hash,"Same site keys in different repositories have distinct real digests");
+            var a = new SyncItem(2,"cross-shared",now,Hash,"原仓历史","main","第1集",2000,100000);
+            var b = a with { Site = otherHash, Id = "cross-other", Title = "另一仓历史" };
+            var explicitRows = new[] { a, b, a with { Scope = 4 }, b with { Scope = 4 } };
+            var incoming = JsonSerializer.SerializeToElement(new { rows = explicitRows },JsonSerializerOptions.Web);
+            check((await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,[],incoming,token,"capacity")).Applied == 4,
+                "Explicit digests receive both histories and favorites even when seven repositories share the same key");
+            var snapshot = await sync.SnapshotAsync(LinkScope.History | LinkScope.Favorites,token);
+            check(sync.Excluded == excludedBeforeAmbiguity + 2 && !snapshot.Any(row => row.Id == "pc-17"),
+                "Unbound legacy history and favorite with a shared key are visibly excluded instead of assigned to the active repository");
+            var cross = (await db.GetFavoritesAsync(DatabaseService.LinkQueryLimit,token)).Single(row => row.Id == DatabaseService.GetVodId(Site.Key,a.Id));
+            var saved = JsonSerializer.Deserialize<VodItem>(cross.DataJson,JsonUtil.Options)!;
+            check(saved.LinkedSiteDigest == Hash && saved.Copy().LinkedSiteDigest == Hash,
+                "Verified favorite provenance persists in JSON and survives VodItem.Copy without carrying URLs or credentials");
+            var found = new Dictionary<string,string>();
+            for (var round = 0; round < 3; round++)
+            {
+                var batch = await sync.SnapshotAsync(LinkScope.History | LinkScope.Favorites,token);
+                check(sync.Excluded == excludedBeforeAmbiguity + 2 && !batch.Any(row => row.Id == "pc-17"),
+                    "Ambiguous legacy IDs stay out of each rotating history and favorite batch");
+                foreach (var row in batch.Where(row => row.Id.StartsWith("cross-",StringComparison.Ordinal))) found[row.Key] = row.Site;
+                sync.Delivered(batch);
+            }
+            check(explicitRows.All(row => found.GetValueOrDefault(row.Key) == row.Site),
+                "Bound records are exported under their exact original digest despite duplicate keys and a different active repository");
+            var later = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 1000;
+            var collision = new[] {
+                a with { Site = otherHash, At = now + 100, Position = 9000 },
+                a with { Scope = 4, Site = otherHash, At = now + 100 },
+                a with { Id = "pc-17", At = later, Position = 9000 },
+                a with { Scope = 4, Id = "pc-17", At = later } };
+            var blocked = JsonSerializer.SerializeToElement(new { rows = collision },JsonSerializerOptions.Web);
+            var rejected = await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,[],blocked,token,"capacity");
+            var existing = await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,a.Id),token);
+            check(rejected.Applied == 0 && rejected.Deferred == 4 && existing?.PositionMs == 2000 &&
+                existing.ReadRequest()?.LinkedSiteDigest == Hash &&
+                JsonSerializer.Deserialize<VodItem>((await db.GetFavoritesAsync(DatabaseService.LinkQueryLimit,token))
+                    .Single(row => row.Id == cross.Id).DataJson,JsonUtil.Options)?.LinkedSiteDigest == Hash &&
+                (await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,"pc-17"),token))?.PositionMs == 24120,
+                "Legacy key/id primary-key collisions cannot overwrite a different digest or unknown shared-key provenance");
+            seen = JsonSerializer.Deserialize<Dictionary<string,long>>((await db.GetSettingAsync("link.received.v1",token))!)!;
+            check(collision.All(row => !seen.ContainsKey(row.Identity)) &&
+                (await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,[],blocked,token,"capacity")).Deferred == 4,
+                "Rejected cross-repository collisions are not remembered as successful synchronization");
+            await db.DeleteHistoryAsync(DatabaseService.GetVodId(Site.Key,a.Id),token);
+            await db.SetFavoriteAsync(DatabaseService.GetVodId(Site.Key,a.Id),"","","Vod","","",false,token);
+            var retry = JsonSerializer.SerializeToElement(new { rows = collision.Take(2) },JsonSerializerOptions.Web);
+            check((await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,[],retry,token,"capacity")).Applied == 2 &&
+                (await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,a.Id),token))?.ReadRequest()?.LinkedSiteDigest == otherHash,
+                "A deferred digest can be imported after the conflicting legacy ID is explicitly removed");
+        }
+        finally
+        {
+            var ids = histories.Select(row => DatabaseService.GetVodId(Site.Key,row.Id))
+                .Concat(new[] { "cross-shared", "cross-other" }.Select(id => DatabaseService.GetVodId(Site.Key,id)));
+            foreach (var batch in ids.Chunk(200)) await db.DeleteHistoryAsync(batch,token);
+            foreach (var row in favorites.Concat(new[] { new SyncItem(4,"cross-shared",now), new SyncItem(4,"cross-other",now) }))
+                await db.SetFavoriteAsync(DatabaseService.GetVodId(Site.Key,row.Id),"","","Vod","","",false,token);
+            await db.SetSettingAsync("source.imports",JsonSerializer.Serialize(new[] { original },JsonUtil.Options),token);
+            await services.Config.InvalidateImportsCacheAsync(token);
+            await db.DeleteSettingAsync("link.received.v1",token);
+        }
     }
 
     private static async Task<SslStream> OpenAsync(string pin, string proofKey, string key, CancellationToken token)
@@ -128,6 +311,18 @@ internal static class SiteLinkRegressions
         try { using var unexpected = await OpenAsync(pin, proof, LinkWire.RandomKey(), token); }
         catch (Exception ex) when (ex is IOException or System.Security.Authentication.AuthenticationException) { return; }
         throw new InvalidOperationException("Unexpected link authentication");
+    }
+
+    private static async Task WaitForSweepAsync(SiteLink link, CancellationToken token)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(22));
+        while (true)
+        {
+            var state = link.SyncStatus;
+            if (state.Contains("已同步") && !state.Contains("分批")) return;
+            await Task.Delay(30,limit.Token);
+        }
     }
 
     private static async Task WaitAsync(Func<bool> condition, CancellationToken token)
@@ -293,6 +488,7 @@ internal static class SiteLinkRegressions
     private sealed class AdbFixture
     {
         internal string Route = "";
+        internal string LastTarget = "host-12 tcp:41767 tcp:41767\n";
         internal int Added, Removed;
         internal bool Deny;
         internal string DenyReason = "unauthorized";
@@ -313,14 +509,16 @@ internal static class SiteLinkRegressions
                         var list="host-12 tcp:41799 tcp:45670\n"+fixture.Route;
                         reply="OKAY"+list.Length.ToString("x4")+list;
                         break;
-                    case "reverse:forward:norebind:tcp:41767;tcp:41767":
+                    case string forward when forward.StartsWith("reverse:forward:norebind:tcp:41767;tcp:", StringComparison.Ordinal):
+                        if (!int.TryParse(forward.Split(':')[^1], out var port) || port is < 1 or > 65535)
+                            throw new InvalidOperationException("Invalid test listener");
                         if (fixture.Route!="") throw new InvalidOperationException("Must never replace an existing mapping");
                         fixture.Added++;
-                        fixture.Route="host-12 tcp:41767 tcp:41767\n";
+                        fixture.Route=fixture.LastTarget=$"host-12 tcp:41767 tcp:{port}\n";
                         reply="OKAYOKAY000541767";
                         break;
                     case "reverse:killforward:tcp:41767":
-                        if (fixture.Route!="host-12 tcp:41767 tcp:41767\n") throw new InvalidOperationException("Unexpected USB removal");
+                        if (fixture.Route!=fixture.LastTarget) throw new InvalidOperationException("Unexpected USB removal");
                         fixture.Removed++;
                         fixture.Route="";
                         reply="OKAYOKAY";
@@ -396,10 +594,18 @@ internal static class SiteLinkRegressions
         var device = peerDirectory != null && Environment.GetEnvironmentVariable("CINEMA_LINK_DEVICE") == "1";
         var serial=device ? Environment.GetEnvironmentVariable("CINEMA_LINK_CABLE") : null;
         var emulatedCable=!string.IsNullOrWhiteSpace(serial);
+        var largeLibrary = device && Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_PAGES") == "1";
         await CheckBridgeAsync(check,token);
+        link.TestIsolatedCable=true;
         var mock=new AdbFixture();
         link.TestUsbTransport=mock.Open;
         await CheckSyncAsync(services,check,token);
+        if (largeLibrary)
+        {
+            var local = Enumerable.Range(1,580).Select(i => new SyncItem(4,$"desktop-{i}",1,Hash,$"电脑批量{i}")).ToList();
+            var inserted = await services.Database.ApplyLinkedAsync(local,new Dictionary<string,SourceSite> { [Hash] = Site },token);
+            check(inserted.Count == local.Count,"An isolated desktop profile seeded 580 distinct favorites");
+        }
         if (device) link.SetScopes(LinkScope.All);
         check(!link.Enabled && !link.Connected && !router.CanSearch(Site), "Link is opt-in and desktop limits remain intact");
         check(!LinkIdentity.Eligible(new SiteUnavailableException("", "external-code-disabled")) &&
@@ -449,7 +655,7 @@ internal static class SiteLinkRegressions
         await WaitAsync(()=>link.CableReady,token);
         link.Configure(true,Loop);
         link.Configure(true, Loop, usb:true);
-        await WaitAsync(()=>link.CableReady && mock.Route=="host-12 tcp:41767 tcp:41767\n",token);
+        await WaitAsync(()=>link.CableReady && mock.Route==mock.LastTarget,token);
         check(mock.Added==mock.Removed+1,"Rapid USB/LAN switching waits for old mapping cleanup before installing a new one");
         link.Configure(true,Loop);
         await link.CableStopped.WaitAsync(token);
@@ -501,7 +707,16 @@ internal static class SiteLinkRegressions
                         "C# resolves the selected episode on the alternate line");
                     if (device)
                     {
-                        await WaitAsync(() => link.SyncStatus.Contains("已同步"), token);
+                        if (largeLibrary)
+                        {
+                            await WaitForSweepAsync(link,token);
+                            var library = await services.Database.GetFavoritesAsync(DatabaseService.LinkQueryLimit,token);
+                            var mobile = library.Count(row => row.Title.StartsWith("安卓批量",StringComparison.Ordinal));
+                            var desktop = library.Count(row => row.Title.StartsWith("电脑批量",StringComparison.Ordinal));
+                            check(mobile == 1020 && desktop == 580,
+                                $"Android and desktop drain 1600 distinct favorites before periodic sync (mobile={mobile}, desktop={desktop})");
+                        }
+                        else await WaitAsync(() => link.SyncStatus.Contains("已同步"), token);
                         var entry = await services.Database.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key, "42"), token);
                         check(entry?.PositionMs == 41412 && entry.ReadRequest()?.LinkedSiteDigest == Hash, "Android progress entered the Windows library");
                         var resume = entry!.CreateResumeRequest()!;
@@ -524,6 +739,13 @@ internal static class SiteLinkRegressions
                     await WaitAsync(()=>link.Connected,token);
                     if (emulatedCable) check(link.CurrentSession?.Usb==true,"USB reconnect retains the binding and route");
                     check((await router.GetHomeAsync(Site, token)).List.Count > 0, "Android reconnects with the saved binding and reads again");
+                    if (device)
+                    {
+                        // Reading the directory can finish before the new session has
+                        // acknowledged its first sync. Do not revoke a channel mid-sweep.
+                        await WaitForSweepAsync(link,token);
+                        check(link.Connected,"Android reconnect also finishes all pending synchronization pages before revocation");
+                    }
                 }
                 finally { File.Delete(handoff); }
                 return;

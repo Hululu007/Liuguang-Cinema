@@ -22,6 +22,7 @@ internal sealed partial class SiteLink : IDisposable
     private readonly string _path = Path.Combine(AppPaths.Root, "site-link.bin");
     private readonly object _gate = new();
     private readonly SemaphoreSlim _handshakes = new(4, 4);
+    private readonly SemaphoreSlim _syncWorker = new(1, 1);
     private State _state = new();
     private X509Certificate2? _certificate;
     private CastInterface? _network;
@@ -431,6 +432,21 @@ internal sealed partial class SiteLink : IDisposable
         }
     }
 
+    // A replacement channel can authenticate while the previous sync is
+    // unwinding. Keep the cursor and pending counters under a single owner.
+    private async Task SynchronizeAsync(LinkSession session, LinkScope scopes, string binding)
+    {
+        var token = session.Lifetime;
+        await _syncWorker.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            _sync.Bind(binding, scopes & session.RemoteScopes);
+            await session.SynchronizeAsync(_sync, scopes, binding).ConfigureAwait(false);
+        }
+        finally { _syncWorker.Release(); }
+    }
+
     private async Task HandleAsync(Stream transport, X509Certificate2 certificate, LinkMedium medium, CancellationToken token)
     {
         LinkSession? session = null;
@@ -474,7 +490,7 @@ internal sealed partial class SiteLink : IDisposable
             _handshakes.Release();
             held = false;
             Changed?.Invoke();
-            var worker = session.SynchronizeAsync(_sync, grant, certificate.GetCertHashString(HashAlgorithmName.SHA256));
+            var worker = SynchronizeAsync(session, grant, certificate.GetCertHashString(HashAlgorithmName.SHA256));
             try { await session.RunAsync().ConfigureAwait(false); }
             finally
             {

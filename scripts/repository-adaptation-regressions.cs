@@ -121,6 +121,22 @@ internal static class RepositoryAdaptationRegressions
         var wrappedHls = "http://127.0.0.1:9997/m3u8?url=" + Uri.EscapeDataString("https://media.example.invalid/index.m3u8?token=a%2Bb");
         check(AndroidHostMedia.TryGetHlsTarget(wrappedHls, out var hlsTarget) && hlsTarget.AbsoluteUri == "https://media.example.invalid/index.m3u8?token=a%2Bb",
             "The Android host HLS wrapper preserves the complete escaped upstream address");
+        const string hostPrefix = "http://127.0.0.1:9997/m3u8?url=";
+        const string signedMedia = "https://media.example.invalid/part%2Findex.m3u8?signature=a+b%2Fc%3D";
+        const string nestedMedia = signedMedia + "&expires=2576505600";
+        var encodedMedia = Convert.ToBase64String(Encoding.UTF8.GetBytes(nestedMedia));
+        check(AndroidHostMedia.TryGetHlsTarget(hostPrefix + signedMedia, out var rawMedia) && rawMedia.AbsoluteUri == signedMedia &&
+              AndroidHostMedia.TryGetHlsTarget(hostPrefix + Uri.EscapeDataString(nestedMedia), out var escapedMedia) && escapedMedia.AbsoluteUri == nestedMedia &&
+              AndroidHostMedia.TryGetHlsTarget(hostPrefix + encodedMedia, out var binaryMedia) && binaryMedia.AbsoluteUri == nestedMedia &&
+              AndroidHostMedia.TryGetHlsTarget(hostPrefix + encodedMedia.TrimEnd('=').Replace('+','-').Replace('/','_'), out var urlMedia) && urlMedia.AbsoluteUri == nestedMedia,
+            "HLS unwrapping decodes the outer layer once and preserves signed paths, literal plus and nested query fields");
+        check(new[] { "http://192.168.2.1/index.m3u8", "http://169.254.169.254/video", "http://[::ffff:10.0.0.2]/index.m3u8",
+                "http://player.lan./movie", "https://media.example.invalid/playlist#part", "https://media.example.invalid/a b",
+                "https://media.example.invalid/\\host", "https://media.example.invalid/" + new string('x', 16384) }
+            .All(inner => !AndroidHostMedia.TryGetHlsTarget(hostPrefix + Uri.EscapeDataString(inner), out _)) &&
+              !AndroidHostMedia.TryGetHlsTarget(hostPrefix.Replace("/m3u8", "/a/../m3u8") + signedMedia, out _) &&
+              !AndroidHostMedia.TryGetHlsTarget(hostPrefix + Uri.EscapeDataString(hostPrefix + signedMedia), out _),
+            "HLS envelopes reject non-public hosts, hidden paths, fragments, nested wrappers and oversized targets");
         check(!AndroidHostMedia.TryGetHlsTarget(wrappedHls.Replace("9997", "9998"), out _) &&
               !AndroidHostMedia.TryGetHlsTarget(wrappedHls.Replace("/m3u8?", "/proxy?"), out _) &&
               !AndroidHostMedia.TryGetHlsTarget(wrappedHls + "&decrypt=custom", out _),
@@ -305,8 +321,10 @@ internal static class RepositoryAdaptationRegressions
         {
             var persisted = (await restarted.GetRepositoriesAsync()).Single(s => s.Id == mirrorId).Document.Sites[0];
             check(persisted.Api == "csp_TestNew" && currentCache == SourceConfigService.HomeCatalogKey(persisted) &&
-                persisted.RepositoryUrl.StartsWith("https://brand-new-mirror.example.invalid/", StringComparison.Ordinal),
-                "Restart retains the latest site and effective repository origin");
+                persisted.RepositoryUrl == "https://original.example.invalid/repository" &&
+                (await restarted.GetImportsAsync()).Single(r => SourceConfigService.ComputeRepositoryId(r.Url) == mirrorId)
+                    .ResolvedUrl?.StartsWith("https://brand-new-mirror.example.invalid/", StringComparison.Ordinal) == true,
+                "Restart retains subscription identity and separately remembers the effective mirror");
         }
         handler.PauseNext = true;
         var previousRequest = config.LoadAsync(true);
@@ -391,8 +409,13 @@ internal static class RepositoryAdaptationRegressions
                 await ThrowsAsync<SiteUnavailableException>(() => nativeOnly.ResolvePlayAsync(external, "原线", "https://user:secret@example.invalid/media.mp4")),
                 "C# direct playback does not accept external loopback proxies or embedded credentials");
             var wrapper = "http://127.0.0.1:9997/m3u8?url=" + Uri.EscapeDataString("https://media.example.invalid/index.m3u8");
-            check((await nativeOnly.ResolvePlayAsync(external, "原线", wrapper)).Url == "https://media.example.invalid/index.m3u8",
-                "The exact Android host HLS wrapper is mapped to its public target in C# without contacting that host");
+            external.Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> {
+                ["User-Agent"] = "TestPlayer", ["Cookie"] = "fixture", ["Authorization"] = "test", ["X-Api-Key"] = "test"
+            });
+            var unwrapped = await nativeOnly.ResolvePlayAsync(external, "原线", wrapper);
+            check(unwrapped.Url == "https://media.example.invalid/index.m3u8" && unwrapped.UseHttpProxy &&
+                unwrapped.ReplaceHeaders && unwrapped.Headers.Count == 1 && unwrapped.Headers["User-Agent"] == "TestPlayer",
+                "The Android host HLS wrapper maps to its public target without forwarding site or player credentials");
         }
         check(await ThrowsAsync<InvalidDataException>(() => Task.FromResult(AndroidAppVodProvider.Decrypt("invalid", AppFixture.Key, AppFixture.Key))), "AES decoder rejects malformed ciphertext");
         var jsonText = "{\"list\":[{\"vod_id\":\"v1\"}]}";

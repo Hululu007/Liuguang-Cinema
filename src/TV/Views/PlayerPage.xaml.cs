@@ -267,10 +267,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         };
         AddHandler(PointerPressedEvent, new PointerEventHandler(OnVideoPointerPressed), true);
         _hideTimer.Tick += OnHideTimer;
-        ControlsLayer.LostFocus += (_, _) =>
-        {
-            if (IsLoaded && _controlsVisible && !_hideTimer.IsRunning) EnsureHideTimerArmed();
-        };
+        ControlsLayer.GotFocus += OnChromeGotFocus;
+        CompactPlaybackControls.GotFocus += OnChromeGotFocus;
+        ControlsLayer.LostFocus += OnChromeLostFocus;
+        CompactPlaybackControls.LostFocus += OnChromeLostFocus;
 
         _osdTimer = DispatcherQueue.CreateTimer();
         _osdTimer.Interval = TimeSpan.FromMilliseconds(1400);
@@ -3103,8 +3103,28 @@ public sealed partial class PlayerPage : Page, IDisposable
         _sourceDialog is not null || _onlineSubtitleDialog is not null || _danmakuSearchDialog is not null ||
         _bilibiliLoginDialog is not null || _cloudLoginDialog is not null || _colorPromptDialog is not null || _liveGuide is not null;
 
+    private void OnChromeGotFocus(object sender, RoutedEventArgs args)
+    {
+        // A keyboard user can reach a button while composition is still hiding
+        // it. Reverse that hide now, before its completion collapses the layer.
+        if (IsLoaded && !_controlsVisible && args.OriginalSource is FrameworkElement { FocusState: FocusState.Keyboard })
+            ShowControls();
+    }
+
+    private void OnChromeLostFocus(object sender, RoutedEventArgs args)
+    {
+        if (IsLoaded && _controlsVisible) EnsureHideTimerArmed();
+    }
+
     private void OnHideTimer(DispatcherQueueTimer sender, object args)
     {
+        if (IsLoaded && XamlRoot is { } root && FocusManager.GetFocusedElement(root) is
+            FrameworkElement { FocusState: FocusState.Keyboard } focused && IsInsideControls(focused) &&
+            ReferenceEquals(VisualTreeHelpers.FindAncestor<PlayerPage>(focused), this))
+        {
+            if (!_controlsVisible) ShowControls();
+            return;
+        }
         if (!_controlsVisible)
         {
             if (HasPhysicalWakeMovement()) ShowControls(fromPointerMove: true);
@@ -3112,8 +3132,6 @@ public sealed partial class PlayerPage : Page, IDisposable
             return;
         }
         if (!ViewModel.IsPlaying || ViewModel.IsMusicMode) return;
-        if (XamlRoot != null && FocusManager.GetFocusedElement(XamlRoot) is
-            FrameworkElement { FocusState: FocusState.Keyboard } focused && IsInsideControls(focused)) return;
         if (AnyFlyoutOpen() || ProgressRow.IsScrubbing || IsCursorOverControls())
         {
             // Capture, flyout dismissal and layout changes can suppress a routed PointerExited.

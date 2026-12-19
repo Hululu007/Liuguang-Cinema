@@ -17,7 +17,7 @@ namespace TV
 internal static class WindowPlaybackAudio
 {
     internal static bool ToMemory { get; } = Environment.GetEnvironmentVariable("TV_QA_PCM") == "1" &&
-        Environment.GetEnvironmentVariable("TV_QA_SITE") is ("CloudFixture" or "Qmdj" or "AiGua" or "Aiyf" or "DMmodu" or "giri" or "JPian" or "RepositorySync" or "CoverLoading" or "SeedVerification" or "SportsSchedule" or "RenderedCatalog" or "DesktopLayout" or "DesktopRoundTrip") &&
+        Environment.GetEnvironmentVariable("TV_QA_SITE") is ("CloudFixture" or "Qmdj" or "AiGua" or "Aiyf" or "DMmodu" or "giri" or "JPian" or "RepositorySync" or "CoverLoading" or "CoverReuse" or "SeedVerification" or "SportsSchedule" or "RenderedCatalog" or "DesktopLayout" or "DesktopRoundTrip") &&
         Environment.GetEnvironmentVariable("TV_QA_EXPECT_UNAVAILABLE") != "1" &&
         Environment.GetEnvironmentVariable("TV_DATA_ROOT") is { Length: > 0 } root &&
         File.Exists(Path.Combine(root, "winui-qa.fixture"));
@@ -405,9 +405,9 @@ public sealed partial class MainWindow
             await CheckSeedVerificationAsync(root);
             return;
         }
-        if (key == "CoverLoading")
+        if (key is "CoverLoading" or "CoverReuse")
         {
-            await CheckCoversAsync(root);
+            await CheckCoversAsync(root, key == "CoverReuse");
             return;
         }
         if (key == "RenderedCatalog")
@@ -1559,6 +1559,22 @@ namespace TV.Views
                     var right = MediaControls.TransformToVisual(this).TransformPoint(default).X;
                     if (left + 4 > center || center + TransportControls.ActualWidth + 4 > right)
                         throw new InvalidOperationException("player control groups overlap");
+                    // Focus can arrive between the idle timer and composition's
+                    // hide completion. Exercise that overlap deterministically.
+                    if (!_controlsVisible) ShowControls();
+                    if (MotionService.CanAnimate)
+                    {
+                        HideControlsNow();
+                        if (!mute.Focus(Microsoft.UI.Xaml.FocusState.Keyboard))
+                            throw new InvalidOperationException("keyboard focus unavailable during hide");
+                        await Task.Delay(230, token);
+                        write(new { focusDuringHide = mute.FocusState.ToString(), visible = _controlsVisible,
+                            hitTesting = ControlsLayer.IsHitTestVisible });
+                        if (!_controlsVisible || !ControlsLayer.IsHitTestVisible ||
+                            ControlsLayer.Visibility != Microsoft.UI.Xaml.Visibility.Visible ||
+                            mute.FocusState != Microsoft.UI.Xaml.FocusState.Keyboard)
+                            throw new InvalidOperationException("player hid the keyboard-focused control");
+                    }
                     if (!mute.Focus(Microsoft.UI.Xaml.FocusState.Keyboard))
                         throw new InvalidOperationException("keyboard focus unavailable");
                     _lastPointerActivityTick = Environment.TickCount64 - HideIdleMs - 1;

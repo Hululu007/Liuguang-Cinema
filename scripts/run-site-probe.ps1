@@ -44,63 +44,73 @@ $ref = Get-ChildItem '.dotnet/packs/Microsoft.NETCore.App.Ref' -Directory |
 $platformReferences = Get-ChildItem (Join-Path $ref.FullName 'ref/net10.0') -Filter '*.dll' |
     ForEach-Object { '/reference:"{0}"' -f $_.FullName }
 $assembly = Join-Path $app "SiteAudit-$([guid]::NewGuid().ToString('N')).dll"
-$responseFile = Join-Path $report 'compiler.rsp'
-$arguments = @('/nologo','/target:exe','/nullable:enable','/langversion:latest',
-    ('/out:"{0}"' -f $assembly), ('/reference:"{0}/TV.dll"' -f $app),
-    ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app))
-$arguments + $platformReferences + ('"{0}/site-probe.cs"' -f $PSScriptRoot) |
-    Set-Content -LiteralPath $responseFile -Encoding UTF8
+Import-Module "$PSScriptRoot/WorkspaceStorage.psm1"
+$run = New-CinemaTestRun -Purpose site-probe
+$oldRoot = $env:TV_DATA_ROOT
 try {
-    & $dotnet ".dotnet/sdk/$sdk/Roslyn/bincore/csc.dll" /noconfig "@$responseFile"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $hostArguments = @('exec', '--runtimeconfig', "$app/TV.runtimeconfig.json", '--depsfile', "$app/TV.deps.json",
-        $assembly, $Config, (Join-Path $report 'profile')) + $SiteKey
-    foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
-    if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
-    foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
-    if ($AllowExternal) { $hostArguments += '--allow-external' }
-    if ($RoutesOnly) { $hostArguments += '--routes-only' }
-    if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
-    if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
-    if ($SearchTerm) { $hostArguments += "--search-term=$SearchTerm" }
-    $hostArguments += "--request-timeout=$RequestTimeoutSeconds"
-    if ($LiveChannel) { $hostArguments += "--live-channel=$LiveChannel" }
-    if ($VodId) { $hostArguments += "--vod-id=$VodId" }
-    $hostArguments += "--episode-index=$EpisodeIndex"
-    if ($DecodeSample) { $hostArguments += '--decode-sample' }
-    if ($AllLines) { $hostArguments += '--all-lines' }
-    if ($DecodeAllLines) { $hostArguments += '--decode-all-lines' }
-    $previousErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $probeStartedAt = [DateTimeOffset]::UtcNow
-    & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
-    $probeExitCode = $LASTEXITCODE
-    $ErrorActionPreference = $previousErrorActionPreference
-    $engineJar = Join-Path $app 'runtime/catvod-engine.jar'
-    $validRecords = 0
-    $parseErrors = 0
-    foreach ($line in Get-Content -LiteralPath (Join-Path $report 'probe.jsonl')) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        try {
-            $record = $line | ConvertFrom-Json -ErrorAction Stop
-            $fields = @($record.PSObject.Properties.Name)
-            if (@('Key','Home','Category','Search','Detail','Play') | Where-Object { $_ -notin $fields }) { $parseErrors++ }
-            else { $validRecords++ }
+    $env:TV_DATA_ROOT = Join-Path $run.Path 'profile'
+    $testBuild = Join-Path $run.Path 'SiteAudit.dll'
+    $responseFile = Join-Path $run.Path 'compiler.rsp'
+    $arguments = @('/nologo','/target:exe','/nullable:enable','/langversion:latest',
+        ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app),
+        ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app))
+    $arguments + $platformReferences + ('"{0}/site-probe.cs"' -f $PSScriptRoot) |
+        Set-Content -LiteralPath $responseFile -Encoding UTF8
+    try {
+        & "$PSScriptRoot/Build-RegressionTool.ps1" -Tool site-probe -Dotnet $dotnet -Compiler ".dotnet/sdk/$sdk/Roslyn/bincore/csc.dll" -ResponseFile $responseFile -OutputFile $testBuild
+        [IO.File]::Copy($testBuild,$assembly,$false)
+        $hostArguments = @('exec', '--runtimeconfig', "$app/TV.runtimeconfig.json", '--depsfile', "$app/TV.deps.json",
+            $assembly, $Config, $env:TV_DATA_ROOT) + $SiteKey
+        foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
+        if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
+        foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
+        if ($AllowExternal) { $hostArguments += '--allow-external' }
+        if ($RoutesOnly) { $hostArguments += '--routes-only' }
+        if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
+        if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
+        if ($SearchTerm) { $hostArguments += "--search-term=$SearchTerm" }
+        $hostArguments += "--request-timeout=$RequestTimeoutSeconds"
+        if ($LiveChannel) { $hostArguments += "--live-channel=$LiveChannel" }
+        if ($VodId) { $hostArguments += "--vod-id=$VodId" }
+        $hostArguments += "--episode-index=$EpisodeIndex"
+        if ($DecodeSample) { $hostArguments += '--decode-sample' }
+        if ($AllLines) { $hostArguments += '--all-lines' }
+        if ($DecodeAllLines) { $hostArguments += '--decode-all-lines' }
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $probeStartedAt = [DateTimeOffset]::UtcNow
+        & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
+        $probeExitCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousErrorActionPreference
+        $engineJar = Join-Path $app 'runtime/catvod-engine.jar'
+        $validRecords = 0
+        $parseErrors = 0
+        foreach ($line in Get-Content -LiteralPath (Join-Path $report 'probe.jsonl')) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try {
+                $record = $line | ConvertFrom-Json -ErrorAction Stop
+                $fields = @($record.PSObject.Properties.Name)
+                if (@('Key','Home','Category','Search','Detail','Play') | Where-Object { $_ -notin $fields }) { $parseErrors++ }
+                else { $validRecords++ }
+            }
+            catch { $parseErrors++ }
         }
-        catch { $parseErrors++ }
+        [ordered]@{
+            startedAtUtc = $probeStartedAt.ToString('o')
+            finishedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
+            exitCode = $probeExitCode
+            recordCount = $validRecords
+            parseErrors = $parseErrors
+            decodeMode = if ($DecodeSample -or $DecodeAllLines) { 'software/dummy' } else { 'none' }
+            appDirectory = $app
+            engineSha256 = if (Test-Path -LiteralPath $engineJar) { (Get-FileHash -LiteralPath $engineJar -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'run-result.json') -Encoding utf8
+        exit $probeExitCode
     }
-    [ordered]@{
-        startedAtUtc = $probeStartedAt.ToString('o')
-        finishedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
-        exitCode = $probeExitCode
-        recordCount = $validRecords
-        parseErrors = $parseErrors
-        decodeMode = if ($DecodeSample -or $DecodeAllLines) { 'software/dummy' } else { 'none' }
-        appDirectory = $app
-        engineSha256 = if (Test-Path -LiteralPath $engineJar) { (Get-FileHash -LiteralPath $engineJar -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'run-result.json') -Encoding utf8
-    exit $probeExitCode
-}
-finally {
-    if (Test-Path -LiteralPath $assembly) { Remove-Item -LiteralPath $assembly }
+    finally {
+        if (Test-Path -LiteralPath $assembly) { Remove-Item -LiteralPath $assembly }
+    }
+} finally {
+    $env:TV_DATA_ROOT = $oldRoot
+    Close-CinemaTestRun -Run $run
 }

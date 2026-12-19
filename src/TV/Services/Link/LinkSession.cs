@@ -40,26 +40,49 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         if (scopes == 0) { SyncStatus = "在电脑上选择同步内容"; return; }
         scopes &= RemoteScopes;
         if (scopes == 0) { SyncStatus = "请在安卓端也开启对应类别"; return; }
+        var sendRows = true;
+        var requestRows = true;
+        var previousPending = int.MaxValue;
+        var burst = 0;
+        int updatedDesktop = 0, updatedPhone = 0, waiting = 0;
         while (!token.IsCancellationRequested)
         {
+            var advance = false;
             try
             {
                 SyncStatus = "正在核对两台设备的记录…";
-                var rows = await sync.SnapshotAsync(scopes, token).ConfigureAwait(false);
+                var rows = sendRows ? await sync.SnapshotAsync(scopes, token).ConfigureAwait(false) : new List<SyncItem>();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(Bluetooth ? 45 : 25));
                 var id = Interlocked.Increment(ref _syncId);
                 var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _syncReply = reply;
-                await SendAsync(new { kind = "sync", id, scopes = (int)scopes, clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), rows }, timeout.Token).ConfigureAwait(false);
+                await SendAsync(new { kind = "sync", id, scopes = (int)scopes, clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), skipReplyRows = !requestRows, rows }, timeout.Token).ConfigureAwait(false);
                 var frame = await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
                 if (frame.String("error") != "") throw new InvalidDataException("手机同步处理失败，将重新核对。");
                 if (frame.GetProperty("scopes").GetInt32() != (int)scopes) throw new InvalidDataException("同步范围已变化。");
-                var (count, deferred) = await sync.MergeAsync(scopes, rows, frame, token, binding).ConfigureAwait(false);
                 var phone = Math.Clamp(frame.GetProperty("applied").GetInt32(), 0, LinkSyncPolicy.Limit);
-                deferred += Math.Clamp(frame.GetProperty("deferred").GetInt32(), 0, LinkSyncPolicy.Limit);
-                SyncStatus = $"{DateTime.Now:HH:mm:ss} 已同步 · 电脑更新 {count} 条 · 手机更新 {phone} 条" +
-                    (deferred == 0 ? "" : $" · {deferred} 条等待仓库匹配或网络恢复");
+                var phoneDeferred = Math.Clamp(frame.GetProperty("deferred").GetInt32(), 0, LinkSyncPolicy.Limit);
+                var phonePending = frame.TryGetProperty("remaining", out var remaining) && remaining.TryGetInt32(out var n) ? Math.Clamp(n,0,100_000) : 0;
+                var phoneExcluded = frame.TryGetProperty("excluded", out var excluded) && excluded.TryGetInt32(out var e) ? Math.Clamp(e,0,100_000) : 0;
+                var paged = frame.TryGetProperty("paged", out var flag) && flag.ValueKind == JsonValueKind.True;
+                var (count, deferred) = await sync.MergeAsync(scopes, rows, frame, token, binding).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (sendRows) sync.Delivered(rows);
+                updatedDesktop += count;
+                updatedPhone += phone;
+                waiting += deferred + phoneDeferred;
+                var pending = sync.PendingBatch + phonePending;
+                SyncStatus = $"{DateTime.Now:HH:mm:ss} 已同步 · 电脑更新 {updatedDesktop} 条 · 手机更新 {updatedPhone} 条" +
+                    (waiting == 0 ? "" : $" · {waiting} 条等待仓库匹配、网络或容量恢复") +
+                    (pending == 0 ? "" : $" · {pending} 条待后续分批核对") +
+                    (sync.Excluded + phoneExcluded == 0 ? "" : $" · {sync.Excluded + phoneExcluded} 条不符合安全同步范围");
+                // Older peers report a rotating queue. Only drain bounded, shrinking
+                // sweeps, and stop asking a finished side to repeat its first page.
+                advance = paged && pending > 0 && pending < previousPending && ++burst < 32;
+                previousPending = pending;
+                sendRows = sync.PendingBatch > 0;
+                requestRows = phonePending > 0;
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
@@ -87,6 +110,14 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
                 Diagnostics.Log($"联动同步失败: {ex.GetType().Name}");
             }
             finally { _syncReply = null; }
+            if (advance)
+            {
+                await Task.Delay(Bluetooth ? 500 : 250, token).ConfigureAwait(false);
+                continue;
+            }
+            sendRows = requestRows = true;
+            previousPending = int.MaxValue;
+            burst = updatedDesktop = updatedPhone = waiting = 0;
             if (await _syncSignal.WaitAsync(TimeSpan.FromSeconds(30), token).ConfigureAwait(false))
                 await Task.Delay(250, token).ConfigureAwait(false);
         }

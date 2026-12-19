@@ -13,11 +13,16 @@ namespace TV.Services.Link;
 internal sealed class UsbBridge
 {
     private const string Device = "tcp:41767";
-    private const string Computer = "tcp:41767";
+    private readonly string _computer;
     private readonly Func<CancellationToken,Task<Stream>> _select;
     private bool _owned;
 
-    internal UsbBridge(Func<CancellationToken,Task<Stream>>? select = null) => _select = select ?? SelectUsbAsync;
+    internal UsbBridge(Func<CancellationToken,Task<Stream>>? select = null, int port = LinkWire.CablePort)
+    {
+        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+        _select = select ?? SelectUsbAsync;
+        _computer = "tcp:" + port.ToString(CultureInfo.InvariantCulture);
+    }
 
     internal sealed class NotReady(string reason) : IOException(reason);
 
@@ -82,7 +87,7 @@ internal sealed class UsbBridge
         {
             var parts=line.Trim().Split(' ',StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length!=3 || parts[1]!=Device) continue;
-            if (parts[2]!=Computer || found)
+            if (parts[2]!=_computer || found)
                 throw new NotReady("USB 端口已被其他服务占用，原连接已保留");
             found=true;
         }
@@ -92,7 +97,7 @@ internal sealed class UsbBridge
     private async Task ChangeAsync(bool install,CancellationToken token)
     {
         using var stream=await _select(token).ConfigureAwait(false);
-        var command=install ? $"reverse:forward:norebind:{Device};{Computer}" : $"reverse:killforward:{Device}";
+        var command=install ? $"reverse:forward:norebind:{Device};{_computer}" : $"reverse:killforward:{Device}";
         await RequestAsync(stream,command,token).ConfigureAwait(false);
         await AckAsync(stream,token).ConfigureAwait(false);
     }

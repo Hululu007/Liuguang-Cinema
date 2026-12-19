@@ -176,13 +176,13 @@ public sealed class PlaybackResolver(AppServices services)
             contentType = HlsManifest.RecognizeResponse(request.Url, result.ContentType) ?? result.ContentType;
             if (result.Parse == 0 && result.Jx == 0 && AndroidHostMedia.TryGetHlsTarget(request.Url, out var androidHls))
             {
-                var payload = await TransportFor(request).GetBytesAsync(androidHls.AbsoluteUri, request.Headers,
+                var publicHeaders = MediaRequestHeaders.ForTarget(request.Headers, new Uri(request.Url), androidHls);
+                var payload = await TransportFor(request).GetBytesAsync(androidHls.AbsoluteUri, publicHeaders,
                     maxBytes: 2 * 1024 * 1024, cancellationToken: token, scopeRedirectHeaders: true);
                 if (!HlsManifest.IsManifest(Encoding.UTF8.GetString(payload.Content)))
                     throw new InvalidDataException("Android 本机代理未提供有效的 HLS 播放列表。");
-                var scopedHeaders = MediaRequestHeaders.ForTarget(request.Headers, androidHls, payload.FinalUri);
-                if (!ReferenceEquals(scopedHeaders, request.Headers))
-                    request.Headers = new(scopedHeaders, StringComparer.OrdinalIgnoreCase);
+                var scopedHeaders = MediaRequestHeaders.ForTarget(publicHeaders, androidHls, payload.FinalUri);
+                request.Headers = new(scopedHeaders, StringComparer.OrdinalIgnoreCase);
                 request.Url = payload.FinalUri.AbsoluteUri;
                 contentType = "application/vnd.apple.mpegurl";
             }

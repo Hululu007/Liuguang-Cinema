@@ -1076,6 +1076,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _ = card.LoadVisualAsync(true);
         try
         {
+            if (card.Item.LinkedSiteDigest is { } digest &&
+                (site is null || Services.Link.LinkIdentity.Digest(site) != digest))
+                throw new InvalidDataException("联动收藏对应的仓库未选中或已变化，请先切回原仓库。");
             // Parallelize DB favorite/history lookups alongside detail fetch so first paint is never stalled serially.
             var initialDbKey = DatabaseKey(card.Item);
             var favoriteTask = !string.IsNullOrEmpty(card.Item.Id) && !card.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase)
@@ -1148,6 +1151,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 DetailStatus = "片源已更新，请重新打开";
                 return;
             }
+            detail.LinkedSiteDigest = card.Item.LinkedSiteDigest;
             card.ReplaceItem(detail);
             card.HasPreloadedDetail = !string.IsNullOrWhiteSpace(detail.PlayUrl) && !hasUnexpandedCloud;
             if (!canReuse || card.DetailLoadedAt == 0)
@@ -1529,6 +1533,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             Url = episode.Url, SiteKey = Detail.SiteKey, VodId = Detail.Id, Picture = Detail.BestPicture,
             StartPositionMs = ReferenceEquals(episode, CurrentEpisode) ? _resumePositionMs : 0,
             Item = Detail, Lines = Lines.ToList(), LineIndex = lineIndex, EpisodeIndex = episodeIndex,
+            LinkedSiteDigest = Detail.LinkedSiteDigest,
             Sources = DetailSources.Count <= 1 ? [] : DetailSources
                 .Where(card => card.SourceSite is not null && !card.Item.Id.StartsWith("msearch:", StringComparison.OrdinalIgnoreCase))
                 .Select(card => new PlaybackSource(card.SourceSite!, card.Item.Copy(), card.SourceRevision, card.SearchLoadedAt,

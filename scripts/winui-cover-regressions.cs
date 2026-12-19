@@ -1,5 +1,6 @@
 // Built only in the WinUI QA configuration. No URLs or private metadata in the report.
 using System.Diagnostics;
+using SkiaSharp;
 using System.Text.Json;
 using TV.Services.Imaging;
 
@@ -17,7 +18,7 @@ namespace TV
 
 public sealed partial class MainWindow
 {
-    private async Task CheckCoversAsync(string root)
+    private async Task CheckCoversAsync(string root, bool localOnly)
     {
         var path = Path.Combine(root, "window.jsonl");
         void Write(object value) => File.AppendAllText(path, JsonSerializer.Serialize(value) + Environment.NewLine);
@@ -28,6 +29,12 @@ public sealed partial class MainWindow
             stage = "fixture";
             await ImageCacheService.CheckCoverRequestsAsync(DispatcherQueue);
             Write(new { concurrency = true, retry = true, diskRepair = true });
+            if (localOnly)
+            {
+                await ImageCacheService.CheckCoverReuseAsync(DispatcherQueue, Write);
+                Write(new { completed = true, coverReuse = true });
+                return;
+            }
             var config = await App.Services.Config.LoadAsync();
             var samples = 0;
             string? firstSite = null;
@@ -172,10 +179,58 @@ public sealed partial class ImageCacheService
                 Shared.TrySetResult();
                 await Resume.Task.WaitAsync(token).ConfigureAwait(false);
             }
+            if (key == "variant")
+            {
+                if (request.Headers.Contains("Cookie") || request.Headers.Contains("Authorization") ||
+                    request.Headers.Referrer?.AbsoluteUri != "https://catalog.example.org/grid/" ||
+                    request.Headers.UserAgent.ToString() is not ("Poster/1" or "Poster/2"))
+                    return new(HttpStatusCode.Forbidden);
+            }
+            if (key == "redirect") return new(HttpStatusCode.Found)
+                { Headers = { Location = new Uri("https://media.example.org/redirected") } };
+            if (key == "redirected" && (request.Headers.UserAgent.ToString() == "Poster/1" ||
+                request.Headers.Referrer?.Host == "catalog.example.org")) return new(HttpStatusCode.Forbidden);
+            if (key.StartsWith("tile-", StringComparison.Ordinal)) await Task.Delay(85, token).ConfigureAwait(false);
             if (key == "missing") return new(HttpStatusCode.NotFound);
             if (key == "busy" && n == 1) return new(HttpStatusCode.ServiceUnavailable);
             return new(HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
         }
+    }
+
+    internal static async Task CheckCoverReuseAsync(DispatcherQueue queue, Action<object> write)
+    {
+        using var picture = new SKBitmap(480, 720);
+        picture.Erase(SKColors.CornflowerBlue);
+        using var png = picture.Encode(SKEncodedImageFormat.Png, 100);
+        var handler = new CoverFixture(png.ToArray());
+        using var cache = new ImageCacheService(queue, handler);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var server = $"https://posters.example.org/{Guid.NewGuid():N}/";
+        var tiles = Enumerable.Range(0, 16).Select(i => $"{server}tile-{i % 8}").ToArray();
+        var watch = Stopwatch.StartNew();
+        async Task<long> Load(string address)
+        {
+            if (await cache.GetImageAsync(address, limit.Token) is not { PixelWidth: > 0, PixelHeight: > 0 })
+                throw new InvalidDataException("Cover decode");
+            return watch.ElapsedMilliseconds;
+        }
+
+        var first = (await Task.WhenAll(tiles.Select(Load))).Order().ToArray();
+        watch.Restart();
+        var warm = await Task.WhenAll(tiles.Select(Load));
+        var requests = handler.Hits.Values.Sum();
+        write(new { images = first.Length, requests, firstMs = first[0], lastMs = first[^1], warmMs = warm.Max() });
+        if (requests != 8) throw new InvalidDataException("Duplicate cover request");
+
+        const string hint = "@Referer=https://catalog.example.org/grid/?sample=unused@User-Agent=Poster/1@Cookie=never";
+        string variant = server + "variant" + hint;
+        if (await cache.GetImageAsync(variant, limit.Token) is not { } small ||
+            await cache.GetImageAsync(variant.Replace("Poster/1","Poster/2"), limit.Token) is not { } next ||
+            small == next || handler.Hits["variant"] != 2 || cache.TryGetPreview(variant) != small ||
+            cache.TryGetPreview(server+"variant") != null)
+            throw new InvalidDataException("Isolated artwork hints");
+        if (await cache.GetImageAsync(server + "redirect" + hint, limit.Token) is null ||
+            handler.Hits.GetValueOrDefault("redirected") != 1) throw new InvalidDataException("Redirected hints");
     }
 
     internal static async Task CheckCoverRequestsAsync(DispatcherQueue queue)

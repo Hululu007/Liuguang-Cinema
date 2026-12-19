@@ -38,6 +38,9 @@ public sealed class VodItem
 
     public string SiteKey { get; set; } = string.Empty;
     public string SiteName { get; set; } = string.Empty;
+    // Only a verified linked record supplies this provenance; never infer it from the active repository.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LinkedSiteDigest { get; set; }
     [JsonIgnore] public string? DoubanId { get; set; }
     [JsonIgnore] public string? DoubanPicture { get; set; }
     private string? _enrichedRating;

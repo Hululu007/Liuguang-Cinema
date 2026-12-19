@@ -136,49 +136,29 @@ public sealed class SourceSite
     {
         if (site.Type != 3) return SourceTool.None;
         var api = site.Api.Trim().ToUpperInvariant();
-        if (api.Length == 0) return SourceTool.None;
+        if (!api.StartsWith("CSP_", StringComparison.Ordinal)) return SourceTool.None;
 
-        // 1. Push / Cast receiver sites across all repos (csp_Push, csp_PushGuard, csp_PushAmns, csp_PushCAT, etc.)
-        if (api is "CSP_PUSH" or "CSP_PUSHGUARD" or "CSP_PUSHAGENT" or "CSP_PUSHAMNS" or "CSP_PUSHCAT" ||
-            api.StartsWith("CSP_PUSH", StringComparison.Ordinal))
-            return SourceTool.Push;
+        // Only a complete class name can redirect navigation to an application
+        // tool. A movie provider may itself contain "Config", "Store" or "Local".
+        var family = api[4..];
+        if (family.EndsWith("GUARD", StringComparison.Ordinal)) family = family[..^5];
+        else if (family.EndsWith("AMNS", StringComparison.Ordinal)) family = family[..^4];
+        else if (family.EndsWith("CAT", StringComparison.Ordinal)) family = family[..^3];
 
-        // 2. Settings / Config center sites across all repos (csp_Config, csp_FishConfig, csp_ConfigCAT, csp_AAConfigAmns, csp_PanConfigGuard, etc.)
-        if (api is "CSP_CONFIG" or "CSP_FISHCONFIG" or "CSP_CONFIGCAT" or "CSP_AACONFIGAMNS" or "CSP_PANCONFIGGUARD" or "CSP_CONFIGCENTER" ||
-            (api.StartsWith("CSP_", StringComparison.Ordinal) &&
-             (api.Contains("CONFIG", StringComparison.Ordinal) || api.Contains("SETTING", StringComparison.Ordinal))))
-            return SourceTool.Settings;
-
-        // 3. Personal Cloud Drive sites across all repos (csp_MyDrive*, csp_MyCloud*, csp_MyPan*, csp_MyAll*, csp_PanAli/123/UC/Quark/Baidu/Tianyi/Xunlei/Guangya, etc.)
-        if (api is "CSP_MYDRIVE" or "CSP_MYDRIVEGUARD" or "CSP_MYCLOUDCAT" or "CSP_MYCLOUD" or
-            "CSP_PANALI" or "CSP_PANQUARK" or "CSP_PANUC" or "CSP_PANBAIDU" or "CSP_PAN123" or
-            "CSP_PANTIANYI" or "CSP_PANXUNLEI" or "CSP_PANGUANGYA" or "CSP_KKPAN" or "CSP_ALIPAN" ||
-            api.StartsWith("CSP_MYDRIVE", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_MYCLOUD", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_MYPAN", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_MYALL", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_YUNDRIVE", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_CLOUDDRIVE", StringComparison.Ordinal))
-            return SourceTool.CloudDrive;
-
-        // 4. Local files / AList / WebDAV / Emby / self-hosted media library sites
-        if (api is "CSP_LOCAL" or "CSP_LOCALFILE" or "CSP_ALIST" or "CSP_ALISTGUARD" or
-            "CSP_WEBDAV" or "CSP_WEBDAVGUARD" or "CSP_FISHDRIVE" ||
-            api.StartsWith("CSP_LOCAL", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_ALIST", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_WEBDAV", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_EMBY", StringComparison.Ordinal))
-            return SourceTool.Files;
-
-        // 5. Cloud market / app store / wallpaper utility sites
-        if (api is "CSP_MARKET" or "CSP_MARKETCAT" or "CSP_PANMARKET" or "CSP_WALLPAPER" or "CSP_WPBZMAMNS" ||
-            api.StartsWith("CSP_MARKET", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_PANMARKET", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_STORE", StringComparison.Ordinal) ||
-            api.StartsWith("CSP_WALLPAPER", StringComparison.Ordinal))
-            return SourceTool.Market;
-
-        return SourceTool.None;
+        return family switch
+        {
+            "PUSH" or "PUSHAGENT" => SourceTool.Push,
+            "CONFIG" or "CONFIGCENTER" or "SETTING" or "SETTINGS" or
+                "FISHCONFIG" or "AACONFIG" or "PANCONFIG" => SourceTool.Settings,
+            "MYDRIVE" or "MYCLOUD" or "MYPAN" or "MYALL" or "YUNDRIVE" or "CLOUDDRIVE" or
+                "PANALI" or "PANQUARK" or "PANUC" or "PANBAIDU" or "PAN123" or "PANTIANYI" or
+                "PANXUNLEI" or "PANGUANGYA" or "KKPAN" or "ALIPAN" => SourceTool.CloudDrive,
+            "LOCAL" or "LOCALFILE" when site.Ext.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ||
+                site.Ext.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(site.Ext.GetString()) => SourceTool.Files,
+            "ALIST" or "WEBDAV" or "FISHDRIVE" or "EMBY" or "EMBYDIY" or "JELLYFIN" => SourceTool.Files,
+            "MARKET" or "PANMARKET" or "STORE" or "WALLPAPER" or "WPBZM" => SourceTool.Market,
+            _ => SourceTool.None
+        };
     }
 
     // A declared JAR is not proof that the current desktop routing policy can open it.

@@ -10,18 +10,47 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
 {
     internal event Action<bool>? Applied;
     private const string Seen = "link.received.v1";
+    private string _snapshotCursor = "";
+    private (string Binding, LinkScope Scopes) _cursorOwner;
+    private string _importCursor = "";
+    internal void Bind(string binding, LinkScope scopes)
+    {
+        if (_cursorOwner == (binding, scopes)) return;
+        _snapshotCursor = _importCursor = "";
+        _cursorOwner = (binding, scopes);
+    }
+    internal int PendingBatch { get; private set; }
+    internal int Excluded { get; private set; }
+    internal void Delivered(List<SyncItem> rows)
+    {
+        _snapshotCursor = PendingBatch > 0 ? rows[^1].Identity : "";
+    }
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    private static Dictionary<string,SourceSite> Unambiguous(IReadOnlyList<ImportedRepository> repos) =>
-        repos.SelectMany(repo => repo.Document.Sites)
-            .GroupBy(site => site.Key, StringComparer.Ordinal).Where(g => g.Count() == 1)
-            .Select(g => g.Single()).Where(site => LinkIdentity.Digest(site).Length != 0)
-            .ToDictionary(site => site.Key, StringComparer.Ordinal);
+    private static Dictionary<string, SourceSite> ByDigest(IReadOnlyList<ImportedRepository> repos) =>
+        repos.SelectMany(repo => repo.Document.Sites).Select(site => (Site: site, Digest: LinkIdentity.Digest(site)))
+            .Where(pair => pair.Digest.Length != 0).GroupBy(pair => pair.Digest, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().Site, StringComparer.Ordinal);
 
     internal async Task<List<SyncItem>> SnapshotAsync(LinkScope scopes, CancellationToken token)
     {
+        Excluded = 0;
+        PendingBatch = 0;
+        var rows = await ReadSnapshotAsync(scopes, token, countExcluded: true).ConfigureAwait(false);
+        var (batch, remaining) = LinkSyncPolicy.Batch(rows, _snapshotCursor);
+        PendingBatch = remaining;
+        return batch;
+    }
+
+    private async Task<List<SyncItem>> ReadSnapshotAsync(LinkScope scopes, CancellationToken token, bool countExcluded = false)
+    {
         var rows = new List<SyncItem>();
         var now = Now;
-        void Add(SyncItem row) { if (LinkSyncPolicy.Valid(row, scopes, now)) rows.Add(row); }
+        void Exclude() { if (countExcluded) Excluded++; }
+        void Add(SyncItem row)
+        {
+            if (LinkSyncPolicy.Valid(row, scopes, now)) rows.Add(row);
+            else Exclude();
+        }
         if (scopes.HasFlag(LinkScope.Preferences))
         {
             foreach (var (key, setting) in LinkSyncPolicy.Preferences)
@@ -35,38 +64,51 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         var repos = await config().GetImportsAsync(token).ConfigureAwait(false);
         if (scopes.HasFlag(LinkScope.Repositories))
         {
-            foreach (var repo in repos.Where(e => LinkSyncPolicy.PublicRepository(e.Url)).Take(LinkSyncPolicy.MaxRepositories))
+            foreach (var repo in repos.Where(e => LinkSyncPolicy.PublicRepository(e.Url)))
                 Add(new((int)LinkScope.Repositories, repo.Url, 1, Title: repo.Name));
         }
-        var sites = Unambiguous(repos);
+        var sites = ByDigest(repos);
+        var unique = repos.SelectMany(repo => repo.Document.Sites)
+            .GroupBy(site => site.Key, StringComparer.Ordinal).Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => LinkIdentity.Digest(group.Single()), StringComparer.Ordinal);
+        string? Resolve(string key, string? digest)
+        {
+            if (digest != null) return sites.TryGetValue(digest, out var site) && site.Key == key ? digest : null;
+            return unique.TryGetValue(key, out var single) && single.Length != 0 ? single : null;
+        }
         if (scopes.HasFlag(LinkScope.History))
         {
-            foreach (var row in await database.GetHistoryAsync(token).ConfigureAwait(false))
+            foreach (var row in await database.GetHistoryAsync(DatabaseService.LinkQueryLimit, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();
-                if (row.Kind != "Vod" || row.ReadRequest() is not { } play || !sites.TryGetValue(play.SiteKey, out var site)) continue;
-                var digest = LinkIdentity.Digest(site);
-                if (play.LinkedSiteDigest != null && digest != play.LinkedSiteDigest) continue;
-                var line = play.Lines.ElementAtOrDefault(play.LineIndex);
-                var episode = line?.Episodes.ElementAtOrDefault(play.EpisodeIndex);
-                Add(new((int)LinkScope.History, play.VodId, row.UpdatedAt.ToUnixTimeMilliseconds(), digest,
-                    row.Title, line?.Name ?? "", episode?.Name ?? "", row.PositionMs, row.DurationMs));
+                if (row.Kind != "Vod") continue;
+                try
+                {
+                    var play = row.ReadRequest();
+                    var digest = play == null ? null : Resolve(play.SiteKey, play.LinkedSiteDigest ?? play.Item?.LinkedSiteDigest);
+                    if (play == null || digest == null) { Exclude(); continue; }
+                    var line = play.Lines.ElementAtOrDefault(play.LineIndex);
+                    var episode = line?.Episodes.ElementAtOrDefault(play.EpisodeIndex);
+                    Add(new((int)LinkScope.History, play.VodId, row.UpdatedAt.ToUnixTimeMilliseconds(), digest,
+                        row.Title, line?.Name ?? "", episode?.Name ?? "", row.PositionMs, row.DurationMs));
+                }
+                catch (JsonException) { Exclude(); }
             }
         }
         if (scopes.HasFlag(LinkScope.Favorites))
         {
-            foreach (var row in await database.GetFavoritesAsync(token).ConfigureAwait(false))
+            foreach (var row in await database.GetFavoritesAsync(DatabaseService.LinkQueryLimit, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();
                 if (row.Kind != "Vod") continue;
                 try
                 {
                     var vod = JsonSerializer.Deserialize<VodItem>(row.DataJson, JsonUtil.Options);
-                    if (vod != null && sites.TryGetValue(vod.SiteKey, out var site))
-                        Add(new((int)LinkScope.Favorites, vod.Id, row.AddedAt.ToUnixTimeMilliseconds(),
-                            LinkIdentity.Digest(site), row.Title));
+                    var digest = vod == null ? null : Resolve(vod.SiteKey, vod.LinkedSiteDigest);
+                    if (vod == null || digest == null) { Exclude(); continue; }
+                    Add(new((int)LinkScope.Favorites, vod.Id, row.AddedAt.ToUnixTimeMilliseconds(), digest, row.Title));
                 }
-                catch (JsonException) { /* Isolate a corrupt local bookmark from the rest of the device. */ }
+                catch (JsonException) { Exclude(); }
             }
         }
         return rows;
@@ -78,7 +120,10 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         JsonElement reply, CancellationToken token, string binding = "")
     {
         var rows = LinkSyncPolicy.Decode(reply, scopes, Now);
-        var local = sent.ToDictionary(row => row.Key,StringComparer.Ordinal);
+        // 'sent' is one wire batch, not the complete local library. Re-read all bounded
+        // local revisions so older replies outside that batch are not treated as additions.
+        var local = LinkSyncPolicy.Newest(await ReadSnapshotAsync(scopes, token).ConfigureAwait(false))
+            .ToDictionary(row => row.Key, StringComparer.Ordinal);
         var old = await database.GetSettingAsync(Seen, token).ConfigureAwait(false);
         var seen = old == null ? new Dictionary<string,long>() : JsonSerializer.Deserialize<Dictionary<string,long>>(old) ?? [];
         var deferred = 0;
@@ -99,31 +144,40 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         var additions = rows.Where(row => !local.TryGetValue(row.Key, out var here)
             ? row.At > seen.GetValueOrDefault(row.Identity)
             : row.At > here.At && row.Scope is (int)LinkScope.History or (int)LinkScope.Preferences).ToArray();
-        foreach (var row in additions.Where(r => r.Scope == (int)LinkScope.Repositories).Take(3))
+        var knownRepositories = (await config().GetImportsAsync(token).ConfigureAwait(false)).Select(repo => repo.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in additions.Where(r => r.Scope == (int)LinkScope.Repositories && knownRepositories.Contains(r.Id))) Remember(row);
+        var repositories = additions.Where(r => r.Scope == (int)LinkScope.Repositories && !knownRepositories.Contains(r.Id)).ToArray();
+        var selected = LinkSyncPolicy.Rotate(repositories, _importCursor, 3);
+        if (selected.Count > 0) _importCursor = selected[^1].Identity;
+        var imports = await Task.WhenAll(selected.Select(async row =>
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                if (await config().AddLinkedRepositoryAsync(row.Id, row.Title, timeout.Token).ConfigureAwait(false))
-                {
-                    applied++;
-                    Remember(row);
-                }
-                else deferred++;
+                return (Row: row, Added: await config().AddLinkedRepositoryAsync(row.Id, row.Title, timeout.Token).ConfigureAwait(false));
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is OperationCanceledException or IOException or HttpRequestException
-                 or InvalidDataException or JsonException) { deferred++; }
+                 or InvalidDataException or JsonException) { return (Row: row, Added: false); }
+        })).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        foreach (var imported in imports)
+        {
+            if (imported.Added) { applied++; Remember(imported.Row); }
+            else deferred++;
         }
-        deferred += Math.Max(0, additions.Count(row => row.Scope == (int)LinkScope.Repositories) - 3);
+        deferred += repositories.Length - selected.Count;
         var records = additions.Where(r => r.Scope != (int)LinkScope.Repositories).ToArray();
-        var sites = records.Any(r => r.Site.Length != 0)
-            ? Unambiguous(await config().GetImportsAsync(token).ConfigureAwait(false)).Values.ToDictionary(LinkIdentity.Digest)
-            : new Dictionary<string,SourceSite>();
+        var importsNow = await config().GetImportsAsync(token).ConfigureAwait(false);
+        var sites = records.Any(r => r.Site.Length != 0) ? ByDigest(importsNow) : new Dictionary<string,SourceSite>();
+        var unambiguousKeys = importsNow.SelectMany(repo => repo.Document.Sites)
+            .GroupBy(site => site.Key, StringComparer.Ordinal).Where(group => group.Count() == 1)
+            .Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
         var valid = records.Where(r => r.Scope == (int)LinkScope.Preferences || sites.ContainsKey(r.Site)).ToList();
         deferred += records.Length - valid.Count;
-        var result = await database.ApplyLinkedAsync(valid, sites, token).ConfigureAwait(false);
-        foreach (var row in valid) Remember(row);
+        var result = await database.ApplyLinkedAsync(valid, sites, token, unambiguousKeys).ConfigureAwait(false);
+        foreach (var row in result.Accepted) Remember(row);
+        deferred += result.Deferred;
         if (changed)
         {
             if (seen.Count > 1600) seen = seen.TakeLast(1400).ToDictionary();

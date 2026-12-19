@@ -12,6 +12,10 @@ internal sealed partial class SiteLink
     private Task _cableWorker=Task.CompletedTask;
     // The regression assembly supplies an isolated transport instead of touching a real device.
     internal Func<CancellationToken,Task<Stream>>? TestUsbTransport { private get; set; }
+    // Regression builds can share a machine with an installed running copy.
+    // Only the host listener is ephemeral. The device contract and no-rebind
+    // check remain identical, including when exercising an actual ADB transport.
+    internal bool TestIsolatedCable { private get; set; }
     internal Task CableStopped { get { lock (_gate) return _cableWorker; } }
     internal bool CableReady { get { lock (_gate) return _cableReady; } }
     internal string CableStatus { get { lock (_gate) return _cableInfo.Length>0 ? _cableInfo : "USB 通道未开启"; } }
@@ -20,7 +24,7 @@ internal sealed partial class SiteLink
     {
         if (_cable!=null) return;
         EnsureCertificate();
-        var listener=new TcpListener(IPAddress.Loopback,LinkWire.CablePort) { ExclusiveAddressUse=true };
+        var listener=new TcpListener(IPAddress.Loopback,TestIsolatedCable ? 0 : LinkWire.CablePort) { ExclusiveAddressUse=true };
         try { listener.Start(4); }
         catch (SocketException)
         {
@@ -36,7 +40,7 @@ internal sealed partial class SiteLink
         _cableReady=false;
         var token=cable.Token;
         var previous=_cableWorker;
-        var bridge=new UsbBridge(TestUsbTransport);
+        var bridge=new UsbBridge(TestUsbTransport, ((IPEndPoint)listener.LocalEndpoint).Port);
         _cableWorker=Task.Run(async () =>
         {
             await previous.ConfigureAwait(false);

@@ -31,6 +31,26 @@ public sealed partial class MainWindow
         finally { ShellRoot.Children.Remove(panel); panel.Child = null; }
     }
 
+    // Only the full layout sweep overlaps PNG encoding with the next page's
+    // settling time. Keep at most one previous buffer and drain it on failure.
+    private Task? _layoutImageWrite;
+
+    private async Task DrainLayoutImageAsync()
+    {
+        var write = _layoutImageWrite;
+        _layoutImageWrite = null;
+        if (write != null) await write;
+    }
+
+    private static async Task EncodeLayoutImageAsync(string path, uint width, uint height, byte[] pixels)
+    {
+        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite);
+        using var stream = file.AsRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, width, height, 96, 96, pixels);
+        await encoder.FlushAsync();
+    }
+
     private async Task CaptureRootAsync(string root, string name, int delay, Action<object> Write, FrameworkElement? element = null)
     {
         await Task.Delay(delay);
@@ -51,12 +71,15 @@ public sealed partial class MainWindow
         reader.ReadBytes(bgra);
         if (bgra.Length < 4096 || bgra.Skip(4).Where((v, i) => v != bgra[i % 4]).Take(1000).Count() < 1000)
             throw new InvalidOperationException("empty XAML render " + name);
-        await using var file = new FileStream(Path.Combine(root, name + ".png"), FileMode.CreateNew, FileAccess.ReadWrite);
-        using var stream = file.AsRandomAccessStream();
-        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth,
-            (uint)bitmap.PixelHeight, 96, 96, bgra);
-        await encoder.FlushAsync();
+        var path = Path.Combine(root, name + ".png");
+        var pixelsWide = (uint)bitmap.PixelWidth;
+        var pixelsHigh = (uint)bitmap.PixelHeight;
+        if (_layoutImageWrite != null)
+        {
+            await DrainLayoutImageAsync();
+            _layoutImageWrite = Task.Run(() => EncodeLayoutImageAsync(path, pixelsWide, pixelsHigh, bgra));
+        }
+        else await EncodeLayoutImageAsync(path, pixelsWide, pixelsHigh, bgra);
         if (element != null)
         {
             Write(new { panel = name, width, height, pixels = new[] { bitmap.PixelWidth, bitmap.PixelHeight } });
@@ -494,6 +517,7 @@ public sealed partial class MainWindow
 
         try
         {
+            _layoutImageWrite = Task.CompletedTask;
             await Task.Delay(1600);
             var dpi = ShellRoot.XamlRoot.RasterizationScale;
             async Task Frame(int width, int height, int theme, double scale)
@@ -592,6 +616,7 @@ public sealed partial class MainWindow
             await Capture("classic-vod", 900);
             SetTheme(1);
             await Capture("light-vod", 600);
+            await DrainLayoutImageAsync();
             Write(new { completed = true });
         }
         catch (Exception ex)
@@ -599,7 +624,11 @@ public sealed partial class MainWindow
             Write(new { error = ex.GetType().Name, stage = ex is InvalidOperationException ? ex.Message : null,
                 location = new StackTrace(ex).GetFrame(0)?.GetMethod()?.Name, _currentTag });
         }
-        finally { if (!_closing) await ShutdownAsync(); }
+        finally
+        {
+            try { await DrainLayoutImageAsync(); }
+            finally { if (!_closing) await ShutdownAsync(); }
+        }
     }
 
     internal static IEnumerable<DependencyObject> LayoutElements(DependencyObject element)

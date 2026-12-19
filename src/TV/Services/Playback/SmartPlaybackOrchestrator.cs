@@ -46,10 +46,11 @@ internal static class SmartPlaybackOrchestrator
     private const long Mb = 1024L * 1024L;
 
     // LibVLC 3.0.24 Direct3D11 occasionally waits ~500 ms at its render fence
-    // on this adapter and user-mode driver (32.0.101.8332). Keep the exception
-    // narrow. A driver update gets the native zero-copy path automatically.
+    // on this adapter with 32.0.101.8332 and 32.0.101.8860. Only route
+    // reproduced revisions through the frame queue. Other drivers keep zero-copy.
     internal static bool NeedsFrameQueue(int vendor, int device, long revision) =>
-        vendor == 0x8086 && device == 0x7d67 && revision == 0x0020_0000_0065_208c;
+        vendor == 0x8086 && device == 0x7d67 &&
+        revision is 0x0020_0000_0065_208c or 0x0020_0000_0065_229c;
 
     internal static SmartPlaybackPlan Evaluate(in SmartPlaybackContext context)
     {

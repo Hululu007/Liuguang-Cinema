@@ -667,7 +667,8 @@ public sealed class VodClientRouter : IDisposable
     internal static SpiderPlayResult NativeDirectPlay(SourceSite site, string id)
     {
         if (AndroidHostMedia.TryGetHlsTarget(id, out var target))
-            return new SpiderPlayResult(target.AbsoluteUri, site.GetHeaders(), 0, 0) { UseHttpProxy = true };
+            return new SpiderPlayResult(target.AbsoluteUri, MediaRequestHeaders.ForTarget(site.GetHeaders(), new Uri(id), target),
+                0, 0, ReplaceHeaders: true) { UseHttpProxy = true };
         if (Uri.TryCreate(id, UriKind.Absolute, out var uri) && MediaRequestHeaders.IsHttpAddress(uri) &&
             !uri.IsLoopback && PlayUrlResolver.IsDirectMediaUrl(id))
             return new SpiderPlayResult(uri.AbsoluteUri, site.GetHeaders(), 0, 0);

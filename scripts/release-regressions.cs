@@ -4292,7 +4292,10 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     var queuedSdr = new SmartPlaybackContext(default, true, VideoColorKind.Sdr, false, 0, false, 0, 0, true, PreferFrameQueue: true);
     var plainVideo = SmartPlaybackOrchestrator.Evaluate(queuedSdr);
     Check(SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_208c) &&
+          SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_229c) &&
           !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_208d) &&
+          !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d67, 0x0020_0000_0065_229d) &&
+          !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d68, 0x0020_0000_0065_229c) &&
           !SmartPlaybackOrchestrator.NeedsFrameQueue(0x8086, 0x7d68, 0x0020_0000_0065_208c) &&
           plainVideo is { UseCustomRenderer: true, UseFrameQueue: true, SkipNativeVideoViewPreInit: true, ClarityBoost: 1 } &&
           !SmartPlaybackOrchestrator.Evaluate(queuedSdr with { PreferFrameQueue = false }).UseCustomRenderer &&
@@ -5704,6 +5707,20 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
               classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Store" }])!.ToString() == "Market" &&
               classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Guazi" }])!.ToString() == "None",
             "SourceSite.ClassifyTool maps Settings/CloudDrive/Files/Push/Market special sites across all repos without catching normal VOD sites");
+        foreach (var suffix in new[] { "", "GuArD", "CAT", "Amns" })
+        {
+            string? Kind(string stem) => classify.Invoke(null, [new SourceSite { Type = 3, Api = $"csp_{stem}{suffix}" }])?.ToString();
+            Check(Kind("EmbyDiy") == "Files" && Kind("WebDav") == "Files" && Kind("PushAgent") == "Push" &&
+                Kind("WPBzm") == "Market" && Kind("ConfigCenter") == "Settings" && Kind("MyDrive") == "CloudDrive",
+                $"Complete app tool protocol names support one variant suffix '{suffix}'");
+        }
+        Check(new[] { "csp_LocalMovie", "csp_PushFilm", "csp_PushCATGuard", "csp_XConfig",
+                "csp_MovieSetting", "csp_MyCloudSeries", "csp_StoreVideo", "csp_WallpaperVideo",
+                "csp_PanSearch", "https://example.org/csp_Config" }.All(api =>
+                classify.Invoke(null, [new SourceSite { Type = 3, Api = api }])?.ToString() == "None") &&
+              classify.Invoke(null, [new SourceSite { Type = 1, Api = "csp_Push" }])?.ToString() == "None" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Local", Ext = JsonSerializer.SerializeToElement("https://example.org/list") }])?.ToString() == "None",
+              "Keyword collisions and configured remote lists must not take over desktop navigation");
 
         // ImageCacheService inline header suffix unwrapping, Douban CDN referer & cover upgrade
         var unwrapMethod = typeof(TV.Services.Imaging.ImageCacheService).GetMethod("Unwrap", BindingFlags.NonPublic | BindingFlags.Static)!;

@@ -11,10 +11,10 @@ public sealed partial class DatabaseService
 
     // All comparisons are repeated while holding the same write lock as local playback and preferences.
     // An older reply must not roll back a seek or overwrite a setting changed during the exchange.
-    internal async Task<(int Count, bool Preferences)> ApplyLinkedAsync(IReadOnlyList<SyncItem> rows,
-        IReadOnlyDictionary<string, SourceSite> sites, CancellationToken token)
+    internal async Task<(int Count, bool Preferences, List<SyncItem> Accepted, int Deferred)> ApplyLinkedAsync(IReadOnlyList<SyncItem> rows,
+        IReadOnlyDictionary<string, SourceSite> sites, CancellationToken token, IReadOnlySet<string>? unambiguousKeys = null)
     {
-        if (rows.Count == 0) return (0, false);
+        if (rows.Count == 0) return (0, false, [], 0);
         await InitializeAsync(token).ConfigureAwait(false);
         await _writeLock.WaitAsync(token).ConfigureAwait(false);
         try
@@ -23,6 +23,8 @@ public sealed partial class DatabaseService
             await using var transaction = connection.BeginTransaction();
             var updates = new Dictionary<string,string>();
             var count = 0;
+            var accepted = new List<SyncItem>();
+            var deferred = 0;
             foreach (var row in rows)
             {
                 token.ThrowIfCancellationRequested();
@@ -38,8 +40,44 @@ public sealed partial class DatabaseService
                     count++;
                     continue;
                 }
-                if (!sites.TryGetValue(row.Site, out var site)) continue;
-                var vod = new VodItem { Id = row.Id, Name = row.Title, SiteKey = site.Key, SiteName = site.Name };
+                if (!sites.TryGetValue(row.Site, out var site) || LinkIdentity.Digest(site) != row.Site)
+                { deferred++; continue; }
+                // Legacy primary keys omit repository identity. Never overwrite another digest,
+                // or an unbound legacy row when the same key exists in multiple repositories.
+                await using (var existing = connection.CreateCommand())
+                {
+                    existing.Transaction = transaction;
+                    existing.CommandText = row.Scope == (int)LinkScope.History
+                        ? "SELECT kind,request FROM history WHERE id=$id"
+                        : "SELECT kind,data FROM favorites WHERE id=$id";
+                    existing.Parameters.AddWithValue("$id", GetVodId(site.Key, row.Id));
+                    await using var reader = await existing.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    if (await reader.ReadAsync(token).ConfigureAwait(false))
+                    {
+                        string? digest = null;
+                        var matches = reader.GetString(0) == "Vod";
+                        try
+                        {
+                            if (row.Scope == (int)LinkScope.History)
+                            {
+                                var request = JsonSerializer.Deserialize<PlaybackRequest>(reader.GetString(1), JsonUtil.Options);
+                                matches &= request?.SiteKey == site.Key && request.VodId == row.Id;
+                                digest = request?.LinkedSiteDigest ?? request?.Item?.LinkedSiteDigest;
+                            }
+                            else
+                            {
+                                var item = JsonSerializer.Deserialize<VodItem>(reader.GetString(1), JsonUtil.Options);
+                                matches &= item?.SiteKey == site.Key && item.Id == row.Id;
+                                digest = item?.LinkedSiteDigest;
+                            }
+                        }
+                        catch (JsonException) { matches = false; }
+                        if (!matches || (digest != null ? digest != row.Site : unambiguousKeys?.Contains(site.Key) != true))
+                        { deferred++; continue; }
+                    }
+                }
+                var vod = new VodItem { Id = row.Id, Name = row.Title, SiteKey = site.Key, SiteName = site.Name,
+                    LinkedSiteDigest = row.Site };
                 await using var command = connection.CreateCommand();
                 command.Transaction = transaction;
                 command.Parameters.AddWithValue("$id", GetVodId(site.Key, row.Id));
@@ -76,7 +114,9 @@ public sealed partial class DatabaseService
                     command.Parameters.AddWithValue("$data", JsonSerializer.Serialize(request, JsonUtil.Options));
                 }
                 else continue;
-                count += await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                var written = await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                count += written;
+                if (written != 0) accepted.Add(row);
             }
             foreach (var (key, value) in updates)
             {
@@ -89,7 +129,7 @@ public sealed partial class DatabaseService
             }
             await transaction.CommitAsync(token).ConfigureAwait(false);
             foreach (var (key, value) in updates) _settings[key] = value;
-            return (count, updates.Count != 0);
+            return (count, updates.Count != 0, accepted, deferred);
         }
         finally { _writeLock.Release(); }
     }

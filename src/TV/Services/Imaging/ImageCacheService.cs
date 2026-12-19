@@ -80,34 +80,84 @@ public sealed partial class ImageCacheService : IDisposable
         };
     }
 
+    // Keep image hints transient. Neither a cookie nor an arbitrary header can
+    // enter this client. Distinct permitted variants cannot share cached bytes.
+    private readonly record struct ArtworkSource(string Address, string Key, string? Referer = null, string? Agent = null)
+    {
+        public override string ToString() => "Artwork";
+    }
+
+    private static ArtworkSource? Identify(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 16384) return null;
+        var address = Unwrap(raw);
+        if (string.IsNullOrWhiteSpace(address) || !Uri.TryCreate(address, UriKind.Absolute, out var uri)) return null;
+        if (uri.Scheme is not ("http" or "https"))
+            return LocalArtworkPath(uri) is null ? null : new ArtworkSource(address, address);
+        if (uri.UserInfo.Length != 0) return null;
+        var start = FindInlineHeaderSuffix(raw);
+        if (start < 0) return new ArtworkSource(address, address);
+
+        string? referer = null, agent = null;
+        void Apply(string name, string value)
+        {
+            value = value.Trim();
+            if (value.Length is < 1 or > 2048 || value.Any(x => x < 32 || x > 126)) return;
+            if (name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) && value.Length is >= 3 and <= 256)
+                agent = value;
+            if (name.Equals("Referer", StringComparison.OrdinalIgnoreCase) && !value.Contains(' ') &&
+                Uri.TryCreate(value, UriKind.Absolute, out var origin) && origin.UserInfo.Length == 0 &&
+                SourceHttpClient.IsPublicHttpAddress(origin))
+                referer = origin.GetLeftPart(UriPartial.Path);
+        }
+        foreach (var part in raw[start..].Split('@', StringSplitOptions.RemoveEmptyEntries).Take(12))
+        {
+            var eq = part.IndexOf('=');
+            if (eq < 1) continue;
+            var name = part[..eq];
+            var value = part[(eq+1)..];
+            if (!name.Equals("Headers", StringComparison.OrdinalIgnoreCase)) { Apply(name,value); continue; }
+            try
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(value, new() { MaxDepth = 3 });
+                if (json.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                foreach (var property in json.RootElement.EnumerateObject())
+                    if (property.Value.ValueKind == System.Text.Json.JsonValueKind.String)
+                        Apply(property.Name, property.Value.GetString() ?? "");
+            }
+            catch (System.Text.Json.JsonException) { /* Malformed optional hints must not discard a valid URL. */ }
+        }
+        if (referer is null && agent is null) return new ArtworkSource(address, address);
+        var variant = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(referer + "\0" + agent)));
+        return new ArtworkSource(address, "V|" + variant + "|" + address, referer, agent);
+    }
+
     public Task<BitmapImage?> GetImageAsync(string? url, CancellationToken cancellationToken = default) =>
         GetImageAsync(url, highRes: false, cancellationToken);
 
     internal Task<BitmapImage?> GetWidgetImageAsync(string? url, CancellationToken cancellationToken) =>
         Widgets.WidgetNetwork.IsAllowed(url, true)
-            ? LoadImageAsync("W|" + url, false, cancellationToken)
+            ? LoadImageAsync(new ArtworkSource("W|" + url, "W|" + url), false, cancellationToken)
             : Task.FromResult<BitmapImage?>(null);
 
     public Task<BitmapImage?> GetImageAsync(string? url, bool highRes, CancellationToken cancellationToken = default)
     {
-        url = Unwrap(url);
-        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-            (uri.Scheme is not ("http" or "https") && LocalArtworkPath(uri) is null))
-            return Task.FromResult<BitmapImage?>(null);
-        return LoadImageAsync(url, highRes, cancellationToken);
+        return Identify(url) is { } artwork ? LoadImageAsync(artwork, highRes, cancellationToken)
+            : Task.FromResult<BitmapImage?>(null);
     }
 
     internal BitmapImage? TryGetPreview(string? url)
     {
-        var key = Unwrap(url);
+        var key = Identify(url)?.Key;
         if (_disposed || string.IsNullOrWhiteSpace(key)) return null;
         lock (_memoryLock)
             return _memory.TryGetValue("H|" + key, out var high) ? high.Image :
                 _memory.TryGetValue(key, out var preview) ? preview.Image : null;
     }
 
-    private Task<BitmapImage?> LoadImageAsync(string url, bool highRes, CancellationToken cancellationToken)
+    private Task<BitmapImage?> LoadImageAsync(ArtworkSource artwork, bool highRes, CancellationToken cancellationToken)
     {
+        var url = artwork.Key;
         cancellationToken.ThrowIfCancellationRequested();
         if (_disposed) return Task.FromResult<BitmapImage?>(null);
 
@@ -128,7 +178,7 @@ public sealed partial class ImageCacheService : IDisposable
         var dispatcher = _dispatcher ?? TryGetCurrentDispatcher();
         var decodeWidth = highRes ? HighResDecodeWidth : DefaultCardDecodeWidth;
         var generation = Interlocked.Read(ref _generation);
-        return _pending.RunAsync(RequestKey(generation, cacheKey), token => GetCoreAsync(cacheKey, url, decodeWidth, dispatcher, generation, token), cancellationToken);
+        return _pending.RunAsync(RequestKey(generation, cacheKey), token => GetCoreAsync(cacheKey, artwork, decodeWidth, dispatcher, generation, token), cancellationToken);
     }
 
     private static string RequestKey(long generation, string key) => generation == 0 ? key : $"{generation}|{key}";
@@ -141,7 +191,7 @@ public sealed partial class ImageCacheService : IDisposable
     private const int WarmLimit = 20 * 1024 * 1024;
     private readonly LinkedList<WarmItem> _warm = new();
     private int _warmBytes;
-    private readonly Queue<string> _lookahead = new();
+    private readonly Queue<ArtworkSource> _lookahead = new();
     private int _warming;
 
     private byte[]? RecentlyFetched(string key)
@@ -180,17 +230,17 @@ public sealed partial class ImageCacheService : IDisposable
     public void Prefetch(IEnumerable<string?> urls, int maxCount = 16)
     {
         if (_disposed || maxCount <= 0) return;
-        var next = new List<string>();
+        var next = new List<ArtworkSource>();
         foreach (var raw in urls)
         {
             if (next.Count >= Math.Min(maxCount, 32)) break;
-            var url = Unwrap(raw);
-            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-                !SourceHttpClient.IsPublicHttpAddress(uri) || next.Contains(url, StringComparer.Ordinal)) continue;
+            if (Identify(raw) is not { } item || !Uri.TryCreate(item.Address, UriKind.Absolute, out var uri) ||
+                !SourceHttpClient.IsPublicHttpAddress(uri) || next.Contains(item)) continue;
+            var url = item.Key;
             lock (_memoryLock)
                 if (_memory.ContainsKey(url) || _memory.ContainsKey("H|" + url)) continue;
             if (IsCoolingDown(url) || RecentlyFetched(url) != null || _pendingBytes.Contains(RequestKey(Interlocked.Read(ref _generation), url))) continue;
-            next.Add(url);
+            next.Add(item);
         }
         lock (_memoryLock)
         {
@@ -209,7 +259,7 @@ public sealed partial class ImageCacheService : IDisposable
     {
         while (true)
         {
-            string key;
+            ArtworkSource key;
             lock (_memoryLock)
             {
                 if (_disposed || _lookahead.Count == 0)
@@ -225,16 +275,17 @@ public sealed partial class ImageCacheService : IDisposable
         }
     }
 
-    private async Task<BitmapImage?> GetCoreAsync(string key, string url, int width, DispatcherQueue? dispatcher,
+    private async Task<BitmapImage?> GetCoreAsync(string key, ArtworkSource source, int width, DispatcherQueue? dispatcher,
         long generation, CancellationToken token)
     {
+        var url = source.Key;
         try
         {
             for (int pass = 0; pass < 2; pass++)
             {
                 token.ThrowIfCancellationRequested();
                 if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
-                if (await GetBytesCachedAsync(url, token).ConfigureAwait(false) is not { } response) return null;
+                if (await GetBytesCachedAsync(source, token).ConfigureAwait(false) is not { } response) return null;
                 await _decodeGate.WaitAsync(token).ConfigureAwait(false);
                 DecodedImage? decoded;
                 try
@@ -308,23 +359,25 @@ public sealed partial class ImageCacheService : IDisposable
         return Math.Clamp((int)Math.Min(width, 1440L * width / height), 1, requested);
     }
 
-    private Task<ArtworkBytes?> GetBytesCachedAsync(string url, CancellationToken token)
+    private Task<ArtworkBytes?> GetBytesCachedAsync(ArtworkSource source, CancellationToken token)
     {
+        var url = source.Key;
         token.ThrowIfCancellationRequested();
         if (RecentlyFetched(url) is { } data) return Task.FromResult<ArtworkBytes?>(new ArtworkBytes(data, false));
         if (_disposed || IsCoolingDown(url)) return Task.FromResult<ArtworkBytes?>(null);
         var generation = Interlocked.Read(ref _generation);
-        return _pendingBytes.RunAsync(RequestKey(generation, url), ct => LoadOrFetchBytesCoreAsync(url, generation, ct), token);
+        return _pendingBytes.RunAsync(RequestKey(generation, url), ct => LoadOrFetchBytesCoreAsync(source, generation, ct), token);
     }
 
-    private async Task<ArtworkBytes?> LoadOrFetchBytesCoreAsync(string url, long generation, CancellationToken token)
+    private async Task<ArtworkBytes?> LoadOrFetchBytesCoreAsync(ArtworkSource source, long generation, CancellationToken token)
     {
+        var url = source.Key;
         try
         {
             token.ThrowIfCancellationRequested();
             if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
             if (RecentlyFetched(url) is { } data) return new(data, false);
-            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && LocalArtworkPath(uri) is { } artwork)
+            if (Uri.TryCreate(source.Address, UriKind.Absolute, out var uri) && LocalArtworkPath(uri) is { } artwork)
             {
                 var artworkFile = new FileInfo(artwork);
                 if (!artworkFile.Exists || artworkFile.Length is <= 12 or > Library.LocalMediaArtwork.MaxPictureBytes) return null;
@@ -361,7 +414,7 @@ public sealed partial class ImageCacheService : IDisposable
                     {
                         token.ThrowIfCancellationRequested();
                         if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
-                        raw = await FetchImageBytesAsync(url, token).ConfigureAwait(false);
+                        raw = await FetchImageBytesAsync(source, token).ConfigureAwait(false);
                     }
                     finally { _networkGate.Release(); }
                     break;
@@ -403,22 +456,26 @@ public sealed partial class ImageCacheService : IDisposable
             or HttpRequestError.NameResolutionError
     } or IOException;
 
-    private async Task<byte[]> FetchImageBytesAsync(string url, CancellationToken token)
+    private async Task<byte[]> FetchImageBytesAsync(ArtworkSource source, CancellationToken token)
     {
+        var url = source.Address;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
         cts.CancelAfter(RequestTimeout);
         if (url.StartsWith("W|", StringComparison.Ordinal))
             return await Widgets.WidgetNetwork.FetchPosterAsync(url[2..], cts.Token).ConfigureAwait(false);
-        var uri = new Uri(url);
+        var initial = new Uri(url);
+        var uri = initial;
         var suppressReferer = false;
         var upgradedHttps = false;
         for (var hop = 0; hop <= 6; hop++)
         {
             if (!SourceHttpClient.IsPublicHttpAddress(uri)) throw new InvalidDataException("图片地址未通过公网安全校验。");
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-            request.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+            var sameOrigin = string.Equals(uri.Authority, initial.Authority, StringComparison.OrdinalIgnoreCase) &&
+                uri.Scheme == initial.Scheme;
+            request.Headers.TryAddWithoutValidation("User-Agent", sameOrigin ? source.Agent ?? BrowserUserAgent : BrowserUserAgent);
             request.Headers.TryAddWithoutValidation("Accept", "image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8");
-            var referer = suppressReferer ? null : ResolveReferer(uri);
+            var referer = suppressReferer ? null : (sameOrigin ? source.Referer : null) ?? ResolveReferer(uri);
             if (referer is not null) request.Headers.TryAddWithoutValidation("Referer", referer);
 
             HttpResponseMessage response;

@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$AppDirectory,
     [Parameter(Mandatory)][string]$FixtureDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'AndroidCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
+    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'CoverReuse', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'AndroidCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
     [ValidateSet('software','hardware')][string]$Mode = 'software',
     [ValidateRange(1,15)][int]$Repeat = 1,
     [string]$Media
@@ -175,6 +175,11 @@ for ($i = 1; $i -le $Repeat; $i++) {
     } elseif ($Scenario -eq 'SeedVerification') {
         if (!$events[-1].blocked -or !$events[-1].crossOriginRejected -or $events[-1].distinct -ne 2) { throw 'Seed browser guard failed.' }
         "PASS $Scenario $i (challenge, cross-origin, duplicate links, dynamic catalog, exit 0)"
+    } elseif ($Scenario -eq 'CoverReuse') {
+        $grid = $events | Where-Object images | Select-Object -First 1
+        if (!$events[-1].coverReuse -or !$events[0].diskRepair -or !$events[0].concurrency -or
+            !$events[0].retry -or $grid.images -ne 16 -or $grid.requests -ne 8) { throw 'Incomplete cover checks' }
+        "PASS $Scenario $i ($($grid.images) images, $($grid.requests) requests, first $($grid.firstMs) ms, last $($grid.lastMs) ms, warm $($grid.warmMs) ms)"
     } elseif ($Scenario -eq 'CoverLoading') {
         if (!$events[-1].covers) { throw 'No live cover decoded.' }
         "PASS $Scenario $i ($($events[-1].covers) decoded covers, exit 0)"

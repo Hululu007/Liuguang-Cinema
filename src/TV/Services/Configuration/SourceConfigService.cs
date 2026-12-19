@@ -174,7 +174,8 @@ public sealed partial class SourceConfigService : IDisposable
             !Link.LinkSyncPolicy.PublicRepository(final.AbsoluteUri)) return false;
         HydrateDocument(doc, url, null);
         var entry = new ImportedRepository(url, name, doc)
-            { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(doc) };
+            { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(doc),
+                ResolvedUrl = final.AbsoluteUri == url ? null : final.AbsoluteUri };
         await UpdateImportsAsync(list =>
         {
             if (!list.Any(item => item.Url.Equals(url, StringComparison.OrdinalIgnoreCase))) list.Add(entry);
@@ -366,7 +367,7 @@ public sealed partial class SourceConfigService : IDisposable
             writes.Add((SettingActiveRepo, activeId == LegacyRepositoryId ? "" : activeId));
             await _database.SetSettingsAsync(writes, token).ConfigureAwait(false);
         }
-        foreach (var entry in imports) HydrateDocument(entry.Document, entry.ResolvedUrl ?? entry.Url, entry.GroupUrl, entry.AdapterIdentity);
+        foreach (var entry in imports) HydrateDocument(entry.Document, entry.Url, entry.GroupUrl, entry.AdapterIdentity);
         _activeRepositoryId = activeId == LegacyRepositoryId ? "" : activeId;
         _imports = imports;
     }
@@ -533,7 +534,7 @@ public sealed partial class SourceConfigService : IDisposable
             if (!HasContent(document) && HasContent(snapshot.Document))
                 throw new InvalidOperationException("仓库返回空配置，已保留现有片源，请检查主地址与备用地址。");
             if (document is null) throw new InvalidOperationException("仓库刷新失败。" + (error ?? "未获取到可用片源。"));
-            HydrateDocument(document, usedUrl, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
+            HydrateDocument(document, snapshot.Url, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
                 ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity);
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
@@ -649,7 +650,7 @@ public sealed partial class SourceConfigService : IDisposable
 
         while (pending.Count > 0 && visited.Count < 32)
         {
-            var batch = new List<Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot)>>();
+            var batch = new List<Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot, Uri Source)>>();
             while (pending.TryDequeue(out var entry) && visited.Count < 32)
             {
                 if (visited.Add(entry.Uri))
@@ -659,7 +660,7 @@ public sealed partial class SourceConfigService : IDisposable
                 if (batch.Count >= 6) break;
             }
 
-            foreach (var (document, error, baseUri, entryName, isRoot) in await Task.WhenAll(batch).ConfigureAwait(false))
+            foreach (var (document, error, baseUri, entryName, isRoot, source) in await Task.WhenAll(batch).ConfigureAwait(false))
             {
                 if (document is null || baseUri is null)
                 {
@@ -683,10 +684,13 @@ public sealed partial class SourceConfigService : IDisposable
                 if (document.Sites.Count > 0 || document.Lives.Count > 0)
                 {
                     var displayName = string.IsNullOrWhiteSpace(entryName) ? baseUri.Host : entryName;
-                    var groupUrl = isRoot && baseUri == root ? null : root.AbsoluteUri;
-                    HydrateDocument(document, baseUri.AbsoluteUri, groupUrl);
-                    results.Add(new ImportedRepository(baseUri.AbsoluteUri, displayName, document, groupUrl)
-                        { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(document) });
+                    var groupUrl = isRoot ? null : root.AbsoluteUri;
+                    // Resolve relative resources against the final URI, but retain the subscription
+                    // identity shared by both devices across redirects and refreshes.
+                    HydrateDocument(document, source.AbsoluteUri, groupUrl);
+                    results.Add(new ImportedRepository(source.AbsoluteUri, displayName, document, groupUrl)
+                        { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(document),
+                            ResolvedUrl = baseUri == source ? null : baseUri.AbsoluteUri });
                 }
             }
         }
@@ -696,11 +700,11 @@ public sealed partial class SourceConfigService : IDisposable
         if (errors.Count > 0) Diagnostics.Log($"多仓部分条目读取失败：{string.Join(" · ", errors)}");
         return results;
 
-        async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot)> ReadEntryAsync(
+        async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot, Uri Source)> ReadEntryAsync(
             (Uri Uri, string Name, bool IsRoot) entry)
         {
             var (document, error, baseUri) = await ReadRepositoryEntryAsync(entry.Uri, entry.Name, token).ConfigureAwait(false);
-            return (document, error, baseUri, entry.Name, entry.IsRoot);
+            return (document, error, baseUri, entry.Name, entry.IsRoot, entry.Uri);
         }
     }
 

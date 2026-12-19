@@ -327,12 +327,18 @@ public sealed partial class DatabaseService : IDisposable
         return null;
     }
 
-    public async Task<List<HistoryEntry>> GetHistoryAsync(CancellationToken cancellationToken = default)
+    // UI callers retain their existing window; link snapshots use a bounded, larger query.
+    internal const int LinkQueryLimit = 10_000;
+    public Task<List<HistoryEntry>> GetHistoryAsync(CancellationToken cancellationToken = default) =>
+        GetHistoryAsync(200, cancellationToken);
+
+    internal async Task<List<HistoryEntry>> GetHistoryAsync(int limit, CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT id,title,picture,kind,subtitle,position,duration,updated,request FROM history ORDER BY updated DESC LIMIT 200";
+        command.CommandText = "SELECT id,title,picture,kind,subtitle,position,duration,updated,request FROM history ORDER BY updated DESC LIMIT $limit";
+        command.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, LinkQueryLimit));
         var result = new List<HistoryEntry>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -551,12 +557,16 @@ public sealed partial class DatabaseService : IDisposable
         finally { _writeLock.Release(); }
     }
 
-    public async Task<List<FavoriteEntry>> GetFavoritesAsync(CancellationToken cancellationToken = default)
+    public Task<List<FavoriteEntry>> GetFavoritesAsync(CancellationToken cancellationToken = default) =>
+        GetFavoritesAsync(200, cancellationToken);
+
+    internal async Task<List<FavoriteEntry>> GetFavoritesAsync(int limit, CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT id,title,picture,kind,subtitle,added,data FROM favorites ORDER BY added DESC LIMIT 200";
+        command.CommandText = "SELECT id,title,picture,kind,subtitle,added,data FROM favorites ORDER BY added DESC LIMIT $limit";
+        command.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, LinkQueryLimit));
         var result = new List<FavoriteEntry>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
