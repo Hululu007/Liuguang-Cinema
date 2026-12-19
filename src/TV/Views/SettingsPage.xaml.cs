@@ -151,6 +151,7 @@ public sealed partial class SettingsPage : Page
             (1, FindSleep, "电源 防休眠"),
             (1, FindAdaptive, "清晰度 码率"),
             (1, FindClean, "HLS 过滤"),
+            (1, FindSeparatePlayback, "单独播放页 小窗 独立窗口"),
             (1, FindAutoPlay, "下一集"),
             (1, FindResume, "记录 进度"),
             (1, FindLine, "换源 线路"),

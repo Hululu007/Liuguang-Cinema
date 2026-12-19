@@ -37,6 +37,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _play = play;
         _services.Config.Changed += OnConfigChanged;
         _services.SiteLink.Changed += OnSiteLinkChanged;
+        _services.Database.EpisodeOrderChanged += OrderChanged;
     }
 
     public void Dispose()
@@ -45,6 +46,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _disposed = true;
         _services.Config.Changed -= OnConfigChanged;
         _services.SiteLink.Changed -= OnSiteLinkChanged;
+        _services.Database.EpisodeOrderChanged -= OrderChanged;
         try { _cts.Cancel(); _cts.Dispose(); } catch (ObjectDisposedException) { }
         try { _detailCts.Cancel(); _detailCts.Dispose(); } catch (ObjectDisposedException) { }
         try { _sourceAggCts.Cancel(); _sourceAggCts.Dispose(); } catch (ObjectDisposedException) { }
@@ -1211,7 +1213,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         finally { _suppressSelection = false; }
         UpdateEpisodes();
         var matched = WatchedEpisode.Match(previous, episode, SelectedLine);
-        CurrentEpisode = matched ?? SelectedLine?.Episodes.FirstOrDefault();
+        CurrentEpisode = matched ?? FirstOrderedEpisode;
         if (matched is null)
         {
             _resumePositionMs = 0;
@@ -1258,7 +1260,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private void ApplyHistoryEntry(HistoryEntry? entry)
     {
-        CurrentEpisode = SelectedLine?.Episodes.FirstOrDefault();
+        CurrentEpisode = FirstOrderedEpisode;
         if (entry is null) return;
         PlaybackRequest? saved;
         try { saved = JsonSerializer.Deserialize<PlaybackRequest>(entry.RequestJson, JsonUtil.Options); }
@@ -1498,11 +1500,40 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             PrimaryPlayText = "播放";
             EpisodeFilter = string.Empty;
             UpdateEpisodes();
-            CurrentEpisode = SelectedLine?.Episodes.FirstOrDefault();
+            CurrentEpisode = FirstOrderedEpisode;
         }
     }
 
-    private void UpdateEpisodes() => Episodes.Replace(EpisodeCollection.Visible(SelectedLine, EpisodeFilter, ReverseEpisodes));
+    internal Episode? FirstOrderedEpisode=>OrderedEpisodes.Count>0 ? OrderedEpisodes[0] : null;
+    internal EpisodeOrderTarget? OrderTarget { get; private set; }
+    public IReadOnlyList<Episode> OrderedEpisodes { get; private set; } = [];
+    private void OrderChanged(string key) => _dispatcher.TryEnqueue(() =>
+    {
+        if (_disposed || OrderTarget?.Work!=key) return;
+        // Keep an actual checkpoint. Only an unplayed default follows a new first episode.
+        UpdateEpisodes();
+        if (_resumePositionMs==0 && PrimaryPlayText=="播放") CurrentEpisode=FirstOrderedEpisode;
+    });
+    private void UpdateEpisodes()
+    {
+        if (Detail is not { } detail || SelectedLine is not { } line)
+        {
+            OrderTarget=null;
+            OrderedEpisodes=[];
+        }
+        else
+        {
+            if (!ReferenceEquals(OrderTarget?.Line,line))
+            {
+                var digest=detail.LinkedSiteDigest;
+                if (digest==null && SelectedCard?.SourceSite is { } site) digest=Services.Link.LinkIdentity.Digest(site);
+                OrderTarget=EpisodeOrderTarget.Create(digest,detail.SiteKey,detail.Id,Lines,line);
+            }
+            OrderedEpisodes=OrderTarget?.Read(_services.Database).Rows ?? line.Episodes;
+        }
+        OnPropertyChanged(nameof(OrderedEpisodes));
+        Episodes.Replace(EpisodeCollection.Filter(OrderedEpisodes,EpisodeFilter,ReverseEpisodes));
+    }
 
     [RelayCommand]
     private void PlayEpisode(Episode? episode)

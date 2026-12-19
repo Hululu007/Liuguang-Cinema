@@ -198,6 +198,7 @@ public sealed class PlaybackResolver(AppServices services)
             unwrapPngHlsSegments = result.UnwrapPngHlsSegments;
             request.UnwrapPngHlsSegments = unwrapPngHlsSegments;
             request.SeekOnAudioTrackChange = result.SeekOnAudioTrackChange;
+            request.BiliAudioChoices = result.BiliAudioChoices;
             if (result.ProviderQualities is { } options)
             {
                 request.AvailableQualities = options;

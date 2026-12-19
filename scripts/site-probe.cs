@@ -51,6 +51,37 @@ if (args[0] != "-")
     File.Copy(args[0], AppPaths.Config);
 
 const string ImportOption = "--import=";
+if (args.Contains("--manifest-only",StringComparer.Ordinal))
+{
+    foreach (var option in args.Skip(2).Where(value => value.StartsWith(ImportOption,StringComparison.Ordinal)))
+    {
+        try
+        {
+            await config.ImportAsync(option[ImportOption.Length..]);
+            var imported = await config.GetImportsAsync();
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                Groups = imported.Count,
+                Backups = imported.Count(entry => !string.IsNullOrWhiteSpace(entry.BackupUrl)),
+                Sites = imported.Sum(entry => entry.Document.Sites.Count),
+                Lives = imported.Sum(entry => entry.Document.Lives.Count),
+                PlaylistTypes = imported.SelectMany(entry => entry.Document.Lives)
+                    .GroupBy(live => string.IsNullOrEmpty(live.Url)
+                            ? (live.Channels.ValueKind == JsonValueKind.Array && live.Channels.GetArrayLength() > 0 ? "inline" : "empty") :
+                        !Uri.TryCreate(live.Url, UriKind.Absolute,out var uri) ? "relative" :
+                        uri.Scheme is "http" or "https" ? "web" : uri.Scheme == "proxy" ? "proxy" : "other")
+                    .ToDictionary(group => group.Key,group => group.Count()),
+                Uz = imported.Sum(entry => entry.Document.UzExtensions?.Count ?? 0)
+            }));
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("Subscription check failed: " + ex.GetType().Name);
+            return 1;
+        }
+    }
+    return 0;
+}
 const string DecodeOption = "--decode-sample";
 const string LiveChannelOption = "--live-channel=";
 const string VodIdOption = "--vod-id=";

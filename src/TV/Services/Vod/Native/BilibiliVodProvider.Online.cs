@@ -9,19 +9,20 @@ namespace TV.Services.Vod.Native;
 public sealed partial class BilibiliVodProvider
 {
     private static readonly string[] MediaSearchTypes = ["media_ft", "media_bangumi"];
-    public async Task<OnlineMediaMatch> MatchAsync(string title, string episodeName, int episodeIndex, CancellationToken token, string? year = null, string? typeName = null)
+    public Task<OnlineMediaMatch> MatchAsync(string title, string episodeName, int episodeIndex, CancellationToken token, string? year = null, string? typeName = null) =>
+        MatchEditionAsync(MediaMatching.Parse(title,episodeName,episodeIndex,year,typeName),episodeName,episodeIndex,token);
+
+    internal async Task<OnlineMediaMatch> MatchEditionAsync(MediaIdentity identity,string episodeName,int episodeIndex,CancellationToken token)
     {
         var site = OnlineSite();
-        var identity = MediaMatching.Parse(title, episodeName, episodeIndex, year, typeName);
         var wanted = identity.CleanTitle.Length >= 2 ? identity.CleanTitle : identity.BaseTitle;
         if (wanted.Length == 0) throw new InvalidDataException("无法从当前标题识别节目名称。");
-        var wantedSeason = identity.SeasonNumber ?? 1;
         var queries = new List<string> { wanted };
         if (identity.BaseTitle.Length >= 2 && !identity.BaseTitle.Equals(wanted, StringComparison.OrdinalIgnoreCase))
             queries.Add(identity.BaseTitle);
 
         Exception? searchFailure = null;
-        var candidates = new List<(JsonElement Item, string Season, double Score)>();
+        var candidates = new List<(JsonElement Item, string Season, int? Number, CommentKind Kind, double Score)>();
         var seenSeasons = new HashSet<string>(StringComparer.Ordinal);
         try
         {
@@ -54,7 +55,7 @@ public sealed partial class BilibiliVodProvider
                     foreach (var item in Array(entry.Search, "result"))
                     {
                         var seasonId = Text(item, "season_id");
-                        if (seasonId.Length == 0 || !seasonId.All(char.IsAsciiDigit) || !seenSeasons.Add(seasonId)) continue;
+                        if (seasonId.Length == 0 || !seasonId.All(char.IsAsciiDigit) || seenSeasons.Contains(seasonId)) continue;
                         var itemTitle = PlaybackParsing.StripHtml(Text(item, "title"));
                         var orgTitle = PlaybackParsing.StripHtml(Text(item, "org_title"));
                         var scoreA = DanDanPlayService.ComputeTitleRelevance(identity, itemTitle, out var seasonA);
@@ -62,16 +63,14 @@ public sealed partial class BilibiliVodProvider
                         var scoreB = orgTitle.Length > 0 ? DanDanPlayService.ComputeTitleRelevance(identity, orgTitle, out seasonB) : 0;
                         var titleScore = Math.Max(scoreA, scoreB);
                         if (titleScore < 420) continue;
-                        var candSeason = (scoreA >= scoreB ? seasonA : seasonB) ?? 1;
-                        var score = titleScore + (candSeason == wantedSeason ? 300 : -400);
-                        if (identity.Year.HasValue && long.TryParse(Text(item, "pubtime"), out var pubTime) && pubTime > 0)
-                        {
-                            var candYear = DateTimeOffset.FromUnixTimeSeconds(pubTime).Year;
-                            if (candYear == identity.Year.Value) score += 100;
-                            else if (Math.Abs(candYear - identity.Year.Value) >= 3) score -= 140;
-                        }
-                        if (score < 420) continue;
-                        candidates.Add((item, seasonId, score));
+                        var number = seasonA ?? seasonB;
+                        var kind = MediaKind(item,entry.Type=="media_bangumi" ? CommentKind.Animation : CommentKind.Unknown);
+                        var year = PublicationYear(item);
+                        if (!CommentEdition.Accepts(identity,number,year,kind,knownTotal:false)) continue;
+                        seenSeasons.Add(seasonId);
+                        var score = titleScore + 300 + (year.HasValue && identity.Year==year ? 100 : 0) +
+                            (kind!=CommentKind.Unknown && kind==identity.Edition.Kind ? 100 : 0);
+                        candidates.Add((item,seasonId,number,kind,score));
                     }
                 }
                 if (candidates.Any(c => c.Score >= 1100)) break;
@@ -79,8 +78,13 @@ public sealed partial class BilibiliVodProvider
             foreach (var candidate in candidates.OrderByDescending(c => c.Score).Take(4))
             {
                 var season = await ReadApiAsync(site, "/pgc/view/web/season", token, ("season_id", candidate.Season)).ConfigureAwait(false);
-                var episode = SelectEpisode(Array(season, "episodes"), identity, episodeName, episodeIndex);
-                if (episode.ValueKind != JsonValueKind.Object) continue;
+                var episodes=Array(season,"episodes");
+                var total=Long(season,"total") is >0 and <=10000 and var count ? (int)count :
+                    episodes.Count(ep=>!MediaMatching.IsSpecialEpisodeTitle(Text(ep,"badge")+" "+Text(ep,"title")));
+                var number=MediaMatching.ExtractBaseAndSeason(Text(season,"title")).SeasonNumber ?? candidate.Number;
+                if (!CommentEdition.Accepts(identity,number,PublicationYear(season),MediaKind(season,candidate.Kind),total)) continue;
+                var episode = SelectEpisode(episodes, identity, episodeName, episodeIndex);
+                if (episode.ValueKind!=JsonValueKind.Object || !identity.Edition.CompatibleLength(Long(episode,"duration"))) continue;
                 var aid = Long(episode, "aid");
                 var cid = Long(episode, "cid");
                 if (aid <= 0 || cid <= 0) continue;
@@ -115,7 +119,10 @@ public sealed partial class BilibiliVodProvider
             var detail = await ReadApiAsync(site, "/x/web-interface/view", token, ("bvid", Text(video, "bvid"))).ConfigureAwait(false);
             var pages = Array(detail, "pages");
             var episode = SelectEpisode(pages, identity, episodeName, episodeIndex);
-            if (episode.ValueKind != JsonValueKind.Object) episode = pages.FirstOrDefault();
+            if (episode.ValueKind!=JsonValueKind.Object ||
+                !CommentEdition.Accepts(identity,MediaMatching.ExtractBaseAndSeason(Text(detail,"title")).SeasonNumber,
+                    null,CommentEdition.ReadKind(Text(detail,"tname")),pages.Length) ||
+                !identity.Edition.CompatibleLength(Math.Clamp(Long(episode,"duration"),0,86400)*1000)) continue;
             var aid = Long(detail, "aid");
             var cid = Long(episode, "cid");
             if (aid > 0 && cid > 0) return new OnlineMediaMatch(PlaybackParsing.StripHtml(Text(detail, "title")), Text(episode, "part"), aid, cid);
@@ -144,21 +151,38 @@ public sealed partial class BilibiliVodProvider
 
     private static SourceSite OnlineSite() => new() { Key = "online", Name = "哔哩哔哩", Type = 3, Api = "csp_BiliGuard" };
 
-    private static JsonElement SelectEpisode(JsonElement[] episodes, MediaIdentity identity, string name, int index)
+    internal static CommentKind MediaKind(JsonElement item,CommentKind fallback)
+    {
+        var kind=CommentEdition.ReadKind(Text(item,"season_type_name")+" "+Text(item,"type_name")+" "+Text(item,"typeName"));
+        return kind!=CommentKind.Unknown ? kind : fallback;
+    }
+
+    internal static int? PublicationYear(JsonElement item)
+    {
+        if (item.TryGetProperty("publish",out var publish) && publish.ValueKind==JsonValueKind.Object &&
+            CommentEdition.Year(Text(publish,"pub_time")) is { } year) return year;
+        return CommentEdition.Year(Text(item,"year")) ?? CommentEdition.Year(Text(item,"pubtime")) ??
+               CommentEdition.Year(Text(item,"pub_time")) ?? CommentEdition.Year(Text(item,"release_date_show"));
+    }
+
+    internal static JsonElement SelectEpisode(JsonElement[] episodes, MediaIdentity identity, string name, int index)
     {
         if (episodes.Length == 0) return default;
         var normal = episodes.Where(ep => !MediaMatching.IsSpecialEpisodeTitle(Text(ep, "badge") + " " + Text(ep, "title") + " " + Text(ep, "long_title"))).ToArray();
-        var pool = identity.SpecialTag is null && normal.Length > 0 ? normal : episodes;
+        var pool = identity.SpecialTag is null ? normal :
+            episodes.Where(ep=>MediaMatching.IsSpecialEpisodeTitle(Text(ep,"badge")+" "+Text(ep,"title")+" "+Text(ep,"long_title"))).ToArray();
+        if (pool.Length==0) return default;
         if (identity.IsMovie && !identity.EpisodeNumber.HasValue)
             return pool[0];
         var wanted = identity.EpisodeNumber ?? MediaMatching.EpisodeNumber(name) ?? (index >= 0 ? index + 1 : 1);
+        var numbered=false;
         foreach (var episode in pool)
-            if (MediaMatching.EpisodeNumber(Text(episode, "title")) == wanted ||
-                MediaMatching.EpisodeNumber(Text(episode, "index_title")) == wanted ||
-                MediaMatching.EpisodeNumber(Text(episode, "part")) == wanted)
-                return episode;
-        if (wanted >= 1 && wanted <= pool.Length) return pool[wanted - 1];
-        if (identity.EpisodeNumber.HasValue) return default;
-        return index >= 0 && index < pool.Length ? pool[index] : pool[0];
+        {
+            var number=MediaMatching.EpisodeNumber(Text(episode,"title")) ??
+                MediaMatching.EpisodeNumber(Text(episode,"index_title")) ?? MediaMatching.EpisodeNumber(Text(episode,"part"));
+            if (number==wanted) return episode;
+            numbered|=number!=null;
+        }
+        return !numbered && wanted>=1 && wanted<=pool.Length ? pool[wanted-1] : default;
     }
 }

@@ -30,11 +30,11 @@ public sealed partial class DatabaseService
                 token.ThrowIfCancellationRequested();
                 if (row.Scope == (int)LinkScope.Preferences)
                 {
-                    if (!LinkSyncPolicy.Preferences.TryGetValue(row.Id, out var setting) ||
+                    if (LinkedChoices.Setting(row.Id) is not { } setting ||
                         LinkSyncPolicy.Preference(row.Id, row.Value, true, _settings.GetValueOrDefault(setting)) is not { } value) continue;
                     var clock = LinkSyncPolicy.ClockKey(setting);
                     var local = long.TryParse(_settings.GetValueOrDefault(clock), out var stamp) ? stamp : _settings.ContainsKey(setting) ? 1L : 0L;
-                    if (local >= row.At) continue;
+                    if (local >= row.At || !LinkSyncPolicy.Valid(row,LinkScope.Preferences,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) continue;
                     updates[setting] = value;
                     updates[clock] = row.At.ToString(CultureInfo.InvariantCulture);
                     count++;
@@ -118,17 +118,9 @@ public sealed partial class DatabaseService
                 count += written;
                 if (written != 0) accepted.Add(row);
             }
-            foreach (var (key, value) in updates)
-            {
-                await using var command = connection.CreateCommand();
-                command.Transaction = transaction;
-                command.CommandText = "INSERT INTO settings(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-                command.Parameters.AddWithValue("$key", key);
-                command.Parameters.AddWithValue("$value", value);
-                await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            }
+            await PersistSettingsAsync(connection,transaction,updates,token).ConfigureAwait(false);
             await transaction.CommitAsync(token).ConfigureAwait(false);
-            foreach (var (key, value) in updates) _settings[key] = value;
+            PublishSettings(updates);
             return (count, updates.Count != 0, accepted, deferred);
         }
         finally { _writeLock.Release(); }

@@ -5,6 +5,7 @@ param(
     [switch]$VerifyDefaultService,
     [switch]$RepositoryAdaptationOnly,
     [switch]$DesktopOnly,
+    [switch]$PreferencesOnly,
     [switch]$WidgetsOnly,
     [switch]$VerifyWidgetNetwork,
     [switch]$VerifyCastDiscovery,
@@ -27,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 if ($WidgetCategory -and !$WidgetModule) { throw '-WidgetCategory requires -WidgetModule.' }
 if ($WidgetModule -and !$WidgetPath) { throw '-WidgetModule requires -WidgetPath.' }
 if ($WidgetPath) {
-    if ($VerifyDefaultService -or $RepositoryAdaptationOnly -or $DesktopOnly -or $WidgetsOnly -or
+    if ($VerifyDefaultService -or $RepositoryAdaptationOnly -or $PreferencesOnly -or $DesktopOnly -or $WidgetsOnly -or
         $VerifyWidgetNetwork -or $VerifyCastDiscovery -or $VerifyPublishedWidgets -or $ShaderOnly -or $VerifyPython -or
         $VerifyBundledRuntimes -or $PlaybackStressMedia -or $DecodeToMemory) {
         throw 'Run -WidgetPath separately from regression checks.'
@@ -74,6 +75,8 @@ try {
         ('"{0}/av-clock-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/site-link-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/comment-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/search-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/widget-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/casting-regressions.cs"' -f $PSScriptRoot) +
@@ -90,6 +93,7 @@ try {
         if ($VerifyDefaultService) { $launchArgs += '--verify-default-service' }
         if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
         if ($DesktopOnly) { $launchArgs += '--desktop-only' }
+        if ($PreferencesOnly) { $launchArgs += '--preferences-only' }
         if ($WidgetsOnly) { $launchArgs += '--widgets-only' }
         if ($VerifyCastDiscovery) { $launchArgs += '--verify-cast-discovery' }
         if ($VerifyWidgetNetwork) { $launchArgs += '--widget-network' }

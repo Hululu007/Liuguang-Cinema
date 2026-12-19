@@ -64,6 +64,8 @@ public sealed partial class DatabaseService : IDisposable
             read.CommandText = "SELECT key,value FROM settings";
             await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) _settings[reader.GetString(0)] = reader.GetString(1);
+            await reader.DisposeAsync().ConfigureAwait(false);
+            await ReadChoicesAsync(connection,cancellationToken).ConfigureAwait(false);
             _initialized = true;
         }
         finally { _initLock.Release(); }
@@ -124,23 +126,11 @@ public sealed partial class DatabaseService : IDisposable
         {
             await using var connection = await OpenAsync(token).ConfigureAwait(false);
             await using var transaction = connection.BeginTransaction();
-            await using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "INSERT INTO settings(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-            var stamps = settings.Where(pair => LinkSyncPolicy.Changed(pair.Key, _settings.GetValueOrDefault(pair.Key), pair.Value))
-                .Select(pair => (Key: LinkSyncPolicy.ClockKey(pair.Key), Value: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture))).ToList();
-            if (stamps.Count != 0) settings = [..settings, ..stamps];
-            var keyParameter = command.Parameters.Add("$key", SqliteType.Text);
-            var valueParameter = command.Parameters.Add("$value", SqliteType.Text);
-            foreach (var (key, value) in settings)
-            {
-                keyParameter.Value = key;
-                valueParameter.Value = value;
-                await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            }
+            var changes=ChangedSettings(settings);
+            await PersistSettingsAsync(connection,transaction,changes,token).ConfigureAwait(false);
             await transaction.CommitAsync(token).ConfigureAwait(false);
-            foreach (var (key, value) in settings) _settings[key] = value;
-            if (stamps.Count > 0) LinkChanged?.Invoke();
+            PublishSettings(changes);
+            if (changes.Keys.Any(key=>key.StartsWith("link.at.",StringComparison.Ordinal))) LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
     }
@@ -189,23 +179,27 @@ public sealed partial class DatabaseService : IDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var keys = _settings.Keys.Where(key => !IsUserDataSetting(key)).ToArray();
-            if (keys.Length == 0) return;
-            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var transaction = connection.BeginTransaction();
-            await using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "DELETE FROM settings WHERE key=$key";
-            var parameter = command.Parameters.Add("$key", SqliteType.Text);
-            foreach (var key in keys)
-            {
-                parameter.Value = key;
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var key in keys) _settings.TryRemove(key, out _);
+            var keys = _settings.Keys.Where(key => !IsUserDataSetting(key) &&
+                !key.StartsWith("link.",StringComparison.OrdinalIgnoreCase)).ToArray();
+            await DeleteStoredAsync(keys,cancellationToken,resetFonts:true).ConfigureAwait(false);
         }
         finally { _writeLock.Release(); }
+    }
+
+    private async Task<int> DeleteStoredAsync(string[] keys,CancellationToken token,bool resetFonts=false)
+    {
+        var existing=keys.Where(_settings.ContainsKey).ToArray();
+        if (existing.Length==0) return 0;
+        var resets=ChangedSettings(existing.Where(LinkSyncPolicy.IsPreference).Select(k=>(k,LinkedChoices.Reset)));
+        await using var db=await OpenAsync(token).ConfigureAwait(false);
+        await using var transaction=db.BeginTransaction();
+        await PersistSettingsAsync(db,transaction,resets,token).ConfigureAwait(false);
+        await RemoveRowsAsync(db,transaction,resetFonts ? existing.Append(FontNames) : existing,token).ConfigureAwait(false);
+        await transaction.CommitAsync(token).ConfigureAwait(false);
+        foreach (var key in existing) _settings.TryRemove(key,out _);
+        PublishSettings(resets);
+        if (resets.Count>0) LinkChanged?.Invoke();
+        return existing.Length;
     }
 
     public async Task<bool> DeleteSettingAsync(string key, CancellationToken cancellationToken = default)
@@ -214,13 +208,7 @@ public sealed partial class DatabaseService : IDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM settings WHERE key=$key";
-            command.Parameters.AddWithValue("$key", key);
-            var affected = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            _settings.TryRemove(key, out _);
-            return affected > 0;
+            return await DeleteStoredAsync([key],cancellationToken).ConfigureAwait(false)>0;
         }
         finally { _writeLock.Release(); }
     }
@@ -233,22 +221,7 @@ public sealed partial class DatabaseService : IDisposable
         try
         {
             var keys = _settings.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (keys.Length == 0) return 0;
-            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var transaction = connection.BeginTransaction();
-            await using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "DELETE FROM settings WHERE key=$key";
-            var parameter = command.Parameters.Add("$key", SqliteType.Text);
-            var deleted = 0;
-            foreach (var key in keys)
-            {
-                parameter.Value = key;
-                deleted += await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var key in keys) _settings.TryRemove(key, out _);
-            return deleted;
+            return await DeleteStoredAsync(keys,cancellationToken).ConfigureAwait(false);
         }
         finally { _writeLock.Release(); }
     }
@@ -780,7 +753,7 @@ public sealed partial class DatabaseService : IDisposable
         }
         foreach (var (key, value) in _settings)
         {
-            if (value is null || IsSensitiveCredentialKey(key)) continue;
+            if (value is null || IsSensitiveCredentialKey(key) || key.StartsWith("link.",StringComparison.OrdinalIgnoreCase)) continue;
             doc.Settings[key] = value;
         }
         var dir = Path.GetDirectoryName(destinationPath);
@@ -817,25 +790,18 @@ public sealed partial class DatabaseService : IDisposable
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = connection.BeginTransaction();
-            var appliedSettings = new List<(string Key, string Value)>();
-
-            if (doc.Settings is { Count: > 0 })
+            var fields=new List<(string Key,string Value)>();
+            foreach (var (key, value) in doc.Settings)
             {
-                await using var cmd = connection.CreateCommand();
-                cmd.Transaction = transaction;
-                cmd.CommandText = "INSERT INTO settings(key,value) VALUES($key,$value) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-                var pKey = cmd.Parameters.Add("$key", SqliteType.Text);
-                var pVal = cmd.Parameters.Add("$value", SqliteType.Text);
-                foreach (var (key, value) in doc.Settings)
-                {
-                    if (string.IsNullOrWhiteSpace(key) || value is null || IsSensitiveCredentialKey(key) || IsUnsafeBackupSetting(key, value)) continue;
-                    pKey.Value = key;
-                    pVal.Value = value;
-                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    appliedSettings.Add((key, value));
-                    settingsCount++;
-                }
+                if (string.IsNullOrWhiteSpace(key) || value is null || IsSensitiveCredentialKey(key) || IsUnsafeBackupSetting(key,value) ||
+                    key.StartsWith("link.",StringComparison.OrdinalIgnoreCase) || key.StartsWith(LinkedChoices.Prefix,StringComparison.OrdinalIgnoreCase) ||
+                    key.Equals(FontNames,StringComparison.OrdinalIgnoreCase)) continue;
+                if (LinkedChoices.Key(key) is { } id && (value==LinkedChoices.Reset || LinkSyncPolicy.Preference(id,value,false)==null)) continue;
+                fields.Add((key,value));
+                settingsCount++;
             }
+            var appliedSettings=ChangedSettings(fields);
+            await PersistSettingsAsync(connection,transaction,appliedSettings,cancellationToken).ConfigureAwait(false);
 
             if (doc.History is { Count: > 0 })
             {
@@ -923,8 +889,8 @@ public sealed partial class DatabaseService : IDisposable
             }
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var (key, value) in appliedSettings)
-                _settings[key] = value;
+            PublishSettings(appliedSettings);
+            if (appliedSettings.Keys.Any(LinkSyncPolicy.IsPreference)) LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
 

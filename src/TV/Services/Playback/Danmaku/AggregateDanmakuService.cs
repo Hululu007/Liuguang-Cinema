@@ -59,7 +59,6 @@ public sealed class AggregateDanmakuService : IDisposable
     private readonly ConcurrentDictionary<string, HealthState> _health = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _sourceToggleGate = new(1, 1);
     private volatile HashSet<string> _disabledIds = new(StringComparer.OrdinalIgnoreCase);
-    private bool _disabledLoaded;
 
     public AggregateDanmakuService(SourceHttpClient http, DatabaseService? database = null)
         : this(
@@ -94,10 +93,10 @@ public sealed class AggregateDanmakuService : IDisposable
 
     public async Task<IReadOnlySet<string>> GetDisabledSourcesAsync(CancellationToken token = default)
     {
-        if (_disabledLoaded || _database is null) return _disabledIds;
-        var raw = await _database.GetSettingAsync(DisabledSourcesSettingKey, token).ConfigureAwait(false);
-        _disabledIds = ParseDisabledIds(raw);
-        _disabledLoaded = true;
+        if (_database is null) return _disabledIds;
+        await _database.InitializeAsync(token).ConfigureAwait(false);
+        _disabledIds = _sources.Where(s=>_database.TryGetCachedSetting("dm.provider."+s.Id)=="false")
+            .Select(s=>s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return _disabledIds;
     }
 
@@ -112,10 +111,8 @@ public sealed class AggregateDanmakuService : IDisposable
             if (enabled) current.Remove(sourceId);
             else current.Add(sourceId);
             _disabledIds = current;
-            _disabledLoaded = true;
-            if (_database is not null)
-                await _database.SetSettingAsync(DisabledSourcesSettingKey, string.Join(',', current.OrderBy(static s => s, StringComparer.OrdinalIgnoreCase)), token)
-                    .ConfigureAwait(false);
+            if (_database is not null && _sources.Any(s=>s.Id==sourceId))
+                await _database.SetSettingAsync("dm.provider."+sourceId,enabled ? "true" : "false",token).ConfigureAwait(false);
         }
         finally
         {
@@ -123,10 +120,17 @@ public sealed class AggregateDanmakuService : IDisposable
         }
     }
 
+    public const string OrderKey="dm.aggregate.order";
+    internal IAggregateDanmakuSource[] OrderedSources()
+    {
+        var order=_database?.TryGetCachedSetting(OrderKey)?.Split(',');
+        return order==null ? _sources.ToArray() : _sources.OrderBy(s=>Array.IndexOf(order,s.Id) is var rank && rank>=0 ? rank : int.MaxValue).ToArray();
+    }
+
     public IReadOnlyList<AggregateSourceHealth> GetHealthSnapshot()
     {
         var result = new List<AggregateSourceHealth>(_sources.Length);
-        foreach (var source in _sources)
+        foreach (var source in OrderedSources())
         {
             var state = _health.GetOrAdd(source.Id, _ => new HealthState());
             lock (state)
@@ -162,16 +166,22 @@ public sealed class AggregateDanmakuService : IDisposable
         string? year = null, string? typeName = null, CancellationToken token = default) =>
         MatchAsync(title, episodeName, episodeIndex, year, typeName, bypassHealthCooldown: false, token);
 
-    public async Task<AggregateDanmakuResult> MatchAsync(string title, string episodeName, int episodeIndex,
-        string? year, string? typeName, bool bypassHealthCooldown, CancellationToken token = default)
+    public Task<AggregateDanmakuResult> MatchAsync(string title, string episodeName, int episodeIndex,
+        string? year, string? typeName, bool bypassHealthCooldown, CancellationToken token = default) =>
+        MatchEditionAsync(MediaMatching.Parse(title,episodeName,episodeIndex,year,typeName),episodeName,episodeIndex,bypassHealthCooldown,token);
+
+    internal string EnabledProviders => string.Join(',',OrderedSources().Where(s=>_database?.TryGetCachedSetting("dm.provider."+s.Id)!="false")
+        .Select(s=>s.Id));
+
+    internal async Task<AggregateDanmakuResult> MatchEditionAsync(MediaIdentity identity,string episodeName,int episodeIndex,
+        bool bypassHealthCooldown,CancellationToken token)
     {
-        var identity = MediaMatching.Parse(title, episodeName, episodeIndex, year, typeName);
         var disabled = await GetDisabledSourcesAsync(token).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
 
         var candidates = new List<IAggregateDanmakuSource>(_sources.Length);
         var skipped = new List<string>();
-        foreach (var source in _sources)
+        foreach (var source in OrderedSources())
         {
             if (disabled.Contains(source.Id))
                 continue;
@@ -320,24 +330,15 @@ internal static class AggregateDanmakuMatching
     public const double StrongMatchScore = 1100;
 
     public static double ScoreSeries(MediaIdentity identity, string candidateTitle, out int? candidateSeason,
-        string? candidateYear = null, string? candidateType = null)
+        string? candidateYear = null, string? candidateType = null,int total=0)
     {
-        var wantedSeason = identity.SeasonNumber ?? 1;
-        var titleScore = DanDanPlayService.ComputeTitleRelevance(identity, candidateTitle, out candidateSeason);
-        if (titleScore < MinTitleRelevanceScore) return 0;
-
-        var score = titleScore + ((candidateSeason ?? 1) == wantedSeason ? 300 : -400);
-
-        if (identity.Year.HasValue && !string.IsNullOrWhiteSpace(candidateYear) &&
-            int.TryParse(candidateYear.Trim()[..Math.Min(4, candidateYear.Trim().Length)],
-                NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedYear) &&
-            parsedYear is >= 1920 and <= 2099)
-        {
-            var diff = Math.Abs(parsedYear - identity.Year.Value);
-            if (diff == 0) score += 120;
-            else if (diff >= 3) score -= 140;
-        }
-
+        var titleScore=DanDanPlayService.ComputeTitleRelevance(identity,candidateTitle,out candidateSeason);
+        var year=CommentEdition.Year(candidateYear);
+        var kind=CommentEdition.ReadKind(candidateType);
+        if (titleScore<MinTitleRelevanceScore || !CommentEdition.Accepts(identity,candidateSeason,year,kind,total)) return 0;
+        var score=titleScore+300;
+        if (year!=null && year==identity.Year) score+=120;
+        if (kind!=CommentKind.Unknown && identity.Edition.Kind==kind) score+=100;
         if (!string.IsNullOrWhiteSpace(candidateType))
         {
             var isCandMovie = candidateType.Contains("电影", StringComparison.OrdinalIgnoreCase) ||
@@ -354,20 +355,18 @@ internal static class AggregateDanmakuMatching
         string episodeName, int episodeIndex)
     {
         if (episodes.Count == 0) return null;
-        var normal = episodes.Where(ep => !MediaMatching.IsSpecialEpisodeTitle(ep.Title)).ToArray();
-        var pool = identity.SpecialTag is null && normal.Length > 0 ? normal : episodes;
+        var pool=episodes.Where(ep=>MediaMatching.IsSpecialEpisodeTitle(ep.Title)==(identity.SpecialTag is not null)).ToArray();
+        if (pool.Length==0) return null;
         if (identity.IsMovie && !identity.EpisodeNumber.HasValue) return pool[0];
-        var wanted = identity.EpisodeNumber ?? MediaMatching.EpisodeNumber(episodeName) ?? (episodeIndex >= 0 ? episodeIndex + 1 : 1);
+        var wanted=identity.EpisodeNumber ?? MediaMatching.EpisodeNumber(episodeName) ?? (episodeIndex>=0 ? episodeIndex+1 : 1);
+        var numbered=false;
         foreach (var episode in pool)
-            if ((episode.Number.HasValue && episode.Number.Value == wanted) || MediaMatching.EpisodeNumber(episode.Title) == wanted)
-                return episode;
-        var ordered = pool.Where(ep => ep.Number.HasValue).OrderBy(ep => ep.Number!.Value).ToArray();
-        if (ordered.Length > 0)
         {
-            if (wanted >= 1 && wanted <= ordered.Length) return ordered[wanted - 1];
-            return episodeIndex >= 0 && episodeIndex < ordered.Length ? ordered[episodeIndex] : ordered[0];
+            var number=episode.Number ?? MediaMatching.EpisodeNumber(episode.Title);
+            if (number==wanted) return episode;
+            numbered|=number.HasValue;
         }
-        return episodeIndex >= 0 && episodeIndex < pool.Count ? pool[episodeIndex] : pool[0];
+        return !numbered && wanted>=1 && wanted<=pool.Length ? pool[wanted-1] : null;
     }
 
     public static bool TryParseColor(string? raw, out uint rgb)

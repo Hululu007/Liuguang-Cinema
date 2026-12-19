@@ -36,7 +36,7 @@ internal static class CloudSubtitleFiles
             .ToArray();
     }
 
-    private static bool Matches(string videoStem, string name)
+    internal static bool Matches(string videoStem, string name)
     {
         var candidate = Path.GetFileNameWithoutExtension(name);
         if (candidate.Equals(videoStem, StringComparison.OrdinalIgnoreCase)) return true;

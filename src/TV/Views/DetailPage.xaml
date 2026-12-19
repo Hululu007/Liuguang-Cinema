@@ -177,7 +177,7 @@
                                     <Button.Flyout>
                                         <Flyout Opened="OnDownloadOpened" Placement="BottomEdgeAlignedLeft">
                                             <StackPanel x:Name="SavePanel" Width="340" Spacing="{StaticResource SpaceSmall}">
-                                                <ListView x:Name="EpisodeToSave" SelectionChanged="OnDownloadSelection" ItemsSource="{Binding SelectedLine.Episodes}"
+                                                <ListView x:Name="EpisodeToSave" SelectionChanged="OnDownloadSelection" ItemsSource="{Binding OrderedEpisodes}"
                                                           SelectionMode="Multiple" MaxHeight="250" Padding="0,0,8,0"
                                                           ScrollViewer.HorizontalScrollMode="Disabled"
                                                           ScrollViewer.IsVerticalScrollChainingEnabled="True"
@@ -244,7 +244,7 @@
                                                      SelectedItem="{Binding SelectedLine, Mode=TwoWay}" />
                         </Grid>
                         <Grid x:Name="EpisodeTools" Grid.Row="2" ColumnSpacing="8" Visibility="Collapsed">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <TextBox x:Name="EpisodeQuery" Text="{Binding EpisodeFilter, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                      PlaceholderText="搜索集数" AutomationProperties.Name="搜索集数" MinWidth="0" MaxLength="120" />
                             <DropDownButton x:Name="SectionPicker" Grid.Column="1" Style="{StaticResource GlassDropDownButtonStyle}" Content="跳转"
@@ -252,7 +252,9 @@
                                 <DropDownButton.Flyout><MenuFlyout x:Name="SectionMenu" Opening="OnSectionsOpening" /></DropDownButton.Flyout>
                             </DropDownButton>
                             <ToggleButton x:Name="Reverse" Grid.Column="2" IsChecked="{Binding ReverseEpisodes, Mode=TwoWay}"
-                                          Content="倒序" MinWidth="68" AutomationProperties.Name="倒序显示分集" />
+                                          Content="倒序" MinWidth="54" AutomationProperties.Name="倒序显示分集" />
+                            <Button x:Name="ReorderEpisodes" Grid.Column="3" Content="重排" MinWidth="54"
+                                    Click="OnReorderEpisodes" ToolTipService.ToolTip="自动排序或勾选优先播放的分集" AutomationProperties.Name="重排分集" />
                         </Grid>
                         <GridView x:Name="EpisodeGrid" Grid.Row="3" ItemsSource="{Binding Episodes}" SelectedItem="{Binding CurrentEpisode, Mode=OneWay}"
                                   Visibility="Collapsed" ItemContainerStyle="{StaticResource ChapterCell}" IsItemClickEnabled="True" ItemClick="OnPlayEpisodeClick"
@@ -264,8 +266,9 @@
                             </GridView.ItemsPanel>
                             <GridView.ItemTemplate>
                                 <DataTemplate>
-                                    <TextBlock FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold" Text="{Binding Name}" TextTrimming="CharacterEllipsis"
-                                               MaxLines="1" ToolTipService.ToolTip="{Binding Name}" HorizontalAlignment="Center" />
+                                    <TextBlock FontSize="{ThemeResource TypeSize16}" FontWeight="SemiBold" Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis"
+                                               MaxLines="2" TextWrapping="Wrap" TextAlignment="Center" AutomationProperties.Name="{Binding Name}"
+                                               ToolTipService.ToolTip="{Binding Name}" HorizontalAlignment="Center" />
                                 </DataTemplate>
                             </GridView.ItemTemplate>
                         </GridView>

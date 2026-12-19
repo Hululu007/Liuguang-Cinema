@@ -18,12 +18,17 @@ public sealed class OnlineMediaService(SourceHttpClient http, BilibiliVodProvide
     public Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year = null, string? typeName = null, CancellationToken token = default) =>
         MatchAsync(title, episode, index, year, typeName, bypassCache: false, token);
 
-    public async Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year, string? typeName, bool bypassCache, CancellationToken token = default)
+    public Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year, string? typeName, bool bypassCache, CancellationToken token = default) =>
+        MatchEditionAsync(MediaMatching.Parse(title,episode,index,year,typeName),episode,index,bypassCache,true,token);
+
+    internal async Task<OnlineMediaMatch> MatchEditionAsync(MediaIdentity identity,string episode,int index,
+        bool bypassCache,bool cacheEnabled,CancellationToken token)
     {
-        var identity = MediaMatching.Parse(title, episode, index, year, typeName);
-        var key = identity.CanonicalKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{index}");
-        if (!bypassCache && _matches.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Match;
-        var match = await bilibili.MatchAsync(title, episode, index, token, year, typeName).ConfigureAwait(false);
+        var key = identity.CommentKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{index}");
+        if (cacheEnabled && !bypassCache && _matches.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Match;
+        var match = await bilibili.MatchEditionAsync(identity,episode,index,token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (!cacheEnabled) return match;
         if (_matches.Count >= 64)
         {
             foreach (var pair in _matches.Where(pair => pair.Value.Expires < DateTimeOffset.UtcNow)) _matches.TryRemove(pair.Key, out _);

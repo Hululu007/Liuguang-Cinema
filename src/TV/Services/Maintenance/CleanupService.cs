@@ -435,9 +435,11 @@ public sealed class CleanupService(DatabaseService database)
             }
             case "skip-timings":
             {
-                var rows = await database.GetSettingsByPrefixAsync("playback.timing.", MaxDetailItems, token).ConfigureAwait(false);
+                var rows = await database.GetSettingsByPrefixAsync("timing.show.", MaxDetailItems, token).ConfigureAwait(false);
+                if (rows.Count<MaxDetailItems)
+                    rows.AddRange(await database.GetSettingsByPrefixAsync("playback.timing.", MaxDetailItems-rows.Count, token).ConfigureAwait(false));
                 var items = rows.Select(r => new CleanupDetailItem(
-                    r.Key["playback.timing.".Length..],
+                    r.Key.StartsWith("playback.",StringComparison.Ordinal) ? r.Key["playback.timing.".Length..] : r.Key["timing.".Length..],
                     FormatTimingValue(r.Value),
                     r.Value.Length,
                     "片头/片尾跳过")).ToArray();
@@ -504,11 +506,11 @@ public sealed class CleanupService(DatabaseService database)
     {
         try
         {
-            var timing = JsonSerializer.Deserialize<EpisodeTiming>(json, JsonUtil.Options);
-            if (timing is null) return json;
-            return $"片头 {FormatDuration(timing.IntroEndMs)} · 片尾 {FormatDuration(timing.OutroStartMs)}";
+            var timing = EpisodeTiming.Decode(json);
+            var outro=timing.TailMs>0 ? "倒数 "+FormatDuration(timing.TailMs) : timing.FormatOutroInput();
+            return $"片头 {FormatDuration(timing.IntroEndMs)} · 片尾 {outro}";
         }
-        catch (JsonException) { return json; }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return "时间设置不可用"; }
     }
 
     private async Task<(long Bytes, int TotalCount, IReadOnlyList<CleanupDetailItem> Items)> InspectMetadataAsync(CancellationToken token)

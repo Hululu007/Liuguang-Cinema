@@ -81,7 +81,8 @@ public static class AiSubtitleModels
         new("Korean", "한국어"),
         new("French", "Français"),
         new("German", "Deutsch"),
-        new("Spanish", "Español")
+        new("Spanish", "Español"),
+        new("Russian","Русский")
     ];
 
     public static int FindAsrIndex(string? id)

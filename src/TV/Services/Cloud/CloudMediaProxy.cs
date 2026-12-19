@@ -436,7 +436,7 @@ public sealed partial class CloudMediaProxy : IDisposable
 
     // Only prime the two selected local range sessions. Never walk a manifest,
     // refresh a drive login or use an address owned by a different listener.
-    internal async Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token)
+    internal async Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token, long videoBitsPerSecond = 0)
     {
         Session? Candidate(Uri value)
         {
@@ -459,7 +459,8 @@ public sealed partial class CloudMediaProxy : IDisposable
             CancellationToken current;
             lock (item.Sync)
             {
-                if (item.Released || item.SplitPrime != null || item.BlockCache != null || token.IsCancellationRequested) return;
+                if (item.Released || item.SplitPrime != null || token.IsCancellationRequested) return;
+                if (item.BlockCache != null && (!lookAhead || videoBitsPerSecond < 20_000_000)) return;
                 owner = CancellationTokenSource.CreateLinkedTokenSource(token, _cts.Token);
                 current = owner.Token;
                 item.SplitPrime = owner;
@@ -467,10 +468,10 @@ public sealed partial class CloudMediaProxy : IDisposable
             try
             {
                 await PrewarmAddressAsync(address, 0, 0, current).ConfigureAwait(false);
-                // Reuse the streaming first block and fetch at most its immediate
-                // neighbour. Do not start the steady-state lookahead until demand.
+                // A metadata probe may already own the first block. Reuse it and
+                // overlap the next one or two with renderer/audio startup.
                 if (lookAhead && !current.IsCancellationRequested && _smartPrefetch())
-                    item.BlockCache?.PrewarmOffset(0);
+                    item.BlockCache?.PrewarmVideoStart(videoBitsPerSecond);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or
                 HttpRequestException or IOException or InvalidDataException or FormatException)

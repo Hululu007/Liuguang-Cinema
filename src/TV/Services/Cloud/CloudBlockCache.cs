@@ -209,6 +209,7 @@ internal sealed class CloudBlockCache : IDisposable
     private int _preferredConcurrency;
     private double _targetBufferSeconds = 12;
     private double _hintedBitrateBytesPerSec;
+    private int _splitTailPending;
     private double _observedConsumptionBytesPerSec;
     private long _consumptionWindowStartTick;
     private long _consumptionWindowBytes;
@@ -390,6 +391,21 @@ internal sealed class CloudBlockCache : IDisposable
         return Math.Clamp(bytes / Math.Max(64_000, rate), 0, 120);
     }
 
+    internal void PrewarmVideoStart(long videoBitsPerSecond)
+    {
+        if (IsDisposed || Volatile.Read(ref _lastDemandBlock) > 0) return;
+        var highRate = _videoBudget != null && videoBitsPerSecond is >= 20_000_000 and <= 1_000_000_000;
+        if (highRate)
+        {
+            Volatile.Write(ref _hintedBitrateBytesPerSec, videoBitsPerSecond / 8d);
+            if (_maxThreads >= 3 && Volatile.Read(ref _maxBlocks) >= 16)
+                Interlocked.CompareExchange(ref _splitTailPending, 1, 0);
+        }
+        // The first range is already streaming. Never start more than two
+        // adjacent reads here and leave the final measurement slot unused.
+        PrewarmOffset(highRate && _maxThreads >= 3 ? _blockSize : 0);
+    }
+
     internal void PrewarmOffset(long byteOffset)
     {
         if (IsDisposed || _totalLength <= 0) return;
@@ -555,9 +571,24 @@ internal sealed class CloudBlockCache : IDisposable
             return IsDisposed ? new CancellationToken(canceled: true) : _prefetchCts.Token;
     }
 
-    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0)
+    // On a resumed split MP4, the demuxer rereads the header and sometimes
+    // the tail before seeking to the old playhead. Those reads must neither
+    // discard its reserve nor start a new forward window at byte zero.
+    private bool IsMetadataProbe(long index)
     {
-        if (isDemand) NotifyDemandBlock(blockIndex, offsetInBlock);
+        if (_videoBudget == null || Volatile.Read(ref _maxBlocks) < 16) return false;
+        var cursor = Volatile.Read(ref _lastDemandBlock);
+        var tail = (_totalLength - 1) / _blockSize;
+        // A cold MP4 open often goes head -> trailer -> head. Treating
+        // the trailer as demand parks the cursor at EOF and starves the
+        // initial queue, even if cancellation was suppressed at the jump.
+        if (cursor is >= 0 and <= 1 && tail > 4 && index >= tail - 1) return true;
+        return cursor > 4 && (index <= 1 || index == tail && index > cursor + 3);
+    }
+
+    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0, bool probe = false)
+    {
+        if (isDemand && !probe) NotifyDemandBlock(blockIndex, offsetInBlock);
 
         if (_blocks.TryGetValue(blockIndex, out var existing))
         {
@@ -575,7 +606,9 @@ internal sealed class CloudBlockCache : IDisposable
         var actual = _blocks.GetOrAdd(blockIndex, created);
         if (ReferenceEquals(actual, created))
         {
-            EvictIfNeeded(blockIndex);
+            // An ahead-of-playback fill must not evict the reader's active interval.
+            var cursor = Volatile.Read(ref _lastDemandBlock);
+            EvictIfNeeded(isDemand && !probe || cursor < 0 ? blockIndex : cursor);
             var fetchToken = isDemand ? _lifetimeToken : CurrentPrefetchToken();
             _ = FetchBlockAsync(blockIndex, created, isDemand, fetchToken);
         }
@@ -586,6 +619,15 @@ internal sealed class CloudBlockCache : IDisposable
         return actual;
     }
 
+    internal static int ForwardBlocks(double targetSeconds, double rate, int size, int capacity, bool measuredVideo)
+    {
+        // Leave room for the current block, file probes and a backward seek. The
+        // ordinary window stays small for audio, unmeasured traffic and low-memory hosts.
+        var large = measuredVideo && rate >= 2_500_000 && targetSeconds > 12 && capacity >= 24;
+        var cap = large ? Math.Min(32,capacity * 3 / 4) : Math.Min(16,capacity / 2);
+        return Math.Clamp((int)Math.Ceiling(targetSeconds * rate / size),2,Math.Max(2,cap));
+    }
+
     private void ScheduleLookahead(long currentBlockIndex, long maxBlockIndex)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
@@ -593,8 +635,9 @@ internal sealed class CloudBlockCache : IDisposable
         var targetSec = Volatile.Read(ref _targetBufferSeconds);
         var bitrate = EstimatedBitrateBytesPerSec;
         var effectiveBitrate = bitrate > 0 ? Math.Clamp(bitrate, 250_000, 15_000_000) : 1_500_000;
-        var targetBlocks = (int)Math.Ceiling(targetSec * effectiveBitrate / _blockSize);
-        var lookahead = Math.Clamp(targetBlocks, 2, Math.Min(16, _maxBlocks / 2));
+        var measured = _videoBudget != null &&
+            (Volatile.Read(ref _hintedBitrateBytesPerSec) > 0 || Volatile.Read(ref _fileBitrateBytesPerSec) > 0);
+        var lookahead = ForwardBlocks(targetSec,effectiveBitrate,_blockSize,Volatile.Read(ref _maxBlocks),measured);
 
         // On weak/jittery links preferredConcurrency=1 ensures sequential N+1 priority without TCP self-contention.
         var prefetchLimit = Math.Clamp(Math.Min(Volatile.Read(ref _activeThreads), Volatile.Read(ref _preferredConcurrency)), 1, _maxThreads);
@@ -603,9 +646,22 @@ internal sealed class CloudBlockCache : IDisposable
             var buffered = GetBufferedSeconds(effectiveBitrate);
             lock (_adaptSync)
                 prefetchLimit = budget.Limit(Environment.TickCount64, prefetchLimit, bitrate, buffered,
-                    knownRate: Volatile.Read(ref _hintedBitrateBytesPerSec) > 0 || Volatile.Read(ref _fileBitrateBytesPerSec) > 0);
+                    knownRate: measured, refillSeconds: targetSec <= 12 ? 8 :
+                        Math.Min(targetSec * 0.7,lookahead * (double)_blockSize / effectiveBitrate * 0.85));
         }
         var inflight = Volatile.Read(ref _inflightPrefetches);
+        // VLC may first inspect the MP4 trailer on *reopen*. Piggyback on
+        // one spare prefetch slot only after contiguous video is buffered.
+        // Never compete with a cold start, an interactive seek or a single reader.
+        if (Volatile.Read(ref _splitTailPending) == 1 && currentBlockIndex >= 2 &&
+            inflight < prefetchLimit && prefetchLimit >= 2 && _providerGate.CurrentCount > 1 &&
+            maxBlockIndex == (_totalLength - 1) / _blockSize && maxBlockIndex > currentBlockIndex + lookahead &&
+            GetBufferedBytesAhead() >= Math.Max(3L * _blockSize, effectiveBitrate * 2) &&
+            Interlocked.CompareExchange(ref _splitTailPending, 2, 1) == 1)
+        {
+            _ = GetOrStartBlock(maxBlockIndex, isDemand: false);
+            inflight++;
+        }
 
         for (var i = 1; i <= lookahead; i++)
         {
@@ -624,12 +680,13 @@ internal sealed class CloudBlockCache : IDisposable
     {
         var limit = Volatile.Read(ref _maxBlocks);
         if (_blocks.Count <= limit) return;
-        var protectedAhead = Math.Clamp(_maxBlocks / 4, 1, 16);
+        var protectedAhead = Math.Clamp(limit / 4, 1, 16);
         var lastBlockIndex = (_totalLength - 1) / _blockSize;
         var candidates = _blocks.Values
             .Where(b => b.IsCompleted
                 && b.BlockIndex != protectedBlockIndex
                 && b.BlockIndex != 0
+                && (b.BlockIndex != 1 || _videoBudget == null || limit < 16)
                 && b.BlockIndex != lastBlockIndex
                 && b.BlockIndex != protectedBlockIndex + 1
                 && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + protectedAhead))
@@ -925,8 +982,9 @@ internal sealed class CloudBlockCache : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 ObjectDisposedException.ThrowIf(cache.IsDisposed, cache);
-                var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
-                if (blockIndex != _lastLookaheadBlock)
+                var probe = cache.IsMetadataProbe(blockIndex);
+                var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock, probe: probe);
+                if (!probe && blockIndex != _lastLookaheadBlock)
                 {
                     _lastLookaheadBlock = blockIndex;
                     cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
@@ -935,7 +993,7 @@ internal sealed class CloudBlockCache : IDisposable
                 {
                     var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                     _position += read;
-                    cache.RecordConsumption(read);
+                    if (!probe) cache.RecordConsumption(read);
                     return read;
                 }
                 catch (OperationCanceledException) when (block.IsPrefetch && !cancellationToken.IsCancellationRequested && !cache.IsDisposed) { }

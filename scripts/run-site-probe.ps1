@@ -11,6 +11,7 @@ param(
     [string[]]$RepoPack,
     [switch]$AllowExternal,
     [switch]$RoutesOnly,
+    [switch]$ManifestOnly,
     [string]$SearchTerm,
     [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
@@ -22,6 +23,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ManifestOnly -and (@($ImportUrl).Count -ne 1 -or $AllowExternal -or $RoutesOnly -or $DecodeSample -or $DecodeAllLines -or $LocalRepository -or $RepoPack -or $Config -ne '-')) {
+    throw 'ManifestOnly accepts one import address, without component preparation or site queries.'
+}
 if ($RoutesOnly -and ($AllowExternal -or $ImportUrl -or $DecodeSample -or $DecodeAllLines)) {
     throw 'RoutesOnly expects a local repository and no live or external execution.'
 }
@@ -65,6 +69,7 @@ try {
         if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
         foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
         if ($AllowExternal) { $hostArguments += '--allow-external' }
+        if ($ManifestOnly) { $hostArguments += '--manifest-only' }
         if ($RoutesOnly) { $hostArguments += '--routes-only' }
         if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
         if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
@@ -90,7 +95,8 @@ try {
             try {
                 $record = $line | ConvertFrom-Json -ErrorAction Stop
                 $fields = @($record.PSObject.Properties.Name)
-                if (@('Key','Home','Category','Search','Detail','Play') | Where-Object { $_ -notin $fields }) { $parseErrors++ }
+                $required = if ($ManifestOnly) { 'Groups','Backups','Sites','Lives','Uz' } else { 'Key','Home','Category','Search','Detail','Play' }
+                if ($required | Where-Object { $_ -notin $fields }) { $parseErrors++ }
                 else { $validRecords++ }
             }
             catch { $parseErrors++ }

@@ -21,7 +21,15 @@ public sealed partial class SettingsPage
                 ?? throw new FileNotFoundException();
             using var reader = new StreamReader(stream);
             var body = new StackPanel { Spacing = 12, Padding = new Thickness(0, 0, 14, 4) };
-            foreach (var text in reader.ReadToEnd().ReplaceLineEndings("\n").Split("\n\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            var contents = reader.ReadToEnd();
+            if (key == "License")
+            {
+                using var thirdParty = typeof(SettingsPage).Assembly.GetManifestResourceStream("TV.Legal.ThirdParty")
+                    ?? throw new FileNotFoundException();
+                using var notices = new StreamReader(thirdParty);
+                contents += "\n\n" + notices.ReadToEnd();
+            }
+            foreach (var text in contents.ReplaceLineEndings("\n").Split("\n\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
             {
                 if (text.StartsWith("# ", StringComparison.Ordinal)) continue;
                 var heading = text.StartsWith("## ", StringComparison.Ordinal);

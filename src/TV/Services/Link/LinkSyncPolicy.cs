@@ -23,16 +23,11 @@ internal static class LinkSyncPolicy
 {
     internal const int Limit = 480;
     internal const long DurationLimit = 60L * 24 * 60 * 60 * 1000;
-    internal static readonly Dictionary<string, string> Preferences = new(StringComparer.Ordinal)
-    {
-        ["theme"] = "ui.theme", ["motion"] = "ui.animations", ["next"] = "playback.autoNext",
-        ["resume"] = "playback.resume", ["awake"] = "playback.preventSleep", ["adaptive"] = "playback.adaptiveQuality",
-        ["scale"] = TypePreferences.StorageKey
-    };
+    internal static readonly Dictionary<string,string> Preferences = LinkedChoices.Settings;
     private static readonly string[] SecretIds = ["token=", "password=", "apikey="];
     private static readonly string[] Themes = ["classicDark", "classicLight", "system", "summerLight", "summerNight"];
     internal static string ClockKey(string setting) => "link.at." + setting;
-    internal static bool IsPreference(string key) => Preferences.ContainsValue(key);
+    internal static bool IsPreference(string key) => LinkedChoices.Key(key) != null;
     internal static bool Changed(string setting, string? previous, string current)
     {
         if (!IsPreference(setting) || previous == current) return false;
@@ -41,7 +36,8 @@ internal static class LinkSyncPolicy
     }
     internal static string? Preference(string key, string value, bool fromPhone, string? local = null)
     {
-        if (!Preferences.ContainsKey(key)) return null;
+        if (LinkedChoices.Setting(key)==null) return null;
+        if (value==LinkedChoices.Reset) return value;
         if (key == "scale")
         {
             // The wire format is a ratio with four fractional digits at most (0.01 %).
@@ -72,7 +68,7 @@ internal static class LinkSyncPolicy
             if (fromPhone) return Array.IndexOf(Themes, value) is var i && i >= 0 ? i.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
             return value.Length == 1 && value[0] is >= '0' and <= '4' ? Themes[value[0] - '0'] : null;
         }
-        if (value is not ("true" or "false")) return null;
+        if (!LinkedChoices.Valid(key,value)) return null;
         return key == "motion" ? (value == "true" ? "false" : "true") : value;
     }
 
@@ -126,7 +122,9 @@ internal static class LinkSyncPolicy
     internal static bool Valid(SyncItem row, LinkScope scopes, long now)
     {
         if (row.At <= 0 || row.At > now + 60_000 || (row.Scope & (int)scopes) == 0) return false;
-        if (row.Scope == (int)LinkScope.Preferences) return Preference(row.Id, row.Value, true) != null;
+        if (row.Scope == (int)LinkScope.Preferences) return row.Site.Length==0 && row.Title.Length==0 &&
+            row.Episode.Length==0 && row.Line.Length==0 && row.Position==0 && row.Duration==0 &&
+            Preference(row.Id, row.Value, true) != null;
         if (row.Title.Length == 0 || !Text(row.Title, 160)) return false;
         if (row.Scope == (int)LinkScope.Repositories) return PublicRepository(row.Id);
         return row.Scope is (int)LinkScope.History or (int)LinkScope.Favorites &&

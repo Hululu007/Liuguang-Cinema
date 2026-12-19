@@ -1,7 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Net;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using TV.Services.Vod.Native;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TV.Models;
@@ -23,6 +23,8 @@ internal enum SiteSearchState { Queued, Searching, Finished, Failed, Paused }
 public sealed partial class SearchGroup(SourceSite site) : ObservableObject
 {
     internal SourceSite Site { get; } = site;
+    internal bool MayBroaden { get; set; }
+    internal bool Expanded { get; set; }
     internal IReadOnlyList<VodCardViewModel> Hits { get; set; } = [];
     internal SiteSearchState State { get; set; }
     internal bool IsPending => State is SiteSearchState.Queued or SiteSearchState.Searching;
@@ -38,6 +40,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 {
     private sealed class SearchRun(CancellationTokenSource cancellation, SemaphoreSlim requests)
     {
+        public SearchRelevance? Relevance { get; set; }
         private int _disposed;
         private int _active;
         public CancellationTokenSource Cancellation { get; } = cancellation;
@@ -152,7 +155,10 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         foreach (var choice in Scopes) choice.Group = null;
         var cancellation = new CancellationTokenSource();
         var token = cancellation.Token;
-        var run = new SearchRun(cancellation, new SemaphoreSlim(_maximumRequests, _maximumRequests));
+        _maximumRequests = int.TryParse(services.Database.TryGetCachedSetting("search.concurrency"),out var limit)
+            ? Math.Clamp(limit, 1, 36) : Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
+        var run = new SearchRun(cancellation, new SemaphoreSlim(_maximumRequests, _maximumRequests))
+            { Relevance = new SearchRelevance(keyword) };
         _run = run;
         _groups.Clear();
         _workKeys.Clear();
@@ -184,6 +190,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             {
                 Status = "暂无可搜索站点";
                 return;
+            }
+            if (run.Relevance.Alternate() != null)
+            {
+                foreach (var group in _groups.Where(g => g.Site.Tool == SourceTool.None &&
+                    !BilibiliVodProvider.Supports(g.Site) && !g.Site.Api.Contains("douban",StringComparison.OrdinalIgnoreCase)).Take(8))
+                    group.MayBroaden = true;
             }
             var scopeBySite = Scopes.Where(c => c.Site is not null).ToDictionary(c => c.Site!);
             foreach (var group in _groups)
@@ -259,9 +271,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     group.Status = "正在搜索";
                     IsSearching = true;
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
+                    var budget = TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35));
+                    deadline.CancelAfter(budget);
                     var revision = services.Vod.CatalogRevision(group.Site);
-                    var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
+                    var matcher = run.Relevance ??= new SearchRelevance(query);
+                    var (response,expanded) = await SearchAttempts.RunAsync(query, group.MayBroaden ? matcher.Alternate() : null,
+                        (word,stop) => services.Vod.SearchAsync(group.Site, word, 1, stop), budget,deadline.Token,token);
                     token.ThrowIfCancellationRequested();
                     // Keep title folding, scoring and duplicate checks away from WinUI.
                     // Only create the cards and publish the sorted rows on this dispatcher.
@@ -269,7 +284,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                             !string.IsNullOrWhiteSpace(item.Name) &&
                             !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
                         .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80)
-                        .Select(item => (Item: item, Score: SearchScoring.Score(query, item), Key: GetWorkKey(item)))
+                        .Select(item =>
+                        {
+                            token.ThrowIfCancellationRequested();
+                            return (Item: item, Score: matcher.Score(item), Key: GetWorkKey(item));
+                        }).Where(hit => !expanded || hit.Score >= 515)
                         .ToArray(), token);
                     token.ThrowIfCancellationRequested();
                     if (!ReferenceEquals(run, _run) || revision != services.Vod.CatalogRevision(group.Site))
@@ -288,6 +307,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     for (var i = 0; i < items.Length; i++) _workKeys[group.Hits[i]] = items[i].Key;
                     _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
                     HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
+                    group.Expanded = expanded;
                     group.State = SiteSearchState.Finished;
                     UpdateGroupRows(group);
                 }
@@ -456,7 +476,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var hits = group.Hits.Where(card => SearchScoring.MatchesType(card.Item, SelectedType) &&
             (year.Length == 0 || card.Item.Year.Contains(year, StringComparison.Ordinal)));
         var visible = hits.ToArray();
-        group.Status = visible.Length > 0 ? $"{visible.Length} 条结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
+        group.Status = visible.Length > 0 ? $"{visible.Length} 条{(group.Expanded ? "相关" : "")}结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
         if (Scope?.Site is not null && Scope.Site != group.Site) return;
         var ambiguous = group.Hits.Select(KeyFor).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
             .GroupBy(key => key).Where(items => items.Skip(1).Any()).Select(items => items.Key).ToHashSet();
@@ -517,7 +537,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             : IsSearching ? $"{completed} / {_groups.Count} 站 · {hits} 条结果" : $"{hits} 条结果 · {_groups.Count} 个站点";
     }
 
-    partial void OnScopeChanged(SearchScope? value) => ApplyFilters();
+    partial void OnScopeChanged(SearchScope? value)
+    {
+        _scopeRevision++;
+        ApplyFilters();
+    }
     partial void OnSelectedTypeChanged(string value) => ApplyFilters();
     partial void OnYearChanged(string value) => ApplyFilters();
     partial void OnSortIndexChanged(int value) => ApplyFilters();
@@ -594,7 +618,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         foreach (var raw in titles)
         {
             var title = raw?.Trim();
-            if (string.IsNullOrEmpty(title) || !_sessionTitleSet.Add(title)) continue;
+            if (string.IsNullOrEmpty(title) || !SearchPredictions.Displayable(title) || !_sessionTitleSet.Add(title)) continue;
             _sessionTitles.Add(title);
             if (_sessionTitles.Count > 240)
             {
@@ -633,7 +657,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             // Prefix cache reuse: if user typed "流浪" then "流浪地", filter the cached "流浪" pool at 0ms.
             var scopePrefix = $"{Scope?.Site?.Key ?? "*"}|";
-            for (var len = trimmed.Length - 1; len >= 2; len--)
+            for (var len = Math.Min(trimmed.Length-1,128); len >= 2; len--)
             {
                 var prefixKey = scopePrefix + trimmed[..len];
                 if (_suggestCache.TryGetValue(prefixKey, out var cached) && cached.ExpiresAt > now)
@@ -659,9 +683,30 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var now = DateTimeOffset.UtcNow;
         var revision = _scopeRevision;
         var cacheKey = SuggestCacheKey(trimmed);
+        // Snapshot observable collections on their owner. Phonetics and fuzzy
+        // ranking of the local library run once per keystroke off the UI thread.
+        var history = RecentSearches.ToArray();
+        var local = _sessionTitles.Concat(SuggestionCatalog?.Invoke() ?? []).Take(2400).ToArray();
+        var rank = new SearchPredictions(trimmed);
+        var localWork = Task.Run(() =>
+        {
+            rank.Add(history,0,token);
+            rank.Add(local,1,token);
+        },token);
+        async Task PublishAsync(IReadOnlyList<string> extra)
+        {
+            await localWork;
+            if (token.IsCancellationRequested || revision != _scopeRevision) return;
+            var titles = await Task.Run(() =>
+            {
+                rank.Add(extra,2,token);
+                return rank.Best();
+            },token);
+            if (!token.IsCancellationRequested && revision == _scopeRevision) onUpdate(titles);
+        }
         if (_suggestCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > now)
         {
-            onUpdate(MergeAndRankSuggestions(trimmed, cached.Titles));
+            await PublishAsync(cached.Titles);
             return;
         }
 
@@ -686,7 +731,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     .ToArray();
 
             foreach (var site in candidates)
-                if (!services.Vod.UsePhone(site)) remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, token));
+                if (!services.Vod.UsePhone(site,search:true)) remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, token));
         }
 
         if (remoteTasks.Count == 0) return;
@@ -694,6 +739,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var remoteAccumulated = new List<string>();
         var remoteSeen = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase);
         var anyRemoteFinished = false;
+        await PublishAsync([]);
 
         while (remoteTasks.Count > 0)
         {
@@ -710,7 +756,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             foreach (var title in batch)
             {
                 var clean = title.Trim();
-                if (clean.Length > 0 && remoteSeen.Add(clean))
+                if (SearchPredictions.Displayable(clean) && remoteSeen.Add(clean))
                 {
                     remoteAccumulated.Add(clean);
                     added = true;
@@ -719,7 +765,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             if (added)
             {
                 HarvestSessionTitles(remoteAccumulated);
-                onUpdate(MergeAndRankSuggestions(trimmed, remoteAccumulated));
+                await PublishAsync(remoteAccumulated);
             }
         }
 
@@ -763,7 +809,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromMilliseconds(1800));
-            var response = await services.Vod.SearchAsync(site, ServerKeyword(query), 1, deadline.Token);
+            var response = await services.Vod.SearchAsync(site, query, 1, deadline.Token);
             return response.List
                 .Select(item => item.Name)
                 .Where(name => !string.IsNullOrWhiteSpace(name))
@@ -787,7 +833,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         void Add(string? raw, int baseTier, bool requireMatch)
         {
             var title = raw?.Trim();
-            if (string.IsNullOrEmpty(title)) return;
+            if (string.IsNullOrEmpty(title) || !SearchPredictions.Displayable(title)) return;
             var starts = title.StartsWith(query, StringComparison.CurrentCultureIgnoreCase);
             var contains = starts || title.Contains(query, StringComparison.CurrentCultureIgnoreCase);
             if (requireMatch && !contains) return;
@@ -799,7 +845,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         // Priority: History (0) -> Local/Session catalog (1) -> Remote fast predictions (2)
         foreach (var word in RecentSearches) Add(word, 0, requireMatch: true);
         if (SuggestionCatalog is not null)
-            foreach (var title in SuggestionCatalog()) Add(title, 1, requireMatch: true);
+            foreach (var title in SuggestionCatalog().Take(320)) Add(title, 1, requireMatch: true);
         foreach (var title in _sessionTitles) Add(title, 1, requireMatch: true);
         foreach (var title in remoteTitles) Add(title, 2, requireMatch: false);
 
@@ -811,12 +857,4 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             .ToArray();
     }
 
-    private static string ServerKeyword(string query)
-    {
-        var compact = QualifierPattern().Replace(query, string.Empty).Trim();
-        return compact.Length == 0 ? query : compact;
-    }
-
-    [GeneratedRegex(@"(?:19|20)\d{2}|电影|电视剧|动漫|动画|综艺", RegexOptions.CultureInvariant)]
-    private static partial Regex QualifierPattern();
 }

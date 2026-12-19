@@ -90,6 +90,14 @@ if (stressIndex >= 0)
     Console.WriteLine($"{checks} playback stress checks passed");
     return;
 }
+if (args.Contains("--preferences-only",StringComparer.Ordinal))
+{
+    await SiteLinkRegressions.CheckPreferencesAsync(Check);
+    await CommentRegressions.RunAsync(Check);
+    await SearchRegressions.RunAsync(Check);
+    Console.WriteLine($"{checks} preference, comment and search checks passed");
+    return;
+}
 var database = new DatabaseService();
 if (args.Contains("--shader-only", StringComparer.Ordinal))
 {
@@ -594,6 +602,8 @@ using (var internationalHttp = new SourceHttpClient(new InternationalHostFixture
         "Source requests encode internationalized hosts and referrers for HTTP proxies while retaining port, path and query");
 }
 var danmaku = new DanDanPlayService(siteHttp, database);
+await CommentRegressions.RunAsync(Check);
+await SearchRegressions.RunAsync(Check);
 var customOrder = DanmakuSourceOrder.Parse(" DANDANPLAY, BILIBILI, dandanplay ");
 Check(customOrder.SequenceEqual(new[] { "dandanplay", "bilibili", "aggregate" }) &&
       DanmakuSourceOrder.IndexOfPreset(" DANDANPLAY, BILIBILI, dandanplay ") == 4 &&
@@ -1474,7 +1484,7 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
           dvForced.ResolvedQuality?.ProviderId == 126 &&
           dvForced.ColorKind == VideoColorKind.DolbyVisionProfile5 &&
           dvForced.CustomColorSupported &&
-          dvForced.AudioTracks?.Count == 2,
+          dvForced.AudioTracks?.Count == 2 && dvForced.BiliAudioChoices.SequenceEqual(new[]{"dolby","192"}),
         "Bilibili restores quality 126 (Dolby Vision) visibility/selection and exposes Dolby Audio alongside AAC fallback");
 }
 
@@ -1691,7 +1701,7 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
         "HLS same-resolution bitrate capping selects lower-bitrate variant while preserving resolution and color range");
 
     // 6. CloudBlockCache forward buffer telemetry & MP4 tail moov probe protection
-    var moovFixture = new CloudBlockFixture(totalSize: 25 * 1024 * 1024);
+    var moovFixture = new CloudBlockFixture(totalSize: 25 * 1024 * 1024, slowRangeDelayMs: 100);
     using var moovHttp = new HttpClient(moovFixture);
     using var moovGate = new SemaphoreSlim(3, 3);
     using var moovCache = new CloudBlockCache(
@@ -1707,26 +1717,42 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
         providerGate: moovGate,
         parentToken: CancellationToken.None,
         refresh: null,
-        onUpstreamUpdated: null);
+        onUpstreamUpdated: null, boundedVideo: true);
     moovCache.SetAdaptiveProfile(16, 2, 1_000_000);
     var probeBuf = new byte[4096];
-    await using (var s0 = moovCache.OpenRangeStream(0, 4095))
+    await using (var s0 = moovCache.OpenRangeStream(0, (25L << 20) - 1))
         _ = await s0.ReadAsync(probeBuf, CancellationToken.None);
     using (var waitAhead = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-        while (moovCache.GetBufferedBytesAhead() < 1024 * 1024 && !waitAhead.IsCancellationRequested)
+        while (moovCache.GetBufferedBytesAhead() < (2L << 20) && !waitAhead.IsCancellationRequested)
             await Task.Delay(25);
-    Check(moovCache.GetBufferedBytesAhead() >= 1024 * 1024 && moovCache.GetBufferedSeconds(1_000_000) >= 1.0,
+    Check(moovCache.GetBufferedBytesAhead() >= (2L << 20) && moovCache.GetBufferedSeconds(1_000_000) >= 2.0,
         "CloudBlockCache reports real forward buffered bytes and seconds for unified ABR telemetry");
     // Simulate MP4 tail moov probe (block 0 -> last block 24): must NOT cancel startup block 1 prefetch
     await using (var tail = moovCache.OpenRangeStream(24L * 1024 * 1024, 24L * 1024 * 1024 + 4095))
         _ = await tail.ReadAsync(probeBuf, CancellationToken.None);
     Check(moovCache.PrefetchCancellations == 0,
         "CloudBlockCache preserves startup lookahead prefetch across initial MP4 tail moov atom probes");
+    Check(moovCache.GetBufferedBytesAhead() >= (2L << 20),
+        "A cold MP4 trailer read leaves telemetry at the sequential video cursor");
+    await using (var headAgain = moovCache.OpenRangeStream(4096,8191))
+        Check(await headAgain.ReadAsync(probeBuf,CancellationToken.None) == 4096 &&
+              moovCache.GetBufferedBytesAhead() >= (2L << 20) - 4096 && moovCache.PrefetchCancellations == 0,
+              "Returning to the head preserves contiguous startup ranges after a trailer probe");
     // Genuine mid-file seek still cancels stale prefetch
     await using (var mid = moovCache.OpenRangeStream(12L * 1024 * 1024, 12L * 1024 * 1024 + 4095))
         _ = await mid.ReadAsync(probeBuf, CancellationToken.None);
     Check(moovCache.PrefetchCancellations > 0,
         "CloudBlockCache still cancels stale lookahead blocks on genuine mid-file seeks");
+    var stops = moovCache.PrefetchCancellations;
+    await using (var header = moovCache.OpenRangeStream(0, 4095))
+        Check(await header.ReadAsync(probeBuf, CancellationToken.None) == 4096 && moovCache.PrefetchCancellations == stops,
+            "A bounded video reopen can read the cached header without throwing away the current forward window");
+    await using (var end = moovCache.OpenRangeStream(24L << 20, (24L << 20) + 4095))
+        Check(await end.ReadAsync(probeBuf, CancellationToken.None) == 4096 && moovCache.PrefetchCancellations == stops,
+            "A trailer probe leaves the mid-file playback reservation intact");
+    await using (var back = moovCache.OpenRangeStream(3L << 20, (3L << 20) + 4095))
+        Check(await back.ReadAsync(probeBuf, CancellationToken.None) == 4096 && moovCache.PrefetchCancellations > stops,
+            "Reading the earlier movie body still cancels stale forward reads");
 }
 
 // --- v2.1.2 Stage 3 Regressions: MPEG-TS HDR SPS VUI Probe, Emby/Jellyfin/WebDAV/NAS Media Servers, Seek Preview Placement & History Flush ---
@@ -3593,8 +3619,8 @@ using (var liveHttp = new HttpClient())
 }
 
 // --- v2.1.2 Stage 2 Proxy Weak-Network Resilience: Mid-Segment Range Resume, Cold-Start Seg 0 Prewarm, Mid-Video Prewarm & BlockCache Telemetry ---
-// A cold, split VOD may use the window creation interval for exactly two
-// video blocks and one audio block. No lookahead while disabled or released.
+// Prime two video blocks (three for known high rates with enough lanes) and
+// one audio block. No lookahead while disabled or released.
 using (var origin = new WeakNetworkFixture())
 {
     var enabled = false;
@@ -3605,6 +3631,65 @@ using (var origin = new WeakNetworkFixture())
             Path.GetExtension(path)) { UseBoundedRanges = bounded }, null, 2, 1, isLive: live);
     var video = Register("split-video.mp4");
     var audio = new Uri(Register("split-audio.m4a", "audio/mp4"));
+    PlaybackRequest ResumeRequest(string url, Uri track, PlaybackKind kind = PlaybackKind.Vod, long duration = 60_000) =>
+        new() { Kind = kind, Url = url, AudioTracks = [track], KnownDurationMs = duration, StartPositionMs = 12_000 };
+    Check(PlayerService.NetworkCacheFor(ResumeRequest(video, audio), true, 3600, true) == 3600 &&
+          PlayerService.NetworkCacheFor(ResumeRequest(video, audio), true, 8000, true) == 8000 &&
+          PlayerService.NetworkCacheFor(ResumeRequest(video, audio, duration: 0), true, 3600, true) == 6000,
+          "A local split recovery reuses the normal packet budget without overriding a larger user reserve");
+    var coldVideo = ResumeRequest(video,audio);
+    Check(PlayerService.SplitPrefetchKiB(coldVideo) == 768, "Same-session split resume stays inside the header");
+    coldVideo.StartPositionMs = 0;
+    coldVideo.CurrentStreamBandwidthBps = 19_999_999;
+    Check(PlayerService.SplitPrefetchKiB(coldVideo) is null, "Regular split videos keep the default input cache");
+    coldVideo.CurrentStreamBandwidthBps++;
+    Check(PlayerService.SplitPrefetchKiB(coldVideo) == 2048, "Cold high-rate split MP4 reads one local video block ahead");
+    Check(!PlayerService.PreferSplitClock(coldVideo), "Independent soundtracks retain their original clock");
+    coldVideo.BiliAudioChoices = ["192","128"];
+    Check(PlayerService.NetworkCacheFor(coldVideo,true,3600,false) == 1350 &&
+          PlayerService.NetworkCacheFor(coldVideo,true,12000,true) == 1350 &&
+          PlayerService.NetworkCacheFor(coldVideo,false,8000,true) == 8000,
+          "Keep the bounded split audio packet queue below the two-second endpoint without capping remote requests");
+    Check(PlayerService.PreferSplitClock(coldVideo) &&
+          PlayerService.DecoderThreads(coldVideo,true,12,1) == 1 &&
+          PlayerService.DecoderThreads(coldVideo,false,12,1) > 1,
+          "High-rate proxy rendition uses a single hardware video worker, not a software cap");
+    coldVideo.ColorKind = VideoColorKind.Hdr10;
+    Check(!PlayerService.PreferSplitClock(coldVideo), "HDR retains its native color and timing path");
+    coldVideo.ColorKind = VideoColorKind.Sdr;
+    coldVideo.CurrentStreamBandwidthBps = 500_000;
+    Check(!PlayerService.PreferSplitClock(coldVideo), "Low-rate SD retains its existing demuxer");
+    coldVideo.ResolvedQuality = new QualityOption("1440p",1440);
+    Check(PlayerService.PreferSplitClock(coldVideo), "Resolved height can identify a high-rate rendition before metadata loads");
+    Check(PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1) &&
+          !PlayerService.PreferCompleteSplitFrames(coldVideo, false, 1) &&
+          !PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1.25),
+          "Preserve already decoded frames on the tested hardware path at normal speed only");
+    coldVideo.UseCustomColorRendering = true;
+    Check(!PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1), "Callback rendering retains late frame removal");
+    coldVideo.UseCustomColorRendering = false;
+    coldVideo.ResolvedQuality = new QualityOption("1440p120",1440) { FrameRate = 120 };
+    Check(!PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1), "High frame rates keep normal scheduling");
+    coldVideo.ResolvedQuality = new QualityOption("1440p60",1440) { FrameRate = 60 };
+    coldVideo.MainVideoHeight = 2160;
+    Check(!PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1), "UHD output takes priority over an old quality label");
+    coldVideo.MainVideoHeight = 1440;
+    Check(PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1), "1440p60 is eligible before a resume");
+    coldVideo.ForceSoftwareDecoding = true;
+    Check(!PlayerService.PreferCompleteSplitFrames(coldVideo, true, 1), "Forced software fallback restores ordinary scheduling");
+    coldVideo.ForceSoftwareDecoding = false;
+    coldVideo.AudioTracks = [new Uri("https://audio.invalid/a.m4a")];
+    Check(PlayerService.SplitPrefetchKiB(coldVideo) is null && !PlayerService.PreferSplitClock(coldVideo),
+        "An independent remote audio route needs its regular cache and clock");
+    Check(PlayerService.IsSplitProxyResume(ResumeRequest(video, audio)) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(video, audio, PlaybackKind.Live)) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(video, audio, duration: 0)) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(video, audio, duration: 12_001)) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(video, new Uri("https://audio.invalid/audio.m4a"))) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(video, new Uri("http://127.0.0.1:1/media/audio.m4a"))) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest("https://video.invalid/media/file.mp4", audio)) &&
+          !PlayerService.IsSplitProxyResume(ResumeRequest(Register("index.m3u8", "application/vnd.apple.mpegurl"), audio)),
+          "Only same-listener MP4 split resumes with a known timeline get the compact prefetch window");
     await proxy.PrimeSplitStartAsync(video, audio, default);
     Check(origin.SplitCount() == 0, "Split prefetch honours the smart prefetch switch");
     enabled = true;
@@ -3646,6 +3731,21 @@ using (var origin = new WeakNetworkFixture())
     await pending.WaitAsync(TimeSpan.FromSeconds(2));
     await proxy.PrimeSplitStartAsync(slow, audio, default);
     Check(origin.SplitCount("/split-slow.mp4", 0) == 1, "A released split prefetch stops waiting for the network and cannot reopen");
+
+    var high = proxy.Register(new CloudPlayResult(origin.BaseUrl + "split-fast.mp4",
+        new Dictionary<string, string>(), "video/mp4", ".mp4") { UseBoundedRanges = true }, null, 4, 1);
+    // A duration probe can cache block 0 before the two tracks reach the player.
+    await proxy.PrewarmAddressAsync(high, 0, 0, default);
+    Check(origin.SplitCount("/split-fast.mp4", 0) == 1 && origin.SplitCount("/split-fast.mp4", 1 << 20) == 0,
+        "A metadata probe alone does not start split-track speculation");
+    await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => proxy.PrimeSplitStartAsync(high, audio, default, 26_000_000)));
+    using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        while (origin.SplitCount("/split-fast.mp4", 1 << 20) == 0 || origin.SplitCount("/split-fast.mp4", 2 << 20) == 0)
+            await Task.Delay(20, deadline.Token);
+    await proxy.PrimeSplitStartAsync(high, audio, default, 26_000_000);
+    Check(Enumerable.Range(0, 6).All(i => origin.SplitCount("/split-fast.mp4", i << 20) == (i < 3 ? 1 : 0)) &&
+          origin.SplitCount("/split-audio.m4a", 0) == 1, "High bitrate split opens reuse probes and bound adjacent reads before demand");
+    proxy.ReleaseAddress(high);
 }
 
 using (var weakServer = new WeakNetworkFixture())
@@ -4018,8 +4118,9 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     var playerSvcCs = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Playback", "PlayerService.cs"));
     var biliCs = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Vod", "Native", "BilibiliVodProvider.cs"));
     Check(!playerSvcCs.Contains(":clock-jitter=0", StringComparison.Ordinal) &&
-          biliCs.Contains("\"audio/mp4\", \".m4a\")", StringComparison.Ordinal) &&
-          biliCs.Contains("UseBoundedRanges = true", StringComparison.Ordinal),
+          biliCs.Contains("AudioMimeType(t.Track)", StringComparison.Ordinal) &&
+          biliCs.Contains("UseBoundedRanges=true", StringComparison.Ordinal) &&
+          playerSvcCs.Contains("request.BiliAudioChoices.Count>0",StringComparison.Ordinal),
         "PlayerService removes :clock-jitter=0 and BilibiliVodProvider enables bounded range caching on audio streams");
 
     Check(PlayerService.IsAudioStarvationLog("main", "audio output is starving") &&
@@ -4050,6 +4151,12 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         CloudDriveService.ProxyRangeLimit(boundedMedia with { UseBoundedRanges = true }) == 4 &&
         CloudDriveService.ProxyRangeLimit(boundedMedia with { UseBoundedRanges = true, ContentType = "audio/mp4" }) == 3,
         "A fourth measurement slot is for bounded video, not audio or single streams");
+    Check(CloudBlockCache.ForwardBlocks(24,3_250_000,2_097_152,48,true) == 32 &&
+          CloudBlockCache.ForwardBlocks(24,3_250_000,2_097_152,24,true) == 18 &&
+          CloudBlockCache.ForwardBlocks(24,3_250_000,2_097_152,48,false) == 16 &&
+          CloudBlockCache.ForwardBlocks(24,3_250_000,2_097_152,12,true) == 6 &&
+          CloudBlockCache.ForwardBlocks(12,3_250_000,2_097_152,48,true) == 16,
+          "Measured high-bitrate ranges retain a bounded forward reserve without expanding audio or the compact profile");
     var reserveTest = new VideoRangeBudget(4, reserveProbe: true);
     Check(reserveTest.Limit(10, 4, 3_250_000, 0) == 3, "No extra slot before measuring useful transfers");
     reserveTest.Completed(1450, 2_097_152, 1.45);
@@ -4060,7 +4167,9 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         "Ordinary bitrates, a consumption burst or a sufficient reserve cannot borrow the slot");
     Check(reserveTest.Limit(1580, 3, 3_250_000, .5) == 4, "Measure a fourth lane on a high bitrate video below three seconds");
     for (int i = 0; i < 8; ++i) reserveTest.Completed(3060 + i*360, 2_097_152, 1.48);
-    Check(reserveTest.Limit(5650, 2, 3_250_000, 5) == 4 && reserveTest.Limit(5670, 2, 3_250_000, 8) == 2,
+    Check(reserveTest.Limit(5650, 2, 3_250_000, 5) == 4 &&
+          reserveTest.Limit(5660, 2, 3_250_000, 9, refillSeconds: 16) == 4 &&
+          reserveTest.Limit(5670, 2, 3_250_000, 8) == 2,
         "Keep proven aggregate capacity only until the continuous reserve is replenished");
     reserveTest.Backoff(5700, true);
     Check(reserveTest.Limit(5800, 4, 3_250_000, .5) == 2, "Explicit limits retire borrowed capacity first");
@@ -4303,6 +4412,15 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           !SmartPlaybackOrchestrator.Evaluate(queuedSdr with { IsHighResolution = true }).UseCustomRenderer,
         "D3D11 fence compatibility is scoped to a tested adapter, driver and SDR without changing clarity or HDR");
 
+    Check(SmartPlaybackOrchestrator.FitsClarity(1920, 1080) && SmartPlaybackOrchestrator.FitsClarity(1080, 1920) &&
+          SmartPlaybackOrchestrator.FitsClarity(1920, 800) && !SmartPlaybackOrchestrator.FitsClarity(1920, 1081) &&
+          !SmartPlaybackOrchestrator.FitsClarity(2048, 858) && !SmartPlaybackOrchestrator.FitsClarity(1440, 2560) &&
+          !SmartPlaybackOrchestrator.FitsClarity(0, 720) && !SmartPlaybackOrchestrator.FitsClarity(1440, 1440),
+        "Clarity considers actual visible source dimensions up to landscape or portrait 1080p");
+    var restored4kPlan = SmartPlaybackOrchestrator.Evaluate(new(
+        new PlaybackFeatureFlags(true, true, true, true, true),
+        DisplayIsHdr: false, VideoColorKind.Hdr10, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 2, WeakNetworkActive: true, GpuFrameCostMs: 8.0, GpuFrameBudgetMs: 15.0, IsNetworkStream: true));
     var clarityDowngradePlan = SmartPlaybackOrchestrator.Evaluate(new(
         new PlaybackFeatureFlags(true, true, true, true, true),
         DisplayIsHdr: true, VideoColorKind.Hdr10, IsHighResolution: true,
@@ -4320,15 +4438,15 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         DisplayIsHdr: false, VideoColorKind.Sdr, IsHighResolution: true,
         AdaptiveDowngradeSteps: 0, WeakNetworkActive: false, GpuFrameCostMs: 0, GpuFrameBudgetMs: 15.0, IsNetworkStream: true));
     Check(!native4kPlan.UseCustomRenderer && !native4kPlan.SkipNativeVideoViewPreInit && gpuGuardPlan.UseCustomRenderer &&
-          clarityDowngradePlan.UseCustomRenderer && clarityDowngradePlan.OutputHdr10 &&
-          clarityDowngradePlan.SkipNativeVideoViewPreInit &&
-          clarityDowngradePlan.ClarityBoost >= 1.29 &&
-          clarityDowngradePlan.ProxyGlobalCacheCapBytes == 128L * 1024 * 1024 &&
-          clarityDowngradePlan.ProxyOwnerCacheCapBytes == 72L * 1024 * 1024 &&
+          !clarityDowngradePlan.UseCustomRenderer && clarityDowngradePlan.OutputHdr10 &&
+          !clarityDowngradePlan.SkipNativeVideoViewPreInit && clarityDowngradePlan.ClarityBoost == 1 &&
+          restored4kPlan.UseCustomRenderer && !restored4kPlan.OutputHdr10 && restored4kPlan.ClarityBoost == 1 &&
+          restored4kPlan.ProxyGlobalCacheCapBytes == 128L * 1024 * 1024 &&
+          restored4kPlan.ProxyOwnerCacheCapBytes == 72L * 1024 * 1024 &&
           clarityDowngradePlan.PauseRemoteSeekThumbnails &&
           locked4kPlan.TargetBufferSeconds >= 36.0 &&
           gpuGuardPlan.EnhancementScaleCap <= 0.65 && gpuGuardPlan.ClarityBoost <= 1.15,
-        "SmartPlaybackOrchestrator selects native 4K SDR, preserves HDR+Clarity and FHD custom rendering, and coordinates memory, buffering, and GPU budgets");
+        "SmartPlaybackOrchestrator keeps 4K native or color-only, limits detail enhancement to FHD and coordinates memory and GPU budgets");
 
     using (var segBuf = new ProgressiveSegmentBuffer())
     {
@@ -5233,7 +5351,7 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
           AggregateDanmakuMatching.ScoreSeries(MediaMatching.Parse("某小众作品 第三季", "第1集", 0, "2024"), "某小众作品 特别篇", out _, "2018") == 0,
         "Post-penalty confidence floor rejects wrong-season and large year-gap false matches");
 
-    // 4. Special danmaku modes: Reverse (6), safe Mode 7 extraction -> Top, Mode 8/9 script filtering, even downsampling
+    // 4. Special danmaku modes: Reverse (6), safe Mode 7 positioning, Mode 8/9 script filtering, even downsampling
     var specialXml = """
         <i>
           <d p="1.5,6,25,16711680">逆向弹幕测试</d>
@@ -5247,7 +5365,8 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     var parsedSpecial = DanmakuService.ParseContent(specialXml);
     Check(parsedSpecial.Length == 3 &&
           parsedSpecial[0].Mode == DanmakuMode.Reverse && parsedSpecial[0].Text == "逆向弹幕测试" &&
-          parsedSpecial[1].Mode == DanmakuMode.Top && parsedSpecial[1].Text == "高级字幕文本" &&
+          parsedSpecial[1].Mode == DanmakuMode.Special && parsedSpecial[1].Text == "高级字幕文本" &&
+          parsedSpecial[1].Position is { DurationMs:3500,Alpha:1,EndAlpha:0 } &&
           parsedSpecial[2].Mode == DanmakuMode.Scroll && parsedSpecial[2].Text == "正常滚动弹幕",
         "DanmakuService supports mode 6 reverse, safely extracts readable mode 7 text, and drops mode 8/9 scripts");
 
@@ -5976,15 +6095,26 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
 }
 
 {
-    using var toggleService = new AggregateDanmakuService([
-        new FakeAggregateDanmakuSource("toggle-a", "并发 A", () => new AggregateDanmakuResult("并发 A", "三体", "第1集", [])),
-        new FakeAggregateDanmakuSource("toggle-b", "并发 B", () => new AggregateDanmakuResult("并发 B", "三体", "第1集", []))], database);
-    await Task.WhenAll(toggleService.SetSourceEnabledAsync("toggle-a", false), toggleService.SetSourceEnabledAsync("toggle-b", false));
-    var persistedToggles = await database.GetSettingAsync(AggregateDanmakuService.DisabledSourcesSettingKey) ?? string.Empty;
-    var disabledToggles = await toggleService.GetDisabledSourcesAsync();
-    Check(persistedToggles.Split(',').Contains("toggle-a") && persistedToggles.Split(',').Contains("toggle-b") &&
-          disabledToggles.Contains("toggle-a") && disabledToggles.Contains("toggle-b"),
+    // Exercise two registered providers so this also verifies the portable field store.
+    AggregateDanmakuService Toggles(DatabaseService db) => new([
+        new FakeAggregateDanmakuSource("renren", "并发 A", () => new AggregateDanmakuResult("并发 A", "三体", "第1集", [])),
+        new FakeAggregateDanmakuSource("iqiyi", "并发 B", () => new AggregateDanmakuResult("并发 B", "三体", "第1集", []))], db);
+    using var toggleService = Toggles(database);
+    await Task.WhenAll(toggleService.SetSourceEnabledAsync("renren", true), toggleService.SetSourceEnabledAsync("iqiyi", true));
+    Check((await toggleService.GetDisabledSourcesAsync()).Count == 0, "Concurrent provider toggles start enabled");
+    await Task.WhenAll(toggleService.SetSourceEnabledAsync("renren", false), toggleService.SetSourceEnabledAsync("iqiyi", false));
+    using var reopened = new DatabaseService();
+    using var freshToggles = Toggles(reopened);
+    var disabledToggles = await freshToggles.GetDisabledSourcesAsync();
+    Check(await reopened.GetSettingAsync("dm.provider.renren") == "false" &&
+          await reopened.GetSettingAsync("dm.provider.iqiyi") == "false" &&
+          await reopened.GetSettingAsync(AggregateDanmakuService.DisabledSourcesSettingKey) == null &&
+          disabledToggles.SetEquals(["renren","iqiyi"]),
         "Concurrent AggregateDanmakuService source toggles persist both disabled flags without lost updates");
+    await toggleService.SetSourceEnabledAsync("renren", true);
+    Check((await toggleService.GetDisabledSourcesAsync()).SetEquals(["iqiyi"]),
+        "Restoring one provider does not reset the other");
+    await toggleService.SetSourceEnabledAsync("iqiyi", true);
 }
 
 {
@@ -6663,7 +6793,7 @@ sealed class RelayAndUniversalFixture : HttpMessageHandler
         Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, mediaType) });
 }
 
-sealed class CloudBlockFixture(long totalSize) : HttpMessageHandler
+sealed class CloudBlockFixture(long totalSize, int slowRangeDelayMs = 5000) : HttpMessageHandler
 {
     internal long LastFrom { get; private set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -6675,7 +6805,7 @@ sealed class CloudBlockFixture(long totalSize) : HttpMessageHandler
         var length = (int)(to - from + 1);
         // Simulate slow network for speculative lookahead blocks (blocks 1..5) so a distant seek jump cancels them mid-flight
         if (from >= 1024 * 1024 && from < 6 * 1024 * 1024)
-            await Task.Delay(5000, token).ConfigureAwait(false);
+            await Task.Delay(slowRangeDelayMs, token).ConfigureAwait(false);
         var data = new byte[length];
         Array.Fill(data, (byte)(from / (1024 * 1024) + 1));
         var content = new ByteArrayContent(data);
@@ -7101,7 +7231,7 @@ sealed class WeakNetworkFixture : IDisposable
                 var path = parts[1];
 
                 if (path.Equals("/range-video.mp4", StringComparison.OrdinalIgnoreCase) ||
-                    path is "/split-video.mp4" or "/split-audio.m4a" or "/split-slow.mp4")
+                    path is "/split-video.mp4" or "/split-audio.m4a" or "/split-slow.mp4" or "/split-fast.mp4")
                 {
                     long from = 0, to = RangeVideoSize - 1;
                     var isPartial = TryParseRange(rangeHeader, RangeVideoSize, out var rf, out var rt);

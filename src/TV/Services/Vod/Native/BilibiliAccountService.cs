@@ -79,6 +79,8 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private int _accountRevision;
     internal int AccountRevision => Volatile.Read(ref _accountRevision);
+    internal string? AudioPreference => database.TryGetCachedSetting("bili.audio");
+    internal bool HasLogin => !string.IsNullOrWhiteSpace(database.TryGetCachedSetting(CredentialKey));
     internal event EventHandler? SessionChanged;
 
     private async Task UpdateSessionAsync(string protectedSession, CancellationToken token)

@@ -7,6 +7,18 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/WorkspaceStorage.psm1" -Force
 $root = Split-Path -Parent $PSScriptRoot
+# Logical workspace totals can change independently of actual disk space.
+# Report the system-managed page file separately, never as a cleanup candidate.
+$volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
+if ($volume.IsReady) {
+    Write-Host ('项目盘 {0} 可用空间 {1:N2} GiB' -f $volume.Name,($volume.AvailableFreeSpace / 1GB))
+    if ($IsWindows) {
+        $pageFile = Get-Item -LiteralPath (Join-Path $volume.Name 'pagefile.sys') -Force -ErrorAction SilentlyContinue
+        if ($pageFile) {
+            Write-Host ('同盘 Windows 分页文件 {0:N2} GiB，不计入项目或清理范围。' -f ($pageFile.Length / 1GB))
+        }
+    }
+}
 $scan = [IO.EnumerationOptions]::new()
 $scan.RecurseSubdirectories = $true
 $scan.AttributesToSkip = [IO.FileAttributes]::ReparsePoint

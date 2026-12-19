@@ -129,6 +129,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private int _outputHeight = 1;
     private int _width;
     private int _height;
+    private volatile bool _clarityEligible;
     private int _visibleWidth;
     private int _visibleHeight;
     private int _pitchY;
@@ -200,7 +201,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             var cost = FrameCostMs;
             var dropped = DroppedFrames;
             var colorLabel = VideoColorCompatibility.DescribeColorKind(_color);
-            var clarityLabel = _clarity ? " · 清晰度增强" : "";
+            var clarityLabel = _clarity && _clarityEligible ? " · 清晰度增强" : "";
             var fpsLabel = fps > 0.5 ? $" · {fps:0.#}fps" : "";
             var dropLabel = dropped > 0 ? $" · 丢帧 {dropped}" : "";
             return $"自研渲染({fmt}->{hdrOut}·{_deviceKind}) · {cost:0.00}ms{fpsLabel}{dropLabel} · {colorLabel}{clarityLabel}";
@@ -256,6 +257,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             _masteringPeakNits = masteringPeakNits;
             _restorer.Reset(masteringPeakNits, fullColorRange ?? (color == VideoColorKind.DolbyVisionProfile5 ? true : null));
         }
+        _clarityEligible = false;
         _clarity = clarity;
         _motionAllowed = MotionService.CanAnimate;
         _clarityTransitionActive = false;
@@ -307,7 +309,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         if (_clarity == enabled) return;
         _clarity = enabled;
         _clarityPendingFirstFrameAnim = false;
-        if (animate && _motionAllowed && _lastPresentedFrame is not null)
+        if (animate && _clarityEligible && _motionAllowed && _lastPresentedFrame is not null)
         {
             _clarityTransitionDir = enabled ? 1 : -1;
             _clarityTransitionStartTick = Stopwatch.GetTimestamp();
@@ -926,10 +928,17 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 _ => 0
             };
 
+            // A previous visible size can outlive a track change by a few frames.
+            // Allow decoder alignment padding only for a matching visible frame.
+            var eligible = SmartPlaybackOrchestrator.FitsClarity(visW, visH) &&
+                width - visW < 16 && height - visH < 16;
+            _clarityEligible = eligible;
+            if (!eligible) _clarityTransitionActive = false;
+            var sharpen = eligible && _clarity;
             if (_clarityPendingFirstFrameAnim)
             {
                 _clarityPendingFirstFrameAnim = false;
-                if (_clarity && _motionAllowed)
+                if (sharpen && _motionAllowed)
                 {
                     _clarityTransitionDir = 1;
                     _clarityTransitionStartTick = Stopwatch.GetTimestamp();
@@ -937,10 +946,10 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 }
             }
 
-            float clarityBlend = _clarity ? 1f : 0f;
+            float clarityBlend = sharpen ? 1f : 0f;
             float transitionProgress = -1f;
-            float transitionDirection = _clarity ? 1f : -1f;
-            if (_clarityTransitionActive)
+            float transitionDirection = sharpen ? 1f : -1f;
+            if (eligible && _clarityTransitionActive)
             {
                 var elapsedMs = (Stopwatch.GetTimestamp() - _clarityTransitionStartTick) * 1000.0 / Stopwatch.Frequency;
                 if (elapsedMs >= ClarityTransitionDurationMs)
@@ -967,7 +976,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 Enhancement = (float)tone.EnhancementScale,
                 InputMode = (int)inputFormat,
                 ColorMode = colorMode,
-                Clarity = _clarity ? 1 : 0,
+                Clarity = sharpen ? 1 : 0,
                 FullRange = tone.FullRange ? 1 : 0,
                 OutputWidth = outputWidth,
                 OutputHeight = outputHeight,

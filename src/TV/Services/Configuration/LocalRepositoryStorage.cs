@@ -104,7 +104,7 @@ internal static class LocalRepositoryStorage
                 try
                 {
                     var config = SourceConfigService.Parse(SourceConfigService.DecodeConfig(await ReadAsync(new Uri(file), 8 * 1024 * 1024, token).ConfigureAwait(false)));
-                    if (config.Sites.Count + config.Lives.Count + config.Urls.Count + config.StoreHouse.Count > 0)
+                    if (config.EntryCount + config.Urls.Count + config.StoreHouse.Count > 0)
                         return (new Uri(file), directory);
                 }
                 catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException or FormatException) { }

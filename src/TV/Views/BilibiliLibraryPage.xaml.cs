@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Windows.System;
 using TV.Controls;
 using TV.Models;
+using TV.Services.Vod.Native;
 using TV.ViewModels;
 
 
@@ -61,12 +62,42 @@ public sealed partial class BilibiliLibraryPage : Page
         catch (Exception) { if (_active == vm && vm.RequestedSection == section) vm.Notice = "暂时无法加载，请刷新重试。"; }
     }
 
+    private async void OnPlaybackPreferences(object sender,RoutedEventArgs e)
+    {
+        if (XamlRoot is not { } root) return;
+        try
+        {
+            var db=App.Services.Database;
+            var videos=BilibiliPlayback.Qualities;
+            var sounds=BilibiliPlayback.Audio;
+            var videoIndex=Math.Max(0,Array.IndexOf(videos,db.TryGetCachedSetting("bili.quality")));
+            var audioIndex=Math.Max(0,Array.IndexOf(sounds,db.TryGetCachedSetting("bili.audio")));
+            var video=new AnchoredChoice { Header="首选画质",HorizontalAlignment=HorizontalAlignment.Stretch,
+                Options=string.Join('|',videos.Select(BilibiliVodProvider.VideoLabel)),SelectedIndex=videoIndex };
+            var audio=new AnchoredChoice { Header="首选音质",HorizontalAlignment=HorizontalAlignment.Stretch,
+                Options=string.Join('|',sounds.Select(BilibiliPlayback.Label)),SelectedIndex=audioIndex };
+            var content=new StackPanel { Spacing=14,Children={ video,audio,
+                new TextBlock { Text="下次播放时生效。可用档位以当前账号和片源为准，首选档缺失时自动选择可用档位。",
+                    Style=Application.Current.Resources["MetaText"] as Style,TextWrapping=TextWrapping.Wrap } } };
+            var dialog=DialogKit.Configure(new ContentDialog
+            {
+                Title="哔哩哔哩播放偏好",PrimaryButtonText="保存",CloseButtonText="取消",Content=content
+            },root,ActualTheme,maxWidth:440);
+            if (await DialogKit.ShowAsync(dialog)!=ContentDialogResult.Primary) return;
+            var edits=new List<(string,string)>();
+            if (video.SelectedIndex!=videoIndex && (uint)video.SelectedIndex<videos.Length) edits.Add(("bili.quality",videos[video.SelectedIndex]));
+            if (audio.SelectedIndex!=audioIndex && (uint)audio.SelectedIndex<sounds.Length) edits.Add(("bili.audio",sounds[audio.SelectedIndex]));
+            if (edits.Count!=0) await db.SetSettingsAsync(edits,CancellationToken.None);
+        }
+        catch (Exception error) { Services.Diagnostics.Log("哔哩哔哩播放偏好保存失败 "+error.GetType().Name); }
+    }
+
     private void OnRefreshClick(object sender, RoutedEventArgs args) => Refresh();
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs args)
     {
         var width = args.NewSize.Width;
-        var compact = width < 890 * AppTypography.Scale;
+        var compact = width < 952 * AppTypography.Scale;
         var small = width < 680 * AppTypography.Scale;
         RootLayout.Padding = DesktopSpacing.Body(width, args.NewSize.Height);
         Header.RowSpacing = compact ? 12 : 0;

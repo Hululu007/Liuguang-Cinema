@@ -21,6 +21,7 @@ using TV.Controls;
 using TV.Services;
 using TV.Services.AI;
 using TV.Services.Library;
+using TV.Services.Vod.Native;
 using TV.Services.Playback;
 using LibVLCSharp.Shared;
 
@@ -28,16 +29,22 @@ namespace TV.Views;
 
 public sealed partial class PlayerPage : Page, IDisposable
 {
+    private readonly DispatcherQueue _uiQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+    private bool _hostBound;
+    private bool _disposed;
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        // Closing an AppWindow can defer Unloaded past the next playback request.
+        // Drop this page's VM delegates before a new host can request a surface.
+        ReleasePage();
         _musicSurface?.Dispose();
         _musicSurface = null;
         try { _danmakuLoad?.Cancel(); _danmakuLoad?.Dispose(); } catch (ObjectDisposedException) { }
         try { _danmakuFiltering?.Cancel(); _danmakuFiltering?.Dispose(); } catch (ObjectDisposedException) { }
     }
     private static readonly double[] Rates = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
-    private static readonly double[] DanmakuSpeeds = [0.6, 0.8, 1.0, 1.25, 1.5];
-    private static readonly double[] DanmakuAreas = [0.25, 0.50, 0.75, 1.0];
 
     private readonly DispatcherQueueTimer _hideTimer;
     private readonly DispatcherQueueTimer _singleTapTimer;
@@ -46,11 +53,16 @@ public sealed partial class PlayerPage : Page, IDisposable
     private readonly DispatcherQueueTimer _danmakuSaveTimer;
     private bool _controlsVisible = true;
     private PlayerViewModel? _vm;
+    internal MainWindow PlaybackHost { get; set; }=App.PlaybackWindow;
+    internal Task FlushPageSettingsAsync() => Task.WhenAll(SaveCaptionStyleAsync(),
+        _danmakuPrefsLoaded ? PersistDanmakuPreferencesAsync() : Task.CompletedTask);
     private CancellationTokenSource? _danmakuLoad;
     private CancellationTokenSource? _danmakuFiltering;
     private long _danmakuEpisodeRevision;
     private DanmakuEntry[] _rawComments = [];
     private DanmakuPreferences _danmaku = new();
+    private DanmakuPreferences _savedDanmaku = new();
+    private readonly SemaphoreSlim _danmakuWrites = new(1,1);
     private DanmakuFilter _danmakuFilter = DanmakuFilter.Default;
     private Uri? _danmakuAddress;
     private Uri? _localDanmakuOverride;
@@ -98,7 +110,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (_windowHwnd == 0)
         {
-            try { _windowHwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Window); }
+            try { _windowHwnd = WinRT.Interop.WindowNative.GetWindowHandle(PlaybackHost); }
             catch { }
         }
         return _windowHwnd;
@@ -358,6 +370,10 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (_disposed || _hostBound) return;
+        _hostBound = true;
+        PaintCaption(_savedStyle=SubtitleStyle.Read(App.Services.Database));
+        App.Services.Database.PreferencesChanged += OnPreferencesChanged;
         RefreshFullscreenAction();
         AppTypography.Changed -= OnTypographyChanged;
         AppTypography.Changed += OnTypographyChanged;
@@ -415,17 +431,17 @@ public sealed partial class PlayerPage : Page, IDisposable
         }
         _windowHwnd = 0;
         _ = GetCachedWindowHwnd();
-        App.Window.Activated -= OnWindowActivated;
-        App.Window.Activated += OnWindowActivated;
+        PlaybackHost.Activated -= OnWindowActivated;
+        PlaybackHost.Activated += OnWindowActivated;
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
         _lastPointerActivityTick = Environment.TickCount64;
         _lastMoveSampleTick = 0;
         _videoSwapChainPanel = null;
         _ = InputCursorHelper.GetBlankCursor();
-        SetCompactLayout(App.Window.IsPlayerCompact);
+        SetCompactLayout(PlaybackHost.IsPlayerCompact);
         SyncAnimatedOverlays();
-        if (App.PlayerOnly) ToolTipService.SetToolTip(PlayerBackButton, "关闭播放器 (Esc)");
+        if (PlaybackHost.IsPlaybackOnly) ToolTipService.SetToolTip(PlayerBackButton, "关闭播放器 (Esc)");
 
         Diagnostics.Log($"Player page loaded, output ready={ViewModel.Service.IsVideoOutputReady}, appMotion={MotionService.Enabled}, motion={MotionService.CanAnimate}");
         if (RateFlyout.Items.Count == 0) BuildFlyouts();
@@ -461,8 +477,14 @@ public sealed partial class PlayerPage : Page, IDisposable
         }
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e)
+    private void OnUnloaded(object sender, RoutedEventArgs e) => ReleasePage();
+
+    private void ReleasePage()
     {
+        if (!_hostBound) return;
+        _hostBound = false;
+        _ = SaveCaptionStyleAsync();
+        App.Services.Database.PreferencesChanged -= OnPreferencesChanged;
         AppTypography.Changed -= OnTypographyChanged;
         _liveGuide?.Hide();
         _bilibiliLoginDialog?.Hide();
@@ -517,23 +539,26 @@ public sealed partial class PlayerPage : Page, IDisposable
         _onlineSubtitleDialog = null;
         _danmakuSearchDialog?.Hide();
         _danmakuSearchDialog = null;
-        App.Window.Activated -= OnWindowActivated;
+        PlaybackHost.Activated -= OnWindowActivated;
         _hasHiddenCursorPos = false;
         _hasLastScreenCursorPos = false;
-        ViewModel.CustomVideoOutputRequested = null;
-        ViewModel.NativeVideoOutputRequested = null;
-        ViewModel.DetachNativeVideoOutput = null;
-        ViewModel.CustomVideoOutputDetached = null;
-        ViewModel.CustomVideoMetrics = null;
-        ViewModel.CustomEnhancementScaleChanged = null;
-        ViewModel.CustomAspectModeChanged = null;
-        ViewModel.CustomVisibleSizeChanged = null;
-        ViewModel.CustomClarityChanged = null;
-        ViewModel.CustomClarityBoostChanged = null;
-        ViewModel.CustomSeamlessTransitionRequested = null;
-        ViewModel.CustomSeamlessTransitionEnded = null;
-        ViewModel.CustomTelemetryProvider = null;
-        ViewModel.ColorRestorationPromptRequested = null;
+        if (ViewModel.CustomVideoOutputRequested == EnableCustomVideoOutput)
+        {
+            ViewModel.CustomVideoOutputRequested = null;
+            ViewModel.NativeVideoOutputRequested = null;
+            ViewModel.DetachNativeVideoOutput = null;
+            ViewModel.CustomVideoOutputDetached = null;
+            ViewModel.CustomVideoMetrics = null;
+            ViewModel.CustomEnhancementScaleChanged = null;
+            ViewModel.CustomAspectModeChanged = null;
+            ViewModel.CustomVisibleSizeChanged = null;
+            ViewModel.CustomClarityChanged = null;
+            ViewModel.CustomClarityBoostChanged = null;
+            ViewModel.CustomSeamlessTransitionRequested = null;
+            ViewModel.CustomSeamlessTransitionEnded = null;
+            ViewModel.CustomTelemetryProvider = null;
+            ViewModel.ColorRestorationPromptRequested = null;
+        }
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
         ViewModel.HlsCleanupNoticeRaised -= OnHlsCleanupNoticeRaised;
         ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
@@ -588,7 +613,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             _enhancedVideo.SetClarity(clarity, animate: false);
             var player = ViewModel.Service.MediaPlayer;
             ViewModel.Service.MarkCustomCallbackRuntime();
-            var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
+            var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(PlaybackHost.AppWindow.Id);
             var animateClarity = clarity && ViewModel.ConsumeClarityRevealAnimation();
             _enhancedVideo.Attach(
                 player,
@@ -739,7 +764,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             var item = new MenuFlyoutItem { Text = $"{rate:0.##}x", Tag = rate };
             item.Click += (_, _) =>
             {
-                ViewModel.Rate = rate;
+                _ = ViewModel.ChooseRateAsync(rate);
                 ShowOsd($"倍速 {rate:0.##}x");
             };
             RateFlyout.Items.Add(item);
@@ -748,6 +773,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnSnapshotUpdated(object? sender, PlayerSnapshot snapshot)
     {
+        if (ViewModel.HasTextOverlay) ShowCaptionAt(snapshot.PositionPending ? (long)ViewModel.PositionMs : snapshot.TimeMs);
         if (ViewModel.IsMusicMode)
             _musicSurface?.UpdateClock(snapshot);
         else
@@ -762,7 +788,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             {
                 Windows.Foundation.Point? hit = !AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer, requireForeground: false)
                     ? pointer : null;
-                App.Window.PointerFeedback.CheckPosition(hit);
+                PlaybackHost.PointerFeedback.CheckPosition(hit);
                 ProgressRow.SyncMousePreview(hit);
             }
         }
@@ -789,6 +815,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnSeekPerformed(object? sender, long targetMs)
     {
+        if (ViewModel.HasTextOverlay) ShowCaptionAt(targetMs);
         DanmakuLayer.NotifySeek();
     }
 
@@ -830,6 +857,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (_compactLayout == enabled) return;
         _compactLayout = enabled;
+        PaintCaption(_subtitleStyle);
         _singleTapTimer.Stop();
         ProgressRow.CancelScrub();
         HideOsd();
@@ -877,7 +905,9 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             var item = new ToggleMenuFlyoutItem
             {
-                Text = quality.Name, Tag = quality, IsChecked = quality == ViewModel.SelectedQuality,
+                Text = !quality.IsSpecific && !quality.RequestsOriginal && quality==ViewModel.SelectedQuality &&
+                    ViewModel.ResolvedQualityName is { Length:>0 } name && name!=quality.Name ? $"自动 · {name}" : quality.Name,
+                Tag = quality, IsChecked = quality == ViewModel.SelectedQuality,
                 IsEnabled = ViewModel.CanSelectQuality(quality)
             };
             item.Click += async (_, _) => await ViewModel.ChangeQualityAsync(quality);
@@ -886,7 +916,21 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (ViewModel.IsBilibiliPlayback)
         {
             QualityFlyout.Items.Add(new MenuFlyoutSeparator());
-            var account = new MenuFlyoutItem { Text = "B 站账号" };
+            if (ViewModel.BiliAudioChoices is { Count:>0 } tracks)
+            {
+                var audio=new MenuFlyoutSubItem { Text="音质 · "+BilibiliPlayback.Label(tracks[0]) };
+                var preferred=App.Services.BilibiliAccount.AudioPreference ?? "auto";
+                foreach (var key in BilibiliPlayback.Audio.Where(option=>option=="auto" || tracks.Contains(option)))
+                {
+                    var option=new ToggleMenuFlyoutItem { Text=BilibiliPlayback.Label(key),
+                        IsChecked=preferred==key || key=="auto" && !tracks.Contains(preferred) };
+                    option.Click+=async (_,_)=>await ViewModel.ChangeBiliAudioAsync(key);
+                    audio.Items.Add(option);
+                }
+                QualityFlyout.Items.Add(audio);
+            }
+            var account = new MenuFlyoutItem { Text = App.Services.BilibiliAccount.HasLogin
+                ? "B 站账号与会员权益" : "登录 B 站，获取更多画质和音质" };
             account.Click += async (_, _) => await ShowBilibiliLoginAsync();
             QualityFlyout.Items.Add(account);
         }
@@ -929,7 +973,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 ToolTipService.SetToolTip(PlaybackOptionsButton, "更多播放选项");
             }
         }
-        if (PlaylistFlyout.IsOpen && e.PropertyName is nameof(PlayerViewModel.SelectedLine) or nameof(PlayerViewModel.SelectedEpisode))
+        if (PlaylistFlyout.IsOpen && e.PropertyName is nameof(PlayerViewModel.SelectedLine) or nameof(PlayerViewModel.SelectedEpisode) or nameof(PlayerViewModel.PlaylistOrder))
             UpdatePlaylist(followCurrent: true);
         if (e.PropertyName == nameof(PlayerViewModel.ShowMediaInfo) && ViewModel.ShowMediaInfo)
             UpdateMediaInfoDetails(ViewModel.Service.LastSnapshot);
@@ -939,8 +983,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (e.PropertyName == nameof(PlayerViewModel.RequiredLoginProvider) && ViewModel.RequiredLoginProvider is not null && IsLoaded)
             _ = ShowCloudLoginAsync();
         if (ViewModel.IsMusicMode) return;
-        if (e.PropertyName is nameof(PlayerViewModel.IsRealtimeSubtitleActive) or nameof(PlayerViewModel.SubtitleDelayMs) or nameof(PlayerViewModel.SubtitleSpeed))
+        if (e.PropertyName is nameof(PlayerViewModel.IsRealtimeSubtitleActive) or nameof(PlayerViewModel.SubtitleDelayMs)
+            or nameof(PlayerViewModel.SubtitleSpeed) or nameof(PlayerViewModel.HasTextOverlay) or nameof(PlayerViewModel.HasLiveCaption))
+        {
             UpdateSubtitleIndicator();
+            ShowCaptionAt((long)ViewModel.PositionMs);
+        }
         if (e.PropertyName is nameof(PlayerViewModel.IsPlaying) or nameof(PlayerViewModel.IsBuffering)
             or nameof(PlayerViewModel.HasMedia) or nameof(PlayerViewModel.ShowStatusPanel))
         {
@@ -1040,6 +1088,26 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (PlaylistEpisodes.Items[0] is Episode episode) PlayFromPlaylist(episode);
     }
 
+    private async void OnPlaylistOrder(object sender,RoutedEventArgs e)
+    {
+        if (ViewModel.OrderTarget is not { } target) return;
+        PlaylistFlyout.Hide();
+        try
+        {
+            if (await EpisodeOrderDialog.ShowAsync(this,target,()=>IsLoaded && ReferenceEquals(ViewModel.OrderTarget,target)))
+            {
+                _playlistReversed=false;
+                PlaylistSort.Content="倒序";
+                ShowOsd("已保存分集顺序");
+            }
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"分集重排失败 {ex.GetType().Name}");
+            if (IsLoaded) ShowOsd(ex is InvalidDataException ? ex.Message : "暂时无法保存选集顺序");
+        }
+    }
+
     private void OnPlaylistSort(object sender, RoutedEventArgs e)
     {
         _playlistReversed = !_playlistReversed;
@@ -1084,9 +1152,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         try
         {
             var line = ViewModel.SelectedLine;
-            var tools = line is { Episodes.Count: >= 6 };
+            var tools = line is { Episodes.Count: >= 6 } || ViewModel.OrderTarget!=null;
+            PlaylistOrderButton.Visibility=ViewModel.OrderTarget==null ? Visibility.Collapsed : Visibility.Visible;
             if (!tools) PlaylistQuery.Text = "";
-            _playlistRows = EpisodeCollection.Visible(line, PlaylistQuery.Text, _playlistReversed);
+            _playlistRows = EpisodeCollection.Filter(ViewModel.PlaylistOrder?.Rows ?? line?.Episodes ?? [],PlaylistQuery.Text,_playlistReversed);
             SizePlaylist(ActualWidth);
             PlaylistLineChoice.Visibility = ViewModel.Lines.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             var showSources = ViewModel.Lines.Count > 1 || PlaylistSource.Visibility == Visibility.Visible;
@@ -1136,7 +1205,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private async void OnOpenMagnetClick(object sender, RoutedEventArgs e)
     {
         PlaybackOptionsFlyout.Hide();
-        await App.Window.OpenMagnetDialogAsync();
+        await PlaybackHost.OpenMagnetDialogAsync();
     }
 
     private async void OnOpenLocalFilesClick(object sender, RoutedEventArgs e)
@@ -1149,7 +1218,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         try
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(PlaybackHost.AppWindow.Id);
             foreach (var ext in LocalMediaService.Extensions) picker.FileTypeFilter.Add(ext);
             picker.FileTypeFilter.Add(".m3u8");
             picker.FileTypeFilter.Add(".m3u");
@@ -1188,6 +1257,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                          ext.Equals(".ass", StringComparison.OrdinalIgnoreCase) ||
                          ext.Equals(".ssa", StringComparison.OrdinalIgnoreCase) ||
                          ext.Equals(".vtt", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".lrc", StringComparison.OrdinalIgnoreCase) ||
+                         ext.Equals(".bcc", StringComparison.OrdinalIgnoreCase) ||
                          ext.Equals(".sub", StringComparison.OrdinalIgnoreCase))
                     subtitlePath ??= file.Path;
                 else if (ext.Equals(".xml", StringComparison.OrdinalIgnoreCase) ||
@@ -1249,7 +1320,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             var autoNextSwitch = new ToggleSwitch { Header = "剧集/同目录自动连播下一集", IsOn = !string.Equals(await db.GetSettingAsync("playback.autoNext"), "false", StringComparison.OrdinalIgnoreCase) };
             var nativeHdrSwitch = new ToggleSwitch { Header = "原生 HDR / 杜比色彩输出", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.NativeAdvancedColorKey, CancellationToken.None) };
             var colorRestoreSwitch = new ToggleSwitch { Header = "智能色彩还原（SDR 自动色调映射）", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ColorRestorationKey, CancellationToken.None) };
-            var claritySwitch = new ToggleSwitch { Header = "双尺度清晰度增强", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None) };
+            var claritySwitch = new ToggleSwitch { Header = "清晰度增强（1080P 及以下）", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None) };
             var prefetchSwitch = new ToggleSwitch { Header = "智能预读加速", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.SmartPrefetchKey, CancellationToken.None) };
             var adaptiveSwitch = new ToggleSwitch { Header = "智能自适应画质", IsOn = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.AdaptiveQualityKey, CancellationToken.None) };
 
@@ -1310,8 +1381,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         BuildTracks(AudioTracks, ViewModel.AudioTracks, player.AudioTrack, id => _ = ViewModel.SelectTrackAsync(false, id));
         var selectedCloud = ViewModel.SelectedCloudSubtitle;
         var cloudTracks = ViewModel.CloudSubtitleTracks;
+        var sidecars = ViewModel.Sidecars;
         BuildTracks(SubtitleTracks, ViewModel.SubtitleTracks, player.SubtitleTrack, id => _ = ViewModel.SelectTrackAsync(true, id),
-            selectedCloud is not null, cloudTracks.Count > 0);
+            selectedCloud is not null || ViewModel.SelectedSidecar != null, cloudTracks.Count > 0 || sidecars.Count>0);
+        BuildSidecars(sidecars);
         if (cloudTracks.Count > 0)
         {
             SubtitleTracks.Items.Add(new MenuFlyoutSeparator());
@@ -1366,11 +1439,12 @@ public sealed partial class PlayerPage : Page, IDisposable
             ShowOsd(enabled ? "智能色彩还原：开启" : "智能色彩还原：关闭");
         };
         var clarityOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.ClarityEnhancementKey);
-        var clarityItem = new ToggleMenuFlyoutItem { Text = "提升画面清晰度", IsChecked = clarityOn };
+        var clarityItem = new ToggleMenuFlyoutItem { Text = "清晰度增强（1080P 及以下）", IsChecked = clarityOn };
         clarityItem.Click += async (_, _) =>
         {
             var enabled = await ViewModel.ToggleClarityEnhancementAsync();
-            ShowOsd(enabled ? "画面清晰度增强：开启" : "画面清晰度增强：关闭");
+            ShowOsd(enabled ? ViewModel.ClarityAboveLimit ? "已开启，当前视频超过 1080P" : "已开启清晰度增强"
+                : "已关闭清晰度增强");
         };
         var nativeColorOn = PlaybackFeatures.IsEnabled(App.Services.Database, PlaybackFeatures.NativeAdvancedColorKey);
         var nativeColorItem = new ToggleMenuFlyoutItem { Text = "原生 HDR 与杜比色彩", IsChecked = nativeColorOn };
@@ -1385,10 +1459,10 @@ public sealed partial class PlayerPage : Page, IDisposable
 
         // Subtitle & Audio sync delay menu
         SyncDelayMenu.Items.Clear();
-        var subEarlier = new MenuFlyoutItem { Text = $"字幕提前 0.5 秒（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s）" };
-        subEarlier.Click += (_, _) => { ViewModel.AdjustSubtitleDelay(-500); ShowOsd($"字幕延迟 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s"); };
+        var subEarlier = new MenuFlyoutItem { Text = $"字幕提前 0.5 秒（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.###;-0.###;0}s）" };
+        subEarlier.Click += (_, _) => { ViewModel.AdjustSubtitleDelay(-500); ShowOsd($"字幕延迟 {ViewModel.SubtitleDelayMs / 1000.0:+0.###;-0.###;0}s"); };
         var subLater = new MenuFlyoutItem { Text = "字幕延后 0.5 秒" };
-        subLater.Click += (_, _) => { ViewModel.AdjustSubtitleDelay(500); ShowOsd($"字幕延迟 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s"); };
+        subLater.Click += (_, _) => { ViewModel.AdjustSubtitleDelay(500); ShowOsd($"字幕延迟 {ViewModel.SubtitleDelayMs / 1000.0:+0.###;-0.###;0}s"); };
         var subReset = new MenuFlyoutItem { Text = "重置字幕延迟", IsEnabled = ViewModel.SubtitleDelayMs != 0 };
         subReset.Click += (_, _) => { ViewModel.ResetSubtitleDelay(); ShowOsd("字幕延迟已重置"); };
         var audEarlier = new MenuFlyoutItem { Text = $"音频提前 0.1 秒（当前 {ViewModel.AudioDelayMs:+0;-0;0} 毫秒）" };
@@ -1432,7 +1506,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private void UpdateSubtitleIndicator()
     {
         if (SubtitleActiveIndicator is null) return;
-        var active = ViewModel.IsRealtimeSubtitleActive || ViewModel.SubtitleDelayMs != 0 || Math.Abs(ViewModel.SubtitleSpeed - 1.0) > 0.001;
+        var active = ViewModel.HasTextOverlay || ViewModel.IsRealtimeSubtitleActive || ViewModel.SubtitleDelayMs != 0 || Math.Abs(ViewModel.SubtitleSpeed - 1.0) > 0.001;
         SubtitleActiveIndicator.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1467,8 +1541,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         string? filePath = ViewModel.ActiveExternalSubtitlePath ?? ViewModel.LastGeneratedAiSubtitlePath;
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
-            foreach (var ext in new[] { ".srt", ".vtt", ".ass", ".ssa" }) picker.FileTypeFilter.Add(ext);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(PlaybackHost.AppWindow.Id);
+            foreach (var ext in new[] { ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".json", ".bcc" }) picker.FileTypeFilter.Add(ext);
             var picked = await picker.PickSingleFileAsync();
             if (picked is null) return;
             filePath = picked.Path;
@@ -1600,17 +1674,17 @@ public sealed partial class PlayerPage : Page, IDisposable
             var aiConfig = await App.Services.BailianSubtitle.GetConfigAsync();
             if (!IsLoaded) return;
 
-            var root = new StackPanel { Width = 356, Spacing = 12 };
+            var root = new StackPanel { Width = Math.Clamp(ActualWidth-72,250,372), Spacing = 10 };
 
             // --- 1. 字幕时间轴微调（前移 / 后移 / 字幕速度）---
-            root.Children.Add(new TextBlock { Text = "字幕时间轴调节", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 15 });
+            var timing = new StackPanel { Spacing=8 };
 
             var delayLabel = new TextBlock { Text = FormatDelayLabel(ViewModel.SubtitleDelayMs) };
             var delayBox = new NumberBox
             {
                 Header = "字幕偏移（秒，负数前移 / 正数后移）",
                 Minimum = -60, Maximum = 60, SmallChange = 0.1, LargeChange = 1.0,
-                Value = Math.Round(ViewModel.SubtitleDelayMs / 1000.0, 2),
+                Value = ViewModel.SubtitleDelayMs / 1000.0,
                 SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
             };
 
@@ -1620,9 +1694,9 @@ public sealed partial class PlayerPage : Page, IDisposable
                 btn.Click += (_, _) =>
                 {
                     ViewModel.AdjustSubtitleDelay(deltaMs);
-                    delayBox.Value = Math.Round(ViewModel.SubtitleDelayMs / 1000.0, 2);
+                    delayBox.Value = ViewModel.SubtitleDelayMs / 1000.0;
                     delayLabel.Text = FormatDelayLabel(ViewModel.SubtitleDelayMs);
-                    ShowOsd($"字幕{(ViewModel.SubtitleDelayMs < 0 ? "前移" : "后移")} {Math.Abs(ViewModel.SubtitleDelayMs) / 1000.0:0.#}s");
+                    ShowOsd($"字幕{(ViewModel.SubtitleDelayMs < 0 ? "前移" : "后移")} {Math.Abs(ViewModel.SubtitleDelayMs) / 1000.0:0.###}s");
                 };
                 return btn;
             }
@@ -1652,11 +1726,11 @@ public sealed partial class PlayerPage : Page, IDisposable
             };
 
             // 字幕速度 (0.80x ~ 1.25x)
-            var speedLabel = new TextBlock { Text = $"字幕速度：{ViewModel.SubtitleSpeed:0.00}x（>1 加快前移，<1 放慢后移）" };
+            var speedLabel = new TextBlock { Text = $"字幕速度 {ViewModel.SubtitleSpeed:0.00#}×" };
             var speedSlider = new Slider
             {
-                Minimum = 80, Maximum = 125, StepFrequency = 1,
-                Value = Math.Round(ViewModel.SubtitleSpeed * 100)
+                Minimum = 80, Maximum = 125, StepFrequency = .1,
+                Value = ViewModel.SubtitleSpeed * 100
             };
 
             Button MakeSpeedPreset(string text, double spd)
@@ -1666,8 +1740,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                 {
                     speedSlider.Value = Math.Round(spd * 100);
                     await ViewModel.SetSubtitleSpeedAsync(spd);
-                    speedLabel.Text = $"字幕速度：{ViewModel.SubtitleSpeed:0.00}x";
-                    ShowOsd($"字幕速度 {ViewModel.SubtitleSpeed:0.00}x");
+                    speedLabel.Text = $"字幕速度 {ViewModel.SubtitleSpeed:0.00#}×";
+                    ShowOsd($"字幕速度 {ViewModel.SubtitleSpeed:0.00#}×");
                 };
                 return btn;
             }
@@ -1688,8 +1762,8 @@ public sealed partial class PlayerPage : Page, IDisposable
 
             speedSlider.ValueChanged += (_, args) =>
             {
-                var spd = Math.Round(args.NewValue) / 100.0;
-                speedLabel.Text = $"字幕速度：{spd:0.00}x";
+                var spd = Math.Round(args.NewValue / 100.0,3);
+                speedLabel.Text = $"字幕速度 {spd:0.00#}×";
                 ViewModel.SetSubtitleSpeedLive(spd);
             };
 
@@ -1700,21 +1774,13 @@ public sealed partial class PlayerPage : Page, IDisposable
                 delayBox.Value = 0;
                 speedSlider.Value = 100;
                 delayLabel.Text = FormatDelayLabel(0);
-                speedLabel.Text = "字幕速度：1.00x";
+                speedLabel.Text = "字幕速度 1.00×";
                 ShowOsd("字幕时间轴已重置");
             };
 
-            root.Children.Add(delayLabel);
-            root.Children.Add(shiftRow);
-            root.Children.Add(delayBox);
-            root.Children.Add(speedLabel);
-            root.Children.Add(speedSlider);
-            root.Children.Add(speedPresets);
-            root.Children.Add(resetTimingBtn);
-            root.Children.Add(new Border { Height = 1, Background = Application.Current.Resources["DividerBrush"] as Brush });
-
-            // --- 2. AI 字幕与翻译（阿里云百炼）---
-            root.Children.Add(new TextBlock { Text = "AI 智能字幕与翻译（阿里云百炼）", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 15 });
+            foreach (var row in new UIElement[] { delayLabel,shiftRow,delayBox,speedLabel,speedSlider,speedPresets,resetTimingBtn })
+                timing.Children.Add(row);
+            var intelligent = new StackPanel { Spacing=8 };
             var langName = AiSubtitleModels.TargetLanguages.FirstOrDefault(l => l.ApiName == aiConfig.TargetLanguage)?.DisplayName ?? aiConfig.TargetLanguage;
             var aiSummary = new TextBlock
             {
@@ -1725,7 +1791,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 Opacity = 0.8,
                 FontSize = 13
             };
-            root.Children.Add(aiSummary);
+            intelligent.Children.Add(aiSummary);
 
             var genBtn = new Button
             {
@@ -1772,11 +1838,14 @@ public sealed partial class PlayerPage : Page, IDisposable
             utilRow.Children.Add(exportBtn);
             utilRow.Children.Add(openSettingsBtn);
 
-            root.Children.Add(genBtn);
-            root.Children.Add(genTransBtn);
-            root.Children.Add(translateBtn);
-            root.Children.Add(realtimeBtn);
+            intelligent.Children.Add(genBtn);
+            intelligent.Children.Add(genTransBtn);
+            intelligent.Children.Add(translateBtn);
+            intelligent.Children.Add(realtimeBtn);
             root.Children.Add(fileRow);
+            root.Children.Add(PlayerSettingsEditor.Section("时间轴与速度",timing,true));
+            root.Children.Add(PlayerSettingsEditor.Section("字幕样式与加载",SubtitleStyleEditor.Create(()=>_subtitleStyle,PaintCaption)));
+            root.Children.Add(PlayerSettingsEditor.Section("AI 生成与翻译",intelligent));
             root.Children.Add(utilRow);
 
             root.Padding = new Thickness(0, 0, 12, 0);
@@ -1789,7 +1858,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 Content = root
             };
             flyout.Opened += (_, _) => AttachFlyoutNumberBoxGuard(root);
-            flyout.Closed += (_, _) => { _subtitleFlyout = null; if (IsLoaded) ShowControls(); };
+            flyout.Closed += (_, _) =>
+            {
+                _subtitleFlyout = null;
+                _ = SaveCaptionStyleAsync();
+                if (IsLoaded) ShowControls();
+            };
 
             genBtn.Click += async (_, _) =>
             {
@@ -1851,7 +1925,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             var safeTitle = string.Concat(ViewModel.Title.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
             if (safeTitle.Length > 60) safeTitle = safeTitle[..60];
-            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(App.Window.AppWindow.Id)
+            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(PlaybackHost.AppWindow.Id)
             {
                 SuggestedFileName = string.IsNullOrWhiteSpace(safeTitle) ? "ai-subtitle" : safeTitle,
                 SuggestedStartLocation = Microsoft.Windows.Storage.Pickers.PickerLocationId.VideosLibrary
@@ -1874,9 +1948,9 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private static string FormatDelayLabel(long delayMs)
     {
-        if (delayMs == 0) return "当前偏移：0.0s（与原视频同步）";
+        if (delayMs == 0) return "已与原视频同步";
         var dir = delayMs < 0 ? "前移" : "后移";
-        return $"当前偏移：{dir} {Math.Abs(delayMs) / 1000.0:0.0}s（{delayMs / 1000.0:+0.0;-0.0;0.0}s）";
+        return $"当前{dir} {Math.Abs(delayMs)} 毫秒";
     }
 
     private void OnPreventSleepClick(object sender, RoutedEventArgs e)
@@ -1932,8 +2006,8 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         try
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
-            foreach (var extension in new[] { ".srt", ".ass", ".ssa", ".vtt", ".sub" }) picker.FileTypeFilter.Add(extension);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(PlaybackHost.AppWindow.Id);
+            foreach (var extension in new[] { ".srt", ".ass", ".ssa", ".vtt", ".sub", ".lrc", ".json", ".bcc" }) picker.FileTypeFilter.Add(extension);
             var file = await picker.PickSingleFileAsync();
             if (file is not null && !await ViewModel.AddSubtitleAsync(new Uri(file.Path)))
                 ViewModel.QualityMessage = "无法加载字幕。";
@@ -2005,73 +2079,10 @@ public sealed partial class PlayerPage : Page, IDisposable
 
             var enabled = new ToggleSwitch { Header = "显示弹幕", IsOn = _danmaku.Enabled };
 
-            // Opacity slider
-            var opacityHeader = new TextBlock { Text = $"不透明度：{(int)Math.Round(_danmaku.Opacity * 100)}%" };
-            var opacitySlider = new Slider { Minimum = 20, Maximum = 100, StepFrequency = 5, Value = Math.Round(_danmaku.Opacity * 100) };
-
-            // Font size slider
-            var sizeHeader = new TextBlock { Text = $"字号：{_danmaku.Size} px" };
-            var sizeSlider = new Slider { Minimum = 14, Maximum = 36, StepFrequency = 2, Value = _danmaku.Size };
-
-            // Speed
-            var speedIndex = Array.IndexOf(DanmakuSpeeds, DanmakuSpeeds.MinBy(v => Math.Abs(v - _danmaku.Speed)));
-            var speed = new AnchoredChoice
-            {
-                Header = "滚动速度", Options = "很慢 (0.6x)|较慢 (0.8x)|标准 (1.0x)|较快 (1.25x)|很快 (1.5x)",
-                SelectedIndex = Math.Clamp(speedIndex, 0, DanmakuSpeeds.Length - 1),
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-
-            // Display area
-            var areaIndex = Array.IndexOf(DanmakuAreas, DanmakuAreas.MinBy(v => Math.Abs(v - _danmaku.DisplayArea)));
-            var area = new AnchoredChoice
-            {
-                Header = "显示区域", Options = "1/4 屏|半屏|3/4 屏|全屏",
-                SelectedIndex = Math.Clamp(areaIndex, 0, DanmakuAreas.Length - 1),
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-
-            // Density
-            var density = new AnchoredChoice
-            {
-                Header = "同屏密度", Options = "稀疏|标准|密集|不限",
-                SelectedIndex = _danmaku.Density,
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-
-            // Color & style
-            var color = new AnchoredChoice
-            {
-                Header = "颜色模式", Options = "跟随来源|统一白色|暖金色|冰蓝色",
-                SelectedIndex = _danmaku.Color,
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-            var outline = new CheckBox { Content = "文字描边阴影", IsChecked = _danmaku.TextOutline };
-            var bold = new CheckBox { Content = "粗体显示", IsChecked = _danmaku.Bold };
-            var styleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { outline, bold } };
-
-            // Type filters
-            var typeLabel = new TextBlock { Text = "弹幕类型", Margin = new Thickness(0, 4, 0, 0) };
-            var showScroll = new CheckBox { Content = "滚动", IsChecked = _danmaku.ShowScroll, MinWidth = 0 };
-            var showTop = new CheckBox { Content = "顶部", IsChecked = _danmaku.ShowTop, MinWidth = 0 };
-            var showBottom = new CheckBox { Content = "底部", IsChecked = _danmaku.ShowBottom, MinWidth = 0 };
-            var showColor = new CheckBox { Content = "彩色", IsChecked = _danmaku.ShowColor, MinWidth = 0 };
-            var typeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { showScroll, showTop, showBottom, showColor } };
-
-            // Time offset
-            var timeOffset = new NumberBox
-            {
-                Header = "时间轴偏移（秒，正数提前 / 负数延后）",
-                Minimum = -15, Maximum = 15, SmallChange = 0.5, LargeChange = 2.0,
-                Value = _danmaku.TimeOffsetSeconds,
-                SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
-            };
-
-            // Source & matching：三类弹幕来源（弹弹Play / B站 / 其他聚合）+ 智能匹配与来源自带
             var source = new AnchoredChoice
             {
                 Header = "弹幕来源",
-                Options = "智能匹配（推荐）|弹弹play 开放弹幕库|哔哩哔哩|其他聚合（爱壹帆 · 人人）|来源自带 / 本地文件",
+                Options = "智能匹配（推荐）|弹弹play 开放弹幕库|哔哩哔哩|腾讯视频、爱奇艺等聚合来源|来源自带 / 本地文件",
                 SelectedIndex = _danmaku.Source switch { "dandanplay" => 1, "bilibili" => 2, "aggregate" => 3, "origin" => 4, _ => 0 },
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
@@ -2083,7 +2094,6 @@ public sealed partial class PlayerPage : Page, IDisposable
                 Opacity = 0.8
             };
             _ = FillDanmakuOrderHintAsync(sourceHint);
-            var autoMatch = new ToggleSwitch { Header = "换集后自动匹配对应集数", IsOn = _danmaku.AutoMatch };
             var filter = new ToggleSwitch { Header = "基础广告屏蔽规则", IsOn = _danmaku.BasicFilter };
             var manage = new Button { Content = "列表管理与导入导出", HorizontalAlignment = HorizontalAlignment.Stretch };
             AutomationProperties.SetName(manage, "管理屏蔽词");
@@ -2105,60 +2115,22 @@ public sealed partial class PlayerPage : Page, IDisposable
             AutomationProperties.SetHelpText(patterns, "每行一条 .NET 正则。点击应用并关闭后生效。");
             patterns.TextChanged += (_, _) => filterError.Visibility = Visibility.Collapsed;
 
-            void ApplyLiveVisual()
+            void ApplyLiveVisual(DanmakuPreferences next)
             {
-                _danmaku = _danmaku with
-                {
-                    Enabled = enabled.IsOn,
-                    Opacity = opacitySlider.Value / 100.0,
-                    Size = (int)Math.Round(sizeSlider.Value),
-                    Speed = DanmakuSpeeds[Math.Clamp(speed.SelectedIndex, 0, DanmakuSpeeds.Length - 1)],
-                    DisplayArea = DanmakuAreas[Math.Clamp(area.SelectedIndex, 0, DanmakuAreas.Length - 1)],
-                    Density = Math.Clamp(density.SelectedIndex, 0, 3),
-                    Color = Math.Clamp(color.SelectedIndex, 0, 3),
-                    TextOutline = outline.IsChecked == true,
-                    Bold = bold.IsChecked == true,
-                    ShowScroll = showScroll.IsChecked == true,
-                    ShowTop = showTop.IsChecked == true,
-                    ShowBottom = showBottom.IsChecked == true,
-                    ShowColor = showColor.IsChecked == true,
-                    TimeOffsetSeconds = double.IsFinite(timeOffset.Value) ? Math.Clamp(timeOffset.Value, -15, 15) : 0,
-                    Source = source.SelectedIndex switch { 1 => "dandanplay", 2 => "bilibili", 3 => "aggregate", 4 => "origin", _ => "auto" },
-                    AutoMatch = autoMatch.IsOn
-                };
-                opacityHeader.Text = $"不透明度：{(int)Math.Round(_danmaku.Opacity * 100)}%";
-                sizeHeader.Text = $"字号：{_danmaku.Size} px";
+                _danmaku=next;
                 UpdateDanmakuToggle();
-                DanmakuLayer.SetPreferences(_danmaku);
+                DanmakuLayer.SetPreferences(next);
                 QueueSaveDanmakuPreferences();
             }
-
-            var advanced = new StackPanel
-            {
-                Spacing = 10,
-                Children = { opacityHeader, opacitySlider, sizeHeader, sizeSlider, speed, area, density, color, styleRow, typeLabel, typeRow, timeOffset, source, sourceHint, autoMatch },
-                Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed
-            };
-
+            var advanced=PlayerSettingsEditor.Danmaku(()=>_danmaku,ApplyLiveVisual,false);
+            advanced.Visibility=enabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
             enabled.Toggled += (_, _) =>
             {
-                advanced.Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
-                ApplyLiveVisual();
-                if (enabled.IsOn && _rawComments.Length == 0) _ = ReloadDanmakuAsync(false);
+                advanced.Visibility=enabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
+                ApplyLiveVisual(_danmaku with { Enabled=enabled.IsOn });
+                if (enabled.IsOn && _rawComments.Length==0) _=ReloadDanmakuAsync(false);
+                if (!enabled.IsOn) CancelDanmakuLoad();
             };
-            opacitySlider.ValueChanged += (_, _) => ApplyLiveVisual();
-            sizeSlider.ValueChanged += (_, _) => ApplyLiveVisual();
-            speed.SelectionChanged += (_, _) => ApplyLiveVisual();
-            area.SelectionChanged += (_, _) => ApplyLiveVisual();
-            density.SelectionChanged += (_, _) => ApplyLiveVisual();
-            color.SelectionChanged += (_, _) => ApplyLiveVisual();
-            outline.Click += (_, _) => ApplyLiveVisual();
-            bold.Click += (_, _) => ApplyLiveVisual();
-            showScroll.Click += (_, _) => ApplyLiveVisual();
-            showTop.Click += (_, _) => ApplyLiveVisual();
-            showBottom.Click += (_, _) => ApplyLiveVisual();
-            showColor.Click += (_, _) => ApplyLiveVisual();
-            timeOffset.ValueChanged += (_, _) => ApplyLiveVisual();
             filter.Toggled += (_, _) =>
             {
                 _danmaku = _danmaku with { BasicFilter = filter.IsOn };
@@ -2166,21 +2138,14 @@ public sealed partial class PlayerPage : Page, IDisposable
                 QueueSaveDanmakuPreferences();
                 _ = ApplyFilteredCommentsAsync();
             };
-            autoMatch.Toggled += (_, _) =>
-            {
-                ApplyLiveVisual();
-                if (enabled.IsOn && autoMatch.IsOn) _ = ReloadDanmakuAsync(false);
-                if (!autoMatch.IsOn && _manualDanDanPlayEpisodeId is null && _localDanmakuOverride is null && _danmakuLoad is not null)
-                {
-                    CancelDanmakuLoad();
-                    if (_danmakuAddress is not null && enabled.IsOn) _ = ReloadDanmakuAsync(false);
-                }
-            };
             source.SelectionChanged += (_, _) =>
             {
                 _localDanmakuOverride = null;
                 _manualDanDanPlayEpisodeId = null;
-                ApplyLiveVisual();
+                ApplyLiveVisual(_danmaku with
+                {
+                    Source=source.SelectedIndex switch { 1=>"dandanplay",2=>"bilibili",3=>"aggregate",4=>"origin",_=>"auto" }
+                });
                 if (enabled.IsOn) _ = ReloadDanmakuAsync(false);
             };
 
@@ -2189,7 +2154,6 @@ public sealed partial class PlayerPage : Page, IDisposable
             var matchDanDan = new Button { Content = "立即匹配弹弹play 弹幕", Style = Application.Current.Resources["PrimaryButtonStyle"] as Style, HorizontalAlignment = HorizontalAlignment.Stretch };
             var searchDanDan = new Button { Content = "手动搜索弹弹play 剧集…", HorizontalAlignment = HorizontalAlignment.Stretch };
             var matchBili = new Button { Content = "匹配哔哩哔哩弹幕", HorizontalAlignment = HorizontalAlignment.Stretch };
-            var resetDefaults = new Button { Content = "恢复默认样式", HorizontalAlignment = HorizontalAlignment.Stretch };
             var save = new Button
             {
                 Content = "应用并关闭",
@@ -2199,10 +2163,13 @@ public sealed partial class PlayerPage : Page, IDisposable
 
             var options = new StackPanel
             {
-                Width = 336,
-                Padding = new Thickness(0, 0, 12, 0),
-                Spacing = 10,
-                Children = { enabled, filter, manage, words, patterns, filterError, save, advanced, matchSmart, matchDanDan, searchDanDan, matchBili, loadLocal, resetDefaults }
+                Width=Math.Clamp(ActualWidth-72,250,372),
+                Padding=new Thickness(0,0,12,0), Spacing=10,
+                Children={ enabled,source,sourceHint,matchSmart,advanced,
+                    PlayerSettingsEditor.Section("手动匹配与本地文件",new StackPanel
+                        { Spacing=8,Children={ searchDanDan,matchDanDan,matchBili,loadLocal } }),
+                    PlayerSettingsEditor.Section("过滤与屏蔽规则",new StackPanel
+                        { Spacing=8,Children={ filter,manage,words,patterns,filterError } }),save }
             };
             var flyout = new Flyout
             {
@@ -2226,7 +2193,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 flyout.Hide();
                 try
                 {
-                    var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+                    var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(PlaybackHost.AppWindow.Id);
                     picker.FileTypeFilter.Add(".xml");
                     picker.FileTypeFilter.Add(".json");
                     var revision = _danmakuEpisodeRevision;
@@ -2244,6 +2211,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 _manualDanDanPlayEpisodeId = null;
                 _danmaku = _danmaku with { Enabled = true, Source = "auto" };
                 await PersistDanmakuPreferencesAsync();
+                UpdateDanmakuToggle();
                 await ReloadDanmakuAsync(true);
             };
 
@@ -2281,26 +2249,6 @@ public sealed partial class PlayerPage : Page, IDisposable
                     await ReloadDanmakuAsync(true);
                 }
                 catch (Exception ex) { ViewModel.QualityMessage = "B 站在线匹配失败：" + ex.Message; }
-            };
-
-            resetDefaults.Click += (_, _) =>
-            {
-                var defaults = new DanmakuPreferences();
-                opacitySlider.Value = Math.Round(defaults.Opacity * 100);
-                sizeSlider.Value = defaults.Size;
-                speed.SelectedIndex = 2;
-                area.SelectedIndex = 1;
-                density.SelectedIndex = 1;
-                color.SelectedIndex = 0;
-                outline.IsChecked = true;
-                bold.IsChecked = true;
-                showScroll.IsChecked = true;
-                showTop.IsChecked = true;
-                showBottom.IsChecked = true;
-                showColor.IsChecked = true;
-                timeOffset.Value = 0;
-                ApplyLiveVisual();
-                ShowOsd("已恢复默认弹幕样式");
             };
 
             save.Click += async (_, _) =>
@@ -2379,7 +2327,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             try
             {
-                var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+                var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(PlaybackHost.AppWindow.Id);
                 picker.FileTypeFilter.Add(".json");
                 var file = await picker.PickSingleFileAsync();
                 if (file is null) return;
@@ -2397,7 +2345,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             try
             {
                 if (rules.Count == 0) { error.Text = "当前没有可导出的规则。"; return; }
-                var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(App.Window.AppWindow.Id);
+                var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(PlaybackHost.AppWindow.Id);
                 picker.FileTypeChoices.Add("JSON", [".json"]);
                 picker.SuggestedFileName = "danmaku-block-rules.json";
                 var file = await picker.PickSaveFileAsync();
@@ -2441,7 +2389,14 @@ public sealed partial class PlayerPage : Page, IDisposable
         _danmakuSaveTimer.Stop();
         try
         {
-            await App.Services.Database.SetSettingAsync("playback.danmaku", JsonSerializer.Serialize(_danmaku));
+            await _danmakuWrites.WaitAsync();
+            try
+            {
+                var snapshot=_danmaku;
+                await DanmakuSettings.SaveAsync(App.Services.Database,_savedDanmaku,snapshot);
+                _savedDanmaku=snapshot;
+            }
+            finally { _danmakuWrites.Release(); }
         }
         catch (Exception ex) { Diagnostics.Log($"弹幕设置保存失败: {ex.Message}"); }
     }
@@ -2449,17 +2404,59 @@ public sealed partial class PlayerPage : Page, IDisposable
     private async Task ReadDanmakuPreferencesAsync()
     {
         if (_danmakuPrefsLoaded) return;
-        var saved = await App.Services.Database.GetSettingAsync("playback.danmaku");
+        await App.Services.Database.InitializeAsync();
         if (_danmakuPrefsLoaded) return;
-        try
+        ApplyDanmakuPreferences(DanmakuSettings.Read(App.Services.Database));
+    }
+
+    private void OnPreferencesChanged(IReadOnlyList<string> keys)
+    {
+        _uiQueue.TryEnqueue(async () =>
         {
-            if (!string.IsNullOrWhiteSpace(saved))
-                _danmaku = (JsonSerializer.Deserialize<DanmakuPreferences>(saved) ?? new()).Normalize();
-        }
-        catch (JsonException)
-        {
-            Diagnostics.Log("弹幕设置格式无效，已使用默认值。");
-        }
+            if (!_hostBound) return;
+            try
+            {
+                ViewModel.RefreshPlaybackSettings(keys);
+                if (keys.Any(k=>k.StartsWith("sub",StringComparison.Ordinal))) await RefreshCaptionStyleAsync();
+                if (!_hostBound) return;
+                if (!_danmakuPrefsLoaded || !keys.Any(key => key is "danmaku" or "filter" or "playback.danmakuOrder"
+                    || key.StartsWith("dm.",StringComparison.Ordinal))) return;
+                // A pending slider owns only its dirty fields. Commit those before
+                // reading the new snapshot so a remote edit cannot revert a drag.
+                if (_danmakuSaveTimer.IsRunning || _danmakuWrites.CurrentCount == 0)
+                    await PersistDanmakuPreferencesAsync();
+                if (!_hostBound || _danmakuSaveTimer.IsRunning) return;
+                var previous = _danmaku;
+                var current = DanmakuSettings.Read(App.Services.Database);
+                var priorityChanged = keys.Any(key => key is "playback.danmakuOrder" or "dm.aggregate.order" ||
+                    key.StartsWith("dm.provider.", StringComparison.Ordinal));
+                if (current == previous && !priorityChanged) return;
+                if (current != previous)
+                {
+                    ApplyDanmakuPreferences(current);
+                    UpdateDanmakuToggle();
+                }
+                if (!current.Enabled) CancelDanmakuLoad();
+                else if (!previous.Enabled || previous.Source != current.Source ||
+                    priorityChanged && current.Source is "auto" or "aggregate")
+                {
+                    if (previous.Source != current.Source)
+                    {
+                        _localDanmakuOverride = null;
+                        _manualDanDanPlayEpisodeId = null;
+                    }
+                    await ReloadDanmakuAsync(false);
+                }
+                else if (previous.BasicFilter != current.BasicFilter || previous.BlockedWords != current.BlockedWords ||
+                    previous.BlockedPatterns != current.BlockedPatterns) await ApplyFilteredCommentsAsync();
+            }
+            catch (Exception ex) { Diagnostics.Log("更新播放偏好失败 " + ex.GetType().Name); }
+        });
+    }
+
+    private void ApplyDanmakuPreferences(DanmakuPreferences preferences)
+    {
+        _savedDanmaku = _danmaku = preferences;
 
         if (!DanmakuFilter.TryCreate(_danmaku, out var configured, out var error))
         {
@@ -2636,25 +2633,13 @@ public sealed partial class PlayerPage : Page, IDisposable
             var source = _manualDanDanPlayEpisodeId is not null ? "dandanplay" : _danmaku.Source;
             var origin = _danmakuAddress;
             var isLive = ViewModel.IsLivePlayback && !forceMatch;
-            var usesOnlineMatch = !_danmaku.AutoMatch && !forceMatch && !isLive &&
-                _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null && source != "origin";
-            if (usesOnlineMatch)
-            {
-                // Playback-supplied comments already identify the exact episode.
-                if (origin is not null) source = "origin";
-                else
-                {
-                    ViewModel.QualityMessage = "在线弹幕自动匹配已关闭，可在弹幕设置中手动匹配。";
-                    return;
-                }
-            }
             if (source == "auto" && (origin is { IsFile: true } || ViewModel.IsPersonalBilibili && !forceMatch))
                 source = "origin";
             var order = source == "auto" && !isLive && _localDanmakuOverride is null
                 ? DanmakuSourceOrder.Parse(await ReadDanmakuOrderAsync(token))
                 : null;
             token.ThrowIfCancellationRequested();
-            var cacheKey = _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null
+            var cacheKey = _danmaku.Cache && _localDanmakuOverride is null && _manualDanDanPlayEpisodeId is null
                 ? ViewModel.DanmakuCacheKey(isLive ? "origin" : source, origin, order) : null;
             var result = await DanmakuCache.GetOrLoadAsync(cacheKey, forceMatch,
                 () => FetchDanmakuAsync(source, origin, order, forceMatch, token), token);
@@ -2706,7 +2691,12 @@ public sealed partial class PlayerPage : Page, IDisposable
             return comments;
         }
         if (source != "origin")
-            return (await FetchOnlineDanmakuAsync(source, origin, forceMatch, token)).Comments;
+        {
+            var found=await FetchOnlineDanmakuAsync(source,origin,forceMatch,token);
+            token.ThrowIfCancellationRequested();
+            ViewModel.QualityMessage=$"已匹配弹幕 · {found.Summary}";
+            return found.Comments;
+        }
         if (origin is not null) return await App.Services.Danmaku.LoadAsync(origin, token);
 
         ViewModel.QualityMessage = "当前来源没有弹幕，可在弹幕设置中加载本地文件或选择在线来源。";
@@ -2828,6 +2818,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             _resizeQueued = false;
             if (!IsLoaded) return;
+            PositionCaption(_controlsVisible);
             if (PlaylistFlyout.IsOpen) UpdatePlaylist(followCurrent: false);
             if (_controlsVisible) RestartHideTimerIfEligible();
         });
@@ -2892,7 +2883,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void RefreshFullscreenAction()
     {
-        var full = App.Window.IsPlayerFullScreen;
+        var full = PlaybackHost.IsPlayerFullScreen;
         FullScreenGlyph.PathData = (string)Application.Current.Resources[full ? "IconExitFullscreen" : "IconFullscreen"];
         var caption = full ? "退出全屏" : "全屏";
         ToolTipService.SetToolTip(FullScreenButton, caption + " (F)");
@@ -3063,9 +3054,10 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void SetChromeVisible(bool visible, bool fromPointerMove = false)
     {
+        PositionCaption(visible);
         if (!visible)
         {
-            App.Window.PointerFeedback.Clear();
+            PlaybackHost.PointerFeedback.Clear();
             ProgressRow.SyncMousePreview(null);
         }
         if (_compactLayout)
@@ -3197,7 +3189,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (!ReferenceEquals(focusedPage, this)) Focus(FocusState.Programmatic);
     }
 
-    private void OnBackClick(object sender, RoutedEventArgs e) => App.Window.GoBack();
+    private void OnBackClick(object sender, RoutedEventArgs e) => PlaybackHost.GoBack();
 
     private void OnCloudLoginClick(object sender, RoutedEventArgs e) => _ = ShowCloudLoginAsync();
 
@@ -3334,15 +3326,29 @@ public sealed partial class PlayerPage : Page, IDisposable
         };
 
         var skipOutroToggle = new ToggleSwitch { Header = "跳过片尾", IsOn = initialTiming.SkipOutroEnabled };
+        var tailLength=new CheckBox { Content="从片尾倒数", IsChecked=initialTiming.TailMs>0 };
+        var globalDefaults=new CheckBox { Content="同时设为通用设置" };
         AutomationProperties.SetName(skipOutroToggle, "跳过片尾");
         var outro = new TextBox
         {
-            Header = "片尾开始位置（分:秒 或 百分比，如 42:00 / 90%）",
+            Header = initialTiming.TailMs>0 ? "片尾长度（分:秒）" : "片尾开始位置（分:秒或百分比）",
             PlaceholderText = "00:00 或 90%",
             Text = initialTiming.FormatOutroInput(),
             MaxLength = 14, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
-        AutomationProperties.SetName(outro, "片尾开始位置");
+        AutomationProperties.SetName(outro, "片尾开始位置或长度");
+        tailLength.Click +=(_,_) =>
+        {
+            var reverse=tailLength.IsChecked==true;
+            outro.Header=reverse ? "片尾长度（分:秒）" : "片尾开始位置（分:秒或百分比）";
+            outro.PlaceholderText=reverse ? "01:30" : "42:00 或 90%";
+            if (EpisodeTiming.TryNormalizeOutroInput(outro.Text,out var parsed,out _,out _))
+            {
+                var length=ViewModel.Service.LastSnapshot.LengthMs;
+                var mark=parsed.IsPercent ? EpisodeTiming.OutroFromPercent(parsed.Percent,length) : parsed.Seconds*1000L;
+                outro.Text=mark>0 && mark<length ? EpisodeTiming.FormatMinutesSeconds(length-mark) : "00:00";
+            }
+        };
         var outroError = CreateErrorText();
         var markOutro = new Button { Content = "当前位置设为片尾开始", HorizontalAlignment = HorizontalAlignment.Stretch };
         var preserveOutro = new ToggleSwitch { Header = "保留片尾彩蛋", IsOn = initialTiming.PreserveOutroBonus };
@@ -3361,7 +3367,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             Spacing = 8,
             Margin = new Thickness(0, 4, 0, 0),
-            Children = { outro, outroError, markOutro, preserveOutro, outroBonusPanel }
+            Children = { tailLength, outro, outroError, markOutro, preserveOutro, outroBonusPanel }
         };
 
         var groupsPanel = new StackPanel
@@ -3442,15 +3448,16 @@ public sealed partial class PlayerPage : Page, IDisposable
             }
         };
 
-        var message = new TextBlock { Text = "对当前节目生效：同一节目跨集数与站点共用一套片头片尾设置。", TextWrapping = TextWrapping.Wrap };
+        var message = new TextBlock { Text = "本节目各集共用。设为通用后，其他没有单独设置的节目也会使用。", TextWrapping = TextWrapping.Wrap };
         var save = new Button { Content = "保存", Style = Application.Current.Resources["PrimaryButtonStyle"] as Style, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var clear = new Button { Content = "清除本节目设置", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var clear = new Button { Content = "跟随通用设置", HorizontalAlignment = HorizontalAlignment.Stretch };
 
         async Task MarkAsync(bool isIntro)
         {
             try
             {
                 await ViewModel.SetTimingFromPositionAsync(isIntro);
+                tailLength.IsChecked=ViewModel.Timing.TailMs>0;
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
                 outro.Text = ViewModel.Timing.FormatOutroInput();
                 skipIntroToggle.IsOn = ViewModel.Timing.SkipIntroEnabled;
@@ -3470,16 +3477,24 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             try
             {
-                await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn, new EpisodeTiming());
-                intro.Text = outro.Text = introBonus.Text = outroBonus.Text = "00:00";
-                skipIntroToggle.IsOn = skipOutroToggle.IsOn = true;
-                preserveIntro.IsOn = preserveOutro.IsOn = false;
+                await ViewModel.RestoreGlobalTimingAsync();
+                var restored=ViewModel.Timing;
+                skipIntroToggle.IsOn=restored.SkipIntroEnabled;
+                skipOutroToggle.IsOn=restored.SkipOutroEnabled;
+                preserveIntro.IsOn=restored.PreserveIntroBonus;
+                preserveOutro.IsOn=restored.PreserveOutroBonus;
+                tailLength.IsChecked=restored.TailMs>0;
+                intro.Text=EpisodeTiming.FormatMinutesSeconds(restored.IntroEndMs);
+                outro.Text=restored.FormatOutroInput();
+                introBonus.Text=EpisodeTiming.FormatMinutesSeconds(restored.IntroPreserveMs);
+                outroBonus.Text=EpisodeTiming.FormatMinutesSeconds(restored.OutroBonusMs);
+                globalDefaults.IsChecked=false;
                 ShowFieldError(introError, null);
                 ShowFieldError(introBonusError, null);
                 ShowFieldError(outroError, null);
                 ShowFieldError(outroBonusError, null);
                 SyncGroupVisibility();
-                message.Text = "已清除当前节目的片头片尾与彩蛋设置。";
+                message.Text = ViewModel.TimingMessage;
             }
             catch (Exception ex) { message.Text = ex.Message; }
         };
@@ -3489,7 +3504,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             var timing = ViewModel.Timing;
             var introSeconds = (int)(timing.IntroEndMs / 1000);
             var introBonusSeconds = (int)(timing.IntroPreserveMs / 1000);
-            var outroSeconds = (int)(timing.OutroStartMs / 1000);
+            var outroSeconds = (int)((timing.TailMs>0 ? timing.TailMs : timing.OutroStartMs) / 1000);
             var outroPercent = timing.OutroStartPercent;
             var outroBonusSeconds = (int)(timing.OutroBonusMs / 1000);
 
@@ -3534,7 +3549,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                     outro.Text = fmtOutro;
                     outroSeconds = parsedOutro.IsPercent ? 0 : parsedOutro.Seconds;
                     outroPercent = parsedOutro.IsPercent ? parsedOutro.Percent : 0;
-                    ShowFieldError(outroError, null);
+                    if (parsedOutro.IsPercent && tailLength.IsChecked==true)
+                    {
+                        ShowFieldError(outroError,"倒数模式请填写时长。");
+                        firstInvalid ??= outro;
+                    }
+                    else ShowFieldError(outroError, null);
                 }
                 else
                 {
@@ -3572,8 +3592,10 @@ public sealed partial class PlayerPage : Page, IDisposable
                     seconds > 0 && seconds == existingMs / 1000 ? existingMs / 1000d : seconds;
                 var updated = new EpisodeTiming
                 {
-                    IntroPreserveMs = introBonusSeconds * 1000L,
-                    OutroBonusMs = outroBonusSeconds * 1000L,
+                    TailMs=tailLength.IsChecked==true && outroPercent<=0 ?
+                        (long)Math.Round(PreservePrecision(outroSeconds,timing.TailMs)*1000) : 0,
+                    IntroPreserveMs = (long)Math.Round(PreservePrecision(introBonusSeconds,timing.IntroPreserveMs)*1000),
+                    OutroBonusMs = (long)Math.Round(PreservePrecision(outroBonusSeconds,timing.OutroBonusMs)*1000),
                     PreserveIntroBonus = preserveIntro.IsOn,
                     PreserveOutroBonus = preserveOutro.IsOn,
                     SkipIntroEnabled = skipIntroToggle.IsOn,
@@ -3582,8 +3604,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                 };
                 await ViewModel.SaveTimingAsync(
                     PreservePrecision(introSeconds, timing.IntroEndMs),
-                    outroPercent > 0 ? 0 : PreservePrecision(outroSeconds, timing.OutroStartMs),
-                    enabled.IsOn, updated);
+                    outroPercent > 0 || updated.TailMs>0 ? 0 : PreservePrecision(outroSeconds, timing.OutroStartMs),
+                    enabled.IsOn, updated,globalDefaults.IsChecked==true);
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
                 outro.Text = ViewModel.Timing.FormatOutroInput();
                 message.Text = ViewModel.TimingMessage;
@@ -3603,7 +3625,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             Width = 340,
             Padding = new Thickness(0, 0, 12, 0),
             Spacing = 12,
-            Children = { enabled, groupsPanel, message, actionRow }
+            Children = { enabled, groupsPanel, globalDefaults, message, actionRow }
         };
         var flyout = new Flyout
         {
@@ -3702,7 +3724,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         var idx = Array.IndexOf(Rates, Rates.MinBy(r => Math.Abs(r - ViewModel.Rate)));
         var nextIdx = Math.Clamp(idx + delta, 0, Rates.Length - 1);
-        ViewModel.Rate = Rates[nextIdx];
+        _ = ViewModel.ChooseRateAsync(Rates[nextIdx]);
         ShowOsd($"倍速 {ViewModel.Rate:0.##}x");
     }
 
@@ -3805,12 +3827,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 break;
             case VirtualKey.Z:
                 ViewModel.AdjustSubtitleDelay(-500);
-                ShowOsd($"字幕前移（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s）");
+                ShowOsd($"字幕前移（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.###;-0.###;0}s）");
                 e.Handled = true;
                 break;
             case VirtualKey.X:
                 ViewModel.AdjustSubtitleDelay(500);
-                ShowOsd($"字幕后移（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.#;-0.#;0}s）");
+                ShowOsd($"字幕后移（当前 {ViewModel.SubtitleDelayMs / 1000.0:+0.###;-0.###;0}s）");
                 e.Handled = true;
                 break;
             case (VirtualKey)190: // '.' frame step
@@ -3828,7 +3850,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 break;
             case VirtualKey.Escape:
                 if (_compactLayout) ViewModel.CompactOverlayCommand.Execute(null);
-                else if (App.Window.IsPlayerFullScreen)
+                else if (PlaybackHost.IsPlayerFullScreen)
                 {
                     ViewModel.FullScreenCommand.Execute(null);
                     ShowControls();
@@ -3837,14 +3859,14 @@ public sealed partial class PlayerPage : Page, IDisposable
                 e.Handled = true;
                 break;
             case VirtualKey.Left:
-                var backStep = shift ? -15 : -5;
+                var backStep = shift ? -15 : -ViewModel.SeekStepSeconds;
                 ViewModel.SeekBy(backStep);
                 ShowOsd($"后退 {-backStep} 秒");
                 ShowControls();
                 e.Handled = true;
                 break;
             case VirtualKey.Right:
-                var fwdStep = shift ? 15 : 5;
+                var fwdStep = shift ? 15 : ViewModel.SeekStepSeconds;
                 ViewModel.SeekBy(fwdStep);
                 ShowOsd($"前进 {fwdStep} 秒");
                 ShowControls();

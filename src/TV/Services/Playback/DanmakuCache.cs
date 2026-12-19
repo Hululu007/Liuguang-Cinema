@@ -47,7 +47,18 @@ internal static class DanmakuCache
                 8192, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (file.Length is 0 or > MaxEntryBytes) return null;
             var entry = await JsonSerializer.DeserializeAsync<Entry>(file, cancellationToken: token).ConfigureAwait(false);
-            if (entry?.Comments is { Length: > 0 and <= 30000 }) return entry;
+            if (entry?.Comments is { Length: > 0 and <= 30000 })
+            {
+                var previous=-1d;
+                foreach (var cue in entry.Comments)
+                {
+                    if (cue==null || cue.Text is not { Length:>0 and <=256 } || cue.Seconds is <0 or >86400 ||
+                        !double.IsFinite(cue.Seconds) || cue.Seconds<previous || !Enum.IsDefined(cue.Mode) ||
+                        (cue.Mode==DanmakuMode.Special ? cue.Position is not { Valid:true } : cue.Position!=null)) return null;
+                    previous=cue.Seconds;
+                }
+                return entry;
+            }
             return age < EmptyLifetime && (entry?.Comments is { Length: 0 } || !string.IsNullOrEmpty(entry?.NotMatched))
                 ? entry : null;
         }

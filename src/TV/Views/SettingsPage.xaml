@@ -432,6 +432,12 @@
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="FindSeparatePlayback" Text="单独播放页" ToolTipService.ToolTip="下一次播放时使用独立窗口，浏览其他页面时视频继续播放。" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding SeparatePlayback, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <TextBlock x:Name="FindAutoPlay" Text="自动连播" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding AutoNext, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
@@ -472,7 +478,7 @@
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="FindSharp" Text="清晰度增强" Style="{StaticResource LabelText}" ToolTipService.ToolTip="保留原片质感的高质量缩放与轻度自适应细节增强；性能不足时自动降低成本" />
+                                            <TextBlock x:Name="FindSharp" Text="清晰度增强" Style="{StaticResource LabelText}" ToolTipService.ToolTip="只增强 1080P 及以下视频的细节，性能不足时自动减轻处理负担。" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding ClarityEnhancement, Mode=TwoWay}" AutomationProperties.Name="清晰度增强" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
@@ -520,8 +526,22 @@
                         <!-- ============ 弹幕与 AI ============ -->
                         <StackPanel x:Name="AiPane" Spacing="16" Visibility="Collapsed">
                             <StackPanel Spacing="4">
-                                <TextBlock Text="AI 字幕与弹幕" Style="{StaticResource SectionTitleText}" />
+                                <TextBlock Text="字幕、弹幕与 AI" Style="{StaticResource SectionTitleText}" />
                             </StackPanel>
+
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="3" VerticalAlignment="Center">
+                                        <TextBlock Text="字幕样式与加载" Style="{StaticResource LabelText}" />
+                                        <TextBlock Text="预览字号、颜色、背景和位置，管理随片字幕" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="调整字幕" Click="EditSubtitleStyle" />
+                                </Grid>
+                            </Border>
 
                             <!-- 阿里云百炼 API Key -->
                             <Border Style="{StaticResource SettingsCardStyle}">
@@ -608,9 +628,20 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="FindAudioLanguage" Text="字幕识别语言" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <controls:AnchoredChoice Grid.Column="1" Header="识别语言" MinWidth="200"
+                                                                 Options="自动|中文|英文|日文|韩文"
+                                                                 SelectedIndex="{Binding TranscriptionLanguageIndex, Mode=TwoWay}" HorizontalAlignment="Left" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
                                         <TextBlock x:Name="FindLanguage" Text="目标翻译语言" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <controls:AnchoredChoice Grid.Column="1" Header="目标语言" MinWidth="200"
-                                                                 Options="简体中文|繁體中文|English|日本語|한국어|Français|Deutsch|Español"
+                                                                 Options="简体中文|繁體中文|English|日本語|한국어|Français|Deutsch|Español|Русский"
                                                                  SelectedIndex="{Binding MtTargetLanguageIndex, Mode=TwoWay}" HorizontalAlignment="Left" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
@@ -632,6 +663,21 @@
                                 </StackPanel>
                             </Border>
 
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="弹幕显示" Style="{StaticResource LabelText}" />
+                                        <TextBlock Text="显示弹幕后，换集时会自动匹配。可调整字体、位置、速度、缓存与屏蔽规则。"
+                                                   Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="弹幕样式与缓存" Click="EditDanmakuStyle" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+
                             <!-- 智能弹幕匹配：三类来源的先后顺序 -->
                             <Border Style="{StaticResource SettingsCardStyle}">
                                 <StackPanel Spacing="12">
@@ -650,7 +696,10 @@
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <StackPanel Spacing="6">
-                                        <TextBlock x:Name="FindAggregate" Text="聚合弹幕源开关" Style="{StaticResource LabelText}" />
+                                        <Grid>
+                                            <TextBlock x:Name="FindAggregate" Text="聚合弹幕源" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
+                                            <Button Content="调整优先级" Click="EditAggregatePriority" HorizontalAlignment="Right" />
+                                        </Grid>
                                         <TextBlock Text="{Binding DanmakuAggregateSummary}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         <StackPanel Orientation="Horizontal" Spacing="16">
                                             <CheckBox Content="腾讯视频" IsChecked="{Binding DanmakuSourceTencent, Mode=TwoWay}" AutomationProperties.Name="启用腾讯视频弹幕源" />
@@ -979,6 +1028,13 @@
                                     </DataTemplate>
                                 </GridView.ItemTemplate>
                             </GridView>
+                            <Border Style="{StaticResource SettingsCardStyle}" Visibility="{Binding FollowsSystemTheme, Converter={StaticResource BoolToVisibility}}">
+                                <Grid ColumnSpacing="16">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <controls:AnchoredChoice Header="系统浅色" Options="经典浅色|晴夏" SelectedIndex="{Binding SystemLightIndex,Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                    <controls:AnchoredChoice Grid.Column="1" Header="系统深色" Options="经典深色|夏夜" SelectedIndex="{Binding SystemDarkIndex,Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                </Grid>
+                            </Border>
                             <Border Style="{StaticResource SettingsCardStyle}">
                                 <StackPanel Spacing="14">
                                     <Grid ColumnSpacing="10">

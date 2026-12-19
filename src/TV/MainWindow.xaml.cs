@@ -75,11 +75,14 @@ public sealed partial class MainWindow : Window, IDisposable
     [DllImport("user32.dll")]
     private static extern bool MessageBeep(uint type);
 
-    public MainWindow()
+    public MainWindow() : this(null) { }
+
+    private MainWindow(MainWindow? owner)
     {
+        _owner=owner;
         InitializeComponent();
         PointerFeedback = new(ShellRoot);
-        if (App.PlayerOnly)
+        if (IsPlaybackOnly)
         {
             AppTitleBar.Children.Remove(NavPane);
             AppBackdrop.Visibility = Visibility.Collapsed;
@@ -109,7 +112,7 @@ public sealed partial class MainWindow : Window, IDisposable
             var stateChanged = overlappedState != _overlappedState;
             _overlappedState = overlappedState;
             var minimized = overlappedState == OverlappedPresenterState.Minimized;
-            MotionService.SetWindowMinimized(minimized);
+            if (_owner==null) MotionService.SetWindowMinimized(minimized);
             if (minimized && stateChanged) App.Services.TrimIdleMemory(24);
             if (args.DidPresenterChange || stateChanged)
             {
@@ -125,7 +128,7 @@ public sealed partial class MainWindow : Window, IDisposable
         TryApplyWindowIcon();
         Diagnostics.Log("MainWindow initialized");
         MotionService.AttachTactile(BackButton, 1.04f, 0.94f, 0f);
-        if (!App.PlayerOnly)
+        if (!IsPlaybackOnly)
         {
             _navRail = NavigationMotion.AttachHorizontalList(NavList, NavPaneContent, FloatingNavIndicator,
                 HorizontalIndicatorMode.BottomAccentBar, TopNavigation);
@@ -134,21 +137,9 @@ public sealed partial class MainWindow : Window, IDisposable
             MotionService.AttachTactile(NavSearchButton, 1.015f, 0.975f, 0f);
             App.Services.AttachSnifferHost(BackgroundBrowserHost);
         }
-        ViewModel = new MainViewModel(App.Services, DispatcherQueue);
-        if (!App.PlayerOnly) App.Services.SiteLink.Synced += LinkedDataChanged;
-        if (App.PlayerOnly)
-        {
-            ViewModel.Player.PropertyChanged += (_, args) =>
-            {
-                if (args.PropertyName == nameof(PlayerViewModel.Title))
-                {
-                    var mediaTitle = ViewModel.Player.Title;
-                    Title = string.IsNullOrWhiteSpace(mediaTitle) || mediaTitle == "尚未播放"
-                        ? "流光影院"
-                        : $"{mediaTitle} - 流光影院";
-                }
-            };
-        }
+        ViewModel=owner?.ViewModel ?? new MainViewModel(App.Services,DispatcherQueue);
+        if (!IsPlaybackOnly) App.Services.SiteLink.Synced += LinkedDataChanged;
+        if (IsPlaybackOnly) ViewModel.Player.PropertyChanged+=OnPlayerTitleChanged;
         Diagnostics.Log("ViewModel initialized");
         ShellRoot.DataContext = ViewModel;
         ContentFrame.Navigated += (_, args) =>
@@ -156,6 +147,7 @@ public sealed partial class MainWindow : Window, IDisposable
             PointerFeedback.Clear();
             if (args.Content is FrameworkElement page)
             {
+                if (page is PlayerPage player) player.PlaybackHost=this;
                 page.DataContext = _currentTag switch
                 {
                     "live" => ViewModel.Live, "library" => ViewModel.Library, "bilibili" => ViewModel.Bilibili, "settings" => ViewModel.Settings,
@@ -170,16 +162,21 @@ public sealed partial class MainWindow : Window, IDisposable
                 MotionService.EnterPage(page, _pendingTransition, _pageDirection);
             }
         };
-        ViewModel.NavigationRequested += OnNavigationRequested;
-        ViewModel.Player.FullScreenRequested += OnFullScreenRequested;
-        ViewModel.Player.CompactOverlayRequested += OnCompactOverlayRequested;
+        if (owner==null)
+        {
+            ViewModel.PresentPlayback=PresentPlaybackAsync;
+            ViewModel.NavigationRequested+=OnNavigationRequested;
+            ViewModel.Player.FullScreenRequested+=OnFullScreenRequested;
+            ViewModel.Player.CompactOverlayRequested+=OnCompactOverlayRequested;
+        }
         ShellRoot.ActualThemeChanged += (_, _) =>
         {
             UpdateWindowChrome();
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () =>
             {
-                if (!_closing && !string.IsNullOrEmpty(_currentTag))
-                    UpdateNavVisuals(_currentTag);
+                if (_closing) return;
+                if (_palette==2 && ThemeResources.IsSummer!=SummerNow) ApplyPalette();
+                if (!string.IsNullOrEmpty(_currentTag)) UpdateNavVisuals(_currentTag);
             });
         };
         ShellRoot.SizeChanged += (_, _) => UpdatePaneLayout();
@@ -192,7 +189,7 @@ public sealed partial class MainWindow : Window, IDisposable
         backShortcut.Invoked += (_, args) => { GoBack(); args.Handled = true; };
         ShellRoot.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         ShellRoot.KeyboardAccelerators.Add(backShortcut);
-        if (!App.PlayerOnly)
+        if (!IsPlaybackOnly)
         {
             var searchShortcut = new KeyboardAccelerator
             {
@@ -210,7 +207,7 @@ public sealed partial class MainWindow : Window, IDisposable
             ShellRoot.KeyboardAccelerators.Add(refreshShortcut);
         }
         _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,
-            () => _ = ShutdownAsync(), allowTrayIcon: !App.PlayerOnly);
+            () => _ = ShutdownAsync(), allowTrayIcon: !IsPlaybackOnly);
         _tray.PreferencesChanged += () =>
         {
             if (_closing) return;
@@ -230,7 +227,7 @@ public sealed partial class MainWindow : Window, IDisposable
         _tray.VisibilityChanged += (_, _) =>
         {
             var hidden = _tray.IsHidden;
-            MotionService.SetWindowMinimized(hidden);
+            if (_owner==null) MotionService.SetWindowMinimized(hidden);
             if (hidden) App.Services.TrimIdleMemory(16);
         };
         _tray.EndingSession += () =>
@@ -244,6 +241,7 @@ public sealed partial class MainWindow : Window, IDisposable
             catch { }
         };
         AppWindow.Closing += OnClosing;
+        if (owner!=null) return;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (_closing) return;
@@ -259,16 +257,16 @@ public sealed partial class MainWindow : Window, IDisposable
             }
             else Navigate("vod");
             _ = LoadPreferencesAsync();
-            if (!App.PlayerOnly) _ = RunDeferredStartupTasksAsync();
+            if (!IsPlaybackOnly) _ = RunDeferredStartupTasksAsync();
 #if WINUI_PLAYBACK_QA
-            if (!App.PlayerOnly) _ = ExerciseWindowPlaybackAsync();
+            if (!IsPlaybackOnly) _ = ExerciseWindowPlaybackAsync();
 #endif
         });
     }
 
     private void RefreshCurrentPage()
     {
-        if (_closing || App.PlayerOnly) return;
+        if (_closing || IsPlaybackOnly) return;
         switch (_currentTag)
         {
             case "vod": ViewModel.Vod.ReloadCommand.Execute(null); break;
@@ -331,9 +329,24 @@ public sealed partial class MainWindow : Window, IDisposable
         catch (Exception) { }
     }
 
-    public void SetTheme(int theme)
+    private int _palette;
+    private bool _summerLight;
+    private bool _summerDark;
+    private bool SummerNow => ShellRoot.ActualTheme==ElementTheme.Light ? _summerLight : _summerDark;
+
+    public void SetTheme(int theme,bool? summerLight=null,bool? summerDark=null)
     {
-        if (Content is FrameworkElement root) ThemeResources.Apply(root, theme);
+        _palette=theme;
+        _summerLight=summerLight ?? (App.Services.Database.TryGetCachedSetting("theme.light")=="summerLight");
+        _summerDark=summerDark ?? (App.Services.Database.TryGetCachedSetting("theme.dark")=="summerNight");
+        ApplyPalette();
+    }
+
+    private void ApplyPalette()
+    {
+        if (Content is not FrameworkElement root) return;
+        if (_palette==2) root.RequestedTheme=ElementTheme.Default;
+        ThemeResources.Apply(root,_palette,SummerNow);
     }
 
     private void TryApplyWindowIcon()
@@ -358,6 +371,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 {
                     ViewModel.TryGetSettings()?.ApplyLinkedPreferences();
                     await LoadPreferencesAsync();
+                    ViewModel.TryGetSettings()?.ApplyPalette();
                 }
                 if (!_closing && ViewModel.LoadedLibrary is { } library && !library.LoadCommand.IsRunning)
                     await library.LoadCommand.ExecuteAsync(null);
@@ -382,6 +396,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (int.TryParse(await settings.GetSettingAsync("ui.closeBehavior"), out var closeBehavior) &&
                 Enum.IsDefined((WindowCloseBehavior)closeBehavior))
                 _closeBehavior = (WindowCloseBehavior)closeBehavior;
+            else _closeBehavior=default;
         }
         catch (Exception ex) { Diagnostics.Log($"窗口设置读取失败: {ex.Message}"); }
     }
@@ -399,14 +414,15 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public void Navigate(string tag)
     {
-        if (App.PlayerOnly && tag != "player") return;
+        if (IsPlaybackOnly && tag != "player") return;
+        if (tag=="player" && _playbackWindow!=null) { _playbackWindow.RestoreWindow(); return; }
         if (_currentTag == tag || _leavingPlayer || _closing) return;
         _ = NavigateAsync(tag, false);
     }
 
     public void GoBack()
     {
-        if (App.PlayerOnly)
+        if (IsPlaybackOnly)
         {
             if (_fullScreen || _compact)
             {
@@ -428,6 +444,8 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task NavigateAsync(string tag, bool goingBack, NavigationEntry? restoring = null)
     {
+        if (tag=="cast" && !await ReleasePlaybackWindowAsync()) return;
+        if (_closing) return;
         var previous = _currentTag;
         var resume = previous == "player" && tag == "search" ? ViewModel.Player.GetResumeRequest() : null;
         if (previous == "player")
@@ -556,7 +574,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void SyncNavSelection(string tag)
     {
-        if (App.PlayerOnly) return;
+        if (IsPlaybackOnly) return;
         if (tag == "bilibili") tag = "library";
         var isSettings = tag == "settings";
         MotionService.FadeOpacity(SettingsSelectionPlate, isSettings ? 1f : 0f, 160);
@@ -638,7 +656,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void UpdatePaneLayout()
     {
-        if (App.PlayerOnly || _currentTag == "player" || _fullScreen || _compact) return;
+        if (IsPlaybackOnly || _currentTag == "player" || _fullScreen || _compact) return;
         var width = ShellRoot.ActualWidth;
         if (width <= 0) return;
         var inset = AppWindow.TitleBar.RightInset / (ShellRoot.XamlRoot?.RasterizationScale ?? 1);
@@ -704,16 +722,7 @@ public sealed partial class MainWindow : Window, IDisposable
         try
         {
             var request = LocalMediaService.CreateRequest(paths[0], paths);
-            if (_currentTag != "player")
-            {
-                if (_leavingPlayer && _leavePlayerTask is not null)
-                    await _leavePlayerTask;
-                if (_closing) return;
-                await NavigateAsync("player", false);
-                if (_closing || _currentTag != "player") return;
-            }
-            RestoreWindow();
-            await ViewModel.Player.LoadAsync(request);
+            await PresentPlaybackAsync(request);
         }
         catch (Exception ex) { Diagnostics.Log($"打开本地视频失败: {ex.GetType().Name} {ex.Message}"); }
     }
@@ -785,7 +794,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal void SearchTitle(string title)
     {
-        if (string.IsNullOrWhiteSpace(title) || App.PlayerOnly || _closing) return;
+        if (string.IsNullOrWhiteSpace(title) || IsPlaybackOnly || _closing) return;
         OpenSearch();
         if (_currentTag != "search") return;
         var vm = ViewModel.Search;
@@ -796,7 +805,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal void OpenSearch()
     {
-        if (App.PlayerOnly) return;
+        if (IsPlaybackOnly) return;
         if (_currentTag == "search" && ContentFrame.Content is SearchPage page)
         {
             page.FocusQuery();
@@ -807,7 +816,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal void OpenBilibiliLibrary(int? section = null)
     {
-        if (App.PlayerOnly) return;
+        if (IsPlaybackOnly) return;
         var target = section is >= 0 and <= 2 ? section.Value : ViewModel.Bilibili.RequestedSection;
         if (ContentFrame.Content is BilibiliLibraryPage page)
         {
@@ -820,14 +829,14 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal void OpenSourceSettings()
     {
-        if (App.PlayerOnly) return;
+        if (IsPlaybackOnly) return;
         Navigate("settings");
         if (ContentFrame.Content is SettingsPage settings) settings.SelectSourceSection();
     }
 
     internal void OpenAiSettings()
     {
-        if (App.PlayerOnly) return;
+        if (IsPlaybackOnly) return;
         if (_currentTag == "settings" && ContentFrame.Content is SettingsPage current)
         {
             current.SelectAiSection();
@@ -902,7 +911,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (!ReferenceEquals(SystemBackdrop, systemBackdrop)) SystemBackdrop = systemBackdrop;
 
         AppTitleBar.Visibility = showExtendedTitleBar ? Visibility.Visible : Visibility.Collapsed;
-        if (showExtendedTitleBar && !App.PlayerOnly) UpdatePaneLayout();
+        if (showExtendedTitleBar && !IsPlaybackOnly) UpdatePaneLayout();
         else TitleBarRow.Height = new GridLength(0);
 
         ContentFrame.Background = isPlayer ? PlayerBlackBrush : null;
@@ -1006,7 +1015,7 @@ public sealed partial class MainWindow : Window, IDisposable
             _titleInputQueued = false;
             if (_closing || AppTitleBar.XamlRoot is not { } root) return;
             var rects = new List<RectInt32>();
-            if (!App.PlayerOnly && AppTitleBar.Visibility == Visibility.Visible)
+            if (!IsPlaybackOnly && AppTitleBar.Visibility == Visibility.Visible)
             {
                 var scale = root.RasterizationScale;
                 // Leave the wordmark and all inter-group gutters to DWM for drag, snap and double-click.
@@ -1037,6 +1046,8 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void OnFullScreenRequested(object? sender, EventArgs e)
     {
+        if (_playbackWindow is { } child) { child.OnFullScreenRequested(sender,e); return; }
+        if (_closing || _currentTag!="player") return;
         var entering = !_fullScreen;
         if (SetPlayerPresenter(entering ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped))
             MotionService.AnimateFullscreenTransition(ContentFrame, entering);
@@ -1044,6 +1055,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void OnCompactOverlayRequested(object? sender, EventArgs e)
     {
+        if (_playbackWindow is { } child) { child.OnCompactOverlayRequested(sender,e); return; }
         if (_currentTag != "player" || _closing) return;
         if (!_compact && (!ViewModel.Player.HasMedia || ViewModel.Player.IsMusicMode || ViewModel.Player.IsCasting)) return;
         if (!SetPlayerPresenter(_compact ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.CompactOverlay))
@@ -1092,8 +1104,8 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal async Task ShowUpdateAsync(AppUpdateRelease release)
     {
-        if (IsClosing || App.PlayerOnly) return;
-        if (_currentTag == "player")
+        if (IsClosing || IsPlaybackOnly) return;
+        if (_currentTag=="player" || _playbackWindow!=null)
         {
             _pendingUpdate = release;
             return;
@@ -1149,7 +1161,7 @@ public sealed partial class MainWindow : Window, IDisposable
             if (!_closing) _ = ShutdownAsync();
             return;
         }
-        if (App.PlayerOnly)
+        if (IsPlaybackOnly)
         {
             if (!_closing) _ = ShutdownAsync();
             return;
@@ -1211,12 +1223,13 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private async Task ShutdownAsync()
     {
+        if (_owner!=null) { await _owner.ReleasePlaybackWindowAsync(); return; }
         if (_closing) return;
         CapturePlacement();
         SavePlacement();
         _closing = true;
         AppTypography.Changed -= OnTypographyChanged;
-        if (!App.PlayerOnly) App.Services.SiteLink.Synced -= LinkedDataChanged;
+        if (!IsPlaybackOnly) App.Services.SiteLink.Synced -= LinkedDataChanged;
         _closeFlyout?.Hide();
         _updateDialog?.Hide();
         Diagnostics.Log("Shutdown requested");
@@ -1226,7 +1239,10 @@ public sealed partial class MainWindow : Window, IDisposable
         _tray?.Dispose();
         try
         {
-            if (!App.PlayerOnly)
+            _shutdownStep="关闭单独播放页";
+            if (_playbackWindow!=null && !await ReleasePlaybackWindowAsync()) ForceExit(_shutdownStep,0);
+            if (ContentFrame.Content is PlayerPage activePlayer) await activePlayer.FlushPageSettingsAsync();
+            if (!IsPlaybackOnly)
             {
                 if (ViewModel.HasSearch)
                 {
@@ -1268,7 +1284,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 castPage.Dispose();
             }
             ContentFrame.Content = null;
-            if (!App.PlayerOnly) App.Services.DetachSnifferHost();
+            if (!IsPlaybackOnly) App.Services.DetachSnifferHost();
         }
         catch (Exception ex) { Diagnostics.Log($"卸载窗口内容失败: {ex.Message}"); }
         try
@@ -1339,6 +1355,6 @@ public sealed partial class MainWindow : Window, IDisposable
     public void Dispose()
     {
         _tray?.Dispose();
-        ViewModel.Dispose();
+        if (_owner==null) ViewModel.Dispose();
     }
 }

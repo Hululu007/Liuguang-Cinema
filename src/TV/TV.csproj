@@ -54,6 +54,8 @@
     <EmbeddedResource Include="..\..\docs\legal\用户协议.md" LogicalName="TV.Legal.Agreement" />
     <EmbeddedResource Include="..\..\docs\legal\免责声明.md" LogicalName="TV.Legal.Disclaimer" />
     <EmbeddedResource Include="..\..\LICENSE" LogicalName="TV.Legal.License" />
+    <EmbeddedResource Include="..\..\docs\legal\第三方许可.md" LogicalName="TV.Legal.ThirdParty" />
+    <EmbeddedResource Include="Assets\Search\mandarin.tsv" LogicalName="TV.Search.Mandarin" />
     <EmbeddedResource Include="Assets\RepoPacks\manifest.json" LogicalName="TV.RepoPacks.Manifest" />
     <EmbeddedResource Include="Services\Casting\Sender.html" LogicalName="TV.Cast.Sender.html" />
     <EmbeddedResource Include="Services\Casting\Receiver.html" LogicalName="TV.Cast.Receiver.html" />

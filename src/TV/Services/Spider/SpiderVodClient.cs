@@ -19,6 +19,7 @@ public sealed record SpiderPlayResult(string Url, IReadOnlyDictionary<string, st
     public bool UseHttpProxy { get; init; }
     public bool UnwrapPngHlsSegments { get; init; }
     internal bool SeekOnAudioTrackChange { get; init; }
+    internal IReadOnlyList<string> BiliAudioChoices { get; init; } = [];
     internal string? PlaybackNotice { get; init; }
     internal VideoColorKind ColorKind { get; init; }
     internal bool HasEnhancedColorSource { get; init; }

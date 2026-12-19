@@ -125,20 +125,26 @@
             </controls:GlassSurface>
         </Grid>
 
-        <!-- 实时 AI 字幕五层光学玻璃浮层 -->
+        <Border x:Name="CaptionBox" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                Visibility="Collapsed" IsHitTestVisible="False" Padding="10,4" CornerRadius="6">
+            <TextBlock x:Name="CaptionLine" FontFamily="{ThemeResource CaptionFontFamily}" TextWrapping="Wrap"
+                       TextAlignment="Center" MaxLines="6" TextTrimming="CharacterEllipsis" />
+        </Border>
+
+        <!-- 实时识别与翻译使用相同的字幕样式 -->
         <Grid x:Name="LiveSubtitleOverlay" HorizontalAlignment="Center" VerticalAlignment="Bottom"
               Margin="48,0,48,120" MaxWidth="920" IsHitTestVisible="False"
               Opacity="0" Visibility="Collapsed">
-            <controls:GlassSurface x:Name="LiveSubtitleGlassSurface" Style="{StaticResource PlayerPillGlassStyle}" CornerRadius="14" Padding="20,10">
+            <Border x:Name="LiveSubtitleBox" CornerRadius="6" Padding="10,4">
                 <StackPanel Spacing="4" HorizontalAlignment="Center">
-                    <TextBlock FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionTranslated}" FontSize="{ThemeResource TypeSize22}" FontWeight="SemiBold"
+                    <TextBlock x:Name="LiveTranslatedLine" FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionTranslated}" FontSize="{ThemeResource TypeSize22}" FontWeight="SemiBold"
                                Foreground="#FFF8F7F2" TextAlignment="Center" TextWrapping="Wrap"
                                Visibility="{Binding LiveCaptionTranslated, Converter={StaticResource StringToVisibility}}" />
-                    <TextBlock FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionOriginal}" FontSize="{ThemeResource TypeSize18}" FontWeight="Medium"
+                    <TextBlock x:Name="LiveOriginalLine" FontFamily="{ThemeResource CaptionFontFamily}" Text="{Binding LiveCaptionOriginal}" FontSize="{ThemeResource TypeSize18}" FontWeight="Medium"
                                Foreground="#D4F8F7F2" TextAlignment="Center" TextWrapping="Wrap"
                                Visibility="{Binding LiveCaptionOriginal, Converter={StaticResource StringToVisibility}}" />
                 </StackPanel>
-            </controls:GlassSurface>
+            </Border>
         </Grid>
 
         <!-- 媒体信息 (快捷键 I) -->
@@ -523,10 +529,12 @@
                                                             </DropDownButton>
                                                         </Grid>
                                                         <Grid x:Name="PlaylistTools" Margin="0,0,0,10" Grid.Row="1" ColumnSpacing="8">
-                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                                             <TextBox x:Name="PlaylistQuery" MinWidth="0" MaxLength="64" PlaceholderText="查找分集" TextChanged="OnPlaylistFilter" KeyDown="OnPlaylistKey"
                                                                      AutomationProperties.Name="查找分集" />
                                                             <Button x:Name="PlaylistSort" Grid.Column="1" Content="倒序" Style="{StaticResource SecondaryButtonStyle}" Click="OnPlaylistSort" />
+                                                            <Button x:Name="PlaylistOrderButton" Grid.Column="2" Content="重排" Style="{StaticResource SecondaryButtonStyle}"
+                                                                    Click="OnPlaylistOrder" AutomationProperties.Name="重排分集" />
                                                         </Grid>
                                                         <Grid x:Name="PlaylistRangeSlot" Grid.Row="2" Margin="0,0,0,10">
                                                             <controls:AnchoredChoice x:Name="PlaylistRange" Header="分段" HorizontalAlignment="Stretch" AutomationProperties.Name="分集范围" />
@@ -537,7 +545,8 @@
                                                                   ScrollViewer.HorizontalScrollMode="Disabled" AutomationProperties.Name="集数列表">
                                                             <ListView.ItemTemplate>
                                                                 <DataTemplate>
-                                                                    <TextBlock Text="{Binding Name}" Padding="4,10" FontFamily="{ThemeResource PlayerFontFamily}" FontSize="{ThemeResource TypeSize15}"
+                                                                    <TextBlock Text="{Binding DisplayName}" TextWrapping="Wrap" MaxLines="2" Padding="4,9" AutomationProperties.Name="{Binding Name}"
+                                                                               FontFamily="{ThemeResource PlayerFontFamily}" FontSize="{ThemeResource TypeSize15}"
                                                                                TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Name}" />
                                                                 </DataTemplate>
                                                             </ListView.ItemTemplate>

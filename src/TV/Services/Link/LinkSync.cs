@@ -53,12 +53,8 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         }
         if (scopes.HasFlag(LinkScope.Preferences))
         {
-            foreach (var (key, setting) in LinkSyncPolicy.Preferences)
-            {
-                var pair = await database.GetSettingPairAsync(setting, LinkSyncPolicy.ClockKey(setting), token).ConfigureAwait(false);
-                if (pair.First != null && LinkSyncPolicy.Preference(key, pair.First, false) is { } value)
-                    Add(new((int)LinkScope.Preferences, key, long.TryParse(pair.Second, out var clock) ? clock : 1, Value: value));
-            }
+            foreach (var row in await database.LinkedPreferencesAsync(token).ConfigureAwait(false))
+                Add(row);
         }
         if ((scopes & ~LinkScope.Preferences) == 0) return rows;
         var repos = await config().GetImportsAsync(token).ConfigureAwait(false);
@@ -144,7 +140,10 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         var additions = rows.Where(row => !local.TryGetValue(row.Key, out var here)
             ? row.At > seen.GetValueOrDefault(row.Identity)
             : row.At > here.At && row.Scope is (int)LinkScope.History or (int)LinkScope.Preferences).ToArray();
-        var knownRepositories = (await config().GetImportsAsync(token).ConfigureAwait(false)).Select(repo => repo.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var needsLibrary=additions.Any(row => row.Scope!=(int)LinkScope.Preferences);
+        var knownRepositories = needsLibrary
+            ? (await config().GetImportsAsync(token).ConfigureAwait(false)).Select(repo => repo.Url).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>();
         foreach (var row in additions.Where(r => r.Scope == (int)LinkScope.Repositories && knownRepositories.Contains(r.Id))) Remember(row);
         var repositories = additions.Where(r => r.Scope == (int)LinkScope.Repositories && !knownRepositories.Contains(r.Id)).ToArray();
         var selected = LinkSyncPolicy.Rotate(repositories, _importCursor, 3);
@@ -168,7 +167,7 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         }
         deferred += repositories.Length - selected.Count;
         var records = additions.Where(r => r.Scope != (int)LinkScope.Repositories).ToArray();
-        var importsNow = await config().GetImportsAsync(token).ConfigureAwait(false);
+        IReadOnlyList<ImportedRepository> importsNow = needsLibrary ? await config().GetImportsAsync(token).ConfigureAwait(false) : [];
         var sites = records.Any(r => r.Site.Length != 0) ? ByDigest(importsNow) : new Dictionary<string,SourceSite>();
         var unambiguousKeys = importsNow.SelectMany(repo => repo.Document.Sites)
             .GroupBy(site => site.Key, StringComparer.Ordinal).Where(group => group.Count() == 1)

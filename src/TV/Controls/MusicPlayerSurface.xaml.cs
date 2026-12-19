@@ -766,7 +766,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         var token = track.Token;
         try
         {
-            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.PlaybackWindow.AppWindow.Id);
             foreach (var ext in cover ? new[] { ".png", ".jpg", ".jpeg", ".webp" } : new[] { ".lrc", ".txt" })
                 picker.FileTypeFilter.Add(ext);
             if (await picker.PickSingleFileAsync() is not { } file || token.IsCancellationRequested) return;
@@ -796,7 +796,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
             : Math.Clamp(Math.Min(e.NewSize.Height * 0.44, e.NewSize.Width * 0.28), 160, 296);
     }
 
-    private void OnBack(object sender, RoutedEventArgs e) => App.Window.GoBack();
+    private void OnBack(object sender, RoutedEventArgs e) => App.PlaybackWindow.GoBack();
 
     private async void OnCastMusicClick(object sender, RoutedEventArgs e)
     {

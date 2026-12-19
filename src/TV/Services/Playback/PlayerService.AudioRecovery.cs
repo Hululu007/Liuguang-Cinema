@@ -5,15 +5,24 @@ namespace TV.Services.Playback;
 
 public sealed partial class PlayerService
 {
-    // A loopback URL hides two or more independent remote transports. The byte cache cannot
-    // replace a reserve of timestamped packets in both demuxers, especially after a cold seek.
+    // libvlc 3's shared audio client can hold two seconds. Filling that
+    // queue with a single split-audio burst may block its writer for a
+    // full second, even on a fast link. Leave 650 ms for the demux burst.
+    // The independent bounded byte cache retains the longer network budget
+    // (12–36 seconds in SmartPlaybackOrchestrator, including manual mode).
+    internal const int SplitPacketWindowMs = 1350;
     internal static int NetworkCacheFor(PlaybackRequest media, bool loopback, int configured, bool repairing)
     {
         if (media.Kind != PlaybackKind.Vod || !loopback) return configured;
+        if (PreferSplitClock(media)) return SplitPacketWindowMs;
         var separate = media.AudioTracks.Count > 0;
         var expensive = media.MainVideoHeight >= 1440 || media.CurrentStreamBandwidthBps >= 12_000_000 ||
             media.ResolvedQuality?.FrameRate is >= 50;
         var floor = separate ? (expensive ? 4800 : 3600) : expensive ? 3200 : 0;
+        // On a same-session split reopen, both streams are already in the local
+        // range cache. Rebuilding a six-second decoder queue can run past
+        // that reserve and block recovery on a fresh network request.
+        if (repairing && IsSplitProxyResume(media)) return Math.Max(configured, 3000);
         if (repairing) floor = Math.Max(floor, 6000);
         return Math.Max(configured, floor);
     }

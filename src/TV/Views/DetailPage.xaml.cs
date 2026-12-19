@@ -136,6 +136,8 @@ public sealed partial class DetailPage : Page
         var min = max switch { <= 3 => 69, <= 6 => 98, <= 12 => 144, _ => 222 };
         var columns = Math.Max(1, (int)(available / (min * Math.Max(1, AppTypography.Scale))));
         cells.ItemWidth = Math.Floor(available / columns);
+        cells.ItemHeight = max>12 ? Math.Ceiling(68*Math.Max(1,AppTypography.Scale)) : 52;
+        if (ReorderEpisodes is not null) ReorderEpisodes.MinWidth=available<332 ? 46 : 54;
         SitePicker.ShowHeader = LinePicker.ShowHeader = available >= 360;
     }
 
@@ -273,6 +275,7 @@ public sealed partial class DetailPage : Page
         if (showSources) AlignSourceSelection();
         EpisodeGrid.Visibility = many ? Visibility.Visible : Visibility.Collapsed;
         EpisodeTools.Visibility = many ? Visibility.Visible : Visibility.Collapsed;
+        ReorderEpisodes.Visibility = many && !live && !local && vm.OrderTarget!=null ? Visibility.Visible : Visibility.Collapsed;
         EpisodeQuery.Visibility = count > 8 ? Visibility.Visible : Visibility.Collapsed;
         SectionPicker.Visibility = vm.Episodes.Count > 50 && string.IsNullOrWhiteSpace(vm.EpisodeFilter) ?
             Visibility.Visible : Visibility.Collapsed;
@@ -423,6 +426,25 @@ public sealed partial class DetailPage : Page
         if (e.ClickedItem is VodCardViewModel card && _observed is { } vm && vm.DetailSources.Contains(card)) vm.SelectedCard = card;
     }
 
+    private async void OnReorderEpisodes(object sender,RoutedEventArgs e)
+    {
+        if (_observed is not { OrderTarget: { } target } vm) return;
+        try
+        {
+            if (await EpisodeOrderDialog.ShowAsync(this,target,()=>IsLoaded && ReferenceEquals(vm.OrderTarget,target)))
+            {
+                vm.ReverseEpisodes=false;
+                vm.EpisodeFilter="";
+                ScrollCurrentEpisode();
+            }
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"选集顺序保存失败 {ex.GetType().Name}");
+            if (IsLoaded) vm.DetailStatus=ex is InvalidDataException ? ex.Message : "暂时无法保存选集顺序，请重试。";
+        }
+    }
+
     private void OnPlayEpisodeClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is Episode episode && _observed is { } vm && vm.Episodes.Contains(episode))
@@ -478,7 +500,7 @@ public sealed partial class DetailPage : Page
     {
         MotionService.PulseElement(PlayAction, 0.94f);
         if (_observed is not { } vm) return;
-        if ((vm.CurrentEpisode ?? vm.SelectedLine?.Episodes.FirstOrDefault()) is { } episode)
+        if ((vm.CurrentEpisode ?? vm.FirstOrderedEpisode) is { } episode)
             vm.PlayEpisodeCommand.Execute(episode);
         else if (!vm.IsDetailLoading && !vm.IsLocalDetail)
         {

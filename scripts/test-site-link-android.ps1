@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
     [string]$AndroidDirectory = 'Android',
+    [string]$AppDirectory = 'src/TV/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64',
     [ValidatePattern('^emulator-[0-9]+$')][string]$RadioRelaySerial,
     [switch]$PairTestRadios,
     [switch]$Cable,
@@ -30,6 +31,7 @@ $extra = @()
 $relay = $null
 $proc = $null
 $oldRoot = $env:TV_DATA_ROOT
+$oldChoices = $env:CINEMA_LINK_TEST_PREFERENCES
 $oldMedia = $env:CINEMA_LINK_TEST_MEDIA
 $oldBulk = $env:CINEMA_LINK_TEST_PAGES
 $oldCable = $env:CINEMA_LINK_CABLE
@@ -118,9 +120,18 @@ try {
     $env:CINEMA_LINK_TEST_MEDIA = if ($VerifyMedia) { '1' } else { $null }
     $env:CINEMA_LINK_TEST_DIR = $dir
     $env:CINEMA_LINK_DEVICE = '1'
+    $env:CINEMA_LINK_TEST_PREFERENCES = '1'
+    $sample = (Get-Item -LiteralPath "$PSScriptRoot/fixtures/preferences-v2.txt").FullName
+    if ((Get-FileHash -LiteralPath $sample).Hash -ne
+        (Get-FileHash -LiteralPath "$AndroidDirectory/app/src/test/resources/preferences-v2.txt").Hash) {
+        $androidData=Get-Content -LiteralPath "$AndroidDirectory/app/src/test/resources/preferences-v2.txt" -Raw
+        if ($androidData.Replace("`r`n","`n") -cne [IO.File]::ReadAllText($sample).Replace("`r`n","`n")) {
+            throw 'Android and Windows preference examples disagree.'
+        }
+    }
     $env:TV_DATA_ROOT = Join-Path $dir 'data'
     $proc = Start-Process -FilePath (Get-Command pwsh).Source -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoProfile','-File','scripts/run-release-regressions.ps1','-RepositoryAdaptationOnly','-OutputDirectory',$run
+        '-NoProfile','-File','scripts/run-release-regressions.ps1','-RepositoryAdaptationOnly','-OutputDirectory',$run,'-AppDirectory',('"'+(Get-Item -LiteralPath $AppDirectory).FullName+'"')
     ) -RedirectStandardOutput "$dir/desktop.log" -RedirectStandardError "$dir/desktop.err"
     $limit = [DateTime]::UtcNow.AddSeconds(90)
     while (![IO.File]::Exists($invite) -or (Get-Item -LiteralPath $invite).Length -lt 120) {
@@ -143,6 +154,8 @@ try {
     $OutputEncoding=[Text.UTF8Encoding]::new($false)
     [Convert]::ToBase64String($bytes) | & adb -s $Serial shell -T "run-as $package sh -c 'umask 077; base64 -d > files/invite.tmp'"
     if ($LASTEXITCODE -ne 0) { throw 'Failed to transfer the invitation to the private test folder.' }
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes($sample)) | & adb -s $Serial shell -T "run-as $package sh -c 'umask 077; base64 -d > files/preferences-v2.txt'"
+    if ($LASTEXITCODE -ne 0) { throw 'Preference fixture unavailable.' }
     $receipt=Invoke-LinkTestDevice shell "run-as $package sha256sum files/invite.tmp"
     if (($receipt -split '\s+')[0] -ne $expected) { throw 'Invitation transfer mismatch.' }
     Invoke-LinkTestDevice shell am instrument -w -r -e windows 1 @extra -e class 'cn.liuguang.cinema.LinkedDeviceTest#windowsService' "$package.test/androidx.test.runner.AndroidJUnitRunner" |
@@ -178,6 +191,7 @@ try {
 finally {
     try {
         $env:TV_DATA_ROOT = $oldRoot
+        $env:CINEMA_LINK_TEST_PREFERENCES = $oldChoices
         $env:CINEMA_LINK_TEST_DIR = $oldDir
         $env:CINEMA_LINK_CABLE = $oldCable
         $env:CINEMA_LINK_DEVICE = $oldDevice
@@ -192,7 +206,10 @@ finally {
             finally { $child.Dispose() }
         }
         if ([IO.File]::Exists($invite)) { [IO.File]::Delete($invite) }
-        Invoke-LinkTestDevice shell "run-as $package rm -f files/invite.tmp"
+        if (Test-Path -LiteralPath "$dir/desktop.log") {
+            Get-Content "$dir/desktop.log" -Tail 3 | Where-Object { $_ -match '^(PASS |\d+ .*checks passed)' }
+        }
+        Invoke-LinkTestDevice shell "run-as $package rm -f files/invite.tmp files/preferences-v2.txt"
         if (Test-Path -LiteralPath "$dir/desktop.err") { Get-Content "$dir/desktop.err" -Tail 12 }
     } finally {
         Close-CinemaTestRun -Run $scratch

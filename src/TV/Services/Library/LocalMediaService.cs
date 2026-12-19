@@ -439,7 +439,10 @@ public sealed class LocalMediaService : IDisposable
                 request.MusicCover = files.FirstOrDefault(path => IsExtension(path, ".jpg", ".jpeg", ".png", ".webp"));
                 return;
             }
-            request.Subtitles = files.Where(path => IsExtension(path, ".srt", ".ass", ".ssa", ".vtt")).Select(path => new Uri(path)).ToList();
+            request.Subtitles = files.Where(path => Cloud.CloudSubtitleFiles.IsSubtitle(path) &&
+                    Cloud.CloudSubtitleFiles.Matches(basename,Path.GetFileName(path)))
+                .OrderBy(path => Path.GetFileNameWithoutExtension(path).Length)
+                .ThenBy(path => path,StringComparer.OrdinalIgnoreCase).Take(12).Select(path => new Uri(path)).ToList();
             var danmaku = files.Where(path => IsExtension(path, ".xml", ".json"))
                 .OrderBy(path => Path.GetFileNameWithoutExtension(path).Equals(basename + ".danmaku", StringComparison.OrdinalIgnoreCase) ? 0
                     : Path.GetFileNameWithoutExtension(path).Equals(basename, StringComparison.OrdinalIgnoreCase) ? 1 : 2)

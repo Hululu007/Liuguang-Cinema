@@ -39,7 +39,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                     <controls:SearchTextBox x:Name="QueryBox"
-                                            PlaceholderText="搜索片名、年份或类型"
+                                            PlaceholderText="片名、演员、拼音或首字母"
                                             MaxLength="160"
                                             AutomationProperties.Name="搜索关键词"
                                             VerticalAlignment="Center"

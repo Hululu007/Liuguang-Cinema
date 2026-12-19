@@ -170,7 +170,7 @@ public sealed partial class SourceConfigService : IDisposable
         var uri = new Uri(url);
         using var isolated = new SourceHttpClient(null, null, false, publicOnly: true);
         var (doc, _, final) = await ReadRepositoryEntryAsync(uri, name, token, isolated).ConfigureAwait(false);
-        if (doc is null || final is null || (doc.Sites.Count + doc.Lives.Count) is < 1 or > 4096 ||
+        if (doc is null || final is null || doc.EntryCount is < 1 or > 4096 ||
             !Link.LinkSyncPolicy.PublicRepository(final.AbsoluteUri)) return false;
         HydrateDocument(doc, url, null);
         var entry = new ImportedRepository(url, name, doc)
@@ -353,7 +353,7 @@ public sealed partial class SourceConfigService : IDisposable
                 if (legacy is not null) NormalizeLinks(legacy, new Uri(url));
                 var imported = index < 0 ? new ImportedRepository(url, "饭太硬", legacy ?? new ConfigDocument()) : imports[index];
                 if (index < 0) imports.Insert(0, imported);
-                else if (imported.Document.Sites.Count == 0 && imported.Document.Lives.Count == 0 && legacy is not null)
+                else if (imported.Document.EntryCount == 0 && legacy is not null)
                     imports[index] = imported = imported with { Document = legacy };
                 var migratedId = ComputeRepositoryId(imported.Url);
                 if (activeId.Length == 0 || activeId == LegacyRepositoryId) activeId = migratedId;
@@ -380,7 +380,7 @@ public sealed partial class SourceConfigService : IDisposable
             try
             {
                 var snapshot = Parse(await File.ReadAllTextAsync(path, token).ConfigureAwait(false));
-                if (snapshot.Sites.Count > 0 || snapshot.Lives.Count > 0) return snapshot;
+                if (snapshot.EntryCount > 0) return snapshot;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
             {
@@ -509,17 +509,19 @@ public sealed partial class SourceConfigService : IDisposable
             if (id != ActiveRepositoryId || scheduledId != null && !await IsRefreshDueAsync(id, token).ConfigureAwait(false)) return;
             var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == id);
             if (snapshot is null || !TryGetRepositoryUri(snapshot.Url, out var address)) return;
-            var (document, error, finalAddress) = await ReadRepositoryEntryAsync(address, snapshot.Name, token).ConfigureAwait(false);
-            static bool HasContent(ConfigDocument? candidate) => candidate is not null &&
-                (candidate.Sites.Count + candidate.Lives.Count > 0);
+            using var route = snapshot.GroupUrl != null && !_http.HasCustomHandler ? new SourceHttpClient(null,null,false,publicOnly:true) : null;
+            var (document, error, finalAddress) = await ReadRepositoryEntryAsync(address, snapshot.Name, token,address.IsFile ? null : route).ConfigureAwait(false);
+            bool HasContent(ConfigDocument? candidate) => candidate is not null &&
+                (candidate.Sites.Count + candidate.Lives.Count > 0 || snapshot.Document.Sites.Count + snapshot.Document.Lives.Count == 0 &&
+                 candidate.EntryCount > 0);
             if (!HasContent(document) && HasContent(snapshot.Document)) document = null;
             var usedUrl = (finalAddress ?? address).AbsoluteUri;
             string? notice = null;
             if (document is null && TryGetRepositoryUri(snapshot.BackupUrl, out var backupAddress))
             {
                 // 主地址失效时回退备用地址拉取，并把可执行的提示交给设置页展示
-                var (backupDocument, backupError, finalBackup) = await ReadRepositoryEntryAsync(backupAddress, snapshot.Name, token).ConfigureAwait(false);
-                if (backupDocument is not null)
+                var (backupDocument, backupError, finalBackup) = await ReadRepositoryEntryAsync(backupAddress, snapshot.Name, token,backupAddress.IsFile ? null : route).ConfigureAwait(false);
+                if (backupDocument is not null && HasContent(backupDocument))
                 {
                     document = backupDocument;
                     usedUrl = (finalBackup ?? backupAddress).AbsoluteUri;
@@ -635,88 +637,16 @@ public sealed partial class SourceConfigService : IDisposable
 
     public void Dispose() => _lifetime.Cancel();
 
-    /// <summary>
-    /// Fetches a single TVBox repository OR expands a multi-repo (`urls` / `storeHouse`) into separate,
-    /// independently selectable repositories so each depot retains its own spider JAR and site list.
-    /// </summary>
-    private async Task<List<ImportedRepository>> FetchRepositoriesAsync(Uri root, CancellationToken token)
-    {
-        var results = new List<ImportedRepository>();
-        var visited = new HashSet<Uri>();
-        var completed = new HashSet<Uri>();
-        var pending = new Queue<(Uri Uri, string Name, bool IsRoot)>();
-        pending.Enqueue((root, root.Host, true));
-        var errors = new List<string>();
-
-        while (pending.Count > 0 && visited.Count < 32)
-        {
-            var batch = new List<Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot, Uri Source)>>();
-            while (pending.TryDequeue(out var entry) && visited.Count < 32)
-            {
-                if (visited.Add(entry.Uri))
-                {
-                    batch.Add(ReadEntryAsync(entry));
-                }
-                if (batch.Count >= 6) break;
-            }
-
-            foreach (var (document, error, baseUri, entryName, isRoot, source) in await Task.WhenAll(batch).ConfigureAwait(false))
-            {
-                if (document is null || baseUri is null)
-                {
-                    if (error is not null) errors.Add(error);
-                    continue;
-                }
-                if (!completed.Add(baseUri)) continue;
-
-                // Expand multi-warehouse (`storeHouse`) and multi-repo (`urls`) entries
-                foreach (var house in document.StoreHouse.Take(16))
-                {
-                    if (TryHttpUri(baseUri, house.SourceUrl) is { } subUri)
-                        pending.Enqueue((subUri, string.IsNullOrWhiteSpace(house.SourceName) ? subUri.Host : house.SourceName.Trim(), false));
-                }
-                foreach (var depot in document.Urls.Take(32))
-                {
-                    if (TryHttpUri(baseUri, depot.Url) is { } subUri)
-                        pending.Enqueue((subUri, string.IsNullOrWhiteSpace(depot.Name) ? subUri.Host : depot.Name.Trim(), false));
-                }
-
-                if (document.Sites.Count > 0 || document.Lives.Count > 0)
-                {
-                    var displayName = string.IsNullOrWhiteSpace(entryName) ? baseUri.Host : entryName;
-                    var groupUrl = isRoot ? null : root.AbsoluteUri;
-                    // Resolve relative resources against the final URI, but retain the subscription
-                    // identity shared by both devices across redirects and refreshes.
-                    HydrateDocument(document, source.AbsoluteUri, groupUrl);
-                    results.Add(new ImportedRepository(source.AbsoluteUri, displayName, document, groupUrl)
-                        { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(document),
-                            ResolvedUrl = baseUri == source ? null : baseUri.AbsoluteUri });
-                }
-            }
-        }
-
-        if (results.Count == 0)
-            throw new InvalidDataException(errors.FirstOrDefault() ?? "配置中没有可用的点播或直播源。");
-        if (errors.Count > 0) Diagnostics.Log($"多仓部分条目读取失败：{string.Join(" · ", errors)}");
-        return results;
-
-        async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri, string Name, bool IsRoot, Uri Source)> ReadEntryAsync(
-            (Uri Uri, string Name, bool IsRoot) entry)
-        {
-            var (document, error, baseUri) = await ReadRepositoryEntryAsync(entry.Uri, entry.Name, token).ConfigureAwait(false);
-            return (document, error, baseUri, entry.Name, entry.IsRoot, entry.Uri);
-        }
-    }
-
     private async Task<(ConfigDocument? Document, string? Error, Uri? BaseUri)> ReadRepositoryEntryAsync(Uri uri, string name, CancellationToken token, SourceHttpClient? isolated = null)
     {
         try
         {
-            var payload = await (isolated ?? _http).GetBytesAsync(uri.AbsoluteUri, maxBytes: 8 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
+            var payload = await (isolated ?? _http).GetBytesAsync(uri.AbsoluteUri, maxBytes: 8 * 1024 * 1024, cancellationToken: token,
+                requestTimeout: isolated == null ? null : TimeSpan.FromSeconds(12)).ConfigureAwait(false);
             ConfigDocument? document;
             try { document = Parse(DecodeConfig(payload.Content)); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { document = null; }
-            if (document is not null && (document.Sites.Count > 0 || document.Lives.Count > 0 || document.Urls.Count > 0 || document.StoreHouse.Count > 0))
+            if (document is not null && (document.EntryCount > 0 || document.Urls.Count > 0 || document.StoreHouse.Count > 0))
             {
                 NormalizeLinks(document, payload.FinalUri);
                 return (document, null, payload.FinalUri);
@@ -759,6 +689,15 @@ public sealed partial class SourceConfigService : IDisposable
         }
         foreach (var live in document.Lives)
             if (TryHttpUri(parent, live.Url) is { } url) live.Url = url.AbsoluteUri;
+        if (document.UzExtensions is { } modules)
+        {
+            document.UzExtensions = modules.Where(m => m != null && m.Type is 100 or 101 or 200 or 300 or 400)
+                .Select(m => (Module: m, Uri: TryHttpUri(parent,m.Api)))
+                .Where(m => m.Uri?.Scheme is "http" or "https")
+                .DistinctBy(m => (m.Module.Type,m.Uri))
+                .Take(4096).Select(m => m.Module with { Api = m.Uri!.AbsoluteUri }).ToList();
+            document.Lives = document.Lives.DistinctBy(live => live.Url).ToList();
+        }
         foreach (var parser in document.Parses)
             if (IsRelativeOrUrlPath(parser.Url)
                 && TryHttpUri(parent, parser.Url) is { } url)
@@ -895,9 +834,8 @@ public sealed partial class SourceConfigService : IDisposable
 
     internal static ConfigDocument Parse(string raw)
     {
-        var cleaned = StripJsonCommentsAndTrailingCommas(raw);
-        var document = JsonSerializer.Deserialize<ConfigDocument>(cleaned, JsonUtil.Options)
-            ?? throw new InvalidDataException("配置 JSON 为空。");
+        var cleaned = StripJsonCommentsAndTrailingCommas(SubscriptionManifest.Payload(raw));
+        var document = SubscriptionManifest.Parse(cleaned);
         if (!string.IsNullOrWhiteSpace(document.Message)) throw new InvalidDataException(document.Message);
         document.Urls ??= [];
         document.StoreHouse ??= [];
@@ -972,8 +910,8 @@ public sealed partial class SourceConfigService : IDisposable
 
     private static bool LooksLikeJsonObject(string text)
     {
-        var stripped = StripJsonCommentsAndTrailingCommas(text).TrimStart();
-        return stripped.StartsWith('{');
+        var stripped = StripJsonCommentsAndTrailingCommas(SubscriptionManifest.Payload(text)).TrimStart();
+        return stripped.StartsWith('{') || stripped.StartsWith('[');
     }
 
     private static bool TryDecodeBase64Json(string candidate, out string json)
@@ -1075,7 +1013,12 @@ public sealed partial class SourceConfigService : IDisposable
             var c = raw[i];
             if (inString)
             {
-                sb.Append(c);
+                // Embedded line breaks in labels are emitted literally by several
+                // subscription generators. Escape them inside strings only. Leave
+                // invalid escape sequences and structural errors for the JSON reader.
+                if (!escaped && c is '\n' or '\r' or '\t')
+                    sb.Append(c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t");
+                else sb.Append(c);
                 if (escaped) escaped = false;
                 else if (c == '\\') escaped = true;
                 else if (c == '"') inString = false;

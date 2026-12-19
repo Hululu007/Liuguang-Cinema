@@ -87,6 +87,18 @@ public sealed class CmsResponse
 public sealed class Episode
 {
     public string Name { get; set; } = string.Empty;
+    [JsonIgnore] public string DisplayName
+    {
+        get
+        {
+            if (Name.Length<=54) return Name;
+            var start=char.IsHighSurrogate(Name[23]) ? 23 : 24;
+            var end=char.IsLowSurrogate(Name[^22]) ? Name.Length-21 : Name.Length-22;
+            var part=EpisodeNames.Part(EpisodeNames.Key(Name));
+            var prefix=part is { } p ? (p.Season>1 ? $"S{p.Season} E{p.Number}  " : $"第{p.Number}集  ") : "";
+            return prefix+Name[..start]+"…"+Name[end..];
+        }
+    }
     public string Url { get; set; } = string.Empty;
     public override string ToString() => Name;
 }
@@ -136,6 +148,8 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal DateTimeOffset? LiveReplayFrom { get; set; }
     [JsonIgnore] internal bool IsIncomingCast { get; set; }
     public List<Uri> Subtitles { get; set; } = [];
+    [JsonIgnore] internal bool ManualSidecars { get; set; }
+    [JsonIgnore] internal bool CaptionOverlay { get; set; }
     public List<Uri> AudioTracks { get; set; } = [];
     [JsonIgnore] public IReadOnlyList<CloudSubtitleTrack> CloudSubtitles { get; set; } = [];
     [JsonIgnore] internal IReadOnlySet<int>? AvailableVideoHeights { get; set; }
@@ -156,6 +170,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal Func<TV.Services.Playback.HlsVodTimeline?>? HlsVodTimelineProvider { get; set; }
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
+    [JsonIgnore] internal IReadOnlyList<string> BiliAudioChoices { get; set; } = [];
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
     [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
@@ -180,6 +195,7 @@ public sealed class PlaybackRequest
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
         Item = Item, Sources = Sources, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
         LiveLines = LiveLines, LiveReplayFrom = LiveReplayFrom, IsIncomingCast = IsIncomingCast,
+        ManualSidecars = ManualSidecars, CaptionOverlay = CaptionOverlay,
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
         RecoverMissingSource = RecoverMissingSource, LinkedSiteDigest = LinkedSiteDigest,
         AvailableVideoHeights = AvailableVideoHeights, AvailableQualities = AvailableQualities, ResolvedQuality = ResolvedQuality,
@@ -191,6 +207,7 @@ public sealed class PlaybackRequest
         PromptForColorRestoration = PromptForColorRestoration,
         UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
         HlsVodTimelineProvider = HlsVodTimelineProvider,
+        BiliAudioChoices = BiliAudioChoices,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         ForceSoftwareDecoding = ForceSoftwareDecoding,
         Has48KhzSbr = Has48KhzSbr,
@@ -206,6 +223,7 @@ public sealed class PlaybackRequest
 public sealed record QualityOption(string Name, int Height)
 {
     public int? ProviderId { get; init; }
+    [JsonIgnore] internal int? PreferredBiliId { get; init; }
     public int? FrameRate { get; init; }
     public long? BandwidthBps { get; init; }
     public bool IsOriginal { get; init; }

@@ -8,12 +8,12 @@ public sealed record ImportedRepository(string Url, string Name, ConfigDocument 
     public string AdapterIdentity { get; init; } = string.Empty;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ResolvedUrl { get; init; }
-    public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源";
+    public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源" + Document.UzSummary;
     [JsonIgnore]
     public string Origin => Uri.TryCreate(Url, UriKind.Absolute, out var address) && address.Scheme is "https" or "http"
         ? address.IdnHost : "本地仓库";
     [JsonIgnore]
-    public string Description => $"{Origin}   ·   {Document.Sites.Count} 点播   ·   {Document.Lives.Count} 直播"
+    public string Description => $"{Origin}   ·   {Document.Sites.Count} 点播   ·   {Document.Lives.Count} 直播" + Document.UzSummary
         + (string.IsNullOrWhiteSpace(BackupUrl) ? "" : "   ·   已设备用地址");
 }
 
@@ -28,13 +28,20 @@ public sealed record SourceRepository(
     ConfigDocument Document,
     string? GroupUrl = null)
 {
-    public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源";
+    public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源" + Document.UzSummary;
     public string MenuLabel => $"{Name}（{Document.Sites.Count} 站）";
     public override string ToString() => Name;
 }
 
+public sealed record UzModule(string Name, string Api, int Type, string Version);
+
 public sealed class ConfigDocument
 {
+    [JsonPropertyName("uzExtensions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<UzModule>? UzExtensions { get; set; }
+    [JsonIgnore] internal int EntryCount => Sites.Count + Lives.Count + (UzExtensions?.Count ?? 0);
+    [JsonIgnore] internal string UzSummary => UzExtensions is { Count: > 0 }
+        ? $" · {UzExtensions.Count} 个扩展需 UZ 运行环境" : string.Empty;
     [JsonPropertyName("urls")] public List<ConfigDepot> Urls { get; set; } = [];
     [JsonPropertyName("storeHouse")] public List<StoreHouseEntry> StoreHouse { get; set; } = [];
     [JsonPropertyName("sites")] public List<SourceSite> Sites { get; set; } = [];
@@ -209,7 +216,17 @@ public sealed class LiveSourceListConverter : JsonConverter<List<LiveSource>>
         {
             if (depth > 8) throw new JsonException("直播配置嵌套过深。");
             if (value.ValueKind == JsonValueKind.Array) foreach (var item in value.EnumerateArray()) Add(item, depth + 1);
-            else if (value.ValueKind == JsonValueKind.Object && value.Deserialize<LiveSource>(options) is { } source) result.Add(source);
+            else if (value.ValueKind == JsonValueKind.String)
+            {
+                var link = value.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(link)) result.Add(new LiveSource { Name = "直播", Url = link });
+            }
+            else if (value.ValueKind == JsonValueKind.Object && value.Deserialize<LiveSource>(options) is { } source)
+            {
+                if (!string.IsNullOrWhiteSpace(source.Url) ||
+                    source.Channels.ValueKind == JsonValueKind.Array && source.Channels.GetArrayLength() != 0)
+                    result.Add(source);
+            }
             else if (value.ValueKind != JsonValueKind.Null) throw new JsonException("直播配置格式无效。");
         }
         Add(document.RootElement, 0);

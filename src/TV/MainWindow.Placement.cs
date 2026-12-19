@@ -10,7 +10,7 @@ public sealed partial class MainWindow
 {
     private sealed record Placement(int ScreenX, int ScreenY, double Left, double Top, double Width, double Height, bool Maximized);
     private Placement? _placement;
-    private static string PlacementFile => Path.Combine(AppPaths.Root, "window.json");
+    private string PlacementFile => Path.Combine(AppPaths.Root, _owner is null ? "window.json" : "playback-window.json");
 
     private void RestorePlacement()
     {

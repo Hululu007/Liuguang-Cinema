@@ -227,8 +227,8 @@ public sealed class CloudDriveService : IDisposable
     internal Task? NotifyVodSeek(string address, long beforeMs, long targetMs, VodSeekPhase phase) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.NotifyVodSeek(address, beforeMs, targetMs, phase) : null;
 
-    internal Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token) =>
-        _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrimeSplitStartAsync(video, audio, token) : Task.CompletedTask;
+    internal Task PrimeSplitStartAsync(string video, Uri audio, CancellationToken token, long videoBitsPerSecond = 0) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrimeSplitStartAsync(video, audio, token, videoBitsPerSecond) : Task.CompletedTask;
 
     internal Task PrewarmMediaAsync(string? address, long startPositionMs, long durationMs, CancellationToken token) =>
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.PrewarmAddressAsync(address, startPositionMs, durationMs, token) : Task.CompletedTask;

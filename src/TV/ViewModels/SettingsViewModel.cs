@@ -217,6 +217,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _cloudThreads = 3;
     [ObservableProperty] private int _cloudChunkMb = 2;
     [ObservableProperty] private int _themeIndex;
+    [ObservableProperty] private int _systemLightIndex;
+    [ObservableProperty] private int _systemDarkIndex;
+    [ObservableProperty] private int _transcriptionLanguageIndex;
+    [ObservableProperty] private bool _separatePlayback;
+    public bool FollowsSystemTheme => ThemeIndex==2;
+    internal bool? WantsSeparatePlayback => _hasLoaded ? SeparatePlayback : null;
+    private static readonly string[] TranscriptionCodes=["auto","zh","en","ja","ko"];
     [ObservableProperty] private int _dnsIndex;
     [ObservableProperty] private string _panSooKey = string.Empty;
     [ObservableProperty] private bool _panSooConfigured;
@@ -296,18 +303,65 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     internal void ApplyLinkedPreferences()
     {
         if (!_loaded) return;
+        _loaded=false;
+        try { ReadSharedChoices(); }
+        finally { _loaded=true; }
+    }
+
+    private void ReadSharedChoices()
+    {
         string? Read(string name) => _pendingWrites.GetValueOrDefault(name) ?? _services.Database.TryGetCachedSetting(name);
-        _loaded = false;
+        bool Bool(string name,bool fallback) => Read(name) is { } value ? value!="false" : fallback;
+        int Int(string name,int fallback) => int.TryParse(Read(name),System.Globalization.CultureInfo.InvariantCulture,out var n) ? n : fallback;
+        _settingAggregateSources=_settingDanmakuOrder=true;
         try
         {
-            if (int.TryParse(Read("ui.theme"), out var index)) ThemeIndex = Math.Clamp(index, 0, 4);
-            AnimationsEnabled = Read("ui.animations") != "false";
-            AutoNext = Read("playback.autoNext") != "false";
-            ResumePlayback = Read("playback.resume") != "false";
-            PreventSleep = Read(PlaybackKeepAwakeService.SettingKey) != "false";
-            AdaptiveQuality = Read(PlaybackFeatures.AdaptiveQualityKey) != "false";
+            DoubanEnabled = Bool("douban.enabled", true);
+            RecommendationSourceIndex = Int("vod.recommendations", 0) == 1 ? 1 : 0;
+            HardwareDecoding = Bool("playback.hardware", true);
+            AudioOutputIndex = Math.Clamp(Int("playback.audioOutput", 0), 0, 1);
+            PreventSleep = Bool(PlaybackKeepAwakeService.SettingKey, true);
+            _services.KeepAwake.Enabled = PreventSleep;
+            AutoNext = Bool("playback.autoNext", true);
+            ResumePlayback = Bool("playback.resume", true);
+            AnimationsEnabled = Bool("ui.animations", true);
+            MinimizeToTray = Bool("ui.minimizeToTray", true);
+            var behavior = Int("ui.closeBehavior", 0);
+            CloseBehaviorIndex = Enum.IsDefined((WindowCloseBehavior)behavior) ? behavior : 0;
+            var order = Read(DanmakuSourceOrder.SettingKey);
+            DanmakuOrderIndex = DanmakuSourceOrder.IndexOfPreset(order) is var presetIndex && presetIndex >= 0 ? presetIndex : 0;
+            NetworkCache = Int("playback.networkCache", PlayerService.DefaultNetworkCachingMs);
+            LiveCache = Int("playback.liveCache", 1500);
+            AdaptiveQuality = Bool(PlaybackFeatures.AdaptiveQualityKey, true);
+            NativeAdvancedColor = Bool(PlaybackFeatures.NativeAdvancedColorKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.NativeAdvancedColorKey));
+            ColorRestoration = Bool(PlaybackFeatures.ColorRestorationKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ColorRestorationKey));
+            ClarityEnhancement = Bool(PlaybackFeatures.ClarityEnhancementKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ClarityEnhancementKey));
+            SmartPrefetch = Bool(PlaybackFeatures.SmartPrefetchKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.SmartPrefetchKey));
+            CleanHls = Bool(HlsPlaylistCleaner.SettingKey, true);
+            DefaultVolume = Int("playback.volume", 85);
+            DefaultQualityIndex = Math.Clamp(Int("playback.defaultQuality", 0), 0, 4);
+            AutoSwitchLine = Bool("playback.autoSwitchLine", true);
+            SearchConcurrency = Int("search.concurrency", Services.Vod.SourceRecoveryService.DefaultSearchConcurrency);
+            CloudAcceleration = Bool("playback.cloudAcceleration", true);
+            CloudThreads = Int("playback.cloudThreads", 3);
+            CloudChunkMb = Int("playback.cloudChunkMb", 2);
+            ThemeIndex = Math.Clamp(Int("ui.theme", 4), 0, 4);
+            AutoCheckUpdates = Bool("updates.autoCheck", true);
+            SeparatePlayback=Bool("playback.separatePage",false);
+            SystemLightIndex=Read("theme.light")=="summerLight" ? 1 : 0;
+            SystemDarkIndex=Read("theme.dark")=="summerNight" ? 1 : 0;
+            AsrModelIndex=AiSubtitleModels.FindAsrIndex(Read(AiSubtitleModels.SettingAsrModel) ?? AiSubtitleModels.Qwen3AsrFlashFiletrans);
+            MtModelIndex=AiSubtitleModels.FindMtIndex(Read(AiSubtitleModels.SettingMtModel) ?? AiSubtitleModels.QwenMtFlash);
+            MtTargetLanguageIndex=AiSubtitleModels.FindTargetLanguageIndex(Read(AiSubtitleModels.SettingTargetLanguage) ?? "Chinese");
+            TranscriptionLanguageIndex=Math.Max(0,Array.IndexOf(TranscriptionCodes,Read(AiSubtitleModels.SettingSourceLanguage)));
+            AiBilingualSubtitles=Bool(AiSubtitleModels.SettingBilingual,true);
+            DanmakuSourceTencent=Bool("dm.provider.tencent",true);
+            DanmakuSourceIqiyi=Bool("dm.provider.iqiyi",true);
+            DanmakuSourceAiyifan=Bool("dm.provider.aiyifan",true);
+            DanmakuSourceRenren=Bool("dm.provider.renren",true);
+            UpdateAggregateSourceSummary();
         }
-        finally { _loaded = true; }
+        finally { _settingAggregateSources=_settingDanmakuOrder=false; }
     }
 
     public async Task LoadAsync()
@@ -344,41 +398,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _loaded = false;
         try
         {
-            DoubanEnabled = await Bool("douban.enabled", true);
-            RecommendationSourceIndex = await Int("vod.recommendations", 0) == 1 ? 1 : 0;
-            HardwareDecoding = await Bool("playback.hardware", true);
-            AudioOutputIndex = Math.Clamp(await Int("playback.audioOutput", 0), 0, 1);
-            PreventSleep = await Bool(PlaybackKeepAwakeService.SettingKey, true);
-            _services.KeepAwake.Enabled = PreventSleep;
-            AutoNext = await Bool("playback.autoNext", true);
-            ResumePlayback = await Bool("playback.resume", true);
-            AnimationsEnabled = await Bool("ui.animations", true);
-            MinimizeToTray = await Bool("ui.minimizeToTray", true);
-            var behavior = await Int("ui.closeBehavior", 0);
-            CloseBehaviorIndex = Enum.IsDefined((WindowCloseBehavior)behavior) ? behavior : 0;
+            await _services.Database.InitializeAsync();
+            ReadSharedChoices();
             AutoRefreshSources = await Bool("source.autoRefresh", true);
             AllowExternalExecutables = await Bool(ExternalSpiderPolicy.SettingKey, false);
-            var order = await _services.Database.GetSettingAsync(DanmakuSourceOrder.SettingKey);
-            _settingDanmakuOrder = true;
-            DanmakuOrderIndex = DanmakuSourceOrder.IndexOfPreset(order) is var presetIndex && presetIndex >= 0 ? presetIndex : 0;
-            _settingDanmakuOrder = false;
-            NetworkCache = await Int("playback.networkCache", PlayerService.DefaultNetworkCachingMs);
-            LiveCache = await Int("playback.liveCache", 1500);
-            AdaptiveQuality = await Bool(PlaybackFeatures.AdaptiveQualityKey, true);
-            NativeAdvancedColor = await Bool(PlaybackFeatures.NativeAdvancedColorKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.NativeAdvancedColorKey));
-            ColorRestoration = await Bool(PlaybackFeatures.ColorRestorationKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ColorRestorationKey));
-            ClarityEnhancement = await Bool(PlaybackFeatures.ClarityEnhancementKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.ClarityEnhancementKey));
-            SmartPrefetch = await Bool(PlaybackFeatures.SmartPrefetchKey, PlaybackFeatures.DefaultValue(PlaybackFeatures.SmartPrefetchKey));
-            CleanHls = await Bool(HlsPlaylistCleaner.SettingKey, true);
-            DefaultVolume = await Int("playback.volume", 85);
-            DefaultQualityIndex = Math.Clamp(await Int("playback.defaultQuality", 0), 0, 4);
-            AutoSwitchLine = await Bool("playback.autoSwitchLine", true);
-            SearchConcurrency = await Int("search.concurrency", Services.Vod.SourceRecoveryService.DefaultSearchConcurrency);
-            CloudAcceleration = await Bool("playback.cloudAcceleration", true);
-            CloudThreads = await Int("playback.cloudThreads", 3);
-            CloudChunkMb = await Int("playback.cloudChunkMb", 2);
-            ThemeIndex = Math.Clamp(await Int("ui.theme", 4), 0, 4);
-            AutoCheckUpdates = await Bool("updates.autoCheck", true);
             DnsIndex = await Int("network.dns", 0);
             DownloadFolder = await _services.Database.GetSettingAsync("downloads.defaultFolder") ?? AppPaths.DefaultDownloads;
             await LoadAiAndDanmakuSettingsAsync();
@@ -398,10 +421,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ? $"已加密保存（尾号 {(aiConfig.ApiKey.Length >= 4 ? aiConfig.ApiKey[^4..] : "****")}）"
             : "尚未配置，点击右侧按钮前往阿里云百炼免费生成密钥";
         BailianRegionIndex = string.Equals(aiConfig.Region, "intl", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        AsrModelIndex = AiSubtitleModels.FindAsrIndex(aiConfig.AsrModel);
-        MtModelIndex = AiSubtitleModels.FindMtIndex(aiConfig.MtModel);
-        MtTargetLanguageIndex = AiSubtitleModels.FindTargetLanguageIndex(aiConfig.TargetLanguage);
-        AiBilingualSubtitles = aiConfig.Bilingual;
         AiRealtimeTranslate = aiConfig.RealtimeTranslate;
 
         DanDanPlayRelayUrlInput = await _services.DanDanPlay.GetCustomRelayUrlAsync();
@@ -409,26 +428,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         DanDanPlayAppSecretInput = string.Empty;
         await RefreshDanDanPlayStatusAsync();
 
-        var disabledSources = await _services.AggregateDanmaku.GetDisabledSourcesAsync();
-        _settingAggregateSources = true;
-        try
-        {
-            DanmakuSourceTencent = !disabledSources.Contains("tencent");
-            DanmakuSourceIqiyi = !disabledSources.Contains("iqiyi");
-            DanmakuSourceAiyifan = !disabledSources.Contains("aiyifan");
-            DanmakuSourceRenren = !disabledSources.Contains("renren");
-        }
-        finally { _settingAggregateSources = false; }
-        UpdateAggregateSourceSummary();
     }
+
+    internal void RefreshAggregateSummary() => UpdateAggregateSourceSummary();
 
     private void UpdateAggregateSourceSummary()
     {
-        var enabled = new List<string>();
-        if (DanmakuSourceTencent) enabled.Add("腾讯视频");
-        if (DanmakuSourceIqiyi) enabled.Add("爱奇艺");
-        if (DanmakuSourceAiyifan) enabled.Add("爱壹帆");
-        if (DanmakuSourceRenren) enabled.Add("人人");
+        var enabled=_services.AggregateDanmaku.OrderedSources().Where(item=>item.Id switch
+        {
+            "tencent"=>DanmakuSourceTencent, "iqiyi"=>DanmakuSourceIqiyi,
+            "aiyifan"=>DanmakuSourceAiyifan, "renren"=>DanmakuSourceRenren, _=>false
+        }).Select(item=>item.DisplayName).ToList();
         DanmakuAggregateSummary = enabled.Count > 0
             ? $"已启用 {enabled.Count}/4 个聚合弹幕源（{string.Join(" · ", enabled)}），自动并发匹配并在连续异常时隔离故障源。"
             : "当前未启用任何聚合弹幕源，智能匹配将跳过「其他聚合」。";
@@ -1104,7 +1114,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var downloads = await _services.Database.CountRowsAsync("downloads");
             var metadata = await _services.Database.CountRowsAsync("metadata");
             var localFiles = await _services.Database.CountRowsAsync("local_files");
-            var skipTimings = await _services.Database.CountSettingsByPrefixAsync("playback.timing.");
+            var skipTimings = await _services.Database.CountSettingsByPrefixAsync("playback.timing.") +
+                await _services.Database.CountSettingsByPrefixAsync("timing.show.");
             var cloudSaved = await _services.Database.CountSettingsByPrefixAsync("cloud.saved.");
             var servers = (await _services.MediaServers.GetServersAsync()).Count;
             var searchCount = 0;
@@ -1475,7 +1486,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task ClearSkipTimingsAsync() => RunCleanupOperationAsync("清除分集跳过记录失败", async () =>
     {
-        var count = await _services.Database.DeleteSettingsByPrefixAsync("playback.timing.");
+        var count = await _services.Database.DeleteSettingsByPrefixAsync("playback.timing.") +
+            await _services.Database.DeleteSettingsByPrefixAsync("timing.show.");
         await RefreshStorageAsync();
         return count > 0 ? $"已清除 {count} 条分集片头片尾跳过记录" : "当前没有分集跳过记录";
     });
@@ -1634,13 +1646,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void PersistAggregateSource(string sourceId, bool enabled)
     {
-        if (_settingAggregateSources) return;
+        if (_settingAggregateSources || !_loaded) return;
         UpdateAggregateSourceSummary();
-        _ = Task.Run(async () =>
-        {
-            try { await _services.AggregateDanmaku.SetSourceEnabledAsync(sourceId, enabled).ConfigureAwait(false); }
-            catch (Exception ex) { Diagnostics.Log($"保存聚合弹幕源开关失败 ({sourceId}): {ex.Message}"); }
-        });
+        Save("dm.provider."+sourceId,enabled);
     }
     partial void OnAllowExternalExecutablesChanged(bool value) => Save(ExternalSpiderPolicy.SettingKey, value);
     partial void OnAutoCheckUpdatesChanged(bool value) => Save("updates.autoCheck", value);
@@ -1701,9 +1709,25 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnThemeIndexChanged(int value)
     {
-        Save("ui.theme", value);
-        if (_loaded) App.Window.SetTheme(value);
+        OnPropertyChanged(nameof(FollowsSystemTheme));
+        Save("ui.theme",value);
+        if (_loaded) ApplyPalette();
     }
+
+    internal void ApplyPalette() => App.Window.SetTheme(ThemeIndex,SystemLightIndex==1,SystemDarkIndex==1);
+    partial void OnSystemLightIndexChanged(int value)
+    {
+        Save("theme.light",value==1 ? "summerLight" : "classicLight");
+        if (_loaded && FollowsSystemTheme) ApplyPalette();
+    }
+    partial void OnSystemDarkIndexChanged(int value)
+    {
+        Save("theme.dark",value==1 ? "summerNight" : "classicDark");
+        if (_loaded && FollowsSystemTheme) ApplyPalette();
+    }
+    partial void OnTranscriptionLanguageIndexChanged(int value) =>
+        Save(AiSubtitleModels.SettingSourceLanguage,TranscriptionCodes[Math.Clamp(value,0,TranscriptionCodes.Length-1)]);
+    partial void OnSeparatePlaybackChanged(bool value) => Save("playback.separatePage",value);
 
     private async Task<bool> Bool(string key, bool fallback) => await _services.Database.GetSettingAsync(key) is not { } value ? fallback : value != "false";
     private async Task<int> Int(string key, int fallback) => int.TryParse(await _services.Database.GetSettingAsync(key),
@@ -1730,17 +1754,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             while (_pendingWrites.Count > 0)
             {
-                var writes = _pendingWrites.ToArray();
-                _pendingWrites.Clear();
-                foreach (var (key, value) in writes)
+                var writes=_pendingWrites.Select(pair=>(pair.Key,pair.Value)).ToArray();
+                try { await _services.Database.SetSettingsAsync(writes,CancellationToken.None); }
+                catch (Exception ex)
                 {
-                    try { await _services.Database.SetSettingAsync(key, value); }
-                    catch (Exception ex)
-                    {
-                        Diagnostics.Log($"设置保存失败 ({key}): {ex.GetType().Name}");
-                        StatusMessage = $"设置保存失败：{ex.Message}";
-                    }
+                    Diagnostics.Log($"设置保存失败: {ex.GetType().Name}");
+                    StatusMessage=$"设置保存失败：{ex.Message}";
+                    return;
                 }
+                // Keep values visible while a write is in flight. A new edit
+                // to the same control owns the next transaction.
+                foreach (var (key,value) in writes)
+                    if (_pendingWrites.GetValueOrDefault(key)==value) _pendingWrites.Remove(key);
             }
         }
         catch (Exception ex) { Diagnostics.Log($"设置写入队列失败: {ex.GetType().Name}"); }

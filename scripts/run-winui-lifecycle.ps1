@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$AppDirectory,
     [Parameter(Mandatory)][string]$FixtureDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'CoverReuse', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'PairedCast', 'AndroidCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
+    [ValidateSet('DesktopRoundTrip', 'RepositorySync', 'CoverLoading', 'CoverReuse', 'SeedVerification', 'SportsSchedule', 'RenderedCatalog', 'DesktopLayout', 'OutputLoss', 'LineRecovery', 'PlayerLayout', 'SeparatePlayback', 'PairedCast', 'AndroidCast', 'CastReception', 'PresenterTiming')][string]$Scenario = 'DesktopRoundTrip',
     [ValidateSet('software','hardware')][string]$Mode = 'software',
     [ValidateRange(1,15)][int]$Repeat = 1,
     [string]$Media
@@ -24,7 +24,8 @@ $timing = $Scenario -eq 'PresenterTiming'
 $androidCast = $Scenario -eq 'AndroidCast'
 $pairedCast = $androidCast -or $Scenario -eq 'PairedCast'
 $reception = $Scenario -eq 'CastReception'
-$playerLayout = $timing -or $Scenario -eq 'PlayerLayout'
+$separate = $Scenario -eq 'SeparatePlayback'
+$playerLayout = $timing -or $Scenario -eq 'PlayerLayout' -or $separate
 if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) {
     $mediaFile = Get-Item -LiteralPath $Media
     if ($mediaFile.PSIsContainer -or $mediaFile.Extension -ne '.mp4') { throw 'This scenario requires a test MP4.' }
@@ -45,7 +46,8 @@ for ($i = 1; $i -le $Repeat; $i++) {
     $start.Environment['TV_QA_RECEPTION'] = if ($reception) { '1' } else { '0' }
     $start.Environment['TV_QA_ANDROID_CAST'] = if ($androidCast) { '1' } else { '0' }
     $start.Environment['TV_QA_PAIRED_CAST'] = if ($pairedCast) { '1' } else { '0' }
-    $start.Environment['TV_QA_PLAYER_LAYOUT'] = if ($playerLayout) { '1' } else { '0' }
+    $start.Environment['TV_QA_SEPARATE'] = if ($separate) { '1' } else { '0' }
+    $start.Environment['TV_QA_PLAYER_LAYOUT'] = if ($playerLayout -and !$separate) { '1' } else { '0' }
     if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
     $process = [Diagnostics.Process]::Start($start)
     try {
@@ -57,7 +59,15 @@ for ($i = 1; $i -le $Repeat; $i++) {
     $events = @(Get-Content -LiteralPath "$root/window.jsonl" | ForEach-Object { $_ | ConvertFrom-Json })
     if (!$events[-1].completed -or $log -notmatch 'Shutdown completed' -or
         $log -match 'Shutdown watchdog|UnhandledException|原生调用未结束|跳过阻塞|未处理异常') {
-        throw "Incomplete or faulty lifecycle. Inspect $root"
+        # Keep only the stage and source line when the caller disposes of
+        # its test directory. Stack traces can contain local paths.
+        $phase = @($events | Where-Object { $_.playbackVisit -or $_.phase } | Select-Object -Last 1)
+        $stage = if ($phase.Count) { [string]$phase[0].playbackVisit + [string]$phase[0].phase } else { 'initialization' }
+        if ($stage -notmatch '^[a-zA-Z0-9_-]{1,48}$') { $stage = 'other' }
+        $kind = [regex]::Match([string]$events[-1].error,'^[A-Za-z0-9_.]{1,80}$').Value
+        $sourceLine = [regex]::Match([string]$events[-1].location,'\d+\s*$').Value.Trim()
+        $shutdown = $log -match 'Shutdown completed'
+        throw "Incomplete lifecycle ($Scenario/$Mode run=$i stage=$stage type=$kind line=$sourceLine shutdown=$shutdown)"
     }
     if ($loss) {
         $samples = @($events | Where-Object { $null -ne $_.fraction })
@@ -110,6 +120,11 @@ for ($i = 1; $i -le $Repeat; $i++) {
             throw "Incomplete browser cast check. Inspect $root"
         }
         "PASS $Scenario $Mode $i (loopback, QR renewal, video handoff $($pair[1].elapsed) ms, reconnected, paused return, incoming isolated, WAV and MP4 both directions, muted browser, six output switches, exit 0)"
+    } elseif ($separate) {
+        $visits=@($events | Where-Object playbackVisit)
+        if (!$events[0].memory -or !$events[-1].separatePlayback -or ($visits.playbackVisit -join ',') -ne 'open,navigate,reopen,embedded' -or
+            ($visits | Where-Object { $_.DisplayedPictures -lt 1 -or $_.pcm -lt 1 })) { throw "Incomplete separate player lifecycle" }
+        "PASS $Scenario $i (separate, navigation, full screen, compact, close, reopen, embedded playback and clean exit)"
     } elseif ($playerLayout) {
         $phases = @($events | Where-Object phase)
         $frames = @($events | Where-Object PixelWidth)

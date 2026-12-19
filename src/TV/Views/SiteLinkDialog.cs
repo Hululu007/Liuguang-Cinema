@@ -189,7 +189,7 @@ internal static class SiteLinkDialog
         Scope(LinkScope.Repositories, "仓库 · 补齐公共订阅，保留本机配置");
         Scope(LinkScope.History, "播放记录 · 以最近观看的分集和进度为准");
         Scope(LinkScope.Favorites, "收藏 · 合并点播收藏，删除只影响本机");
-        Scope(LinkScope.Preferences, "通用偏好 · 主题、字号、动画、续播、连播、防息屏和自适应码率");
+        Scope(LinkScope.Preferences, "通用偏好 · 外观、搜索、播放、字幕、弹幕与屏蔽规则、片头片尾、选集顺序");
         syncNow.Click += (_, _) => { link.SyncNow(); syncStatus.Text = "已请求同步"; };
         var confirm = new CheckBox { Content = "确认解除绑定，原手机将无法重连", Visibility = Visibility.Collapsed };
         var dialog = DialogKit.Configure(new ContentDialog

@@ -163,7 +163,7 @@ public sealed partial class SearchPage : Page
         if (instant.Count > 0)
             ApplySuggestions(query, instant);
 
-        if (query.Length < 2 || ViewModel.HasFreshSuggestionCache(query))
+        if (query.Length < 2)
         {
             if (instant.Count == 0) HideSuggestions();
             return;
@@ -174,7 +174,7 @@ public sealed partial class SearchPage : Page
         _suggestions = cts;
         try
         {
-            await Task.Delay(80, cts.Token);
+            if (!ViewModel.HasFreshSuggestionCache(query)) await Task.Delay(65, cts.Token);
             if (!IsLoaded || cts.IsCancellationRequested || QueryBox.IsComposing || QueryBox.Text.Trim() != query) return;
             var gotUpdate = instant.Count > 0;
             await ViewModel.StreamRemoteSuggestionsAsync(query, updated =>
@@ -318,6 +318,8 @@ public sealed partial class SearchPage : Page
     private void OnScopeSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingScopes || _observed is not { } model || ScopeList.SelectedItem is not SearchScope selected) return;
+        _suggestions?.Cancel();
+        HideSuggestions();
         model.Scope = selected;
     }
 

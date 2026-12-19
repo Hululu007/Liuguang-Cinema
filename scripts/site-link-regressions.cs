@@ -16,6 +16,7 @@ using TV.Services;
 using TV.Services.Casting;
 using TV.Services.Link;
 using TV.Services.Persistence;
+using TV.Services.Playback;
 using TV.Services.Vod;
 
 internal static class SiteLinkRegressions
@@ -31,6 +32,135 @@ internal static class SiteLinkRegressions
 
     private static string Field(string invite, string name) => new Uri(invite).Query[1..].Split('&')
         .Single(pair => pair.StartsWith(name + "=", StringComparison.Ordinal)).Split('=')[1];
+
+    private static void CheckEpisodeOrder(Action<bool,string> check)
+    {
+        static PlaybackLine Line(params string[] names)=>new() { Name="云盘",
+            Episodes=names.Select((name,i)=>new Episode { Name=name, Url=$"https://example.org/{i}?temporary=1" }).ToList() };
+        var line=Line("第二季第十集","2026","S01E10","花絮 E04","S02E3","第2集 国语","第2集 粤语","剧名_01.1080p.mkv","2160p","番外 01");
+        var natural=new EpisodeOrder(line,"");
+        check(Enumerable.Range(0,10).Select(natural.Original).SequenceEqual([7,5,6,2,4,0,1,3,8,9]) &&
+            new EpisodeOrder(line,null).Rows==line.Episodes && natural.Neighbor(7,1)==5 && natural.Neighbor(2,-1)==6 &&
+            natural.Neighbor(7,-1)==-1 && natural.Neighbor(9,1)==-1,"Android and Windows use identical natural order without mutating catalog indices");
+        check(EpisodeCollection.Filter(natural.Rows,"002",true).Select(ep=>line.Episodes.IndexOf(ep)).SequenceEqual([6,5]) &&
+            EpisodeCollection.Filter(natural.Rows,"4",false).Count==0 && EpisodeCollection.Filter(natural.Rows,"10",false).Count==2,
+            "Numeric episode search separates part 1 from 10 and extras");
+        var old=Line("第 9 集","第 4 集","第 2 集","番外","预告");
+        var code=new EpisodeOrder(old,null).Encode([3,0,3,1,77,-1]);
+        var fresh=Line("预告","新剧.S01E09.1080p.mkv","第2集","第1集","番外");
+        var ordered=new EpisodeOrder(fresh,code);
+        check(Enumerable.Range(0,5).Select(ordered.Original).SequenceEqual([4,1,3,2,0]) &&
+            !code.Contains("temporary") && ordered.Neighbor(4,1)==1 && ordered.Neighbor(1,1)==3,
+            "Manual order survives refreshed addresses, renamed labels, additions and removals");
+        var first=EpisodeOrderTarget.Create(Hash,Site.Key,"42",[old,fresh],old)!;
+        var second=EpisodeOrderTarget.Create(Hash,Site.Key,"42",[old,fresh],fresh)!;
+        var json=first.Update(null,code);
+        check(first.LineKey!=second.LineKey && first.Work==second.Work && second.Project(json).Pinned.Count==0 &&
+            first.Project(json).Pinned.Count==3 && first.Update(json,"")=="{}" && first.Update(json,null)==null,
+            "Repeated line names have independent pins and explicit reset");
+        var request=new PlaybackRequest { SiteKey=Site.Key, Title="三体【4K】", Item=new VodItem { Name="三体【4K】",Year="2023" } };
+        check(EpisodeTiming.SharedKey(request)=="timing.show."+EpisodeNames.Digest("三体\u0000"+"2023"),
+            "Shared show timing keys use normalized title and release year");
+        var prefs=new EpisodeTiming(90125) { TailMs=120000,PreserveOutroBonus=true,OutroBonusMs=20000,SkipIntroEnabled=false };
+        var restored=EpisodeTiming.Decode(prefs.Encode());
+        check(restored==prefs && restored.ResolveOutroStartMs(600000)==480000 &&
+            restored.ResolveOutroStartMs(1200000)==1080000 && restored.ResolveOutroStartMs(60000)==0 &&
+            !EpisodeTiming.ShouldResetCompletedEpisodeStart(588000,600000,prefs,true) &&
+            EpisodeTiming.ShouldResetCompletedEpisodeStart(599100,600000,prefs,true),
+            "Tail-relative skips and post-credits resume agree on variable length episodes");
+    }
+
+    internal static async Task CheckPreferencesAsync(Action<bool,string> check)
+    {
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token=timeout.Token;
+        var example=File.ReadAllLines(Path.Combine("scripts","fixtures","preferences-v2.txt"))
+            .Select(line=>line.Split('=',2)).ToDictionary(p=>p[0],p=>p[1],StringComparer.Ordinal);
+        CheckEpisodeOrder(check);
+        check(example.Keys.ToHashSet().SetEquals(LinkedChoices.Settings.Keys),"All preference keys have Android compatibility examples");
+        using (var old=new DatabaseService())
+        {
+            await old.SetSettingAsync("playback.danmaku",JsonSerializer.Serialize(new DanmakuPreferences(
+                Enabled:true,Opacity:.8361,Source:"aggregate",TimeOffsetSeconds:1.025,BlockedWords:"旧词")),token);
+            await old.SetSettingAsync("playback.danmaku.disabledSources","renren,iqiyi",token);
+            await old.SetSettingAsync(TypePreferences.StorageKey,JsonSerializer.Serialize(new TypePreferences { Scale=102.45, Body="Local Typeface" }),token);
+            await old.SetSettingAsync("vod.bilibili.session","local-only",token);
+            await old.SetSettingAsync("source.allowExternalExecutables","false",token);
+        }
+        var stamp=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+50;
+        var work="order."+new string('a',64);
+        var series="timing.show."+new string('b',64);
+        var order=JsonSerializer.Serialize(new Dictionary<string,string> { [new string('c',64)]=new string('d',64) });
+        var rows=example.Select(pair=>new SyncItem(8,pair.Key,stamp,Value:pair.Value)).ToList();
+        rows.Add(new(8,work,stamp,Value:order));
+        rows.Add(new(8,series,stamp,Value:example["timing.global"]));
+        foreach (var row in rows)
+        {
+            check(LinkSyncPolicy.Valid(row,LinkScope.Preferences,stamp) &&
+                LinkSyncPolicy.Valid(row with { Value="~" },LinkScope.Preferences,stamp) &&
+                !LinkSyncPolicy.Valid(row with { Site=Hash },LinkScope.All,stamp) &&
+                !LinkSyncPolicy.Valid(row,LinkScope.History,stamp),"Preference round-trip "+row.Id.Split('.')[0]);
+        }
+        using (var migrated=new DatabaseService())
+        {
+            await migrated.InitializeAsync(token);
+            var style=DanmakuSettings.Read(migrated);
+            check(style is { Enabled:true, Opacity:.8361, Source:"aggregate", TimeOffsetSeconds:1.025, BlockedWords:"旧词" } &&
+                migrated.TryGetCachedSetting("dm.provider.renren")=="false" && migrated.TryGetCachedSetting("dm.provider.tencent")=="true",
+                "Historic style and source switches migrate without rounding");
+            var result=await migrated.ApplyLinkedAsync(rows,new Dictionary<string,SourceSite>(),token);
+            check(result.Count==rows.Count && result.Preferences,"Every valid Android choice reaches Windows in one transaction");
+            var saved=await migrated.LinkedPreferencesAsync(token);
+            check(saved.Count==rows.Count && rows.All(row=>saved.Contains(row)),"Wire records preserve keys, units, precision and timestamps");
+        }
+        using (var db=new DatabaseService())
+        {
+            await db.InitializeAsync(token);
+            var saved=await db.LinkedPreferencesAsync(token);
+            check(saved.Count==rows.Count && rows.All(row=>saved.Contains(row)),"A reopened SQLite database retains every canonical field");
+            var style=DanmakuSettings.Read(db);
+            check(style is { Size:24.37,Opacity:.671238,DisplayArea:.395,TimeOffsetSeconds:-1.234,Color:4,CustomColor:0xffffff },
+                "Slider units remain fractional and timing uses milliseconds");
+            var type=JsonSerializer.Deserialize<TypePreferences>(db.TryGetCachedSetting(TypePreferences.StorageKey)!);
+            check(type is { Scale:110.74, Body:"Local Typeface" } &&
+                db.TryGetCachedSetting("vod.bilibili.session")=="local-only" &&
+                db.TryGetCachedSetting("source.allowExternalExecutables")=="false",
+                "Device fonts, account and trust grants stay local");
+            await db.SetSettingAsync("dm.source","origin",token);
+            await DanmakuSettings.SaveAsync(db,style,style with { Opacity=.43712 },token);
+            check(DanmakuSettings.Read(db) is { Source:"origin",Opacity:.43712 } &&
+                (await db.ApplyLinkedAsync(rows,new Dictionary<string,SourceSite>(),token)).Count==0,
+                "Concurrent edits merge by field and delayed replies cannot roll back a newer gesture");
+            await db.DeleteSettingAsync(work,token);
+            check((await db.LinkedPreferencesAsync(token)).Any(row=>row.Id==work && row.Value=="~" && row.At>stamp),
+                "Explicit restore to catalog order travels across restarts");
+            var current=DanmakuSettings.Read(db);
+            await DanmakuSettings.SaveAsync(db,current,current with { BlockedPatterns="foo(?=bar)" },token);
+            check((await db.LinkedPreferencesAsync(token)).All(r=>r.Id!="dm.rules") &&
+                (await db.ApplyLinkedAsync(rows,new Dictionary<string,SourceSite>(),token)).Count==0,
+                "Local-only desktop regex neither leaks nor replays the last portable rules");
+        }
+        using (var db=new DatabaseService())
+        {
+            var fresh=await db.LinkedPreferencesAsync(token);
+            check(fresh.Any(r=>r.Id==work && r.Value=="~") && fresh.Any(r=>r.Id==series && r.Value==example["timing.global"]) &&
+                db.TryGetCachedSetting(work)==null,"Work clocks are independent and deleted order cannot be resurrected by an older peer");
+            var local=DanmakuSettings.Read(db);
+            check(local.BlockedPatterns=="foo(?=bar)" && fresh.All(r=>r.Id!="dm.rules"),
+                "Local regex and revision survive reopening without being sent to a phone");
+            await DanmakuSettings.SaveAsync(db,local,local with { BlockedPatterns="foo.*bar" },token);
+            check((await db.LinkedPreferencesAsync(token)).Any(row=>row.Id=="dm.rules" && row.At>stamp && row.Value.Contains("foo.*bar")),
+                "A later portable rule becomes eligible for sync again");
+        }
+        foreach (var (id,bad) in new (string,string)[] {
+            ("link.peer","true"),("private","false"),("bili.session","~"),("ua","foo"),("dm.opacity","1e0"),
+            ("dm.coverage","1.1"),("dm.advanceMs","-15001"),("dm.provider.other","true"),
+            ("dm.order","bilibili,aggregate,aggregate"),("theme.dark","classicLight"),("theme.light","system"),
+            ("dm.rules",example["dm.rules"].Replace("样例","cookie=test")),("dm.rules",new string('{',4000)+new string('}',4000)),
+            (series,example["timing.global"].Replace("94.5","100")),(series,example["timing.global"].Replace("65123","-1")),
+            (work,order.Replace(new string('d',64),"private://path")),("order.bad","~") })
+            check(!LinkSyncPolicy.Valid(new SyncItem(8,id,stamp,Value:bad),LinkScope.All,stamp),"Reject invalid shared field "+id.Split('.')[0]);
+    }
 
     private static async Task CheckSyncAsync(AppServices services, Action<bool,string> check, CancellationToken token)
     {
@@ -606,6 +736,19 @@ internal static class SiteLinkRegressions
             var inserted = await services.Database.ApplyLinkedAsync(local,new Dictionary<string,SourceSite> { [Hash] = Site },token);
             check(inserted.Count == local.Count,"An isolated desktop profile seeded 580 distinct favorites");
         }
+        var testChoices=device && Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_PREFERENCES")=="1";
+        var contract=testChoices ? File.ReadAllLines(Path.Combine("scripts","fixtures","preferences-v2.txt"))
+            .Select(line=>line.Split('=',2)).Where(pair=>pair[0] is not ("theme" or "scale" or "motion" or "resume" or "next"))
+            .OrderBy(pair=>pair[0],StringComparer.Ordinal).ToArray() : [];
+        var series="timing.show."+new string('d',64);
+        var work="order."+new string('a',64);
+        if (testChoices)
+        {
+            var at=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var desktopChoices=contract.Where((_,i)=>i%2==0).Select(p=>new SyncItem(8,p[0],at,Value:p[1])).ToList();
+            desktopChoices.Add(new SyncItem(8,series,at,Value:contract.Single(p=>p[0]=="timing.global")[1]));
+            await services.Database.ApplyLinkedAsync(desktopChoices,new Dictionary<string,SourceSite>(),token);
+        }
         if (device) link.SetScopes(LinkScope.All);
         check(!link.Enabled && !link.Connected && !router.CanSearch(Site), "Link is opt-in and desktop limits remain intact");
         check(!LinkIdentity.Eligible(new SiteUnavailableException("", "external-code-disabled")) &&
@@ -726,6 +869,15 @@ internal static class SiteLinkRegressions
                         check(await services.Database.IsFavoriteAsync(entry.Id,token) &&
                             await services.Database.GetSettingAsync("playback.autoNext",token) == "false",
                             "Android favorite and auto-next choice merge into Windows");
+                        if (testChoices)
+                        {
+                            var saved=(await services.Database.LinkedPreferencesAsync(token)).ToDictionary(r=>r.Id,r=>r.Value);
+                            foreach (var pair in contract)
+                                check(saved.GetValueOrDefault(pair[0])==pair[1],"Paired setting "+pair[0]);
+                            check(saved.GetValueOrDefault(work)==JsonSerializer.Serialize(new Dictionary<string,string>
+                                { [new string('b',64)]=new string('c',64) }) && saved.ContainsKey(series),
+                                $"Android and Windows synchronize {LinkedChoices.Settings.Count} choices, a work-specific timing and an ordered line");
+                        }
                         if (Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_MEDIA") == "1")
                             await VerifyLinkedPlaybackAsync(services, resume, check, token);
                     }

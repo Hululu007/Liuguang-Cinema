@@ -5,7 +5,7 @@ namespace TV.Models;
 
 public readonly record struct EpisodeTimingOutroInput(bool IsPercent, int Seconds, double Percent);
 
-public sealed record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
+public sealed partial record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
 {
     private const int MaxMinutes = 360;
     private const int MaxTotalSeconds = MaxMinutes * 60;
@@ -26,14 +26,17 @@ public sealed record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
     internal long ResolveOutroStartMs(long durationMs)
     {
         if (!SkipOutroEnabled) return 0;
-        if (OutroStartPercent > 0 && durationMs > 0)
-            return OutroFromPercent(OutroStartPercent, durationMs);
-        return OutroStartMs;
+        var mark=OutroStartPercent>0 && durationMs>0 ? OutroFromPercent(OutroStartPercent,durationMs)
+            : TailMs>0 ? durationMs-TailMs : OutroStartMs;
+        if (durationMs>0 && (mark>=durationMs || PreserveOutroBonus && OutroBonusMs>0 && mark>=durationMs-OutroBonusMs))
+            return 0;
+        var intro=SkipIntroEnabled && IntroEndMs>1000 && IntroEndMs<durationMs-1000 ? IntroEndMs : 0;
+        return mark>=intro+1000 ? mark : 0;
     }
 
     internal string FormatOutroInput() => OutroStartPercent > 0
         ? string.Create(CultureInfo.InvariantCulture, $"{OutroStartPercent:0.##}%")
-        : FormatMinutesSeconds(OutroStartMs);
+        : FormatMinutesSeconds(TailMs>0 ? TailMs : OutroStartMs);
 
     internal static string FormatMinutesSeconds(long milliseconds)
     {
@@ -197,11 +200,11 @@ public sealed record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
         var intro = Math.Clamp(value.IntroEndMs, 0, MaxMinutes * 60 * 1000L);
         var outro = Math.Clamp(value.OutroStartMs, 0, MaxMinutes * 60 * 1000L);
         var pct = double.IsFinite(value.OutroStartPercent) ? Math.Round(Math.Clamp(value.OutroStartPercent, 0, 100), 2) : 0;
-        var normalizedOutro = pct > 0 ? outro : (outro > intro ? outro : 0);
+        var normalizedOutro = pct > 0 ? outro : (outro > intro || !value.SkipIntroEnabled ? outro : 0);
         return new EpisodeTiming(intro, normalizedOutro)
         {
-            IntroPreserveMs = value.PreserveIntroBonus && intro > 0
-                ? Math.Clamp(value.IntroPreserveMs, 0, intro) : 0,
+            IntroPreserveMs = Math.Clamp(value.IntroPreserveMs, 0, MaxMinutes * 60 * 1000L),
+            TailMs = normalizedOutro>0 || pct>0 ? 0 : Math.Clamp(value.TailMs,0,MaxMinutes*60*1000L),
             OutroBonusMs = Math.Clamp(value.OutroBonusMs, 0, MaxMinutes * 60 * 1000L),
             PreserveIntroBonus = value.PreserveIntroBonus,
             PreserveOutroBonus = value.PreserveOutroBonus,
@@ -214,6 +217,8 @@ public sealed record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
     internal static bool ShouldResetCompletedEpisodeStart(long savedPositionMs, long savedDurationMs, EpisodeTiming timing, bool skipEnabled)
     {
         if (savedDurationMs <= 0 || savedPositionMs <= 0) return false;
+        if (skipEnabled && timing.SkipOutroEnabled && timing.PreserveOutroBonus &&
+            timing.OutroBonusMs>0 && timing.OutroBonusMs<savedDurationMs) return savedPositionMs>=savedDurationMs-1000;
         if (savedPositionMs >= Math.Max(savedDurationMs - 15_000, (long)(savedDurationMs * 0.95)))
             return true;
         if (skipEnabled && timing.SkipOutroEnabled)
@@ -256,7 +261,7 @@ public sealed record EpisodeTiming(long IntroEndMs = 0, long OutroStartMs = 0)
         bool canSeek, long positionMs, long durationMs)
     {
         if (!skipEnabled || alreadySkipped || !canSeek || durationMs <= 0 || !timing.SkipIntroEnabled) return false;
-        if (timing.IntroEndMs <= 1000 || timing.IntroEndMs >= durationMs) return false;
+        if (timing.IntroEndMs <= 1000 || timing.IntroEndMs >= durationMs-1000) return false;
         var introPreserve = timing.PreserveIntroBonus ? timing.IntroPreserveMs : 0;
         return positionMs >= introPreserve && positionMs < timing.IntroEndMs - 750;
     }

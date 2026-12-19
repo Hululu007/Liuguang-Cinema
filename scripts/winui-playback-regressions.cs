@@ -6,6 +6,7 @@ using LibVLCSharp.Shared;
 using TV.Models;
 using TV.Services;
 using TV.Services.Persistence;
+using TV.Services.Link;
 using TV.Services.Playback;
 using TV.Views;
 
@@ -368,6 +369,75 @@ public sealed partial class MainWindow
         finally { if (!_closing) await ShutdownAsync(); }
     }
 
+    private async Task CheckSeparatePlaybackAsync(PlaybackRequest request,Func<string> resolve,string root,Func<long> pcm,Action<object> write,CancellationToken token)
+    {
+        var database=App.Services.Database;
+        var output=App.Services.Player;
+        await database.SetSettingAsync("playback.separatePage","true",token);
+        await database.SetSettingAsync("dm.source","origin",token);
+        await database.SetSettingAsync("danmaku","true",token);
+        await database.SetSettingAsync("playback.resume","false",token);
+        async Task Decoded(string stage,long from=0)
+        {
+            var started=Stopwatch.StartNew();
+            var first=pcm();
+            while (started.ElapsedMilliseconds<16000)
+            {
+                var snap=output.LastSnapshot;
+                if (snap.State==VLCState.Playing && snap.TimeMs>=from+1000 && pcm()>first && ViewModel.Player.IsPlaying)
+                {
+                    using var media=output.MediaPlayer.Media!;
+                    var stats=media.Statistics;
+                    if (stats.DisplayedPictures>0)
+                    {
+                        write(new { playbackVisit=stage,stats.DisplayedPictures,stats.LostPictures,snap.TimeMs,pcm=pcm()-first });
+                        return;
+                    }
+                }
+                await Task.Delay(80,token);
+            }
+            throw new TimeoutException(stage);
+        }
+        var shell=_currentTag;
+        await PresentPlaybackAsync(request.Copy());
+        await Decoded("open");
+        if (_currentTag!=shell || _playbackWindow is not { } host || host.ContentFrame.Content is not PlayerPage surface ||
+            surface.PlaybackHost!=host || ContentFrame.XamlRoot==surface.XamlRoot) throw new InvalidOperationException("Incorrect root");
+        var at=output.LastSnapshot.TimeMs;
+        await NavigateAsync("library",false);
+        if (_currentTag!="library") throw new InvalidOperationException("Library navigation");
+        await Decoded("navigate",at);
+        var shared = await surface.CheckPreferenceRefreshAsync(token);
+        write(new { changedWhilePlaying=shared });
+        await surface.CheckCommentStylesAsync(panel=>host.CaptureRootAsync(root,"separate-style",300,write,panel),token);
+        await surface.CheckCaptionOverlayAsync(root,(name,panel)=>host.CaptureRootAsync(root,name,230,write,panel),token);
+        foreach (var compact in new[]{ false,true })
+        {
+            if (compact) ViewModel.Player.CompactOverlayCommand.Execute(null);
+            else ViewModel.Player.FullScreenCommand.Execute(null);
+            await Task.Delay(620,token);
+            if (_fullScreen || _compact || (compact ? !host._compact : !host._fullScreen)) throw new InvalidOperationException("Wrong presenter");
+            host.GoBack();
+            await Task.Delay(530,token);
+            if (host._compact || host._fullScreen || _playbackWindow!=host) throw new InvalidOperationException("Presenter return");
+        }
+        host.GoBack();
+        if (!await ReleasePlaybackWindowAsync() || _playbackWindow!=null || _currentTag!="library" || output.HasActiveInput)
+            throw new InvalidOperationException("Closing host affected owner");
+        request.Url=resolve();
+        await PresentPlaybackAsync(request.Copy());
+        await Decoded("reopen");
+        if (_playbackWindow?.ContentFrame.Content is not PlayerPage newSurface) throw new InvalidOperationException("Reopen surface");
+        await newSurface.VerifyReloadedPreferencesAsync(token);
+        if (_playbackWindow==null || _playbackWindow==host) throw new InvalidOperationException("Reopen");
+        await database.SetSettingAsync("playback.separatePage","false",token);
+        request.Url=resolve();
+        await PresentPlaybackAsync(request.Copy());
+        if (_playbackWindow!=null || ContentFrame.Content is not PlayerPage) throw new InvalidOperationException("Embedded fallback");
+        await Decoded("embedded");
+        await NavigateAsync("vod",false);
+    }
+
     private async Task CheckDesktopLifecycleAsync(string root)
     {
         var output = Path.Combine(root, "window.jsonl");
@@ -551,7 +621,9 @@ public sealed partial class MainWindow
                     request.CurrentStreamBandwidthBps = 26_000_000;
                     request.SeekOnAudioTrackChange = true;
                     request.AudioTracks = [new Uri(Route("a192.m4a")),new Uri(Route("a128.m4a")),new Uri(Route("a64.m4a"))];
-                    Write(new { splitClock = network, runId, audioTracks = request.AudioTracks.Count });
+                    var variants = Environment.GetEnvironmentVariable("TV_QA_AUDIO_VARIANTS") == "1";
+                    if (variants) request.BiliAudioChoices = ["192", "128", "64"];
+                    Write(new { splitClock = network, runId, audioTracks = request.AudioTracks.Count, variants });
                 }
                 if (playerLayout)
                 {
@@ -581,6 +653,14 @@ public sealed partial class MainWindow
                     request.PreserveRequestedPosition = true;
                     request.KnownDurationMs = 200000;
                     await services.Database.SetSettingAsync("playback.autoSwitchLine", "true", token);
+                }
+                if (memory && Environment.GetEnvironmentVariable("TV_QA_SEPARATE")=="1")
+                {
+                    await CheckSeparatePlaybackAsync(request,()=>services.Cloud.ProxyMedia(new CloudPlayResult(
+                        origin.Url,new Dictionary<string,string>(),"video/mp4") { UseBoundedRanges=true }),root,
+                        ()=>Interlocked.Read(ref signalFrames),Write,token);
+                    Write(new { completed=true,separatePlayback=true });
+                    return;
                 }
                 ViewModel.Play(request);
             }
@@ -700,18 +780,56 @@ public sealed partial class MainWindow
                         }
                     }
                 }, processOnly: true);
-                probe.Start();
+                if (Environment.GetEnvironmentVariable("TV_QA_LATE_ENDPOINT") == "1")
+                {
+                    await WaitFor(x => x.AudioOutputUnavailable && x.State == VLCState.Playing &&
+                        x.TimeMs > 0 && x.AudioTrack < 0, 20_000);
+                    var muted = player.LastSnapshot;
+                    await WaitFor(x => !x.AudioOutputUnavailable && x.AudioTrack >= 0 &&
+                        x.State == VLCState.Playing && x.MediaGeneration == muted.MediaGeneration + 1 &&
+                        x.TimeMs >= muted.TimeMs && !x.PositionPending, 28_000);
+                    Write(new { recoveredEndpoint = true, mutedAt = muted.TimeMs, resumedAt = player.LastSnapshot.TimeMs });
+                }
                 await WaitFor(x => x.State == VLCState.Playing && x.TimeMs > 1200 && x.AudioTrack >= 0 && vm.IsPlaying, 28000);
-                Write(new { loopbackPackets = Volatile.Read(ref packets), closed = probe.Completion.IsCompleted });
+                // Normal silent QA must not activate process audio capture. In
+                // the explicit tone run, keep capture out of device startup.
+                if (audible) probe.Start();
                 if (vm.Volume != 0 || player.CurrentRequest?.AudioTracks.Count != 3 || ContentFrame.Content is not PlayerPage)
                     throw new InvalidOperationException("A muted split input in the real player page is required.");
                 Sample("native-playing");
                 var primary = player.LastSnapshot;
                 using var nativeChain = await player.RetainPresentationProbeAsync(token);
                 var interval = Stopwatch.StartNew();
+                var chart = Environment.GetEnvironmentVariable("TV_QA_CLOCK_CHART") == "1";
+                long resumeChartAt = -1;
+                int shots = 0;
+                async Task ProbeChart()
+                {
+                    var n = shots++;
+                    var at = interval.ElapsedMilliseconds;
+                    var time = player.LastSnapshot.TimeMs;
+                    var ok = await player.TakeSnapshotAsync(Path.Combine(root,$"clock-{n}.png"),token);
+                    Write(new { chartIndex=n,at,time,ok,done=interval.ElapsedMilliseconds });
+                }
                 var pausedOnce = false;
                 int previousLoss = -1, previousAudioLoss = -1;
                 long nextNetwork = 0;
+                // A swap chain can present the same image repeatedly during a media
+                // stall. Sample the media clock, decoder and audio buffers separately.
+                long videoAt = 0, audioAt = 0, positionAt = 0, presentAt = 0;
+                long maxPresentQuietMs = 0, maxSampleGapMs = 0, lastSample = 0;
+                long maxAudioUncoveredMs = 0, maxAudioSnapshotGapMs = 0;
+                long maxAudioNextReportMs = 0;
+                var gaps = new List<(long Tick, int Played, long Missing, long First, bool Next)>();
+                var previousPresent = nativeChain.LastPresentCount;
+                long maxVideoQuietMs = 0, maxAudioQuietMs = 0, maxClockQuietMs = 0;
+                long previousPosition = -1;
+                int previousPresented = -1, previousPlayed = -1;
+                var previousGeneration = primary.MediaGeneration;
+                var exerciseRecovery = Environment.GetEnvironmentVariable("TV_QA_RECOVER_SPLIT") == "1";
+                long recoveryAt = 0, recoveryPosition = 0, recoveredMs = 0;
+                var batches = new Queue<(long Tick, int Played)>();
+                var reopens = 0;
                 var tail = new Queue<(long Tick, PlayerSnapshot Snap, int Played, int Lost, int Display, int VideoLost)>();
                 long next = 0;
                 while (interval.Elapsed.TotalSeconds < observe)
@@ -720,6 +838,9 @@ public sealed partial class MainWindow
                     var current = player.LastSnapshot;
                     if (_closing || current.State is VLCState.Ended or VLCState.Error || vm.Volume != 0)
                         throw new InvalidOperationException("Playback interrupted or mute changed.");
+                    if (chart && (shots == 0 && stamp > 4800 || shots == 1 && stamp > 5480 ||
+                        pausedOnce && shots is >= 2 and < 7 && stamp >= resumeChartAt + (shots - 2) * 330 + 180))
+                        await ProbeChart();
                     if (!pausedOnce && stamp > 5600 && current.IsPlaying && current.BufferingPercent >= 99.5f)
                     {
                         Sample("native-before-pause");
@@ -740,7 +861,11 @@ public sealed partial class MainWindow
                             throw new InvalidOperationException("A recovery moved the paused playhead.");
                         vm.TogglePauseCommand.Execute(null);
                         pausedOnce = true;
-                        Write(new { pauseAt = parked, pauseAckMs, resumeAt = interval.ElapsedMilliseconds });
+                        resumeChartAt = interval.ElapsedMilliseconds;
+                        videoAt = audioAt = positionAt = presentAt = lastSample = interval.ElapsedMilliseconds;
+                        batches.Clear(); // the paused batch can straddle the entire pause
+                        gaps.Clear();
+                        Write(new { pauseAt = parked, pauseAckMs, pauseSentAt = stamp, resumeAt = resumeChartAt });
                         continue;
                     }
                     if (stamp >= next)
@@ -748,15 +873,95 @@ public sealed partial class MainWindow
                         Sample("native-monitor");
                         next += 5000;
                     }
+                    if (exerciseRecovery && recoveryAt == 0 && stamp > 14_000 && PlayerService.EligibleForAudioRepair(current))
+                    {
+                        await vm.ExerciseSplitRecoveryAsync(current, token);
+                        if (player.LastSnapshot.MediaGeneration != current.MediaGeneration)
+                        {
+                            recoveryAt = stamp;
+                            recoveryPosition = current.TimeMs;
+                            Write(new { recoveryAt, recoveryPosition, current.AudioTrack, current.MediaGeneration });
+                        }
+                        continue;
+                    }
+                    if (recoveryAt != 0 && recoveredMs == 0 && current.State == VLCState.Playing &&
+                        current.AudioTrack >= 0 && !current.PositionPending && current.TimeMs > recoveryPosition + 150)
+                    {
+                        recoveredMs = stamp - recoveryAt;
+                        Write(new { recoveredMs, current.TimeMs, current.AudioTrack });
+                    }
+                    // libvlc_media_get_stats advances in demux batches. Time
+                    // unchanged samples separately from DXGI presentation gaps.
+                    var presented = nativeChain.LastPresentCount;
+                    maxSampleGapMs = Math.Max(maxSampleGapMs, stamp - lastSample);
+                    lastSample = stamp;
+                    if (presented != previousPresent) presentAt = stamp;
+                    maxPresentQuietMs = Math.Max(maxPresentQuietMs, stamp - presentAt);
+                    previousPresent = presented;
                     using var activeMedia = player.MediaPlayer.Media;
                     if (activeMedia != null)
                     {
                         var stats = activeMedia.Statistics;
+                        if (current.MediaGeneration != previousGeneration)
+                        {
+                            reopens++;
+                            Write(new { reopenAt = stamp, current.TimeMs, previousGeneration, current.MediaGeneration });
+                            previousGeneration = current.MediaGeneration;
+                            batches.Clear();
+                            gaps.Clear();
+                        }
+                        if (stats.DisplayedPictures != previousPresented) videoAt = stamp;
+                        if (stats.PlayedAudioBuffers != previousPlayed)
+                        {
+                            // Compare complete intervals between reported batches.
+                            // After a pause the first update includes pre-pause PCM.
+                            // Keep the raw quiet time as an independent stall check.
+                            if (stats.PlayedAudioBuffers < previousPlayed) { batches.Clear(); gaps.Clear(); }
+                            Write(new { audioAt = stamp, stats.PlayedAudioBuffers, stats.DisplayedPictures,
+                                presents = presented, current.TimeMs, current.BufferingPercent, current.MediaGeneration });
+                            if (batches.Count == 3)
+                            {
+                                var start = batches.Dequeue();
+                                var coveredMs = (stats.PlayedAudioBuffers - start.Played) * 1024L * 1000 / 48000;
+                                var missing = stamp - start.Tick - coveredMs;
+                                if (missing > maxAudioSnapshotGapMs && missing > 250)
+                                    Write(new { gapAt = stamp, start.Tick, start.Played, stats.PlayedAudioBuffers, coveredMs, missing });
+                                // LibVLC can publish a partial AAC batch, then its remainder
+                                // before the next one-second statistics interval. Record both
+                                // peaks. Validate each origin over one full interval, never
+                                // restart the clock at the partial publication.
+                                maxAudioSnapshotGapMs = Math.Max(maxAudioSnapshotGapMs, missing);
+                                for (var i = gaps.Count - 1; i >= 0; i--)
+                                {
+                                    var prior = gaps[i];
+                                    var delivered = (stats.PlayedAudioBuffers - prior.Played) * 1024L * 1000 / 48000;
+                                    var residual = Math.Min(prior.Missing, stamp - prior.Tick - delivered);
+                                    if (prior.Next) maxAudioNextReportMs = Math.Max(maxAudioNextReportMs, residual);
+                                    if (stamp - prior.First < 1000 && residual > 0)
+                                    {
+                                        gaps[i] = (prior.Tick, prior.Played, residual, prior.First, false);
+                                        continue;
+                                    }
+                                    maxAudioUncoveredMs = Math.Max(maxAudioUncoveredMs, residual);
+                                    gaps.RemoveAt(i);
+                                }
+                                if (missing > 0) gaps.Add((start.Tick, start.Played, missing, stamp, true));
+                            }
+                            batches.Enqueue((stamp, stats.PlayedAudioBuffers));
+                            audioAt = stamp;
+                        }
+                        if (current.TimeMs != previousPosition) positionAt = stamp;
+                        maxVideoQuietMs = Math.Max(maxVideoQuietMs,stamp-videoAt);
+                        maxAudioQuietMs = Math.Max(maxAudioQuietMs,stamp-audioAt);
+                        maxClockQuietMs = Math.Max(maxClockQuietMs,stamp-positionAt);
+                        previousPresented = stats.DisplayedPictures;
+                        previousPlayed = stats.PlayedAudioBuffers;
+                        previousPosition = current.TimeMs;
                         while (tail.Count > 0 && stamp - tail.Peek().Tick > 20_000) tail.Dequeue();
                         if (stamp >= nextNetwork)
                         {
                             Write(new { networkAt = stamp, current.TimeMs, current.BufferingPercent,
-                                presents = nativeChain.LastPresentCount, vm.AdaptiveTelemetrySummary });
+                                presents = presented, stats.DisplayedPictures, stats.PlayedAudioBuffers, vm.AdaptiveTelemetrySummary });
                             nextNetwork = stamp + (stamp < 25000 ? 750 : 2500);
                         }
                         if (stats.LostPictures != previousLoss || stats.LostAudioBuffers != previousAudioLoss)
@@ -769,8 +974,11 @@ public sealed partial class MainWindow
                         }
                         tail.Enqueue((stamp,current,stats.PlayedAudioBuffers,stats.LostAudioBuffers,stats.DisplayedPictures,stats.LostPictures));
                     }
-                    await Task.Delay(210,token);
+                    await Task.Delay(85,token);
                 }
+                if (exerciseRecovery && (recoveredMs == 0 || player.LastSnapshot.MediaGeneration != primary.MediaGeneration + 1 ||
+                    player.LastSnapshot.AudioTrack != primary.AudioTrack))
+                    throw new InvalidOperationException("Expected recovery at the original playhead with the same soundtrack.");
                 var a = tail.Peek();
                 var b = tail.Last();
                 if (!pausedOnce || !b.Snap.IsPlaying || a.Snap.MediaGeneration != b.Snap.MediaGeneration ||
@@ -804,6 +1012,7 @@ public sealed partial class MainWindow
                 }
                 Write(new { completed = true, systemOutput = true, volume = vm.Volume, generation = b.Snap.MediaGeneration,
                     backend = player.AudioBackendLabel, late = b.Snap.AudioClock.Late, flush = b.Snap.AudioClock.Flush,
+                    reopens, recoveredMs, maxClockQuietMs, maxVideoQuietMs, maxAudioQuietMs, maxAudioSnapshotGapMs, maxAudioNextReportMs, maxAudioUncoveredMs, maxPresentQuietMs, maxSampleGapMs,
                     advanceMs = b.Snap.TimeMs-primary.TimeMs, tailMs = b.Snap.TimeMs-a.Snap.TimeMs,
                     silence = b.Snap.AudioClock.Silence, drift = b.Snap.AudioClock.Drift, lostPictures = b.VideoLost,
                     lostAudio = b.Lost, tailPicturesLost = b.VideoLost-a.VideoLost,
@@ -1258,6 +1467,80 @@ public sealed partial class MainWindow
 
 namespace TV.Views
 {
+    public sealed partial class PlayerPage
+    {
+        internal async Task CheckCaptionOverlayAsync(string root,
+            Func<string,Microsoft.UI.Xaml.FrameworkElement,Task> capture,CancellationToken token)
+        {
+            var source=Path.Combine(root,"caption.vtt");
+            var export=Path.Combine(root,"export.srt");
+            await File.WriteAllTextAsync(source,"WEBVTT\n\n00:00:01.000 --> 00:01:10.000\n早晨的风吹过山谷\n",token);
+            if (!await ViewModel.AddSubtitleAsync(new Uri(source))) throw new InvalidOperationException("VTT not loaded");
+            ViewModel.SetSubtitleDelay(-250);
+            ViewModel.SetSubtitleSpeedLive(1.25);
+            await App.Services.Database.SetSettingsAsync([("subTone","1"),("subBold","true"),("subSize","21.75")],token);
+            await Task.Delay(550,token);
+            if (CaptionBox.Visibility!=Microsoft.UI.Xaml.Visibility.Visible || CaptionLine.Text!="早晨的风吹过山谷" ||
+                CaptionLine.FontSize!=21.75 || ViewModel.Service.LastSnapshot.SubtitleTrack>=0)
+                throw new InvalidOperationException("Unified subtitle overlay");
+            await capture("separate-caption",RootGrid);
+            if (!await ViewModel.ExportSubtitleToAsync(export) ||
+                !File.ReadAllText(export).Contains("00:00:00,550 --> 00:00:55,750",StringComparison.Ordinal))
+                throw new InvalidOperationException("Wrong export timing");
+            await OpenSubtitleSettingsAsync(SubtitleSettingsButton);
+            await Task.Delay(360,token);
+            if (_subtitleFlyout?.Content is not Microsoft.UI.Xaml.FrameworkElement panel || !panel.IsLoaded)
+                throw new InvalidOperationException("Cannot open subtitle settings");
+            await capture("separate-subtitles",panel);
+            _subtitleFlyout.Hide();
+            await ViewModel.SelectTrackAsync(true,-1);
+            if (ViewModel.HasTextOverlay || CaptionBox.Visibility==Microsoft.UI.Xaml.Visibility.Visible)
+                throw new InvalidOperationException("Stale captions");
+        }
+
+        internal async Task<int> CheckPreferenceRefreshAsync(CancellationToken token)
+        {
+            await ReadDanmakuPreferencesAsync();
+            _danmaku = _danmaku with { Size = 21.875 };
+            QueueSaveDanmakuPreferences();
+            var at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            SyncItem Choice(string id,string value) => new((int)LinkScope.Preferences,id,at,Value:value);
+            var merged = await App.Services.Database.ApplyLinkedAsync(
+                [Choice("dm.opacity","0.7234"),Choice("speed","1.25"),Choice("seek","10"),
+                 Choice("dm.advanceMs","-563"),Choice("playback.skipEnabled","false")],
+                new Dictionary<string,SourceSite>(),token);
+            if (merged.Count!=5) throw new InvalidOperationException("Incoming preferences");
+            await VerifyReloadedPreferencesAsync(token);
+            if (App.Services.Database.TryGetCachedSetting("dm.size")!="21.875") throw new InvalidOperationException("Local edit lost");
+            return merged.Count;
+        }
+
+        internal async Task VerifyReloadedPreferencesAsync(CancellationToken token)
+        {
+            for (var i=0;i<60;i++)
+            {
+                if (_danmakuPrefsLoaded && _danmaku.Size == 21.875 && _danmaku.Opacity == .7234 &&
+                    Math.Abs(_danmaku.TimeOffsetSeconds + .563) < .0001 && ViewModel.Rate == 1.25 &&
+                    ViewModel.SeekStepSeconds == 10 && !ViewModel.SkipEnabled) return;
+                await Task.Delay(50,token);
+            }
+            throw new InvalidOperationException("Incomplete preference refresh");
+        }
+
+        internal async Task CheckCommentStylesAsync(Func<Microsoft.UI.Xaml.FrameworkElement,Task> capture,CancellationToken token)
+        {
+            await OpenDanmakuSettingsAsync(DanmakuToggleButton);
+            await Task.Delay(440,token);
+            try
+            {
+                if (_danmakuFlyout?.Content is not Microsoft.UI.Xaml.FrameworkElement panel || !panel.IsLoaded || panel.ActualWidth<200)
+                    throw new InvalidOperationException("Missing style controls");
+                await capture(panel);
+            }
+            finally { _danmakuFlyout?.Hide(); }
+        }
+    }
+
     public sealed partial class SearchPage
     {
         internal void VerifySuggestionExit()

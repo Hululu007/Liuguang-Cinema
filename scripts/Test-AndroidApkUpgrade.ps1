@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Apk,
     [Parameter(Mandatory)][ValidateSet('phone','tv')][string]$Profile,
     [string]$UpgradeFrom = (Join-Path $PSScriptRoot '../artifacts/installers/Android-3.0.3/Liuguang-Cinema-Android-3.0.3.apk'),
-    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag = 'v3.0.4'
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag = 'v3.0.6'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Use-Workspace.ps1" -AndroidBuild

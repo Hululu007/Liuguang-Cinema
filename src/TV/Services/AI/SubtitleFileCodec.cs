@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace TV.Services.AI;
 
@@ -13,12 +14,16 @@ public static partial class SubtitleFileCodec
 
     public static List<SubtitleCue> ParseFile(string filePath)
     {
-        var text = ReadSubtitleText(filePath);
-        var ext = Path.GetExtension(filePath).ToLowerInvariant();
-        return ext switch
+        return ParseText(ReadSubtitleText(filePath), Path.GetExtension(filePath));
+    }
+
+    internal static List<SubtitleCue> ParseText(string text,string extension)
+    {
+        return extension.ToLowerInvariant() switch
         {
             ".ass" or ".ssa" => ParseAss(text),
-            ".vtt" => ParseVttOrSrt(text),
+            ".lrc" => ParseLrc(text),
+            ".json" or ".bcc" => ParseJson(text),
             _ => ParseVttOrSrt(text)
         };
     }
@@ -27,10 +32,16 @@ public static partial class SubtitleFileCodec
 
     internal static string ReadSubtitleText(string filePath)
     {
-        var info = new FileInfo(filePath);
-        if (info.Exists && info.Length > MaxSubtitleFileBytes)
+        using var stream = File.OpenRead(filePath);
+        if (stream.Length > MaxSubtitleFileBytes)
             throw new InvalidDataException("字幕文件体积超过 16 MB 安全上限。");
-        var bytes = File.ReadAllBytes(filePath);
+        var bytes = new byte[(int)stream.Length];
+        stream.ReadExactly(bytes);
+        return Decode(bytes);
+    }
+
+    internal static string Decode(byte[] bytes)
+    {
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
         if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0 && bytes[3] == 0)
@@ -48,6 +59,68 @@ public static partial class SubtitleFileCodec
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             return Encoding.GetEncoding(54936).GetString(bytes);
         }
+    }
+
+    private static List<SubtitleCue> ParseJson(string text)
+    {
+        using var doc = JsonDocument.Parse(text,new JsonDocumentOptions { MaxDepth=12 });
+        if (doc.RootElement.ValueKind!=JsonValueKind.Object || !doc.RootElement.TryGetProperty("body",out var body) ||
+            body.ValueKind!=JsonValueKind.Array) return [];
+        var result = new List<SubtitleCue>();
+        foreach (var row in body.EnumerateArray().Take(30_000))
+        {
+            if (row.ValueKind!=JsonValueKind.Object || !row.TryGetProperty("content",out var content) ||
+                content.ValueKind!=JsonValueKind.String || !Number(row,"from",out var start) ||
+                !Number(row,"to",out var end) || end<=start) continue;
+            var value = content.GetString()!.Replace("\0","").Trim();
+            if (value.Length>0) result.Add(new SubtitleCue(TimeSpan.FromMilliseconds(start),
+                TimeSpan.FromMilliseconds(end),value.Length<=2048 ? value : value[..2048]));
+        }
+        return result.OrderBy(c=>c.Start).ToList();
+
+        static bool Number(JsonElement row,string key,out long ms)
+        {
+            ms=0;
+            if (!row.TryGetProperty(key,out var field) || field.ValueKind is not (JsonValueKind.Number or JsonValueKind.String) ||
+                !double.TryParse(field.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var value) ||
+                value is not (>= 0 and <= 86400)) return false;
+            ms=(long)Math.Round(value*1000,MidpointRounding.AwayFromZero);
+            return true;
+        }
+    }
+
+    [GeneratedRegex(@"\[([0-9]{1,4}):([0-5][0-9])(?:[.:]([0-9]{1,3}))?\]")]
+    private static partial Regex LyricStamp();
+
+    private static List<SubtitleCue> ParseLrc(string raw)
+    {
+        var entries=new List<(long Time,string Text)>();
+        using var reader=new StringReader(raw);
+        while (entries.Count<30_000 && reader.ReadLine() is { } line)
+        {
+            if (line.Length is 0 or > 4096) continue;
+            var stamps=LyricStamp().Matches(line);
+            if (stamps.Count==0) continue;
+            var last=stamps[^1];
+            var text=line[(last.Index+last.Length)..].Replace("\0","").Trim();
+            if (text.Length==0) continue;
+            foreach (var stamp in stamps.Take(16))
+            {
+                var min=int.Parse(stamp.Groups[1].Value,CultureInfo.InvariantCulture);
+                var sec=int.Parse(stamp.Groups[2].Value,CultureInfo.InvariantCulture);
+                var frac=int.Parse(stamp.Groups[3].Value.PadRight(3,'0'),CultureInfo.InvariantCulture);
+                entries.Add(((min*60L+sec)*1000+frac,text));
+            }
+        }
+        var lines=entries.GroupBy(e=>e.Time).OrderBy(g=>g.Key).ToArray();
+        var cues=new List<SubtitleCue>(lines.Length);
+        for (var i=0;i<lines.Length;i++)
+        {
+            var end=i+1<lines.Length ? lines[i+1].Key : lines[i].Key+5000;
+            cues.Add(new SubtitleCue(TimeSpan.FromMilliseconds(lines[i].Key),TimeSpan.FromMilliseconds(end),
+                string.Join('\n',lines[i].Select(e=>e.Text).Distinct().Take(4))));
+        }
+        return cues;
     }
 
     public static List<SubtitleCue> ParseVttOrSrt(string raw)
@@ -228,11 +301,11 @@ public static partial class SubtitleFileCodec
         var result = new List<SubtitleCue>(cues.Count);
         foreach (var cue in cues)
         {
-            var start = TimeSpan.FromMilliseconds(cue.Start.TotalMilliseconds / speed) + offset;
-            var end = TimeSpan.FromMilliseconds(cue.End.TotalMilliseconds / speed) + offset;
+            var start = TimeSpan.FromMilliseconds(Math.Round(cue.Start.TotalMilliseconds / speed,MidpointRounding.AwayFromZero)) + offset;
+            var end = TimeSpan.FromMilliseconds(Math.Round(cue.End.TotalMilliseconds / speed,MidpointRounding.AwayFromZero)) + offset;
             if (end <= TimeSpan.Zero) continue;
             if (start < TimeSpan.Zero) start = TimeSpan.Zero;
-            if (end <= start) end = start + TimeSpan.FromMilliseconds(250);
+            if (end <= start) continue;
             result.Add(cue with { Start = start, End = end });
         }
         // Preserve intentional multi-speaker/bilingual overlaps instead of truncating overlapping cues.

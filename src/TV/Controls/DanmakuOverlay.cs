@@ -13,7 +13,7 @@ using Windows.UI;
 
 namespace TV.Controls;
 
-public sealed class DanmakuOverlay : Canvas
+public sealed partial class DanmakuOverlay : Canvas
 {
     private const int MaxRows = 24;
     private const int MaxSpawnsPerTick = 6;
@@ -34,18 +34,24 @@ public sealed class DanmakuOverlay : Canvas
                 Foreground = shadowBrush,
                 RenderTransform = new TranslateTransform { X = 1.2, Y = 1.2 }
             };
+            Rim = new TextBlock
+            {
+                IsHitTestVisible=false, Foreground=shadowBrush,
+                RenderTransform=new TranslateTransform()
+            };
             Label = new TextBlock { IsHitTestVisible = false };
             if (ThemeResources.TryGet<FontFamily>("DanmakuFontFamily") is { } font)
-                Label.FontFamily = Shadow.FontFamily = font;
+                Label.FontFamily = Rim.FontFamily = Shadow.FontFamily = font;
             Root = new Grid
             {
                 IsHitTestVisible = false,
-                Children = { Shadow, Label }
+                Children = { Shadow, Rim, Label }
             };
         }
 
         public Grid Root { get; }
         public TextBlock Shadow { get; }
+        public TextBlock Rim { get; }
         public TextBlock Label { get; }
         public Visual? Visual { get; set; }
         public Vector3KeyFrameAnimation? Animation { get; set; }
@@ -59,7 +65,7 @@ public sealed class DanmakuOverlay : Canvas
         public double Started;
         public double Duration;
         public double Width;
-        public int AppliedFontSize;
+        public double AppliedFontSize;
         public bool AppliedBold;
     }
 
@@ -140,7 +146,8 @@ public sealed class DanmakuOverlay : Canvas
                 brush.Color = Color.FromArgb(_opacityAlpha, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
         }
         var changedMetrics = _prefs.Size != previous.Size || _prefs.Bold != previous.Bold ||
-            _prefs.TextOutline != previous.TextOutline;
+            _prefs.Spacing != previous.Spacing;
+        var changedEdge=_prefs.TextOutline!=previous.TextOutline || _prefs.Shadow!=previous.Shadow || _prefs.Stroke!=previous.Stroke;
         if (changedMetrics)
         {
             _textWidths.Clear();
@@ -162,8 +169,10 @@ public sealed class DanmakuOverlay : Canvas
                 if (!IsAllowed(node.Entry)) Recycle(i);
                 else
                 {
-                    if (_prefs.Color != previous.Color) ApplyColor(node);
-                    if (_prefs.Speed != previous.Speed)
+                    if (_prefs.Color!=previous.Color || _prefs.CustomColor!=previous.CustomColor) ApplyColor(node);
+                    if (changedEdge) ApplyEdge(node);
+                    if (node.Entry.Mode==DanmakuMode.Special && _prefs.Speed!=previous.Speed) Place(node);
+                    else if (_prefs.Speed!=previous.Speed)
                     {
                         var progress = (_clock.Time - node.Started) / node.Duration;
                         var ratio = IsHorizontalScroll(node.Entry.Mode) ? previous.Speed / _prefs.Speed
@@ -314,7 +323,7 @@ public sealed class DanmakuOverlay : Canvas
         var nearby = _next < _comments.Length && _comments[_next].Seconds <=
             _clock.Time + _prefs.TimeOffsetSeconds + 0.40 * _clock.Rate;
         var shouldRun = IsLoaded && !_castingSuspended && _prefs.Enabled && _clock.Running && !_motionStalled && _width > 0 && _rowCount > 0 &&
-            (_active.Count > 0 || nearby && (_prefs.ShowScroll || _prefs.ShowTop || _prefs.ShowBottom));
+            (_active.Count > 0 || nearby && (_prefs.ShowScroll || _prefs.ShowTop || _prefs.ShowBottom || _prefs.ShowSpecial));
         if (shouldRun && !_scheduler.IsRunning) { _lastScheduleStamp = 0; _scheduler.Start(); }
         else if (!shouldRun && _scheduler.IsRunning) _scheduler.Stop();
     }
@@ -341,7 +350,7 @@ public sealed class DanmakuOverlay : Canvas
 
     private void UpdateRows(double height)
     {
-        var rowHeight = _prefs.Size + 10;
+        var rowHeight = (_prefs.Size + 10) * _prefs.Spacing;
         _rowTop = Math.Min(TitleSafeArea, height * 0.14);
         var bottom = Math.Min(TransportSafeArea, height * 0.21);
         var usable = height - _rowTop - bottom;
@@ -408,6 +417,7 @@ public sealed class DanmakuOverlay : Canvas
 
     private bool TrySpawn(DanmakuEntry entry)
     {
+        if (entry.Mode==DanmakuMode.Special) return SpawnSpecial(entry);
         var scroll = entry.Mode == DanmakuMode.Scroll;
         var reverse = entry.Mode == DanmakuMode.Reverse;
         var bottom = entry.Mode == DanmakuMode.Bottom;
@@ -465,14 +475,13 @@ public sealed class DanmakuOverlay : Canvas
         node.ScrollRunning = false;
         node.ScrollCompleted = false;
         node.Label.Text = entry.Text;
-        node.Shadow.Text = _prefs.TextOutline ? entry.Text : "";
-        node.Shadow.Visibility = _prefs.TextOutline ? Visibility.Visible : Visibility.Collapsed;
+        ApplyEdge(node);
         if (node.AppliedFontSize != _prefs.Size || node.AppliedBold != _prefs.Bold)
         {
             node.AppliedFontSize = _prefs.Size;
             node.AppliedBold = _prefs.Bold;
-            node.Label.FontSize = node.Shadow.FontSize = _prefs.Size;
-            node.Label.FontWeight = node.Shadow.FontWeight = _prefs.Bold ? FontWeights.SemiBold : FontWeights.Normal;
+            node.Label.FontSize = node.Rim.FontSize = node.Shadow.FontSize = _prefs.Size;
+            node.Label.FontWeight = node.Rim.FontWeight = node.Shadow.FontWeight = _prefs.Bold ? FontWeights.SemiBold : FontWeights.Normal;
         }
         ApplyColor(node);
         if (!_textWidths.TryGetValue(entry.Text, out var measured))
@@ -529,6 +538,11 @@ public sealed class DanmakuOverlay : Canvas
             ElementCompositionPreview.SetIsTranslationEnabled(node.Root, true);
             node.Visual = ElementCompositionPreview.GetElementVisual(node.Root);
         }
+        if (node.Entry.Mode==DanmakuMode.Special)
+        {
+            PositionSpecial(node,_clock.Running && !_motionStalled);
+            return;
+        }
         var now = Stopwatch.GetTimestamp();
         var x = PositionX(node);
         var y = (float)(_rowTop + node.Row * _rowStride);
@@ -577,6 +591,11 @@ public sealed class DanmakuOverlay : Canvas
     {
         foreach (var node in _active)
         {
+            if (node.Entry.Mode==DanmakuMode.Special)
+            {
+                PositionSpecial(node,false);
+                continue;
+            }
             if (!IsHorizontalScroll(node.Entry.Mode) || !node.ScrollRunning) continue;
             var x = node.ScrollMotion.At(now);
             var y = (float)(_rowTop + node.Row * _rowStride);
@@ -605,6 +624,8 @@ public sealed class DanmakuOverlay : Canvas
     {
         DanmakuMode.Top => _prefs.ShowTop,
         DanmakuMode.Bottom => _prefs.ShowBottom,
+        DanmakuMode.Reverse => _prefs.ShowScroll && _prefs.ShowReverse,
+        DanmakuMode.Special => _prefs.ShowSpecial && entry.Position is { Valid:true },
         _ => _prefs.ShowScroll
     };
 
@@ -615,6 +636,7 @@ public sealed class DanmakuOverlay : Canvas
             1 => 0xFFFFFFu,
             2 => 0xFFD18Au,
             3 => 0xA7B8FFu,
+            4 => (uint)_prefs.CustomColor,
             _ => node.Entry.Rgb
         };
         if (!_brushes.TryGetValue(rgb, out var brush))
@@ -630,6 +652,14 @@ public sealed class DanmakuOverlay : Canvas
     private void Recycle(int index)
     {
         var node = _active[index];
+        if (node.Row<0)
+        {
+            _specialCount--;
+            _active.RemoveAt(index);
+            StopNode(node);
+            ReturnToPool(node);
+            return;
+        }
         ref var row = ref _rows[node.Row];
         row.Count--;
         if (ReferenceEquals(row.Tail, node))
@@ -653,12 +683,14 @@ public sealed class DanmakuOverlay : Canvas
         foreach (var node in _active) StopNode(node);
         foreach (var node in _active) ReturnToPool(node);
         _active.Clear();
+        _specialCount=0;
         Array.Clear(_rows);
     }
 
     private static void StopNode(DanmakuNode node)
     {
         StopMotionBatch(node);
+        if (node.Entry.Mode==DanmakuMode.Special) ResetSpecial(node);
         if (!IsHorizontalScroll(node.Entry.Mode)) return;
         node.ScrollRunning = false;
         node.Visual?.StopAnimation("Translation");

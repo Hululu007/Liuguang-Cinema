@@ -25,6 +25,7 @@
 | Microsoft Edge WebView2 Evergreen 引导程序 | 缺少 WebView2 时按需安装浏览器运行时 | 微软签名的可再分发引导程序。[Microsoft Learn](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) |
 | TagLibSharp 2.3.0 | 读取音频自带的歌词、封面与曲目信息 | LGPL-2.1-only。[对应源码](https://github.com/mono/taglib-sharp/tree/TaglibSharp-2.3.0.0)，[NuGet 包](https://www.nuget.org/packages/TagLibSharp/2.3.0) |
 | MonoTorrent 3.0.2 | 分片校验、磁力元数据与可拖动的媒体流 | MIT。[对应源码](https://github.com/alanmcgovern/monotorrent/tree/e78faebd0aec117146cffccaaea987ab0629eec0)，[NuGet 包](https://www.nuget.org/packages/MonoTorrent/3.0.2) |
+| Unicode Unihan 17.0.0 | [离线拼音索引](src/TV/Assets/Search/mandarin.tsv)，用于全拼、首字母与混合输入 | [Unihan 数据](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip) · [Unicode License v3 原文](docs/legal/第三方许可.md)，随程序嵌入 |
 | MiSans VF 4.009 | 桌面界面默认字体，应用私有加载 | [小米字体](https://hyperos.mi.com/font/download) · [使用说明](https://hyperos.mi.com/font/zh/faq/)。完整字体、版权声明及授权文件随安装包的 `Assets/Fonts` 分发，源码仓库保留[版权说明](src/TV/Assets/Fonts/NOTICE.txt)和[获取脚本](scripts/Get-MiSans.ps1) |
 | Inno Setup 简体中文翻译 | 安装器与增量更新器简体中文界面 | [Inno-Setup-Chinese-Simplified-Translation](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation)，MIT（留存 `installer/Languages`） |
 

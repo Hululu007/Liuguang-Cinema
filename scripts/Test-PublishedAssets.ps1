@@ -40,7 +40,7 @@ try {
     $resources = foreach ($handle in $metadata.ManifestResources) {
         $metadata.GetString($metadata.GetManifestResource($handle).Name)
     }
-    foreach ($name in 'TV.Legal.Agreement', 'TV.Legal.Disclaimer', 'TV.Legal.License', 'TV.WidgetBridge.js', 'TV.RepoPacks.Manifest',
+    foreach ($name in 'TV.Legal.Agreement', 'TV.Legal.Disclaimer', 'TV.Legal.License', 'TV.Legal.ThirdParty', 'TV.Search.Mandarin', 'TV.WidgetBridge.js', 'TV.RepoPacks.Manifest',
         'TV.Cast.Sender.html', 'TV.Cast.Receiver.html') {
         if ($resources -cnotcontains $name) { throw "Missing embedded asset $name" }
     }

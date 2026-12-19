@@ -19,7 +19,7 @@ public sealed record DanDanPlayEpisode(long EpisodeId, string AnimeTitle, string
         : $"{AnimeTitle} · {EpisodeTitle}";
 }
 
-public sealed record DanDanPlayAnimeGroup(long AnimeId, string AnimeTitle, string TypeDescription, IReadOnlyList<DanDanPlayEpisode> Episodes);
+public sealed record DanDanPlayAnimeGroup(long AnimeId, string AnimeTitle, string TypeDescription, IReadOnlyList<DanDanPlayEpisode> Episodes, int? Year=null);
 
 public sealed partial class DanDanPlayService
 {
@@ -215,7 +215,7 @@ public sealed partial class DanDanPlayService
         CancellationToken token = default) =>
         MatchAsync(title, episode, episodeIndex, localFilePath, durationSeconds, year, typeName, bypassCache: false, token);
 
-    public async Task<DanDanPlayEpisode> MatchAsync(
+    public Task<DanDanPlayEpisode> MatchAsync(
         string title,
         string episode,
         int episodeIndex,
@@ -224,14 +224,21 @@ public sealed partial class DanDanPlayService
         string? year,
         string? typeName,
         bool bypassCache,
-        CancellationToken token = default)
-    {
-        var identity = MediaMatching.Parse(title, episode, episodeIndex, year, typeName);
-        var cacheKey = !string.IsNullOrWhiteSpace(localFilePath)
-            ? "file:" + localFilePath
-            : identity.CanonicalKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{episodeIndex}");
+        CancellationToken token = default) =>
+        MatchEditionAsync(MediaMatching.Parse(title,episode,episodeIndex,year,typeName),episode,episodeIndex,
+            localFilePath,durationSeconds,bypassCache,token);
 
-        if (!bypassCache && _matchCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+    private bool CacheEnabled => _database.TryGetCachedSetting("dm.cache")!="false";
+
+    internal async Task<DanDanPlayEpisode> MatchEditionAsync(MediaIdentity identity, string episode, int episodeIndex,
+        string? localFilePath,int durationSeconds,bool bypassCache,CancellationToken token)
+    {
+        var title=identity.RawTitle;
+        var cacheKey = !string.IsNullOrWhiteSpace(localFilePath)
+            ? "file:" + localFilePath+"|"+identity.CommentKey
+            : identity.CommentKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{episodeIndex}");
+
+        if (CacheEnabled && !bypassCache && _matchCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
             return cached.Episode;
 
         DanDanPlayEpisode? fileCandidate = null;
@@ -301,10 +308,8 @@ public sealed partial class DanDanPlayService
         {
             try
             {
-                var (isMatched, matches) = await MatchFileNameOnlyAsync(syntheticName, durationSeconds, token).ConfigureAwait(false);
-                var nameMatch = isMatched && matches.Count > 0
-                    ? matches[0]
-                    : PickBestFlatMatch(matches, identity, episode);
+                var (_, matches) = await MatchFileNameOnlyAsync(syntheticName, durationSeconds, token).ConfigureAwait(false);
+                var nameMatch = PickBestFlatMatch(matches, identity, episode);
                 if (nameMatch is not null)
                 {
                     CacheMatch(cacheKey, nameMatch);
@@ -402,7 +407,7 @@ public sealed partial class DanDanPlayService
                 }
             }
             if (episodes.Count > 0)
-                groups.Add(new DanDanPlayAnimeGroup(animeId, animeTitle, typeDesc, episodes));
+                groups.Add(new DanDanPlayAnimeGroup(animeId, animeTitle, typeDesc, episodes,CommentEdition.Year(ReadString(anime,"year"))));
         }
 
         return groups;
@@ -417,7 +422,7 @@ public sealed partial class DanDanPlayService
         token.ThrowIfCancellationRequested();
         var convert = Math.Clamp(chConvert, 0, 2);
         var cacheKey = (episodeId, withRelated, convert);
-        if (!bypassCache && _commentCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+        if (CacheEnabled && !bypassCache && _commentCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
             return cached.Comments;
 
         var path = $"/api/v2/comment/{episodeId.ToString(CultureInfo.InvariantCulture)}";
@@ -438,6 +443,8 @@ public sealed partial class DanDanPlayService
         }
         var comments = DanmakuService.ParseContent(json, token);
 
+        token.ThrowIfCancellationRequested();
+        if (!CacheEnabled) return comments;
         if (_commentCache.Count >= 32)
         {
             var now = DateTimeOffset.UtcNow;
@@ -601,7 +608,6 @@ public sealed partial class DanDanPlayService
     {
         if (groups.Count == 0) return null;
 
-        var wantedSeason = identity.SeasonNumber ?? 1;
         var targetEp = identity.EpisodeNumber;
 
         (DanDanPlayEpisode Episode, double Confidence)? best = null;
@@ -609,14 +615,11 @@ public sealed partial class DanDanPlayService
         foreach (var group in groups)
         {
             var titleScore = ComputeTitleRelevance(identity, group.AnimeTitle, out var candSeason);
-            if (titleScore < MinTitleRelevanceScore) continue;
+            if (titleScore < MinTitleRelevanceScore || !CommentEdition.Accepts(identity,candSeason,
+                    group.Year ?? MediaMatching.Parse(group.AnimeTitle).Year,CommentEdition.ReadKind(group.TypeDescription),
+                    group.Episodes.Count(e=>!MediaMatching.IsSpecialEpisodeTitle(e.EpisodeTitle)))) continue;
 
-            var score = titleScore;
-
-            // Season alignment (critical for multi-season shows like 庆余年/葬送的芙莉莲/2.5次元的诱惑)
-            var effectiveCandSeason = candSeason ?? 1;
-            if (effectiveCandSeason == wantedSeason) score += 320;
-            else score -= 420;
+            var score = titleScore+320;
 
             // Media type alignment (movie vs TV vs OVA/SP)
             var isCandMovie = group.TypeDescription.Contains("剧场", StringComparison.OrdinalIgnoreCase)
@@ -694,7 +697,9 @@ public sealed partial class DanDanPlayService
                 if (specialByNum is not null) return (specialByNum, true, 180);
             }
             if (specialEps.Length > 0) return (specialEps[0], false, 80);
+            return (null,false,0);
         }
+        if (normalEps.Length==0) return (null,false,0);
 
         // Movie or single-episode work
         if (identity.IsMovie && !identity.EpisodeNumber.HasValue)
@@ -714,14 +719,9 @@ public sealed partial class DanDanPlayService
             var leadingNormal = normalEps.FirstOrDefault(e => LeadingEpisodeNumber(e.EpisodeTitle) == target);
             if (leadingNormal is not null) return (leadingNormal, true, 180);
 
-            if (target <= normalEps.Length)
-                return (normalEps[target - 1], false, 110);
-
-            var exactAny = episodes.FirstOrDefault(e => MediaMatching.EpisodeNumber(e.EpisodeTitle) == target);
-            if (exactAny is not null) return (exactAny, true, 120);
-
-            if (target <= episodes.Count)
-                return (episodes[target - 1], false, 40);
+            if (target<=normalEps.Length && !normalEps.Any(e=>MediaMatching.EpisodeNumber(e.EpisodeTitle).HasValue ||
+                    LeadingEpisodeNumber(e.EpisodeTitle).HasValue))
+                return (normalEps[target-1],false,110);
 
             return (null, false, -200);
         }
@@ -746,23 +746,23 @@ public sealed partial class DanDanPlayService
     private static DanDanPlayEpisode? PickBestFlatMatch(List<DanDanPlayEpisode> matches, MediaIdentity identity, string rawEpisode)
     {
         if (matches.Count == 0) return null;
-        var wantedSeason = identity.SeasonNumber ?? 1;
         DanDanPlayEpisode? best = null;
         var bestScore = double.NegativeInfinity;
 
         foreach (var match in matches)
         {
             var titleScore = ComputeTitleRelevance(identity, match.AnimeTitle, out var candSeason);
-            if (titleScore < MinTitleRelevanceScore) continue;
+            if (titleScore < MinTitleRelevanceScore || !CommentEdition.Accepts(identity,candSeason,
+                    MediaMatching.Parse(match.AnimeTitle).Year,CommentEdition.ReadKind(match.TypeDescription)) ||
+                (identity.SpecialTag is null)==MediaMatching.IsSpecialEpisodeTitle(match.EpisodeTitle)) continue;
 
-            var score = titleScore + ((candSeason ?? 1) == wantedSeason ? 280 : -380);
+            var score = titleScore+280;
             if (identity.EpisodeNumber is >= 1)
             {
                 var epNum = MediaMatching.EpisodeNumber(match.EpisodeTitle) ?? LeadingEpisodeNumber(match.EpisodeTitle);
                 if (epNum == identity.EpisodeNumber.Value && !MediaMatching.IsSpecialEpisodeTitle(match.EpisodeTitle))
                     score += 240;
-                else if (epNum.HasValue && epNum.Value != identity.EpisodeNumber.Value)
-                    score -= 320;
+                else if (epNum.HasValue && epNum.Value != identity.EpisodeNumber.Value) continue;
             }
             else if (!string.IsNullOrWhiteSpace(rawEpisode))
             {
@@ -1154,6 +1154,7 @@ public sealed partial class DanDanPlayService
 
     private void CacheMatch(string key, DanDanPlayEpisode episode)
     {
+        if (!CacheEnabled) return;
         if (_matchCache.Count >= 64)
         {
             var now = DateTimeOffset.UtcNow;

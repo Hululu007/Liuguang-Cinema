@@ -13,6 +13,18 @@
                 <ResourceDictionary Source="ms-appx:///Styles/Navigation.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
+            <DataTemplate x:Key="EpisodePickTemplate">
+                <Grid Padding="0,6" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="36"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Rank}" FontWeight="SemiBold" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="{Binding Name}" TextWrapping="Wrap" MaxLines="3"
+                               TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Name}" />
+                </Grid>
+            </DataTemplate>
+
             <!-- 播放器清透玻璃由有色基底、内倒角和焦散边光构成。 -->
             <LinearGradientBrush x:Key="PlayerGlassBrush" StartPoint="0.1,0" EndPoint="0.9,1">
                 <GradientStop Color="#B41C2637" Offset="0" />

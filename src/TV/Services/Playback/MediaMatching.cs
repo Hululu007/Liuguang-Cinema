@@ -14,6 +14,8 @@ public sealed record MediaIdentity(
     int? Year,
     bool IsMovie)
 {
+    internal CommentEdition Edition { get; init; }
+    internal string CommentKey => $"{CanonicalKey}|{Year}|{Edition.CacheKey}";
     public string CanonicalKey =>
         $"{SearchScoringNormalized(BaseTitle)}|s{SeasonNumber ?? 1}|{(SpecialTag ?? string.Empty).ToUpperInvariant()}|e{EpisodeNumber?.ToString(CultureInfo.InvariantCulture) ?? (IsMovie ? "movie" : "none")}";
 
@@ -99,7 +101,7 @@ public static partial class MediaMatching
         var rawEpisode = (episode ?? string.Empty).Trim();
 
         // Extract year from explicit metadata first, then title / episode filename
-        var year = ParseYear(yearHint) ?? ExtractYear(rawTitle) ?? ExtractYear(rawEpisode);
+        var year = CommentEdition.Year(yearHint) ?? ParseYear(yearHint) ?? ExtractYear(rawTitle) ?? ExtractYear(rawEpisode);
 
         // Extract season & episode from episode name first (e.g. "Show.S02E05.2160p.mp4" has authoritative S02E05),
         // then fall back to title for season and episode cues.
@@ -180,7 +182,7 @@ public static partial class MediaMatching
             EpisodeNumber: epNumber,
             SpecialTag: specialTag,
             Year: year,
-            IsMovie: isMovie);
+            IsMovie: isMovie) { Edition=new(CommentEdition.ReadKind(typeHint),0,0,false,0) };
     }
 
     public static string Title(string value)

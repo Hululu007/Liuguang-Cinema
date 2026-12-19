@@ -85,9 +85,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         NavigationRequested?.Invoke(this, tag);
     }
 
+    internal Func<PlaybackRequest,Task>? PresentPlayback { get; set; }
+
     internal void Play(PlaybackRequest request)
     {
         Diagnostics.Log($"Play requested: {request.Kind}; site={request.SiteKey}");
+        if (PresentPlayback is { } present) { _=present(request); return; }
         Navigate("player");
         _ = Player.LoadAsync(request);
     }

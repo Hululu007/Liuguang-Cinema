@@ -249,6 +249,13 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (ep is not null && !NumericId(ep)) throw new InvalidDataException("番剧分集编号无效。");
         var requested = quality.ProviderId ?? (quality.Height > 0 ? DefaultQualityIds.GetValueOrDefault(quality.Height) : HighestQuality);
         if (requested <= 0) throw new NotSupportedException($"该线路未提供 {quality.Name}。");
+        var accountRevision=account?.AccountRevision;
+        void VerifyAccount()
+        {
+            token.ThrowIfCancellationRequested();
+            if (!beva && account?.AccountRevision!=accountRevision)
+                throw new InvalidOperationException("哔哩哔哩账号已切换，请重新播放。");
+        }
         var cookie = beva || account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
         var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
         var effectiveCookie = string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie;
@@ -275,11 +282,12 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (site.Api is "csp_Buguyy" or "csp_ChuXin" or "csp_AiTingMusic" or "csp_Music24bit")
         {
             var audioResult = await ReadPlaybackAsync(HighestQuality, "fnval=4048&fourk=1", token).ConfigureAwait(false);
-            foreach (var track in Array(Value(audioResult, "dash"), "audio").OrderByDescending(track => Int(track, "bandwidth")))
+            VerifyAccount();
+            foreach (var (_,track,audio) in RankAudio(Value(audioResult,"dash"),account?.AudioPreference))
             {
-                if (ReadTrackAddress(track, "audio/mp4") is not { } audio) continue;
-                var localAudio = RegisterBiliStream(new CloudPlayResult(audio.AbsoluteUri, headers, "audio/mp4", ".m4a"), track);
-                return new SpiderPlayResult(localAudio, new Dictionary<string, string>(), 0, 0, ContentType: "audio/mp4", ReplaceHeaders: true);
+                var mime=AudioMimeType(track);
+                var localAudio = RegisterBiliStream(new CloudPlayResult(audio.AbsoluteUri, headers, mime, ".m4a") { UseBoundedRanges=true }, track);
+                return new SpiderPlayResult(localAudio, new Dictionary<string, string>(), 0, 0, ContentType: mime, ReplaceHeaders: true);
             }
             throw new NotSupportedException("哔哩哔哩未提供此条目的独立音轨。");
         }
@@ -287,6 +295,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (forDownload)
         {
             var data = await directRequest.ConfigureAwait(false);
+            VerifyAccount();
             var idForDownload = Int(data, "quality");
             var option = ReadQuality(idForDownload, ReadFormats(data).GetValueOrDefault(idForDownload), default, true);
             if (quality.IsSpecific && idForDownload != requested) throw UnavailableQuality(quality);
@@ -312,6 +321,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             if (ProgressiveAddress(alternate.Data) is not null && Int(alternate.Data, "quality") == requested)
                 direct = alternate.Data;
         }
+        VerifyAccount();
         var actualDirect = ProgressiveAddress(direct) is null ? 0 : Int(direct, "quality");
         var options = formats.Keys.Concat(tracks.Keys).Append(directId).Append(actualDirect).Where(id => id > 0).Distinct()
             .OrderDescending().Select(id =>
@@ -333,6 +343,13 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             video = playbackTracks.OrderByDescending(track => track.Id).FirstOrDefault();
         if (video is null && quality.IsSpecific && hdrOutput == false && !colorRestoration && explicitDolbyOrHdr)
             video = availableTracks.FirstOrDefault(track => track.Id == requested);
+        if (!quality.IsSpecific && quality.PreferredBiliId is { } preferred)
+        {
+            if (preferred==actualDirect && (preferred is not (125 or 126) || hdrOutput==true || restoreHdr))
+                video=playbackTracks.FirstOrDefault(track=>track.Id==preferred);
+            else if (playbackTracks.FirstOrDefault(track=>track.Id==preferred) is { } preferredTrack)
+                video=preferredTrack;
+        }
         var selectedTrack = video ?? (tracks.TryGetValue(actualDirect, out var directTrack) ? directTrack : null);
         var colorKind = (selectedTrack?.Id ?? actualDirect) switch
         {
@@ -354,24 +371,17 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                     : colorFallback && tracks.Values.Any(track => track.HasEnhancedColor)
                         ? VideoColorCompatibility.UseSdrNotice : null;
 
-        // Prefer a complete progressive file when it delivers the same tier as DASH.
-        if (video?.Id == actualDirect && ProgressiveAddress(direct) is not null) video = null;
+        var audioPreference=account?.AudioPreference;
+        var ranked=RankAudio(dash,audioPreference);
+        var audioChoices=ranked.Select(t=>t.Key).ToArray();
+        // A complete progressive file cannot expose a selectable DASH soundtrack.
+        // Prefer it only when the available audio adds no alternative to the mix.
+        if (video?.Id==actualDirect && ProgressiveAddress(direct)!=null && audioChoices.Length<2 &&
+            !BilibiliPlayback.PreferDash(audioPreference,audioChoices)) video=null;
         if (video?.Address is { } address)
         {
-            var dolbyAudio = Array(Value(dash, "dolby"), "audio");
-            var flacAudio = Value(Value(dash, "flac"), "audio");
-            var extraAudio = flacAudio.ValueKind == JsonValueKind.Object ? dolbyAudio.Append(flacAudio) : dolbyAudio;
-            var audio = Array(dash, "audio").OrderByDescending(track => Int(track, "bandwidth"))
-                .Concat(extraAudio.OrderByDescending(track => Int(track, "bandwidth")))
-                .Select(track => (Track: track, Address: ReadAudioTrackAddress(track)))
-                .Where(track => track.Address is not null).DistinctBy(track => track.Address)
-                .Select(track => new Uri(RegisterBiliStream(new CloudPlayResult(track.Address!.AbsoluteUri, headers, AudioMimeType(track.Track), ".m4a")
-                {
-                    // Bounded range block caching prevents upstream CDN idle-TCP disconnects on low-bitrate
-                    // audio slaves (64-192 kbps) and automatically retries / fails over to backup_url.
-                    UseBoundedRanges = true
-                }, track.Track)))
-                .ToArray();
+            var audio = ranked.Select(t=>new Uri(RegisterBiliStream(new CloudPlayResult(t.Address.AbsoluteUri,
+                headers,AudioMimeType(t.Track),".m4a") { UseBoundedRanges=true },t.Track))).ToArray();
             var local = RegisterBiliStream(new CloudPlayResult(address.AbsoluteUri, headers, "video/mp4", ".mp4")
             {
                 UseBoundedRanges = true
@@ -385,6 +395,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 ProviderVideoHeights = AvailableHeights(options),
                 ProviderQualities = options,
                 ResolvedQuality = options.First(option => option.ProviderId == video.Id),
+                BiliAudioChoices = audioChoices,
                 SeekOnAudioTrackChange = audio.Length > 0,
                 PlaybackNotice = colorNotice
             };

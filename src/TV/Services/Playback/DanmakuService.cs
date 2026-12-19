@@ -11,10 +11,13 @@ public enum DanmakuMode
     Scroll = 1,
     Bottom = 4,
     Top = 5,
-    Reverse = 6
+    Reverse = 6,
+    Special = 7
 }
 
-public sealed record DanmakuEntry(double Seconds, string Text, uint Rgb, DanmakuMode Mode = DanmakuMode.Scroll);
+public sealed record DanmakuEntry(double Seconds, string Text, uint Rgb, DanmakuMode Mode = DanmakuMode.Scroll,
+    [property:System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    PositionedComment? Position=null);
 
 internal sealed class DanmakuNotMatchedException(string message) : Exception(message);
 
@@ -22,12 +25,11 @@ internal sealed class DanmakuSourceUnavailableException(string message, Exceptio
 
 public sealed record DanmakuPreferences(
     bool Enabled = false,
-    int Size = 22,
+    double Size = 22,
     int Color = 0,
     bool BasicFilter = true,
     string BlockedWords = "",
     string Source = "auto",
-    bool AutoMatch = true,
     double Opacity = 0.85,
     double Speed = 1.0,
     double DisplayArea = 0.50,
@@ -39,15 +41,25 @@ public sealed record DanmakuPreferences(
     bool ShowBottom = true,
     bool ShowColor = true,
     double TimeOffsetSeconds = 0.0,
-    string BlockedPatterns = "")
+    string BlockedPatterns = "",
+    bool ShowReverse = true,
+    bool ShowSpecial = true,
+    bool Shadow = true,
+    bool Cache = true,
+    double Stroke = 1,
+    double Spacing = 1,
+    int CustomColor = 0xffffff)
 {
     public DanmakuPreferences Normalize() => this with
     {
-        Size = Math.Clamp(Size, 14, 36),
-        Color = Math.Clamp(Color, 0, 3),
+        Size = double.IsFinite(Size) ? Math.Clamp(Size, 14, 36) : 22,
+        Color = Math.Clamp(Color, 0, 4),
+        CustomColor = Math.Clamp(CustomColor, 0, 0xffffff),
+        Stroke = double.IsFinite(Stroke) ? Math.Clamp(Stroke, .35, 2.5) : 1,
+        Spacing = double.IsFinite(Spacing) ? Math.Clamp(Spacing, .9, 1.8) : 1,
         Opacity = double.IsFinite(Opacity) ? Math.Clamp(Opacity, 0.15, 1.0) : 0.85,
         Speed = double.IsFinite(Speed) ? Math.Clamp(Speed, 0.5, 2.0) : 1.0,
-        DisplayArea = double.IsFinite(DisplayArea) ? Math.Clamp(DisplayArea, 0.20, 1.0) : 0.50,
+        DisplayArea = double.IsFinite(DisplayArea) ? Math.Clamp(DisplayArea, 0.10, 1.0) : 0.50,
         Density = Math.Clamp(Density, 0, 3),
         TimeOffsetSeconds = double.IsFinite(TimeOffsetSeconds) ? Math.Clamp(TimeOffsetSeconds, -15.0, 15.0) : 0.0,
         BlockedWords = BlockedWords ?? string.Empty,
@@ -120,7 +132,7 @@ public static class DanmakuSourceOrder
     }
 
     private static readonly TimeSpan HedgeDelay = TimeSpan.FromMilliseconds(800);
-    private static readonly TimeSpan TotalMatchBudget = TimeSpan.FromSeconds(18);
+    private static readonly TimeSpan TotalMatchBudget = TimeSpan.FromSeconds(8);
 
     internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message)> MatchAsync(
         IReadOnlyList<string> order,
@@ -131,15 +143,20 @@ public static class DanmakuSourceOrder
         return (comments, message);
     }
 
-    internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message, bool HadTransientFailure)> MatchDetailedAsync(
+    internal static Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message, bool HadTransientFailure)> MatchDetailedAsync(
         IReadOnlyList<string> order,
         Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
-        CancellationToken token)
+        CancellationToken token) => MatchWithinAsync(order,fetch,HedgeDelay,TotalMatchBudget,token);
+
+    internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message, bool HadTransientFailure)> MatchWithinAsync(
+        IReadOnlyList<string> order,
+        Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
+        TimeSpan hedgeDelay,TimeSpan budget,CancellationToken token)
     {
         if (order.Count == 0) return (null, "未配置可用的弹幕来源。", false);
 
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budgetCts.CancelAfter(TotalMatchBudget);
+        budgetCts.CancelAfter(budget);
         var groupToken = budgetCts.Token;
 
         var tasks = new Task<(IReadOnlyList<DanmakuEntry>? Comments, string Summary, string Failure, bool Transient)?>[order.Count];
@@ -156,24 +173,23 @@ public static class DanmakuSourceOrder
         var failures = new List<string>(order.Count);
         var hadTransient = false;
 
-        for (var i = 0; i < order.Count; i++)
+        var launched=0;
+        for (var i=0; i<order.Count; i++)
         {
             token.ThrowIfCancellationRequested();
+            if (i>=launched && groupToken.IsCancellationRequested) { hadTransient=true; break; }
             var currentTask = StartSource(i);
+            launched=Math.Max(launched,i+1);
 
-            // If this source is still pending after the hedge delay, speculatively warm the next source in parallel
-            // while still preserving strict priority preference for source i if it returns comments.
-            if (i + 1 < order.Count && !currentTask.IsCompleted)
+            // Stagger all three categories while a preferred one is still
+            // pending. Never postpone the final category until a timeout.
+            while (launched<order.Count && !currentTask.IsCompleted && !groupToken.IsCancellationRequested)
             {
-                try
-                {
-                    var hedgeTimer = Task.Delay(HedgeDelay, groupToken);
-                    var firstDone = await Task.WhenAny(currentTask, hedgeTimer).ConfigureAwait(false);
-                    if (!ReferenceEquals(firstDone, currentTask) && !groupToken.IsCancellationRequested)
-                        _ = StartSource(i + 1);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                catch (OperationCanceledException) { }
+                var timer=Task.Delay(hedgeDelay,groupToken);
+                await Task.WhenAny(currentTask,timer).ConfigureAwait(false);
+                if (currentTask.IsCompleted || groupToken.IsCancellationRequested ||
+                    tasks.Take(launched).Any(t=>t.IsCompletedSuccessfully && t.Result is { Comments.Count:>0 })) break;
+                _=StartSource(launched++);
             }
 
             var outcome = await currentTask.ConfigureAwait(false);
@@ -203,7 +219,8 @@ public static class DanmakuSourceOrder
     {
         try
         {
-            var (comments, summary) = await fetch(category, groupToken).ConfigureAwait(false);
+            groupToken.ThrowIfCancellationRequested();
+            var (comments,summary) = await fetch(category,groupToken).WaitAsync(groupToken).ConfigureAwait(false);
             if (comments.Count > 0) return (comments, summary, string.Empty, false);
             return (null, string.Empty, $"{label}：没有可显示的弹幕", false);
         }
@@ -340,7 +357,7 @@ public sealed class DanmakuService(SourceHttpClient http)
         if (!double.TryParse(time, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) ||
             !double.IsFinite(seconds) || seconds < 0 || seconds > 24 * 60 * 60 || string.IsNullOrWhiteSpace(text)) return;
 
-        if (!TryResolveModeAndText(mode, text, out var parsedMode, out var resolvedText))
+        if (!TryResolveModeAndText(mode, text, out var parsedMode, out var resolvedText,out var position))
             return;
 
         var clean = resolvedText.Replace('\r', ' ').Replace('\n', ' ').Trim();
@@ -353,11 +370,12 @@ public sealed class DanmakuService(SourceHttpClient http)
             var length = char.IsSurrogatePair(clean, MaxCommentLength - 1) ? MaxCommentLength - 1 : MaxCommentLength;
             clean = clean[..length];
         }
-        target.Add(new DanmakuEntry(seconds, clean, rgb & 0xFFFFFF, parsedMode));
+        target.Add(new DanmakuEntry(seconds, clean, rgb & 0xFFFFFF, parsedMode,position));
     }
 
-    private static bool TryResolveModeAndText(string? mode, string rawText, out DanmakuMode parsedMode, out string resolvedText)
+    private static bool TryResolveModeAndText(string? mode, string rawText, out DanmakuMode parsedMode, out string resolvedText,out PositionedComment? position)
     {
+        position=null;
         parsedMode = DanmakuMode.Scroll;
         resolvedText = rawText;
 
@@ -379,10 +397,10 @@ public sealed class DanmakuService(SourceHttpClient http)
                     return true;
                 case 7:
                     // Mode 7 (Bilibili advanced positioned danmaku) stores a JSON array whose index 4 is text.
-                    // Safely extract plain human-readable text and degrade to top-pinned display; drop vector/code payloads.
-                    if (TryExtractMode7Text(rawText, out var extracted))
+                    // Decode bounded numeric fields only. Keep the label pinned if the coordinates cannot be used.
+                    if (TryExtractMode7Text(rawText, out var extracted,out position))
                     {
-                        parsedMode = DanmakuMode.Top;
+                        parsedMode = position==null ? DanmakuMode.Top : DanmakuMode.Special;
                         resolvedText = extracted;
                         return true;
                     }
@@ -405,8 +423,10 @@ public sealed class DanmakuService(SourceHttpClient http)
         return !LooksLikeRawSpecialScript(rawText);
     }
 
-    private static bool TryExtractMode7Text(string rawText, out string extracted)
+    private static bool TryExtractMode7Text(string rawText, out string extracted,out PositionedComment? position)
     {
+        position=null;
+        if (rawText.Length>8192) { extracted=string.Empty; return false; }
         extracted = string.Empty;
         var trimmed = rawText.Trim();
         if (trimmed.Length < 2) return false;
@@ -414,7 +434,7 @@ public sealed class DanmakuService(SourceHttpClient http)
         {
             try
             {
-                using var doc = JsonDocument.Parse(trimmed);
+                using var doc = JsonDocument.Parse(trimmed,new JsonDocumentOptions { MaxDepth=4 });
                 if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() >= 5 &&
                     doc.RootElement[4].ValueKind == JsonValueKind.String)
                 {
@@ -422,6 +442,7 @@ public sealed class DanmakuService(SourceHttpClient http)
                     if (candidate.Length > 0 && !LooksLikeRawSpecialScript(candidate))
                     {
                         extracted = candidate;
+                        position=PositionedComment.Parse(doc.RootElement);
                         return true;
                     }
                 }

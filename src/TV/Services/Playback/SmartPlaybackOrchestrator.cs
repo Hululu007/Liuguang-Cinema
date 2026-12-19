@@ -52,9 +52,13 @@ internal static class SmartPlaybackOrchestrator
         vendor == 0x8086 && device == 0x7d67 &&
         revision is 0x0020_0000_0065_208c or 0x0020_0000_0065_229c;
 
+    // Bounds are for visible source pixels, independent of window size or DPI.
+    internal static bool FitsClarity(int width, int height) =>
+        width > 0 && height > 0 && Math.Max(width, height) <= 1920 && Math.Min(width, height) <= 1080;
+
     internal static SmartPlaybackPlan Evaluate(in SmartPlaybackContext context)
     {
-        var f = context.Features;
+        var f = context.IsHighResolution ? context.Features with { ClarityEnhancement = false } : context.Features;
         var isEnhancedColor = VideoColorCompatibility.IsEnhancedColor(context.SourceColorKind);
         var isTenBit = VideoColorCompatibility.IsTenBitColor(context.SourceColorKind);
         var wantsNativeHdr = f.NativeAdvancedColor && context.DisplayIsHdr && isTenBit;
@@ -64,10 +68,9 @@ internal static class SmartPlaybackOrchestrator
         // avoiding the DX11 -> CPU NV12 -> GPU round trip that starves playback and audio.
         var requiresCustomColor = context.SourceColorKind == VideoColorKind.DolbyVisionProfile5 ||
             (f.ColorRestoration && isEnhancedColor && !wantsNativeHdr);
-        var preferNativeHighResolution = context.IsHighResolution && !isTenBit && !requiresCustomColor;
         var queueFrames = context.PreferFrameQueue && !context.IsHighResolution &&
             context.SourceColorKind is VideoColorKind.Unknown or VideoColorKind.Sdr;
-        var useCustom = queueFrames || requiresCustomColor || (f.ClarityEnhancement && !preferNativeHighResolution);
+        var useCustom = queueFrames || requiresCustomColor || f.ClarityEnhancement;
         var outputHdr10 = wantsNativeHdr;
         var skipVideoViewPreInit = useCustom;
 

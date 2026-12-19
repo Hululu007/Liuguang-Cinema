@@ -20,6 +20,26 @@ internal static class DesktopRegressions
         check(Enum.GetValues<AudioEndpoint.Readiness>().All(state => !AudioEndpoint.RequiresFallback(state, 1) &&
               AudioEndpoint.RequiresFallback(state, 0) == (state is AudioEndpoint.Readiness.Timeout or AudioEndpoint.Readiness.Unavailable)),
             "DirectSound still attempts playback on an unavailable WASAPI probe");
+        var handoff = new AudioEndpoint.Handoff();
+        handoff.Attach(7);
+        handoff.Observe(6,4000,true,1);
+        handoff.Observe(7,0,true,1);
+        handoff.Observe(7,4000,false,1);
+        handoff.Observe(7,4000,true,-1);
+        check(!handoff.Released,"No cross-session, unstarted, paused or missing-track release of the shared audio device");
+        handoff.Observe(7,200,true,1);
+        handoff.Release();
+        check(handoff.Released,"First active audio clock releases the warm-up without waiting for the full deadline");
+        var pending = new TaskCompletionSource<AudioEndpoint.Readiness>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayed = new AudioEndpoint.DelayedOutput(5, 5000, pending.Task);
+        check(!delayed.TryTake(5, 5001), "No speculative restart while the original endpoint probe is pending");
+        pending.SetResult(AudioEndpoint.Readiness.Ready);
+        check(!delayed.TryTake(6, 6000) && delayed.TryTake(5, 6100) && !delayed.TryTake(5, 6150),
+            "Late audio activation is consumed exactly once in its own media session");
+        check(!new AudioEndpoint.DelayedOutput(5, 10, pending.Task).TryTake(5, 20011) &&
+              !new AudioEndpoint.DelayedOutput(5, 10, Task.FromResult(AudioEndpoint.Readiness.Unavailable)).TryTake(5, 15) &&
+              !new AudioEndpoint.DelayedOutput(5, 10, Task.FromCanceled<AudioEndpoint.Readiness>(new CancellationToken(true))).TryTake(5, 15),
+            "No automatic restart on expired, disconnected or cancelled audio devices");
         var warming = new TaskCompletionSource<AudioEndpoint.Readiness>(TaskCreationOptions.RunContinuationsAsynchronously);
         check(AudioEndpoint.WaitAsync(warming.Task, TimeSpan.FromMilliseconds(15), CancellationToken.None)
                   .GetAwaiter().GetResult() == AudioEndpoint.Readiness.Timeout && !warming.Task.IsCompleted,

@@ -80,10 +80,16 @@
                     AutomationProperties.Name="管理哔哩哔哩账号">
                 <TextBlock x:Name="AccountLabel" Text="{Binding AccountLabel}" MaxWidth="188" TextTrimming="CharacterEllipsis" />
             </Button>
-            <Button Grid.Column="3" x:Name="RefreshButton" Style="{StaticResource IconButtonStyle}" Click="OnRefreshClick"
+            <StackPanel Grid.Column="3" Spacing="6" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button Style="{StaticResource IconButtonStyle}" Click="OnPlaybackPreferences"
+                    ToolTipService.ToolTip="首选画质与音质" AutomationProperties.Name="哔哩哔哩播放偏好">
+                <controls:LineIcon PathData="{StaticResource IconSettings}" IconSize="19" />
+            </Button>
+            <Button x:Name="RefreshButton" Style="{StaticResource IconButtonStyle}" Click="OnRefreshClick"
                     ToolTipService.ToolTip="刷新 (F5)" AutomationProperties.Name="刷新哔哩哔哩媒体库">
                 <controls:LineIcon PathData="{StaticResource IconRefresh}" IconSize="19" />
             </Button>
+            </StackPanel>
         </Grid>
         <Grid Grid.Row="1" RowSpacing="12">
                 <Grid.RowDefinitions>

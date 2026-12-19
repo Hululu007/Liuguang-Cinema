@@ -32,7 +32,7 @@ internal sealed class IqiyiDanmakuSource(SourceHttpClient http) : IAggregateDanm
         string Title,
         string? Year,
         string? TypeName,
-        List<IqiyiEpisode> EmbeddedEpisodes);
+        List<IqiyiEpisode> EmbeddedEpisodes,int Total=0);
 
     private sealed record IqiyiEpisode(string TvId, string Title, int? Number, int DurationSeconds);
 
@@ -51,7 +51,7 @@ internal sealed class IqiyiDanmakuSource(SourceHttpClient http) : IAggregateDanm
         {
             foreach (var candidate in await SearchAsync(query, token).ConfigureAwait(false))
             {
-                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year, candidate.TypeName);
+                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year, candidate.TypeName,candidate.Total);
                 if (candidate.EmbeddedEpisodes.Count > 0) score += 40;
                 if (score > bestScore)
                 {
@@ -83,6 +83,8 @@ internal sealed class IqiyiDanmakuSource(SourceHttpClient http) : IAggregateDanm
         picked ??= SelectIqiyiEpisode(episodes, identity, episodeName, episodeIndex)
             ?? throw new DanmakuNotMatchedException("节目下没有可用的分集。");
 
+        if (!identity.Edition.CompatibleLength(picked.DurationSeconds*1000L))
+            throw new DanmakuNotMatchedException("同名剧集时长与当前版本不符。");
         var comments = await LoadCommentsAsync(picked.TvId, picked.DurationSeconds, token).ConfigureAwait(false);
         if (comments.Length == 0) throw new DanmakuNotMatchedException("该分集暂无弹幕。");
         return new AggregateDanmakuResult(DisplayName, best.Title, picked.Title, comments);
@@ -134,8 +136,8 @@ internal sealed class IqiyiDanmakuSource(SourceHttpClient http) : IAggregateDanm
             if (title.Length == 0) continue;
             var albumId = Text(album, "albumId");
             var release = Text(album, "releaseDate");
-            var year = release.Length >= 4 && release[..4].All(char.IsAsciiDigit) ? release[..4] : null;
-            var channel = Text(album, "channel");
+            var channel = Text(album,"channelName") is { Length:>0 } label ? label : Text(album,"channel");
+            var count = int.TryParse(Text(album,"totalNumber"),CultureInfo.InvariantCulture,out var total) && total is >0 and <=10000 ? total : 0;
 
             var embedded = new List<IqiyiEpisode>();
             if (album.TryGetProperty("videoinfos", out var videos) && videos.ValueKind == JsonValueKind.Array)
@@ -153,7 +155,7 @@ internal sealed class IqiyiDanmakuSource(SourceHttpClient http) : IAggregateDanm
                 }
             }
             if (embedded.Count == 0 && albumId.Length == 0) continue;
-            list.Add(new IqiyiCandidate(albumId, title, year, channel, embedded));
+            list.Add(new IqiyiCandidate(albumId,title,release,channel,embedded,count));
         }
         return list;
     }

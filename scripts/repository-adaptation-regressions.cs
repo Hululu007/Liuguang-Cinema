@@ -24,6 +24,85 @@ using TV.Services.Vod.Native;
 internal static class RepositoryAdaptationRegressions
 {
 
+    private sealed class SubscriptionFixture : HttpMessageHandler
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentBag<string> Requests = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Requests.Add(path);
+            if (path == "/entry")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found) {
+                    Headers = { Location = new Uri("/folder/index",UriKind.Relative) } });
+            string body = path switch
+            {
+                "/folder/index" => "<br />\n<b>Warning</b>: test<br />\r\n" +
+                    """{"storeHouse":[{"sourceName":"主","sourceUrl":"a"},{"sourceName":"备用","sourceUrl":"b"},{"sourceUrl":"clan://localhost/a"}]}""",
+                "/folder/a" => """{"urls":[{"url":"/a/1","name":"甲"},{"url":"/a/2","name":"乙"}]}""",
+                "/folder/b" => """{"urls":[{"url":"/b/2","name":"乙"},{"url":"/b/1","name":"甲"}]}""",
+                "/a/1" => throw new HttpRequestException("Fixture offline"),
+                "/a/2" or "/b/1" => """{"sites":[{"key":"v","type":1,"api":"./vod"}],"urls":["/entry"]}""",
+                _ => throw new InvalidOperationException("Unexpected fixture path " + path)
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent(body) });
+        }
+    }
+
+    private static async Task CheckSubscriptionsAsync(DatabaseService database,Action<bool,string> check)
+    {
+        const string rows = """
+        [{"name":"电影","api":"../api.php/provide/vod","type":"0"},
+         {"name":"频道","api":"//tv.example.invalid/live.txt","type":10},
+         {"name":"重复","api":"https://tv.example.invalid/live.txt","type":10},
+         {"name":"视频","api":"./vod.txt","type":100,"instance":"secret"},
+         {"name":"新版","api":"./vod.txt","type":101,"env":"secret","codeID":"secret"},
+         {"name":"荐","api":"rec.txt","type":200},
+         {"name":"网盘","api":"drive.txt","type":300,"env":["secret"]},
+         {"name":"弹幕","api":"danmu.txt","type":400,"remark":"secret"},
+         {"name":"停用","api":"gone.txt","deprecated":1,"type":101},
+         {"name":"无效","api":"file:///private/x","type":10},
+         {"name":"无效","api":"https://u:p@example.invalid/j","type":100},
+         {"name":"未知","api":"./other","type":600}]
+        """;
+        const string origin = "https://list.example.invalid";
+        foreach (var source in new[] { rows, "{\"data\":" + rows + "}", "{\"data\":{\"sites\":" + rows + "}}",
+            "abcdefgh**" + Convert.ToBase64String(Encoding.UTF8.GetBytes(rows)) })
+        {
+            var doc = SourceConfigService.Parse(SourceConfigService.DecodeConfig(Encoding.UTF8.GetBytes(source)));
+            SourceConfigService.NormalizeLinks(doc,new Uri(origin + "/a/index"));
+            var saved = JsonSerializer.Serialize(doc,JsonUtil.Options);
+            var restored = JsonSerializer.Deserialize<ConfigDocument>(saved,JsonUtil.Options)!;
+            check(restored.Sites is [{ Type: 1, Api: "https://list.example.invalid/api.php/provide/vod" }] &&
+                  restored.Lives is [{ Url:"https://tv.example.invalid/live.txt" }] &&
+                  restored.UzExtensions?.Count == 5 && restored.UzExtensions[0].Api == origin + "/a/vod.txt" &&
+                  !saved.Contains("secret") && restored.Urls.Count == 0,
+                "UZ data roles remain separate from non-executing host module descriptions after reload");
+        }
+        var mixed = SourceConfigService.Parse("""[{"key":"s","type":0,"api":"./vod.xml"},"a",{"sourceUrl":"b","sourceName":"乙"},{"地址":"c","名称":"丙"}]""");
+        check(mixed.Sites.Single().Type == 0 && mixed.Urls.Select(x => x.Url).SequenceEqual(["a","b","c"]),
+            "Bare TVBox arrays preserve native types and child aliases");
+        const string label = "{\"sites\":[{\"key\":\"v\",\"name\":\"上\n下\t一\",\"type\":1,\"api\":\"./vod\"}],\"lives\":[[],[{},\"./list.m3u\"]]}";
+        var multiline = SourceConfigService.Parse(label);
+        check(multiline.Sites.Single().Name == "上\n下\t一" && multiline.Lives.Single().Url == "./list.m3u",
+            "Literal line breaks inside strings survive normalization while empty live rows do not count");
+        foreach (var html in new[] { "<html>" + label + "</html>", "<script>" + label + "</script>",
+            "<b>Warning</b>: gateway\n" + label + "<p>end</p>" })
+        {
+            try { SourceConfigService.DecodeConfig(Encoding.UTF8.GetBytes(html)); check(false,"Embedded web page rejected"); }
+            catch (InvalidDataException) { check(true,"Embedded web page rejected"); }
+        }
+        using var fixture = new SubscriptionFixture();
+        using var http = new SourceHttpClient(fixture);
+        using var service = new SourceConfigService(http,database);
+        await service.ImportAsync(origin + "/entry");
+        var items = (await service.GetImportsAsync()).Where(e => e.GroupUrl == origin + "/entry").ToArray();
+        check(items.Length == 2 && items[0].Url == origin + "/a/1" && items[1].Url == origin + "/a/2" &&
+              items[0].ResolvedUrl == origin + "/b/1" && items[0].Document.Sites.Single().Api == origin + "/b/vod" &&
+              items[1].BackupUrl == origin + "/b/2" && !fixture.Requests.Contains("/b/2") && fixture.Requests.Count == 7,
+            "Multi-warehouse import resolves relative links after redirect, keeps primary identity and avoids a spurious mirror fetch");
+        foreach (var entry in items) await service.RemoveImportAsync(entry.Url);
+    }
+
     private sealed class SeedChallengeFixture : HttpMessageHandler
     {
         internal int Count;
@@ -160,6 +239,7 @@ internal static class RepositoryAdaptationRegressions
         using var handler = new AppFixture();
         using var http = new SourceHttpClient(handler);
         var database = new DatabaseService();
+        await CheckSubscriptionsAsync(database,check);
         await CheckDiyCmsAsync(database, check);
         var huaziSessions = new SiteSessionStore(database);
         await huaziSessions.SaveAsync(new Uri("https://www.huazidm.com/"), "verified=1", "Verified UA");

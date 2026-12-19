@@ -28,6 +28,7 @@ public sealed partial class App : Application
     public static string? StartupVideoPath { get; internal set; }
     public static IReadOnlyList<string> StartupVideoPaths { get; internal set; } = [];
     internal static MainWindow Window { get; private set; } = null!;
+    internal static MainWindow PlaybackWindow => Window.PlaybackWindow;
 
     internal static void OpenLocal(string path) => OpenLocal([path]);
 

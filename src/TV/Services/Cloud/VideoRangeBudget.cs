@@ -72,11 +72,16 @@ internal sealed class VideoRangeBudget(int maximum, bool reserveProbe = false)
         _singleRate = _singleRate <= 0 ? rate : _singleRate * .6 + rate * .4;
     }
 
-    internal int Limit(long now, int preferred, double mediaBytesPerSec, double bufferedSeconds, bool knownRate = true)
+    internal int Limit(long now, int preferred, double mediaBytesPerSec, double bufferedSeconds, bool knownRate = true, double refillSeconds = 8)
     {
         var regular = reserveProbe ? Math.Min(_active, 3) : _active;
         var limit = Math.Clamp(preferred, 1, regular);
-        if (bufferedSeconds >= 8 || mediaBytesPerSec < 1_200_000)
+        // A measured high-bitrate stream can exhaust eight seconds in a single
+        // network interruption. Keep proven capacity until the *attainable*
+        // reserve has recovered, without probing on an inferred playback burst.
+        var highRate = reserveProbe && knownRate && mediaBytesPerSec >= 2_500_000;
+        var reserve = highRate && double.IsFinite(refillSeconds) ? Math.Clamp(refillSeconds, 8, 16) : 8;
+        if (bufferedSeconds >= reserve || mediaBytesPerSec < 1_200_000)
         {
             _provenLanes = _probeLanes = _probeCount = 0;
             _probeRate = 0;
@@ -88,9 +93,9 @@ internal sealed class VideoRangeBudget(int maximum, bool reserveProbe = false)
         // reserve. One stalled range can consume that before the next measurement.
         // Test extra capacity only on measured transfers. The same backoff,
         // proof of aggregate gain and high water mark apply to the extra slot.
-        var low = reserveProbe && knownRate && mediaBytesPerSec >= 2_500_000 && bufferedSeconds < 3 && _active >= 4;
+        var low = highRate && bufferedSeconds < (reserve > 8 ? reserve * 0.5 : 3) && _active >= 4;
         var cap = low ? Math.Min(_active, 4) : regular;
-        var desired = mediaBytesPerSec * (low ? 1.7 : 1.15);
+        var desired = mediaBytesPerSec * (low ? 1.7 : reserve > 8 ? 1.4 : 1.15);
         if (now < _noProbeBefore || cap <= limit || _singleRate <= 0 || _healthy < 2 ||
             _singleRate * limit >= desired)
             return limit;

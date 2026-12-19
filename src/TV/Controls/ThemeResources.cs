@@ -15,10 +15,10 @@ public static class ThemeResources
 
     private static ResourceDictionary? _summer;
     internal static bool IsSummer => _summer is not null;
-    internal static void Apply(FrameworkElement root, int choice)
+    internal static void Apply(FrameworkElement root, int choice,bool summerWhenFollowing=false)
     {
         var next = choice switch { 1 or 3 => ElementTheme.Light, 2 => ElementTheme.Default, _ => ElementTheme.Dark };
-        var paired = choice is 3 or 4;
+        var paired = choice is 3 or 4 || choice==2 && summerWhenFollowing;
         if ((_summer is not null) != paired)
         {
             var merged = Application.Current.Resources.MergedDictionaries;

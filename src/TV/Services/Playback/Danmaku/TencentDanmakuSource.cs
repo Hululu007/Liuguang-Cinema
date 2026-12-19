@@ -31,7 +31,7 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         string Title,
         string? Year,
         string? TypeName,
-        List<AggregateEpisode> EmbeddedEpisodes);
+        List<AggregateEpisode> EmbeddedEpisodes,int Total=0);
 
     public async Task<AggregateDanmakuResult> MatchAndLoadAsync(MediaIdentity identity, string episodeName, int episodeIndex, CancellationToken token)
     {
@@ -48,7 +48,7 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
         {
             foreach (var candidate in await SearchAsync(query, token).ConfigureAwait(false))
             {
-                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year, candidate.TypeName);
+                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year, candidate.TypeName,candidate.Total);
                 if (candidate.EmbeddedEpisodes.Count > 0) score += 40;
                 if (score > bestScore)
                 {
@@ -193,7 +193,8 @@ internal sealed class TencentDanmakuSource(SourceHttpClient http) : IAggregateDa
                 vi.TryGetProperty("videoDoc", out var video) && video.ValueKind == JsonValueKind.Object &&
                 (!vi.TryGetProperty("coverDoc", out var cover) || cover.ValueKind != JsonValueKind.Object))) continue;
             if (!seen.Add(cid)) continue;
-            list.Add(new TencentCandidate(cid, title, year.Length == 4 ? year : null, typeName, embedded));
+            list.Add(new TencentCandidate(cid, title, year, typeName.Length>0 ? typeName : Text(vi,"type"),embedded,
+                CommentEdition.Total(Text(vi,"updateInfo"))));
         }
         return list;
     }
