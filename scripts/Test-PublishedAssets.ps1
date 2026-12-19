@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $AppDirectory, [switch] $RequireVlcCache)
+param([Parameter(Mandatory)][string] $AppDirectory, [switch] $RequireVlcCache, [switch] $CompareCheckout)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $app = (Get-Item -LiteralPath $AppDirectory).FullName
@@ -64,8 +64,22 @@ $files += @($scenes | ForEach-Object { "Scenes/$($_.Name)" })
 foreach ($relative in $files) {
     $file = Join-Path $app "Assets/$relative"
     $source = Join-Path $root "src/TV/Assets/$relative"
-    if ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
-        throw "Mismatched asset $relative"
+    if ((Get-FileHash -LiteralPath $file).Hash -eq (Get-FileHash -LiteralPath $source).Hash) { continue }
+
+    # The Windows runner can check out unpinned Git text as CRLF. For a
+    # separately verified archive allow only a whole-file LF/CRLF conversion.
+    # Interpret bytes directly so a changed BOM or final newline still fails.
+    if ($CompareCheckout -and ($relative -ceq 'Fonts/NOTICE.txt' -or $relative -cmatch '^Scenes/[^/]+\.svg$') -and
+        (Get-Item -LiteralPath $source).Length -le 1MB -and (Get-Item -LiteralPath $file).Length -le 1MB) {
+        $utf8 = [Text.UTF8Encoding]::new($false,$true)
+        $local = $utf8.GetString([IO.File]::ReadAllBytes($source))
+        $bundled = $utf8.GetString([IO.File]::ReadAllBytes($file))
+        if ((!$local.Contains("`r") -and $local.Replace("`n","`r`n").Equals($bundled,[StringComparison]::Ordinal)) -or
+            (!$bundled.Contains("`r") -and $bundled.Replace("`n","`r`n").Equals($local,[StringComparison]::Ordinal))) {
+            Write-Verbose "Verified Git line ending conversion for $relative"
+            continue
+        }
     }
+    throw "Mismatched asset $relative"
 }
 Write-Host "Verified release entry points, embedded notices, $($widgets.Count) widgets, $($scenes.Count) illustrations and MiSans VF."

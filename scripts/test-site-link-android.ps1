@@ -147,17 +147,8 @@ try {
     if ($RadioRelaySerial -and !$qr.StartsWith('liuguang://site/v1?host=10.0.2.2&',[StringComparison]::Ordinal)) {
         throw "Expected LAN test endpoint (USB mode $($qr.Contains('&cable=1')))."
     }
-    # Use a byte-exact transfer. Do not expose the invitation on a command
-    # line. Check the receipt without printing either code or digest.
-    $bytes=[Text.Encoding]::UTF8.GetBytes($qr)
-    $expected=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
-    $OutputEncoding=[Text.UTF8Encoding]::new($false)
-    [Convert]::ToBase64String($bytes) | & adb -s $Serial shell -T "run-as $package sh -c 'umask 077; base64 -d > files/invite.tmp'"
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to transfer the invitation to the private test folder.' }
-    [Convert]::ToBase64String([IO.File]::ReadAllBytes($sample)) | & adb -s $Serial shell -T "run-as $package sh -c 'umask 077; base64 -d > files/preferences-v2.txt'"
-    if ($LASTEXITCODE -ne 0) { throw 'Preference fixture unavailable.' }
-    $receipt=Invoke-LinkTestDevice shell "run-as $package sha256sum files/invite.tmp"
-    if (($receipt -split '\s+')[0] -ne $expected) { throw 'Invitation transfer mismatch.' }
+    & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name invite.tmp -Bytes ([Text.Encoding]::UTF8.GetBytes($qr))
+    & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name preferences-v2.txt -Bytes ([IO.File]::ReadAllBytes($sample))
     Invoke-LinkTestDevice shell am instrument -w -r -e windows 1 @extra -e class 'cn.liuguang.cinema.LinkedDeviceTest#windowsService' "$package.test/androidx.test.runner.AndroidJUnitRunner" |
         Tee-Object -FilePath "$dir/android.log"
     if (-not (Select-String -LiteralPath "$dir/android.log" -Pattern '^OK \(1 test\)' -Quiet)) {

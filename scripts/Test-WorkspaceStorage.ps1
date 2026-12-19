@@ -78,6 +78,18 @@ try {
     try { Remove-CinemaTestRun -Name $name } catch { $refused = $_.Exception.Message -match 'unexpected entry' }
     if (!$refused -or !(Test-Path -LiteralPath $img)) { throw 'Unknown disk image was not protected.' }
     [IO.File]::WriteAllBytes($img,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/2ZsAAAAASUVORK5CYII='))
+    # Matching the scenario, name and size does not prove this is a synthetic cover.
+    $scene = Join-Path $artRun.Path 'CoverReuse-hardware-1'
+    $cache = [IO.Directory]::CreateDirectory((Join-Path $scene 'cache/images'))
+    [IO.File]::WriteAllBytes((Join-Path $scene 'winui-qa.fixture'),[byte[]]::new(0))
+    $unknown = Join-Path $cache.FullName (('B' * 64) + '.img')
+    foreach ($size in 2897,4832) {
+        [IO.File]::WriteAllBytes($unknown,[byte[]]::new($size))
+        $refused = $false
+        try { Remove-CinemaTestRun -Name $name } catch { $refused = $_.Exception.Message -match 'unexpected entry' }
+        if (!$refused -or !(Test-Path -LiteralPath $unknown)) { throw "Unknown $size-byte image was not protected." }
+    }
+    [IO.File]::Delete($unknown)
     Remove-CinemaTestRun -Name $name
     if (Test-Path -LiteralPath $artRun.Path) { throw 'The known release artwork was not reclaimed.' }
 } finally { $artRun.Lease.Dispose() }

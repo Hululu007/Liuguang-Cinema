@@ -48,7 +48,7 @@
 - 支持 D3D11 的显卡驱动（不支持硬解时自动回退软解）
 - 客户端自带 .NET、Java 17、VC++ CRT 和 Python 3 嵌入版。缺少 WebView2 时，可联网按需安装 Evergreen 运行时。
 
-在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。3.1.0 提供完整安装包和便携包，可使用完整包覆盖升级。本次没有增量安装包。旧版能检查更新却无法下载时，先手动下载对应完整包并校验。
+在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。Windows 3.1.0 只提供完整安装包和便携包。旧版应用内下载失败或安装器无法创建临时目录时，可手动下载完整安装包，核对摘要，从系统托盘退出旧版后再覆盖安装。
 - `TV-Setup-<version>-x64.exe` — Windows x64 标准安装器（免提权、支持静默覆盖升级）
 - `TV-<version>-win-x64-portable.zip` — 解压即用便携包（支持应用内纯净原地自动更新）
 

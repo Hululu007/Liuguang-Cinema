@@ -2485,6 +2485,36 @@ Check(AudioMedia.IsAudio("https://music.example.invalid/recording.FLAC?quality=o
     new LocalMediaEntry(@"C:\Music\条目.opus", "条目", "", 4, DateTimeOffset.Now).IsMusic,
     "Music and video classification handles local filenames and signed stream URLs");
 
+// GitHub's web fallback places the size after the checksum and its copy button.
+{
+    const string tag = "v3.1.0";
+    static string WebAsset(string file, string content) =>
+        $"<li><a href=\"/binchen6/Liuguang-Cinema/releases/download/{tag}/{file}\">{file}</a>{content}</li>";
+    var digest = new string('a', 64);
+    var icon = new string('x', 2760);
+    var webAssets = AppUpdateService.ParseExpandedAssetsHtml(
+        WebAsset("TV-Setup-3.1.0-x64.exe", $"<span>sha256:{digest}</span><svg>{icon}</svg><span>183 MB</span>") +
+        WebAsset("notes.txt", "<span>Size unknown</span>") +
+        WebAsset("next.sha256", $"<span>sha256:{new string('b', 64)}</span><span>90 Bytes</span>"), tag);
+    Check(webAssets.Count == 3 && webAssets[0].Size == 183L * 1024 * 1024 &&
+          webAssets[0].SizeApproximate && webAssets[0].Digest == digest,
+        "Web update metadata reads the size after a long checksum control");
+    Check(webAssets[1].Size == 0 && webAssets[1].Digest is null && webAssets[2].Size == 90,
+        "Missing web asset size stays unknown without borrowing the next asset's size or digest");
+    var boundaries = AppUpdateService.ParseExpandedAssetsHtml(
+        WebAsset("iec", "<span>0.5\u00a0GiB</span>") + WebAsset("over", "<span>512.01 MB</span>") +
+        WebAsset("empty", "<span>0 Bytes</span>") + WebAsset("overflow", "<span>999999999999999999999999999999999 GB</span>") +
+        WebAsset("other", "<span>126 MB</span>").Replace(tag, "v3.0.9", StringComparison.Ordinal), tag);
+    Check(boundaries.Count == 1 && boundaries[0].Name == "iec" && boundaries[0].Size == 512L * 1024 * 1024,
+        "Web update metadata applies the package limit to decimal IEC sizes, rejecting overflow and foreign tags");
+    var missingEnd = AppUpdateService.ParseExpandedAssetsHtml(
+        WebAsset("first", "<span>pending</span>").Replace("</li>", "") +
+        "<li class=\"source\"><span>40 KB</span></li>" +
+        WebAsset("next", $"<span>sha256:{digest}a</span><svg>{new string('z', 18_000)}</svg><span>1.25 MiB</span>"), tag);
+    Check(missingEnd.Count == 2 && missingEnd[0].Size == 0 && missingEnd[1].Size == 1_310_720 && missingEnd[1].Digest is null,
+        "Web update metadata respects sibling boundaries, long markup and malformed digests");
+}
+
 // Cross-version & incremental update hardening regressions
 {
     var updateTestRoot = Path.Combine(args[0], "update-hardening");

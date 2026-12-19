@@ -41,9 +41,7 @@ try {
         if ($pc.HasExited -or $start.Elapsed.TotalSeconds -gt 42) { throw 'Desktop did not offer a session.' }
         Start-Sleep -Milliseconds 180
     }
-    # Never expose the grant as an argument, in shared storage, or in the system clipboard.
-    [IO.File]::ReadAllText($grant) | & adb -s $Serial shell "run-as $package sh -c 'cat > files/pair.cast'"
-    if ($LASTEXITCODE) { throw 'Private session transfer failed.' }
+    & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name pair.cast -Bytes ([IO.File]::ReadAllBytes($grant))
     $phone = & adb -s $Serial shell am instrument -w -r -e desktopCast 1 -e class cn.liuguang.cinema.ComputerCastDeviceTest "$package.test/androidx.test.runner.AndroidJUnitRunner"
     $phone | Where-Object { $_ -match '^QA |^Time:|^OK |^Tests run:' } | ForEach-Object { $_ -replace '(?i)(https?://|#)[^ ]+', '[redacted]' }
     if ($LASTEXITCODE -or !($phone -match '^OK \(1 test\)')) {

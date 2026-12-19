@@ -52,6 +52,8 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 构建正式包时，先裁剪插件，再用独立的 PowerShell 进程调用 `scripts/New-LibVlcPluginCache.ps1`。仅索引随包的 x64 插件，不打开音视频。用 `scripts/Test-PublishedAssets.ps1 -AppDirectory $app -RequireVlcCache` 校验发布树和安装结果。插件列表、路径或修改时间变化后应重新构建。仍保留 LibVLC 对陈旧索引的扫描回退。
 测试结束重新构建常规 Release。`Test-PublishedAssets.ps1` 从程序集元数据拒绝测试入口，核对协议、免责声明、扫码发送与接收页面、内置组件、默认放映室的两份图片、缺图插画、MiSans 字体及许可。完整检查清单见[3.0 复验](项目经验/复验/流光影院3.0-2026-12-14.md)。
 
+`Test-PublishedAssets.ps1` 默认逐字节比对。跨环境复核时先验证分发文件的 SHA-256 与 GitHub 构建来源，再对解压目录加 `-CompareCheckout`。此开关仅允许字体声明与场景 SVG 在 LF 和 CRLF 间整份转换。二进制资产、混合换行、字节序标记与正文差异仍按失败处理。
+
 ### 高码率和独立音轨
 
 用 [New-SplitClockFixture.ps1](../scripts/New-SplitClockFixture.ps1) 的 `-OutputDirectory` 生成 128 秒 1440p60 画面和三条独立 AAC 轨道。在另一个终端运行 `node scripts/av-clock-fixture.mjs <样片目录>`。端口 41793 仅供本机合成样片使用。主窗口仍使用独立 QA 构建、隔离的 `TV_DATA_ROOT`、测试仓库和正常的 `-Media` 参数。
@@ -70,8 +72,9 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 本机签名后可用 `scripts/Test-AndroidApkUpgrade.ps1 -Apk <候选包> -Profile phone`，再用 `-Profile tv` 复查大屏。基线是本机归档的 Android 3.0.3 原包。脚本核对基线摘要、双方签名和版本，在空白只读模拟器临时盘导入本机测试仓、收藏并播放后覆盖安装。检查 UID、首次安装时间、主题或大屏布局、观看记录、收藏与续播，电视端还需打开九键搜索。宽屏 AOSP 布局测试不能证明实体电视自动识别或真实蓝牙配对保留。
 
 - [Android 项目](https://github.com/binchen6/Liuguang-Cinema-Android)独立维护，放在本地 `Android` 子目录或通过参数 `-AndroidDirectory` 指向其他检出目录。电脑端不能依赖该目录才能构建。参照[构建与验证说明](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CONTRIBUTING.md)准备公开资源和 SDK。
-- 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包分别运行局域网与媒体 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`、USB 数据线 ADB 反向隧道 `-Cable` 与蓝牙中继 `-RadioRelaySerial <第二台模拟器>`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量（Android 17 模拟器需同时授予 `ACCESS_LOCAL_NETWORK`）。模拟器不能覆盖物理蓝牙适配器、网卡切换和厂商后台策略。
-- `scripts/test-android-cast.ps1` 接收 `-Serial`、`-AppDirectory`、`-FixtureDirectory` 和 `-Media`。用临时配置和自制样片检查双向投屏、重新选集、暂停和取回。以上两项设备脚本退出时恢复 `TV_DATA_ROOT`，清理本次启动的进程和临时邀请。启动蓝牙测试前检查两台模拟器的 `dumpsys bluetooth_manager` 均为 `ON` 且仍互相绑定。若日志出现 `Unable to connect to packet streamer`，先检查虚拟网络服务的临时目录与端口，再启动两台模拟器。只在绑定和授权范围内交换数据，密钥、登录状态和媒体凭据不得出现在日志或发布物中。
+- 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包分别运行局域网与媒体 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`、USB 数据线 ADB 反向隧道 `-Cable` 与蓝牙中继 `-RadioRelaySerial <第二台模拟器>`。访客包用 `-PisolatedQa=true`，大批量偏好与收藏同步加 `-BulkSync`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量（Android 17 模拟器需同时授予 `ACCESS_LOCAL_NETWORK`）。模拟器不能覆盖物理蓝牙适配器、网卡切换和厂商后台策略。
+- `scripts/test-android-cast.ps1` 接收 `-Serial`、`-AppDirectory`、`-FixtureDirectory` 和 `-Media`。用临时配置和自制样片检查双向投屏、重新选集、暂停和取回。两项设备脚本使用 [Write-AndroidGuestFile.ps1](../scripts/Write-AndroidGuestFile.ps1) 通过标准输入向模拟器应用的私有目录传递临时内容。核对字节摘要，避免宿主终端添加编码前缀。退出时恢复 `TV_DATA_ROOT`，清理本次启动的进程和临时邀请。
+- 启动蓝牙测试前检查两台模拟器的 `dumpsys bluetooth_manager` 均为 `ON` 且仍互相绑定。若日志出现 `Unable to connect to packet streamer`，先检查虚拟网络服务的临时目录与端口，再启动两台模拟器。只在绑定和授权范围内交换数据，密钥、登录状态和媒体凭据不得出现在日志或发布物中。
 - 按[四套布局与遥控路径](项目经验/专题/多端设计/Android与TV.md)和[验收表](项目经验/专题/多端设计/状态与验收.md)逐项验证。Android 独立发版。联动改动需验证两端分批、重连、不同步范围和旧端降级。使用 `-BulkSync` 复查超过两批的收藏，虚拟与实体蓝牙分开记录。
 - 在 Android 独立仓库等主分支通过后建空草稿，再推新标签。核对标签 CI 的提交与归档摘要，用原证书签名，执行 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom`。下载草稿的 APK、原生源码和摘要，逐件核对。按本节的手机、电视升级步骤验收，保留原数据，关闭跨端同步。公开后在旧版检查更新，核对发布页、下载及系统安装提示。
 
@@ -89,6 +92,8 @@ Android 高帧率测试用 `qa/make-hfr.ps1` 复用素材。`qa/Test-Hfr.ps1` �
 - 用 `scripts/Test-InstallerLaunchSpeed.ps1 -InstallerPath <安装包> -Runs 4 -AssertIssSettings` 检查两个安装脚本及可见向导。分别报告进程创建、启动命令返回和窗口可见时间。默认冷、热上限是 2500、1000 毫秒，CI 显式指定 3500、1200 毫秒。请保留第一次结果。系统检查、文件签名、磁盘和运行负载都可能影响结果，不能把任一区间直接归因于安全软件。
 - 在独立用户环境验证全新安装和卸载。Windows 发布任务用新建的临时数据目录执行注册版卸载，传入 `/KEEPDATA`，检查主程序、随附运行时和字体移除且测试数据完整保留。用户当前会话内测试便携覆盖时使用 `/PORTABLE /NOICONS /NORELAUNCH /NOCLOSEAPPLICATIONS` 与明确的隔离目标目录，确认旧清单文件被清理、自建文件保留。再核对附件哈希、全量文件、中文路径启动和本地媒体二次唤起。
 - 本机有正在使用的注册版时，运行 `scripts/Test-FullInstallerUpgrade.ps1 -PortableOnly`，增量脚本 `scripts/Test-IncrementalUpgrade.ps1` 省去 `-BaseInstallerPath`。两者都显式指定测试目录，仅读核对安装记录与文件关联。测试进程退出和 DLL 占用的用例只针对临时副本。注册版升级留给独立用户或 CI。注册表备份或恢复核对失败时应报告失败并保留回退文件，不得重建整个扩展名关联项。
+- 升级测试保留用户的 `TEMP`、`TMP`。用 `icacls` 只读核对测试程序、更新缓存和解压目录的完整性标签。安装器无法创建临时目录时可能还没有日志。托盘常驻导致占用时，查日志里的 `Calling RestartManager`、登记数量和进程识别结果。用正常用户环境复核，禁止修改权限或标签绕开失败。
+- 公开后验证旧版提示的版本、包类型、大小和 SHA-256，分别检查 GitHub API 和网页回退。按附件所在行读取网页估算值，缺失时保留未知状态。主分支在下载前检查临时目录，验证不可写时保留窗口。安装和重新启动仅用隔离副本，核对更新日志、文件摘要和新版检查结果。
 
 QA 构建后重新构建未定义 `WINUI_PLAYBACK_QA` 的常规 Release，再检查安装包与便携版。
 

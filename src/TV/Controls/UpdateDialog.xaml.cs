@@ -26,7 +26,10 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
             var label = string.IsNullOrWhiteSpace(package.SelectionReason)
                 ? (package.Incremental ? "增量更新" : "完整安装")
                 : $"{(package.Incremental ? "增量更新" : "完整安装")}（{package.SelectionReason}）";
-            PackageText.Text = $"{label} · {FormatSize(package.Asset.Size)} · 下载后校验 SHA-256";
+            var size = package.Asset.Size > 0
+                ? $" · {(package.Asset.SizeApproximate ? "约 " : "")}{FormatSize(package.Asset.Size)}"
+                : "";
+            PackageText.Text = $"{label}{size} · 下载后校验 SHA-256";
         }
         catch (Exception ex)
         {
@@ -62,6 +65,7 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
             cts.Dispose();
             return;
         }
+        var token = cts.Token;
         IsPrimaryButtonEnabled = false;
         IsSecondaryButtonEnabled = false;
         PrimaryButtonText = "正在下载";
@@ -71,25 +75,31 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
         StatusText.Text = "正在测速并优选最快下载线路，下载完成后会自动校验 SHA-256 并安装。";
         var progress = new Progress<UpdateDownloadProgress>(value =>
         {
+            if (token.IsCancellationRequested || !ReferenceEquals(Volatile.Read(ref _download), cts)) return;
             if (value.Downloaded == 0 && !string.IsNullOrWhiteSpace(value.RouteLabel))
             {
                 DownloadProgress.IsIndeterminate = true;
                 ProgressText.Text = value.RouteLabel;
                 return;
             }
-            DownloadProgress.IsIndeterminate = false;
-            DownloadProgress.Value = Math.Clamp(value.Percent, 0, 100);
+            DownloadProgress.IsIndeterminate = value.Total <= 0;
+            if (value.Total > 0) DownloadProgress.Value = Math.Clamp(value.Percent, 0, 100);
             var speedText = value.BytesPerSecond >= 1024 * 1024
                 ? $" · {value.BytesPerSecond / 1024d / 1024:0.0} MB/s"
                 : value.BytesPerSecond >= 1024
                     ? $" · {value.BytesPerSecond / 1024d:0} KB/s"
                     : string.Empty;
             var routeText = string.IsNullOrWhiteSpace(value.RouteLabel) ? string.Empty : $" · {value.RouteLabel}";
-            ProgressText.Text = $"{FormatSize(value.Downloaded)} / {FormatSize(value.Total)} · {value.Percent:0}%{speedText}{routeText}";
+            ProgressText.Text = value.Total > 0
+                ? $"{FormatSize(value.Downloaded)} / {FormatSize(value.Total)} · {value.Percent:0}%{speedText}{routeText}"
+                : $"已下载 {FormatSize(value.Downloaded)}{speedText}{routeText}";
         });
         try
         {
-            var downloaded = await _updates.DownloadAsync(_release, progress, cts.Token);
+            await Task.Run(AppUpdateService.CheckInstallerTempDirectory, token);
+            token.ThrowIfCancellationRequested();
+            var downloaded = await _updates.DownloadAsync(_release, progress, token);
+            token.ThrowIfCancellationRequested();
             StatusText.Text = $"{(downloaded.Package.Incremental ? "增量补丁" : "完整安装包")}已校验，正在启动安装。";
             PrimaryButtonText = "正在安装";
             CloseButtonText = "请稍候";
@@ -103,6 +113,7 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
         catch (Exception ex)
         {
             Services.Diagnostics.Log($"更新下载失败: {ex.GetType().Name} {ex.Message}");
+            ProgressPanel.Visibility = Visibility.Collapsed;
             StatusText.Text = "更新失败：" + ex.Message;
         }
         finally
@@ -164,5 +175,10 @@ public sealed partial class UpdateDialog : ContentDialog, IDisposable
         return output.ToString().Trim();
     }
 
-    private static string FormatSize(long bytes) => $"{bytes / 1024d / 1024:0.##} MB";
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024d:0.##} KB",
+        _ => $"{bytes / 1024d / 1024:0.##} MB"
+    };
 }

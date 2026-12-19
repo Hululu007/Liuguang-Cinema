@@ -54,6 +54,22 @@ function Test-RunDirectory([IO.DirectoryInfo]$Directory) {
     } catch [IO.IOException] { return $false }
 }
 
+# CoverReuse writes two known solid PNG fixtures through the real .img cache.
+# Keep unrelated disk images protected, including files with matching sizes.
+function Test-CinemaCoverFixture([IO.DirectoryInfo]$Root, [IO.FileInfo]$File) {
+    if ($File.Name -cnotmatch '^[0-9A-F]{64}\.img$') { return $false }
+    $relative = [IO.Path]::GetRelativePath($Root.FullName,$File.DirectoryName).Replace('\','/')
+    if ($relative -cnotmatch '^CoverReuse-(hardware|software)-([1-9]|1[0-5])/cache/images$') { return $false }
+    $marker = [IO.FileInfo]::new((Join-Path $File.Directory.Parent.Parent.FullName 'winui-qa.fixture'))
+    if (!$marker.Exists -or $marker.Attributes -band [IO.FileAttributes]::ReparsePoint -or $marker.Length -ne 0) { return $false }
+    $expected = switch ($File.Length) {
+        2897 { '565E1B2A6C6BC75F20F9C40904CA7CA8D64CE8DF57CC30225959F268D3DBDF74' }
+        4832 { 'BA6813870D0076BEED7F81C5CBB7F56BB9994E029097883B15CC04378A5821DE' }
+        default { return $false }
+    }
+    return (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash -ceq $expected
+}
+
 function Remove-RunDirectory([string]$Path) {
     Assert-RunRoot
     $full = [IO.Path]::GetFullPath($Path)
@@ -79,6 +95,7 @@ function Remove-RunDirectory([string]$Path) {
                 [IO.Path]::GetRelativePath($dir.FullName,$entry.DirectoryName).Replace('\','/') -ceq 'profile/cache/images' -and
                 (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash -ceq 'B8E7D557B9C54C689CC4487E1F75C1EA1042B38154D0C440F6DD6665021386B1'
             if (!$scratch -and !$artwork -and $entry.Name -match '(^\.git$|\.(jks|keystore|p12|pfx|avd|qcow2|img)$)') {
+                if ($entry -is [IO.FileInfo] -and (Test-CinemaCoverFixture $dir $entry)) { continue }
                 throw "Refusing to delete unexpected entry in $($dir.Name)."
             }
             if ($entry -is [IO.DirectoryInfo]) { $stack.Push($entry) }

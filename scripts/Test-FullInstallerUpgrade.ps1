@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallerPath,
     [Parameter(Mandatory)][string]$BaseInstallerPath,
@@ -42,8 +42,17 @@ function Invoke-Setup([string]$Path, [string]$Destination, [string]$Name, [switc
         throw "$Name timed out. $log"
     }
     if ($process.ExitCode -ne 0) {
-        Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue
-        throw "$Name exited with code $($process.ExitCode). $log"
+        # Callers discard successful output. Keep the failure useful even after a disposable run is closed.
+        $details = 'No setup log.'
+        if (Test-Path -LiteralPath $log -PathType Leaf) {
+            $tail = @(Get-Content -LiteralPath $log -Tail 64 -ErrorAction SilentlyContinue)
+            $lastFile = $tail | Select-String -Pattern 'Dest filename: (.+)$' | Select-Object -Last 1
+            $details = if ($lastFile) { 'Last file: ' + [IO.Path]::GetFileName($lastFile.Matches[0].Groups[1].Value) + '.' } else { '' }
+            if ($AllowClose -and -not (Select-String -LiteralPath $log -SimpleMatch 'Calling RestartManager' -Quiet -ErrorAction SilentlyContinue)) {
+                $details += ' No RestartManager lookup logged. Check the TEMP and TMP inherited by Setup.'
+            }
+        }
+        throw "$Name exited with code $($process.ExitCode). $details $log"
     }
     return $log
 }

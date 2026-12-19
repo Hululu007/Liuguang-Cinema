@@ -33,7 +33,7 @@ try {
 - Windows 回归程序在 `.tools/qa-build` 按工具复用。编译器、源码、依赖、参数或输出校验变化时才重编。Android 合成媒体在独立工程的 `qa-private/fixtures` 复用，按分片和参数校验。
 - 新的临时任务用 `scripts/WorkspaceStorage.psm1` 的 `New-CinemaTestRun`，把 `TV_DATA_ROOT` 指向其子目录，在 `finally` 中还原环境并执行 `Close-CinemaTestRun`。明确需要的报告在关闭前另存。长测只写限量的异常与汇总，不把解码器逐帧输出直接重定向到常驻工具的临时日志。运行结束复核 C 盘可用空间，项目统计不会计入系统临时目录。异常遗留先用 `./scripts/Measure-Workspace.ps1 -Clean -OlderThanDays 2 -WhatIf` 预览，确认范围后去掉 `-WhatIf`。只清理带有效标识、未被占用且无近期写入的测试目录。
 - 单次遗留任务也可用 `Remove-CinemaTestRun -Name <完整运行目录名>`。删除前核对标识、占用状态、路径与重解析点。回归目录中扩展名为 `.img` 的微型测试 PNG 只按固定目录、长度与 SHA-256 识别，其他磁盘镜像仍受保护。
-- 用 `./scripts/Test-WorkspaceStorage.ps1` 复验占用保护、过期识别、素材损坏和清理。授权、真机与回收记录见[安卓 3.0.4 候选版复验](项目经验/复验/Android3.0.4-2026-12-18.md)。
+- 用 `./scripts/Test-WorkspaceStorage.ps1` 复验占用保护、过期识别、素材损坏和清理。`.img` 默认按磁盘镜像保护。只有路径、测试标记、长度和摘要均匹配已知合成样本时，才按封面缓存回收。检查失败时先核对来源，保留未知文件。授权和真机记录见[安卓 3.0.4 候选版复验](项目经验/复验/Android3.0.4-2026-12-18.md)。
 
 ### 封面请求与帧时间
 

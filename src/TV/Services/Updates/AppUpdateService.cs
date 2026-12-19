@@ -206,32 +206,33 @@ public sealed partial class AppUpdateService : IDisposable
             var name = Uri.UnescapeDataString(relPath[(relPath.LastIndexOf('/') + 1)..]);
             if (string.IsNullOrWhiteSpace(name)) continue;
             var sliceStart = matches[i].Index;
-            var sliceEnd = Math.Min(html.Length, sliceStart + 2500);
-            if (i + 1 < matches.Count) sliceEnd = Math.Min(sliceEnd, matches[i + 1].Index);
-            var listItemEnd = html.IndexOf("</li>", sliceStart, sliceEnd - sliceStart, StringComparison.OrdinalIgnoreCase);
-            if (listItemEnd >= 0) sliceEnd = listItemEnd;
-            var slice = html[sliceStart..sliceEnd];
+            // The copy button's SVG can precede the file size by several KiB. Never read into a sibling asset.
+            var sliceEnd = i + 1 < matches.Count ? matches[i + 1].Index : html.Length;
+            var boundary = ExpandedAssetBoundary().Match(html, sliceStart, sliceEnd - sliceStart);
+            if (boundary.Success) sliceEnd = boundary.Index;
 
             string? digest = null;
-            var digestMatch = ExpandedAssetDigestPattern().Match(slice);
+            var digestMatch = ExpandedAssetDigestPattern().Match(html, sliceStart, sliceEnd - sliceStart);
             if (digestMatch.Success && IsHash(digestMatch.Groups[1].Value))
                 digest = digestMatch.Groups[1].Value.ToLowerInvariant();
 
-            long approxSize = 1;
-            var sizeMatch = ExpandedAssetSizePattern().Match(slice);
-            if (sizeMatch.Success && double.TryParse(sizeMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var num))
+            // Display values are rounded. Only a verified transfer can supply an exact size.
+            long approxSize = 0;
+            var sizeMatch = ExpandedAssetSizePattern().Match(html, sliceStart, sliceEnd - sliceStart);
+            if (sizeMatch.Success)
             {
-                var unit = sizeMatch.Groups[2].Value.ToUpperInvariant();
-                approxSize = unit switch
+                var factor = sizeMatch.Groups[2].Value.ToUpperInvariant() switch
                 {
-                    "GB" => (long)(num * 1024 * 1024 * 1024),
-                    "MB" => (long)(num * 1024 * 1024),
-                    "KB" => (long)(num * 1024),
-                    _ => Math.Max(1, (long)num)
+                    "GB" or "GIB" => 1L << 30,
+                    "MB" or "MIB" => 1L << 20,
+                    "KB" or "KIB" => 1L << 10,
+                    _ => 1L
                 };
+                if (!decimal.TryParse(sizeMatch.Groups[1].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var amount)
+                    || amount <= 0 || amount > (decimal)MaxPackageBytes / factor) continue;
+                approxSize = (long)decimal.Ceiling(amount * factor);
             }
-            if (approxSize <= MaxPackageBytes)
-                assets.Add(new AppUpdateAsset(name, approxSize, "https://github.com" + relPath, digest, SizeApproximate: true));
+            assets.Add(new AppUpdateAsset(name, approxSize, "https://github.com" + relPath, digest, SizeApproximate: true));
         }
         return assets;
     }
@@ -475,6 +476,20 @@ public sealed partial class AppUpdateService : IDisposable
 
     private static AppUpdateAsset? FindAsset(AppUpdateRelease release, string name) =>
         release.Assets.FirstOrDefault(asset => asset.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    // Setup extracts to the current user's temp directory before its own log exists.
+    // Verify write access in the caller's security context without changing ACLs or elevating.
+    internal static void CheckInstallerTempDirectory()
+    {
+        try
+        {
+            Directory.CreateTempSubdirectory("Liuguang-update-").Delete(recursive: false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            throw new IOException("系统临时目录不可用。请检查临时目录权限，或从“GitHub 发行页”下载完整安装包，退出托盘后从下载目录打开。", ex);
+        }
+    }
 
     public async Task<DownloadedUpdate> DownloadAsync(AppUpdateRelease release, IProgress<UpdateDownloadProgress>? progress,
         CancellationToken token)
@@ -916,8 +931,10 @@ public sealed partial class AppUpdateService : IDisposable
     private async Task DownloadWithResumeAsync(AppUpdateAsset asset, string url, string routeLabel, string partial,
         IProgress<UpdateDownloadProgress>? progress, CancellationToken token)
     {
-        var offset = File.Exists(partial) ? Math.Min(new FileInfo(partial).Length, asset.Size) : 0;
-        if (offset == asset.Size && offset > 0) offset = 0;
+        var limit = asset.SizeApproximate ? MaxPackageBytes : Math.Min(MaxPackageBytes, asset.Size);
+        if (limit <= 0) throw new InvalidDataException("安装包大小无效。");
+        var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+        if (offset >= limit) offset = 0;
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("User-Agent", "Liuguang-Cinema/" + CurrentVersion);
         if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
@@ -928,10 +945,10 @@ public sealed partial class AppUpdateService : IDisposable
         var append = offset > 0 && response.StatusCode == HttpStatusCode.PartialContent && response.Content.Headers.ContentRange?.From == offset;
         if (!append) offset = 0;
         var contentLength = response.Content.Headers.ContentLength;
-        var total = contentLength is > 0 ? offset + contentLength.Value : asset.Size;
-        if (total <= 0 || total > MaxPackageBytes)
+        if (contentLength is <= 0 || contentLength > limit - offset)
             throw new InvalidDataException("更新服务器返回了无效的安装包大小。");
-        if (!asset.SizeApproximate && (total != asset.Size || contentLength > asset.Size))
+        var total = contentLength.HasValue ? offset + contentLength.Value : (asset.SizeApproximate ? 0 : asset.Size);
+        if (!asset.SizeApproximate && total != asset.Size)
             throw new InvalidDataException("更新服务器返回了不匹配的安装包大小。");
         await using var source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
         await using var target = new FileStream(partial, append ? FileMode.Append : FileMode.Create,
@@ -948,10 +965,10 @@ public sealed partial class AppUpdateService : IDisposable
             readTimeout.CancelAfter(ReadStallTimeout);
             var read = await source.ReadAsync(buffer, readTimeout.Token).ConfigureAwait(false);
             if (read <= 0) break;
+            if (read > limit - downloaded)
+                throw new InvalidDataException("下载内容超过发行版记录大小。");
             await target.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
             downloaded += read;
-            if (downloaded > (asset.SizeApproximate ? MaxPackageBytes : asset.Size))
-                throw new InvalidDataException("下载内容超过发行版记录大小。");
             var nowMs = speedSw.ElapsedMilliseconds;
             if (nowMs - lastReportMs >= 120 || downloaded == total)
             {
@@ -1049,9 +1066,12 @@ public sealed partial class AppUpdateService : IDisposable
     [GeneratedRegex(@"href=""(/[^""]+/releases/download/[^""]+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExpandedAssetLinkPattern();
 
-    [GeneratedRegex(@"sha256:([0-9a-f]{64})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"</?li(?=[\s>])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExpandedAssetBoundary();
+
+    [GeneratedRegex(@"sha256:([0-9a-f]{64})(?![0-9a-f])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExpandedAssetDigestPattern();
 
-    [GeneratedRegex(@">\s*(\d+(?:\.\d+)?)\s*(Bytes|KB|MB|GB)\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@">\s*(\d+(?:\.\d+)?)\s*(Bytes|[KMG]i?B)\s*<", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExpandedAssetSizePattern();
 }
